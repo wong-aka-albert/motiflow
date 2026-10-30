@@ -1,0 +1,353 @@
+//! 时间模型。
+//!
+//! 全工程只有一种位置表示：[`Tick`]（整数），以及把它换算成秒的 [`TempoMap`]。
+//! **不允许**在工程数据里出现 `f64` 秒——秒只在音频回调里临时算，绝不落盘、
+//! 绝不当成事件坐标。理由是浮点位置会随播放时长累积漂移，而且吸附、循环点
+//! 判断、事件比较全都要退化成容差比较，是最典型的「越写越不准」的来源。
+//!
+//! [`PPQ`] = 960 与 MIDI 文件一致，导入导出时不需要重采样。
+
+/// 每四分音符的 tick 数（MIDI 文件的事实标准）。
+pub const PPQ: i64 = 960;
+
+/// 绝对音乐位置，单位 tick。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Tick(pub i64);
+
+impl Tick {
+    pub const ZERO: Tick = Tick(0);
+
+    /// 拍（四分音符）→ tick。
+    pub const fn from_beats(beats: i64) -> Self {
+        Tick(beats * PPQ)
+    }
+
+    pub fn as_beats(self) -> f64 {
+        self.0 as f64 / PPQ as f64
+    }
+}
+
+impl std::ops::Add for Tick {
+    type Output = Tick;
+    fn add(self, rhs: Self) -> Self {
+        Tick(self.0 + rhs.0)
+    }
+}
+
+impl std::ops::Sub for Tick {
+    type Output = Tick;
+    fn sub(self, rhs: Self) -> Self {
+        Tick(self.0 - rhs.0)
+    }
+}
+
+impl std::ops::AddAssign for Tick {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+/// 拍号。`denominator` 表示「几分音符为一拍」，只接受 1/2/4/8/16/32。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TimeSignature {
+    pub numerator: u8,
+    pub denominator: u8,
+}
+
+impl Default for TimeSignature {
+    fn default() -> Self {
+        Self {
+            numerator: 4,
+            denominator: 4,
+        }
+    }
+}
+
+impl TimeSignature {
+    pub const fn new(numerator: u8, denominator: u8) -> Self {
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
+    /// 一拍占多少 tick。4/4 下等于 [`PPQ`]。
+    pub const fn ticks_per_beat(&self) -> i64 {
+        4 * PPQ / self.denominator as i64
+    }
+
+    /// 一小节占多少 tick。
+    pub const fn ticks_per_bar(&self) -> i64 {
+        self.numerator as i64 * self.ticks_per_beat()
+    }
+}
+
+/// 0-based 的小节 / 拍 / 拍内 tick，只用于显示和吸附。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MusicalPosition {
+    pub bar: i64,
+    pub beat: i64,
+    /// 拍内的 tick（0..ticks_per_beat）
+    pub tick: i64,
+}
+
+impl std::fmt::Display for MusicalPosition {
+    /// 显示习惯是 1-based：`5.3.120` = 第 5 小节第 3 拍的第 120 tick。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{:03}", self.bar + 1, self.beat + 1, self.tick)
+    }
+}
+
+// ---------------------------------------------------------------- tempo map
+
+#[derive(Clone, Copy, Debug)]
+struct TempoSeg {
+    start: Tick,
+    /// 该段起点对应的绝对秒数（前缀和缓存，避免每次换算都从头累加）。
+    start_sec: f64,
+    bpm: f64,
+}
+
+/// 速度变化表。至少含一段；第一段必须从 tick 0 开始。
+#[derive(Clone, Debug)]
+pub struct TempoMap {
+    segs: Vec<TempoSeg>,
+}
+
+impl TempoMap {
+    pub fn constant(bpm: f64) -> Self {
+        assert!(bpm > 0.0, "bpm 必须为正");
+        Self {
+            segs: vec![TempoSeg {
+                start: Tick::ZERO,
+                start_sec: 0.0,
+                bpm,
+            }],
+        }
+    }
+
+    /// 播放中改速度也走这里：改的就是第一段。
+    pub fn set_constant(&mut self, bpm: f64) {
+        assert!(bpm > 0.0, "bpm 必须为正");
+        self.segs.truncate(1);
+        self.segs[0].bpm = bpm;
+        self.segs[0].start = Tick::ZERO;
+        self.segs[0].start_sec = 0.0;
+    }
+
+    fn seg_index_at(&self, t: Tick) -> usize {
+        // 最后一个 start <= t 的段
+        self.segs
+            .partition_point(|s| s.start <= t)
+            .saturating_sub(1)
+    }
+
+    pub fn bpm_at(&self, t: Tick) -> f64 {
+        self.segs[self.seg_index_at(t)].bpm
+    }
+
+    /// 每个 tick 占多少秒。音频回调用它把 tick 长度换算成样本数。
+    pub fn secs_per_tick_at(&self, t: Tick) -> f64 {
+        60.0 / self.bpm_at(t) / PPQ as f64
+    }
+
+    pub fn tick_to_sec(&self, t: Tick) -> f64 {
+        let seg = &self.segs[self.seg_index_at(t)];
+        let beats = (t.0 - seg.start.0) as f64 / PPQ as f64;
+        seg.start_sec + beats * 60.0 / seg.bpm
+    }
+
+    pub fn sec_to_tick(&self, sec: f64) -> Tick {
+        if sec <= 0.0 {
+            return Tick::ZERO;
+        }
+        let i = self
+            .segs
+            .partition_point(|s| s.start_sec <= sec)
+            .saturating_sub(1);
+        let seg = &self.segs[i];
+        let beats = (sec - seg.start_sec) * seg.bpm / 60.0;
+        Tick(seg.start.0 + (beats * PPQ as f64).round() as i64)
+    }
+
+    /// 在 `at` 处插入速度变化（同一 tick 上视为覆盖），并重算其后所有段的前缀秒数。
+    pub fn insert(&mut self, at: Tick, bpm: f64) {
+        assert!(bpm > 0.0, "bpm 必须为正");
+        match self.segs.iter().position(|s| s.start == at) {
+            Some(i) => self.segs[i].bpm = bpm,
+            None => {
+                // 先算出这个 tick 的绝对秒数（基于改动之前的表），再插入
+                let sec = self.tick_to_sec(at);
+                let i = self.segs.partition_point(|s| s.start < at);
+                self.segs.insert(
+                    i,
+                    TempoSeg {
+                        start: at,
+                        start_sec: sec,
+                        bpm,
+                    },
+                );
+            }
+        }
+        self.reflow_from(1);
+    }
+
+    /// 从第 `from` 段开始，逐段重算 `start_sec` 前缀和。
+    fn reflow_from(&mut self, from: usize) {
+        for i in from..self.segs.len() {
+            let prev = self.segs[i - 1];
+            let beats = (self.segs[i].start.0 - prev.start.0) as f64 / PPQ as f64;
+            self.segs[i].start_sec = prev.start_sec + beats * 60.0 / prev.bpm;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- meter map
+
+#[derive(Clone, Copy, Debug)]
+struct MeterSeg {
+    start: Tick,
+    /// 该段起点的 0-based 小节号
+    start_bar: i64,
+    ts: TimeSignature,
+}
+
+/// 拍号 / 小节划分表。小节号在小节线变化处是连续的。
+#[derive(Clone, Debug)]
+pub struct MeterMap {
+    segs: Vec<MeterSeg>,
+}
+
+impl MeterMap {
+    pub fn constant(ts: TimeSignature) -> Self {
+        Self {
+            segs: vec![MeterSeg {
+                start: Tick::ZERO,
+                start_bar: 0,
+                ts,
+            }],
+        }
+    }
+
+    fn seg_index_at(&self, t: Tick) -> usize {
+        self.segs
+            .partition_point(|s| s.start <= t)
+            .saturating_sub(1)
+    }
+
+    pub fn ts_at(&self, t: Tick) -> TimeSignature {
+        self.segs[self.seg_index_at(t)].ts
+    }
+
+    pub fn position(&self, t: Tick) -> MusicalPosition {
+        let seg = &self.segs[self.seg_index_at(t)];
+        let rel = t.0 - seg.start.0;
+        let bar_len = seg.ts.ticks_per_bar();
+        let beat_len = seg.ts.ticks_per_beat();
+        // rel 可能为负（tick 在第一个段起点之前），div_euclid 保证向下取整
+        MusicalPosition {
+            bar: seg.start_bar + rel.div_euclid(bar_len),
+            beat: rel.rem_euclid(bar_len) / beat_len,
+            tick: rel.rem_euclid(beat_len),
+        }
+    }
+
+    /// 把位置吸附到 `grid` tick 的整数倍（`grid <= 0` 表示不吸附）。
+    pub fn snap(&self, t: Tick, grid: i64) -> Tick {
+        if grid <= 0 {
+            return t;
+        }
+        Tick((t.0 as f64 / grid as f64).round() as i64 * grid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ts_math() {
+        let four_four = TimeSignature::new(4, 4);
+        assert_eq!(four_four.ticks_per_beat(), 960);
+        assert_eq!(four_four.ticks_per_bar(), 3840);
+
+        let six_eight = TimeSignature::new(6, 8);
+        assert_eq!(six_eight.ticks_per_beat(), 480);
+        assert_eq!(six_eight.ticks_per_bar(), 2880);
+
+        let three_one = TimeSignature::new(3, 1); // 3 个全音符
+        assert_eq!(three_one.ticks_per_bar(), 3 * 3840);
+    }
+
+    #[test]
+    fn tempo_conversion_roundtrip() {
+        let map = TempoMap::constant(120.0);
+        // 120 BPM：一拍 0.5 秒，一小节 2 秒
+        assert!((map.tick_to_sec(Tick(3840)) - 2.0).abs() < 1e-9);
+        assert_eq!(map.sec_to_tick(2.0), Tick(3840));
+
+        // 往返一圈不错位
+        for bar in 0..500 {
+            let t = Tick(bar * 3840);
+            let back = map.sec_to_tick(map.tick_to_sec(t));
+            assert_eq!(back, t, "bar {bar} 往返丢精度");
+        }
+    }
+
+    #[test]
+    fn tempo_change_prefix_is_correct() {
+        let mut map = TempoMap::constant(120.0);
+        // 前 4 小节 @120 = 8 秒
+        assert!((map.tick_to_sec(Tick(4 * 3840)) - 8.0).abs() < 1e-9);
+
+        // 第 4 小节的线上切到 60 BPM，之后一拍 1 秒
+        map.insert(Tick(4 * 3840), 60.0);
+        assert!((map.tick_to_sec(Tick(4 * 3840)) - 8.0).abs() < 1e-9);
+        assert!((map.tick_to_sec(Tick(5 * 3840)) - 12.0).abs() < 1e-9);
+        assert_eq!(map.sec_to_tick(12.0), Tick(5 * 3840));
+
+        // 改动点之前不受影响
+        assert!((map.tick_to_sec(Tick(2 * 3840)) - 4.0).abs() < 1e-9);
+        assert_eq!(map.bpm_at(Tick(0)), 120.0);
+        assert_eq!(map.bpm_at(Tick(4 * 3840)), 60.0);
+    }
+
+    #[test]
+    fn meter_positioning() {
+        let map = MeterMap::constant(TimeSignature::new(4, 4));
+        assert_eq!(
+            map.position(Tick::ZERO),
+            MusicalPosition {
+                bar: 0,
+                beat: 0,
+                tick: 0
+            }
+        );
+        assert_eq!(
+            map.position(Tick(960)),
+            MusicalPosition {
+                bar: 0,
+                beat: 1,
+                tick: 0
+            }
+        );
+        assert_eq!(
+            map.position(Tick(3840 + 1920 + 120)),
+            MusicalPosition {
+                bar: 1,
+                beat: 2,
+                tick: 120
+            }
+        );
+    }
+
+    #[test]
+    fn snap_to_grid() {
+        let map = MeterMap::constant(TimeSignature::new(4, 4));
+        let sixteenth = PPQ / 4; // 240
+        assert_eq!(map.snap(Tick(250), sixteenth), Tick(240));
+        assert_eq!(map.snap(Tick(370), sixteenth), Tick(480));
+        // grid=0 是关闭吸附
+        assert_eq!(map.snap(Tick(371), 0), Tick(371));
+    }
+}

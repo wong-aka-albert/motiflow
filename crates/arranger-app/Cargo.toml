@@ -1,0 +1,14 @@
+[package]
+name = "arranger-app"
+version.workspace = true
+edition.workspace = true
+description = "编曲工作台的主程序。"
+
+[[bin]]
+name = "arranger"
+path = "src/main.rs"
+
+[dependencies]
+arranger-core.workspace = true
+arranger-audio.workspace = true
+eframe = "0.37.0"

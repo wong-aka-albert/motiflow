@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+
+# 应用工程：Cargo.lock 要提交，不要忽略
+# （这是可执行程序，不是库）
+
+# 本机工具 / 编辑器
+.talli/
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 运行时产物
+*.log
+/exports/
+
+# 设计稿目录只保留 autodemo.html，临时截图不进仓库
+/design/*.png

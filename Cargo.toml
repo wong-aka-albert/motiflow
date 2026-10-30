@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/arranger-core", "crates/arranger-audio", "crates/arranger-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+arranger-core = { path = "crates/arranger-core" }
+arranger-audio = { path = "crates/arranger-audio" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# 调试构建也要能实时出声：不优化的话合成器会拖垮音频回调。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
