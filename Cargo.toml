@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/arranger-core", "crates/arranger-audio", "crates/arranger-app"]
+members = [
+    "crates/arranger-core",
+    "crates/arranger-audio",
+    "crates/arranger-sfizz",
+    "crates/arranger-app",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +14,7 @@ edition = "2024"
 [workspace.dependencies]
 arranger-core = { path = "crates/arranger-core" }
 arranger-audio = { path = "crates/arranger-audio" }
+arranger-sfizz = { path = "crates/arranger-sfizz" }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,268 @@
+# Arranger MVP 方案
+
+> 状态：M0 完成，进入 M1  
+> 更新：2026-10-31  
+> 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
+
+## 1. 目标
+
+做一个 Windows 桌面编曲工作台 MVP：
+
+- 所有可见 UI 都能用，没有假按钮/假数据；
+- 接 MIDI 键盘，虚拟键盘/电脑键盘也能弹；
+- 输入的音符能录进 clip；
+- 播放时通过软音源发声；
+- 工程能保存/加载；
+- 编排区、钢琴卷帘、检查器、浏览器、设置都能实际操作。
+
+### 不做什么（MVP 边界）
+
+- 不做音频录制、音频导出；
+- 不做自动化包络、MPE、MIDI CC 录制；
+- 不做多输出/多通道 Rack；
+- 不做 VST3 插件宿主/插件扫描器；
+- 不做 Kontakt 集成（以后可选）；
+- 不做 macOS/Linux。
+
+## 2. 关键技术决策
+
+### 2.1 音源：sfizz + SFZ
+
+- 使用 **sfizz 1.2.3**（BSD-2-Clause）的原生 C API，而不是 VST3 宿主。
+- 动态加载 `vendor/sfizz/bin/sfizz.dll`；一个轨道一个 `SfizzSynth`。
+- 工程只保存 SFZ 路径，不保存采样数据。
+- 默认示例音色：`vendor/pianos/headroom/Headroom Piano (NoFX).sfz`
+  - Headroom Piano，5 层力度，约 150MB，CC-BY 4.0；
+  - 本地音色库，不进 git；发布时要署名。
+- 备选：Salamander Grand Piano（CC-BY）、Ivory 转换后的 SFZ。
+
+本地音色库复现：
+
+1. 下载 <https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano> 的 zip；
+2. 解压到 `vendor/pianos/headroom/`，确认存在
+   `Headroom Piano (NoFX).sfz` 和 `Samples/`；
+3. 运行 `spikes/sfizz-host` 验证。
+
+`vendor/pianos/` 不进 git；没有音色库时，`spikes/sfizz-host` 会退回测试用正弦 SFZ。
+
+### 2.2 Kontakt 不再阻塞 MVP
+
+- 本机的 Kontakt 6.3.2 portable 是 VST2 外壳：
+  - 能加载、能开编辑器、编辑器试听能响；
+  - 但插件音频不写回宿主缓冲区，宿主 MIDI 也收不到输出。
+- 结论：这个 portable 版本不能做进程内宿主；不再投入。
+- 以后如果有 VST3 版 Kontakt（6.6+ / 7 / 8），可以作为可选音源另做宿主模块。
+
+### 2.3 为什么不用 rustysynth + SF2
+
+- rustysynth 更简单、纯 Rust，但 SF2 表现力有限，大钢琴库要全量进内存；
+- sfizz + SFZ 更接近 Kontakt 的采样能力：力度层、release、round robin、keyswitch；
+- sfizz 还能验证“通用采样器”这个产品方向。
+
+### 2.4 分层
+
+```
+arranger-core      时间/工程模型/调度纯函数（无 IO/音频/采样率）
+arranger-sfizz     sfizz C API 包装（已完成）
+arranger-audio     cpal + transport + 每轨 SFZ + 混音 + 节拍器
+arranger-app       egui UI + Session + MIDI + 工程文件
+```
+
+### 2.5 线程模型
+
+```
+UI/控制线程 ──加载 SFZ / 创建 SfizzSynth──▶ 音频线程
+       ▲                                      │
+       └──── 原子量：位置/电平/声部数 ◀────────┘
+
+MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offset
+```
+
+约束：
+
+- 播放头由音频线程拥有，UI 只读；
+- 音频回调不分配、不加阻塞锁、不读文件、不打印；
+- SFZ 加载/释放只在控制线程；音频线程只 render；
+- stop/seek/loop/切轨/换设备都发 `all_sound_off`；
+- 音频线程与 UI 用命令队列/原子量，不用共享 `Mutex<Project>`。
+
+## 3. M0：已完成与已验证
+
+| 项 | 结果 |
+|---|---|
+| UI demo | 菜单栏/工具栏/浏览器/编排区/检查器/卷帘/键盘/状态栏已自绘 |
+| sfizz 1.2.3 win64 | 已下载并放入 `vendor/sfizz/` |
+| `arranger-sfizz` | 动态加载 + C API 包装完成 |
+| 离线测试 | `cargo test --workspace` 通过（含 sfizz smoke test） |
+| 真实钢琴 | Headroom Piano 通过 sfizz → cpal 出声；`voices=2`，峰值正常 |
+| 输出设备 | 默认是显示器 HDMI；笔记本扬声器 endpoint 打开失败，需设备选择 |
+| Kontakt | portable VST2 不把音频写回宿主，弃用 |
+
+当前验证命令：
+
+```bash
+cargo test --workspace
+
+cargo run --manifest-path spikes/sfizz-host/Cargo.toml -- \
+  --device 1 --seconds 5 --gain 4 --note 60
+```
+
+## 4. 数据模型
+
+### 4.1 工程
+
+```rust
+Project {
+    tempo: TempoMap,
+    meter: MeterMap,
+    length: Tick,
+    loop_range: Option<(Tick, Tick)>,
+    tracks: Vec<Track>,
+    sections: Vec<Section>,
+    chords: Vec<Chord>,
+}
+```
+
+- 位置全部 `Tick`，`PPQ = 960`；
+- `Session` 在 app 层：持工程、SFZ 路径、撤销栈、文件路径；
+- 插件/采样器状态不进 core；core 不认识 sfizz。
+
+### 4.2 轨道与音源
+
+```rust
+Track {
+    id: TrackId,
+    name: String,
+    color: u32,
+    instrument: Instrument,
+    volume: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    arm: bool,
+    clips: Vec<Clip>,
+}
+
+enum Instrument {
+    Internal,
+    Sfizz { sfz_path: PathBuf },
+}
+```
+
+- 每轨一个 `SfizzSynth`；
+- 音量/声像在自家混音器做，sustain/CC 转发给 sfizz；
+- 找不到 SFZ → 轨道离线，显示错误，不崩溃；
+- 工程文件只存路径，不内嵌采样。
+
+### 4.3 MIDI / 录音
+
+- `midir` 枚举设备，支持热插拔/重扫；
+- 硬件 MIDI、虚拟键盘、电脑键盘合并为同一事件源；
+- 录音时间戳由音频线程按当前 tick 打，不用 UI 时钟换算；
+- 录到当前 arm 轨；量化可选项；
+- 先只录 Note On/Off，Sustain/CC 现场转发但不录。
+
+## 5. 里程碑
+
+### M1：工程模型 + 音频引擎 2.0（10~15 人日）
+
+- `arranger-core` 加 `project`/`schedule`；
+- 把 `ui/data.rs` 的演示数据换成 core 类型；
+- `arranger-audio`：
+  - cpal 块渲染；
+  - transport（play/pause/stop/seek/loop/metronome）；
+  - 每轨 `SfizzSynth` + 混音；
+  - 播放头/电平/声部数原子量；
+  - 设备选择（输出设备、采样率、缓冲）。
+- 先做 headless 4 轨 demo：至少 2 轨 SFZ，能循环播放。
+
+**出口**：`cargo run -p arranger-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
+
+### M2：MIDI + 录音 + 基础编辑（10~15 人日）
+
+- MIDI 设备列表/选择/热插拔；
+- 实时监听选中轨；
+- 录音到 clip、量化、all-notes-off；
+- 钢琴卷帘：建/删/拖/改长/力度/框选/复制粘贴/吸附/缩放；
+- 编排区：轨道增删改、clip 移动/改长/复制/删除；
+- undo/redo（快照 + 拖动合并）。
+
+**出口**：接 MIDI 键盘录 4 小节 → 改音符 → 回放一致。
+
+### M3：UI 全量接线（15~20 人日）
+
+- 菜单、弹层、快捷键、文本输入（egui TextEdit 叠层）；
+- 浏览器：`.sfz` 选择/最近使用/工程轨道树；
+- 检查器：音色槽、音量/声像、静音/独奏/录音准备；
+- 设置：输出设备、采样率、缓冲、MIDI 输入、SFZ 目录；
+- 段落/和弦编辑、标尺定位、循环范围；
+- 打开/保存/另存为/未保存提示；
+- 逐项检查“控件 → 动作”，移除假控件。
+
+**出口**：UI 控件清单 100% 有真实行为；没有假数据。
+
+### M4：稳定与打包（5~10 人日）
+
+- 4 轨 SFZ 同时播放，测 CPU/内存/加载时间；
+- 大钢琴库加载、缺失 SFZ、设备断开、错误提示；
+- `sfizz.dll` 随包；Headroom 署名；
+- portable zip / 安装包；
+- README、devlog、已知问题。
+
+## 6. 工期
+
+| 阶段 | 人日 |
+|---|---|
+| M1 工程 + 音频 | 10~15 |
+| M2 MIDI + 录音 + 编辑 | 10~15 |
+| M3 UI 全量 | 15~20 |
+| M4 稳定打包 | 5~10 |
+| **合计** | **40~60 人日 ≈ 8~12 周** |
+
+全职、熟悉 Rust/Windows 的估算；加 20% buffer 约 **10~14 周**。  
+只做“能弹、能放、能录”闭环：M1+M2，约 **4~6 周**。
+
+## 7. UI 控件清单（M3 验收）
+
+| 区域 | 必须可用 |
+|---|---|
+| 菜单栏 | 文件新建/打开/保存/另存为；编辑撤销/重做/剪切/复制/粘贴/删除；视图切换；轨道增删/静音/独奏/录音准备；播放控制 |
+| 工具栏 | 播放/停止/录音/循环/节拍器、回开头/回结尾、BPM、拍号、调性、undo/redo、吸附、缩放 |
+| 浏览器 | 真实 `.sfz` 列表/搜索/加载；工程轨道树；双击/拖拽分配 |
+| 检查器 | 轨道名、SFZ 音色槽、替换/打开目录、音量、声像、静音/独奏/录音准备 |
+| 编排区 | 标尺定位、循环范围、段落/和弦编辑、轨道头操作、clip 创建/移动/改长/复制/删除、滚动/缩放 |
+| 钢琴卷帘 | 音符创建/删除/移动/改长、力度、框选、复制粘贴、吸附、滚动/缩放、试听、播放头 |
+| 键盘 | 真实 MIDI 设备、八度、力度、鼠标/电脑键盘、按下反馈 |
+| 状态栏 | 设备/采样率/缓冲、CPU/声部数、MIDI 活动、播放位置、录音状态 |
+| 设置 | 输出设备、采样率、缓冲、MIDI 输入、SFZ 目录、错误提示 |
+| 窗口 | 最小化/最大化/关闭、未保存提示、拖动/缩放 |
+
+## 8. 验收标准
+
+1. 接硬件 MIDI 键盘，选中轨道弹奏，sfizz 发声；虚拟键盘/电脑键盘同样有效。
+2. 录 4 小节 → 生成 clip → 卷帘改音符 → 回放与录音一致；节拍器/循环/定位正常。
+3. 4 轨 SFZ（至少 2 轨真实钢琴）同时播放 8 小节，无明显爆音；CPU/内存可接受。
+4. 保存工程、关闭、重开：轨道、音符、SFZ 路径恢复；缺失 SFZ 有明确提示。
+5. 所有可见控件都有真实行为；没有假数据/假按钮。
+6. 停止、定位、循环、切轨、换设备、关闭窗口都不留挂音。
+7. 输出设备可在设置里切换；设备打开失败有错误提示。
+8. 打包 portable zip，`sfizz.dll` 随包，Headroom 署名，README 可复现。
+
+## 9. 风险与应对
+
+| 风险 | 应对 |
+|---|---|
+| 某些 SFZ 用 ARIA 扩展，sfizz 不完全支持 | 先测音色库；优先 NoFX/简单 SFZ；保留 Headroom 作为基线 |
+| 大钢琴库加载慢/占内存 | 每轨一个实例，先测 4 轨；必要时共享/流式优化 |
+| Ivory `.nki` 不能直接用 | 用 ConvertWithMoss 等工具转 SFZ，或继续用 Kontakt 独立版；不阻塞 MVP |
+| Windows 默认输出是 HDMI | 设置里选设备；显示 cpal endpoint 错误 |
+| sfizz 线程/销毁约束 | 控制线程加载/释放；音频线程只 render；命令队列 |
+| 采样库授权 | 工程只存路径；Headroom CC-BY 署名；大库不进 git |
+| UI 范围失控 | 固定控件清单；没实现就隐藏/删除，不放假按钮 |
+| 实时爆音/挂音 | 回调无分配/无锁；stop/seek/loop all-sound-off；4 轨压力测试 |
+
+## 10. 下一步
+
+1. `arranger-sfizz` 接进 `arranger-audio`：`SfizzTrack` + 块调度 + 混音；headless 4 轨 demo。
+2. 加输出设备选择，解决 HDMI/笔记本扬声器问题。
+3. 把 `ui/data.rs` 换成 core 工程模型；再接 MIDI/录音/编辑。

@@ -26,3 +26,12 @@ desktop.ini
 
 # 设计稿目录只保留 autodemo.html，临时截图不进仓库
 /design/*.png
+
+# 独立 spike：构建产物、锁文件和本地音色样本不进主仓库
+/spikes/**/target/
+/spikes/**/Cargo.lock
+/spikes/kontakt-host/*.trigger
+/spikes/sfizz-test/
+
+# 本地音色库（体积大，单独下载）
+/vendor/pianos/

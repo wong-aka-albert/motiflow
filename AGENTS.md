@@ -1,0 +1,136 @@
+# AGENTS.md
+
+本文件约束在本仓库工作的 AI / 人类协作者。开始改代码前，按顺序读：
+
+1. `README.md`
+2. `docs/MVP_PLAN.md`
+3. `devlog.md`
+4. 本文件
+
+如果文档和代码冲突，以代码和 `cargo test` 的结果为准；改完代码后同步文档。
+
+## 当前状态
+
+- UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
+- 音源路线已确定：**sfizz + SFZ**，走 sfizz 原生 C API，不做 VST3 宿主。
+- `crates/arranger-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
+- `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
+- portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
+- 主 UI 仍是演示层，音频/编辑/存盘尚未接线；下一步见 `docs/MVP_PLAN.md`。
+
+## 1. 分层与硬约束
+
+| crate | 职责 | 硬约束 |
+|---|---|---|
+| `arranger-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
+| `arranger-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
+| `arranger-audio` | cpal、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
+| `arranger-app` | egui UI、Session、工程文件、MIDI 管理 | 不直接碰音频线程内部状态，只发命令/读原子量 |
+
+- 工程数据里的位置一律用 `Tick`（`PPQ = 960`），**不要把 `f64` 秒写进工程**。
+- `arranger-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。
+- 不要让 `arranger-app` 依赖 `cpal`/`sfizz` 的内部类型；通过 `arranger-audio` 的 API 交互。
+
+## 2. 实时音频规则
+
+- 播放头由音频线程拥有；UI 只能读原子量，**禁止用 `dt` 推进播放头**。
+- 音频回调里禁止：堆分配、文件 IO、`println!`、阻塞锁、`unwrap` 锁、加载/释放 SFZ、panic。
+- 音频线程与 UI 之间用无锁队列/原子量；控制命令在块边界处理。
+- 停止、定位、循环回绕、切轨、换设备、关闭窗口都必须发 `all_sound_off`，不能留挂音。
+- MIDI 事件要带块内 sample offset；同一 tick 的顺序：note off 在 note on 前。
+- 播放循环时，块要跨 loop 边界拆分；不要在回绕后用回绕后的 tick 当扫描基准。
+- 渲染缓冲在控制线程预分配，音频回调只复用；块大小不得超过 `sfizz_set_samples_per_block`。
+- 设备选择是必需功能：Windows 默认输出经常是显示器 HDMI，不能假设用户听得到。
+  cpal 打不开设备时显示错误，不要静默失败。
+
+## 3. sfizz 使用规则
+
+- 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `arranger.exe` 同目录，或设置 `ARRANGER_SFIZZ_DLL`。
+- **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
+- 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
+- 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。
+- 一个 track 一个 `SfizzSynth`，stereo 输出；MVP 不做多输出/多通道 rack。
+- 工程只存 SFZ **路径**；找不到文件时轨道标记离线，不崩溃、不自动扫描全盘。
+- 不要直接读 `.nki`；Ivory 要转换/另做映射，sfizz 只认 SFZ。
+- SFZ 的键位范围用 `lokey`/`hikey`，不要写 `key=21-108`（sfizz 会静音）。
+- 大音色库（`vendor/pianos/`）不进 git；只保留下载说明/署名。
+
+## 4. UI 规则
+
+- 现阶段是自绘 UI：继续用 `Painter` + `theme` token，不要混入 egui 默认皮肤。
+- 文本输入用 egui `TextEdit` 叠层（IME/剪贴板/选中），外框仍自绘。
+- 菜单、弹层、对话框用自绘 `Area`，不要用原生菜单。
+- **每个可见控件必须对应真实行为**；做不到就隐藏/删除，不能留假按钮、假数据、点了没反应的菜单。
+- 所有编辑走 `Session`/命令；不要在绘制函数里直接改项目数据。
+- 拖动类编辑在开始时快照一次 undo，过程中合并；不要每帧压栈。
+- 选择用稳定 ID（`TrackId`/`ClipId`），不要用会随删除变化的 `Vec` 下标。
+- 音频设备、SFZ 路径、MIDI 输入必须能在设置/浏览器里选，不能写死。
+
+## 5. 依赖与许可
+
+- `arranger-core` 默认零第三方；新增依赖先说明理由。
+- 音频只允许 `cpal` + `arranger-sfizz`；UI 只允许 `eframe`/`egui`（及必要的小工具）。
+- 不要为 MVP 引入 VST3 宿主、Kontakt、插件扫描器；以后作为可选模块。
+- `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
+- 音色库授权要记录：Headroom Piano 是 CC-BY 4.0，发布时要署名；不要把大库提交仓库。
+- `Cargo.lock` 要提交；`spikes/**/Cargo.lock`、`spikes/**/target`、`vendor/pianos/` 不提交。
+
+## 6. 工作流
+
+1. 先 `git status`，确认没有覆盖用户未提交的改动。
+2. 读相关源码和文档；多步骤任务先列 todo。
+3. 做最小垂直切片：能编译、能测、能出声，再扩展。
+4. 运行验证：
+   ```bash
+   cargo fmt --all
+   cargo test --workspace
+   cargo clippy --workspace --all-targets
+   ```
+   新增警告要修；已有历史警告不要扩大。
+5. 涉及音频改动时，额外跑：
+   ```bash
+   cargo run -p arranger-app -- --headless
+   cargo run --manifest-path spikes/sfizz-host/Cargo.toml -- --device 1 --seconds 5
+   ```
+   记录输出/峰值/声部数；不要在没验证的情况下说“能响”。
+6. 更新 `devlog.md`：日期、阶段、做了什么、验证命令与结果、下一步/阻塞。
+7. 只有用户明确要求时才 `git commit`/`git push`。
+
+## 7. 代码风格
+
+- Rust edition 2024；先 `cargo fmt`。
+- 注释/文档/提交信息用中文；标识符用英文。
+- 错误用 `Result` + 明确上下文；音频/UI 路径不要 `unwrap()`。
+- 纯函数优先放 `arranger-core` 并写单测；音频/设备相关测试要能在无设备环境跳过。
+- 不要为了“看起来完整”写占位实现；占位必须显式标记并登记到 devlog/计划。
+
+## 8. Git
+
+- 提交信息用 Conventional Commits：`feat:`、`fix:`、`docs:`、`refactor:`、`test:`、`chore:`。
+- 一个提交只做一件事；不要混入格式化全仓/无关重命名。
+- 不要提交：`target/`、本地日志、截图、`vendor/pianos/`、spike 的构建产物。
+- 提交前看 `git diff --stat` 和 `git status`。
+
+## 9. Definition of Done
+
+一个任务算完成，必须同时满足：
+
+- `cargo fmt --all`、`cargo test --workspace` 通过；
+- 新增/修改行为有对应测试或手动验证记录；
+- 音频路径无挂音、无回调分配/阻塞；
+- UI 没有新增假按钮/假数据；
+- 文档（`docs/MVP_PLAN.md`）和 `devlog.md` 已同步；
+- 许可/署名没有遗漏。
+
+## 10. 常见坑
+
+| 坑 | 处理 |
+|---|---|
+| SFZ `key=21-108` 静音 | 用 `lokey=21` + `hikey=108` |
+| Windows 默认输出是 HDMI | 设置里选设备；处理 cpal endpoint 错误 |
+| 笔记本扬声器 endpoint 打不开 | 记录错误码，提示用户换输出/检查驱动，不要静默 |
+| cpal 0.18 `config` 按值传 | 见 `engine.rs` |
+| eframe 0.37 `App::ui` / `Panel` API | 不要照旧教程写 `update(ctx)` |
+| sfizz 测试找不到 DLL | `cargo test` 会跳过；设置 `ARRANGER_SFIZZ_DLL` 或放到 `vendor/sfizz/bin` |
+| portable Kontakt VST2 静音 | 已验证，不再投入；Kontakt VST3 以后可选 |
+| 大钢琴库加载慢/占内存 | 先测 4 轨；必要时做共享/流式优化，不要盲目加实例 |

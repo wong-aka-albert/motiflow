@@ -1,0 +1,13 @@
+[package]
+name = "kontakt-host"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 workspace，避免把实验性的 VST2 依赖带进主工程。
+[workspace]
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18.2"
+vst = { path = "../vst-patched" }
+winapi = { version = "0.3", features = ["minwindef", "windef", "winuser", "libloaderapi"] }

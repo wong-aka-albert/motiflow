@@ -2,17 +2,26 @@
 
 能跑回放的 MIDI 编曲工作台。
 
-**当前进度：M0/M1 地基 + UI 层高保真 demo**
+**当前进度：M0 完成（UI demo + sfizz 音源链路）**
 `design/autodemo.html` 的视觉稿已经用 egui 重画了一版：菜单栏、工具栏、浏览器、
 编排区、检查器、钢琴卷帘、88 键键盘、状态栏。交互只做到「看起来能用」：
 播放头动画、轨道/片段选中、片段切换卷帘、侧栏/检查器收起、缩放滑块、琴键按下态、
-无边框窗口的拖动与边缘缩放。编辑、音频、工程文件都还没接。
+无边框窗口的拖动与边缘缩放。编辑、音频、工程文件还没接进主界面。
+
+音源路线已从 Kontakt 改为 **sfizz + SFZ**：`crates/arranger-sfizz` 已能通过
+`sfizz.dll` 加载真实钢琴（Headroom Piano）并出声；主界面还没接线。
 
 ```
 cargo run -p arranger-app                  # 开窗口，看 UI demo
 cargo run -p arranger-app -- --headless    # 只跑音频链路，控制台看播放头
-cargo test                                 # 11 个测试
+cargo test --workspace                     # 12 个测试（含 sfizz smoke test）
 ```
+
+开发文档：
+
+- [MVP 方案](docs/MVP_PLAN.md)
+- [开发日志](devlog.md)
+- [开发规范](AGENTS.md)
 
 ## UI demo 的边界
 
@@ -31,6 +40,7 @@ cargo test                                 # 11 个测试
 | crate | 职责 | 硬约束 |
 |---|---|---|
 | `arranger-core` | 时间模型、乐理、工程数据 | **零第三方依赖**、不碰 IO、不知道采样率存在 |
+| `arranger-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
 | `arranger-audio` | cpal 输出、采样内调度、合成器 | 唯一允许知道「采样率」和「秒」的地方 |
 | `arranger-app` | eframe/egui 界面 + 演示数据 | 不碰音频线程内部状态，只读原子量 |
 
@@ -85,7 +95,12 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 
 ## 下一步
 
-- **M3.5** 让卷帘可编辑：画/删/拖音符 + 吸附 + 框选（immediate mode 要做对
-  「拖拽中间态」的存放，这是第一个真正的交互难点）
-- **M2** 把 `Vec<Note>` 换成真正的工程数据（Track / Clip → 调度器产物）
-- **M4** SoundFont 音色（`rustysynth`）+ 工程存盘
+详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
+
+- **M1** 工程模型 + 音频引擎 2.0：`SfizzTrack`、块调度、混音、输出设备选择；
+- **M2** MIDI 输入 + 录音 + 钢琴卷帘/编排区编辑；
+- **M3** UI 全量接线、工程保存/加载；
+- **M4** 4 轨压力测试、打包、署名/许可。
+
+Kontakt 不再是 MVP 依赖；以后如果有 VST3 版 Kontakt，可作为可选音源另做宿主模块。
+SoundFont 不作为主线；内置兜底音源目前是 `PolySynth`，后续再评估。
