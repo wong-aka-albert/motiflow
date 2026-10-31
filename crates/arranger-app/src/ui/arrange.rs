@@ -13,6 +13,13 @@ use super::widgets;
 const LOW_PITCH: i32 = 36;
 const HIGH_PITCH: i32 = 84;
 
+/// 编排区/卷帘的滚动条厚度。
+const SCROLLBAR_W: f32 = 9.0;
+const SCROLLBAR_H: f32 = 9.0;
+const MIN_THUMB: f32 = 24.0;
+/// 钢琴卷帘顶部的时间轴高度。
+const EDITOR_TIMELINE_H: f32 = 23.0;
+
 fn pitch_y(pitch: i32, inner: Rect) -> f32 {
     let t = ((pitch - LOW_PITCH) as f32 / (HIGH_PITCH - LOW_PITCH) as f32).clamp(0.0, 1.0);
     inner.bottom() - t * inner.height()
@@ -26,7 +33,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
     let lane_left = rect.left() + HEADER_W;
-    let lane_right = rect.right();
+    // 右侧留出纵向滚动条，轨道内容不要画到滚动条下面。
+    let lane_right = (rect.right() - SCROLLBAR_W).max(lane_left);
     let lane = Rect::from_min_max(pos2(lane_left, rect.top()), rect.right_bottom());
     if let Some(drag) = &app.clip_drag
         && app
@@ -43,41 +51,56 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let max_scroll = (content_w - lane.width()).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
 
-    // Shift + 滚轮横向平移
+    // 标尺/段落/和弦固定，只有轨道区纵向滚动。
+    let track_top = rect.top() + RULER_H + SECTION_H + CHORD_H;
+    let track_bottom = (rect.bottom() - SCROLLBAR_H).max(track_top);
+    let track_area =
+        Rect::from_min_max(pos2(rect.left(), track_top), pos2(lane_right, track_bottom));
+    let track_content_h = app.project.tracks.len() as f32 * TRACK_H + ADD_TRACK_H;
+    let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
+    app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
+
+    // 滚轮：默认纵向滚轨道，Shift / 横向滚动切时间轴。
     if ui
         .input(|i| i.pointer.hover_pos())
-        .is_some_and(|q| lane.contains(q))
+        .is_some_and(|q| rect.contains(q))
     {
         let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
-        let wheel = if delta.x.abs() > 0.0 {
+        let wheel_x = if delta.x.abs() > 0.01 {
             delta.x
         } else if shift {
             delta.y
         } else {
             0.0
         };
-        if wheel.abs() > 0.0 {
-            let next = (app.scroll_x - wheel).clamp(0.0, max_scroll);
+        if wheel_x.abs() > 0.01 {
+            let next = (app.scroll_x - wheel_x).clamp(0.0, max_scroll);
             if (next - app.scroll_x).abs() > 0.01 {
                 app.scroll_x = next;
+                ui.ctx().request_repaint();
+            }
+        } else if delta.y.abs() > 0.01 {
+            let next = (app.scroll_y - delta.y).clamp(0.0, max_scroll_y);
+            if (next - app.scroll_y).abs() > 0.01 {
+                app.scroll_y = next;
                 ui.ctx().request_repaint();
             }
         }
     }
 
     let bar = app.bar_w;
-    // 整条时间轴背景：空白处单击定位、拖动平移。片段/音符控件注册得更晚，
-    // egui 会优先命中它们，不会被这个背景抢走。
-    let lane_hit = Rect::from_min_max(
-        pos2(lane_left, rect.top() + RULER_H),
-        pos2(lane_right, rect.bottom()),
-    );
-    let lane_resp = ui.interact(
-        lane_hit,
-        ui.scope_id().with("arrange_lane"),
-        Sense::click_and_drag(),
-    );
-    pan_or_seek(app, ui, &lane_resp, lane_left, bar, max_scroll);
+    // 轨道空白处只做「单击定位」。拖动留给后续框选/画音符，
+    // 平移只发生在标尺和两条滚动条上。
+    let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
+    let lane_resp = ui.interact(lane_hit, ui.scope_id().with("arrange_lane"), Sense::click());
+    if lane_resp.clicked()
+        && let Some(pointer) = lane_resp.interact_pointer_pos()
+    {
+        let bars =
+            ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, app.project.bars as f32);
+        app.seek_bars(bars);
+        ui.ctx().request_repaint();
+    }
     let scroll = app.scroll_x;
     let lane_p = p.with_clip_rect(lane);
 
@@ -190,8 +213,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             pos2(x, section_row.top() + 3.0),
             pos2(x + w, section_row.bottom() - 3.0),
         );
-        p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
-        p.rect_stroke(
+        // 横向滚动后段落块会有一部分落在表头左侧；必须用 lane painter，
+        // 否则填充/描边会盖到固定的轨道表头上。
+        lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
+        lane_p.rect_stroke(
             r,
             CornerRadius::same(3),
             Stroke::new(1.0, BORDER_HI),
@@ -245,7 +270,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     );
     for i in 0..app.project.bars {
         let x = lane_left + i as f32 * bar - scroll;
-        let r = Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + bar, chord_row.bottom()));
+        let r = Rect::from_min_max(
+            pos2(x.max(lane_left), chord_row.top()),
+            pos2((x + bar).min(lane_right), chord_row.bottom()),
+        );
+        if r.width() <= 0.0 {
+            continue;
+        }
         let resp = ui.interact(r, ui.scope_id().with(("chord", i)), Sense::click());
         if resp.hovered() {
             lane_p.rect_filled(r, CornerRadius::ZERO, rgba(0x4fc3d9, 0.09));
@@ -276,9 +307,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
     // ---- 轨道 ----
     let any_solo = app.project.tracks.iter().any(|track| track.solo);
+    let track_origin = y - app.scroll_y;
+    let full_lane_p = lane_p.clone();
+    let full_p = p.clone();
+    // 轨道只画在固定表头下方；滚出视口的行不参与命中测试。
+    let prev_clip = ui.clip_rect();
+    ui.set_clip_rect(prev_clip.intersect(track_area));
+    let p = p.with_clip_rect(track_area);
+    let lane_p = lane_p.with_clip_rect(track_area);
     for ti in 0..app.project.tracks.len() {
-        let row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), TRACK_H));
-        y += TRACK_H;
+        let row = Rect::from_min_size(
+            pos2(rect.left(), track_origin + ti as f32 * TRACK_H),
+            Vec2::new(rect.width(), TRACK_H),
+        );
+        if row.bottom() <= track_area.top() || row.top() >= track_area.bottom() {
+            continue;
+        }
         p.rect_filled(row, CornerRadius::ZERO, BG2);
         border_bottom(&p, row, BORDER);
 
@@ -331,10 +375,16 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(x, row.top() + 4.0),
                 pos2(x + w, row.top() + 4.0 + (TRACK_H - 9.0)),
             );
+            // 片段横向滚出可视区时，交互矩形也要裁到轨道区，
+            // 不能让它压到左侧表头或表头右侧的滚动条。
+            let r_hit = r.intersect(track_area);
+            if r_hit.width() <= 0.0 || r_hit.height() <= 0.0 {
+                continue;
+            }
             let recording_clip = app.recording && app.record_clip == Some((ti, ci));
             let clip_color = if recording_clip { REC } else { tcolor };
             let resp = ui.interact(
-                r,
+                r_hit,
                 ui.scope_id().with(("clip", ti, ci)),
                 Sense::click_and_drag(),
             );
@@ -354,6 +404,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 }
                 app.editor_clip = (ti, ci);
                 app.selected_note = None;
+                app.note_draw = None;
                 app.status_hint = format!(
                     "选中片段：{} · {} · Ctrl+C/V 复制粘贴，右键删除",
                     tname, tinstr
@@ -368,6 +419,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 }
                 app.editor_clip = (ti, ci);
                 app.editor_open = true;
+                app.note_draw = None;
                 app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
                 ui.ctx().request_repaint();
             }
@@ -386,6 +438,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.push_undo();
                 app.editor_clip = (ti, ci);
                 app.selected_track = Some(ti);
+                app.note_draw = None;
                 app.clip_drag = Some(super::ClipDrag {
                     track: ti,
                     clip: ci,
@@ -604,8 +657,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     // ---- 添加轨道 ----
-    let add = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), ADD_TRACK_H));
-    y += ADD_TRACK_H;
+    let add_y = track_origin + app.project.tracks.len() as f32 * TRACK_H;
+    let add = Rect::from_min_size(
+        pos2(rect.left(), add_y),
+        Vec2::new(rect.width(), ADD_TRACK_H),
+    );
     border_bottom(&p, add, BORDER);
     let head = Rect::from_min_max(add.min, pos2(lane_left, add.bottom()));
     p.rect_filled(head, CornerRadius::ZERO, BG1);
@@ -650,6 +706,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             clips: Vec::new(),
         });
         app.selected_track = Some(index);
+        // 新轨在列表末尾；如果已经溢出，滚到底让它和添加按钮立即可见。
+        app.scroll_y = (track_content_h + TRACK_H - track_area.height()).max(0.0);
         app.rebuild_audio();
         app.status_hint = format!("已添加轨道 {}", index + 1);
     }
@@ -660,22 +718,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     );
 
     // ---- 播放头 ----
-    let grid_bottom = y.min(rect.bottom());
+    let grid_bottom = add.bottom().clamp(track_area.top(), track_area.bottom());
     let px = lane_left + app.playhead * bar - scroll;
     if px >= lane_left - 1.0 && px <= lane_right {
         let glow_rect = Rect::from_min_max(pos2(px - 1.5, rect.top()), pos2(px + 1.5, grid_bottom));
         glow(
-            &lane_p,
+            &full_lane_p,
             glow_rect,
             CornerRadius::ZERO,
             alpha(ACCENT, 0.45),
             5.0,
         );
-        lane_p.line_segment(
+        full_lane_p.line_segment(
             [pos2(px, rect.top()), pos2(px, grid_bottom)],
             Stroke::new(1.5, ACCENT),
         );
-        lane_p.add(eframe::egui::Shape::convex_polygon(
+        full_lane_p.add(eframe::egui::Shape::convex_polygon(
             vec![
                 pos2(px - 4.5, rect.top()),
                 pos2(px + 4.5, rect.top()),
@@ -684,6 +742,99 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ACCENT,
             Stroke::NONE,
         ));
+    }
+
+    // ---- 纵向滚动条：轨道溢出时出现，拖动它才滚动轨道 ----
+    ui.set_clip_rect(prev_clip);
+    if max_scroll_y > 0.0 {
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.right() - SCROLLBAR_W, track_area.top()),
+            pos2(rect.right(), track_area.bottom()),
+        );
+        let resp = ui.interact(
+            bar_rect,
+            ui.scope_id().with("arrange_vscroll"),
+            Sense::click_and_drag(),
+        );
+        let vh = track_area.height();
+        let thumb_h = (vh * (vh / track_content_h).min(1.0))
+            .max(MIN_THUMB)
+            .min(vh);
+        let travel = (vh - thumb_h).max(1.0);
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            let dy = ui.input(|i| i.pointer.delta().y);
+            app.scroll_y = (app.scroll_y + dy * max_scroll_y / travel).clamp(0.0, max_scroll_y);
+            ui.ctx().request_repaint();
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+        if resp.clicked()
+            && !resp.dragged()
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            let t = ((ptr.y - track_area.top() - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
+            app.scroll_y = t * max_scroll_y;
+            ui.ctx().request_repaint();
+        }
+        let ty = track_area.top() + (app.scroll_y / max_scroll_y) * travel;
+        let thumb = Rect::from_min_size(
+            pos2(bar_rect.left() + 1.5, ty),
+            Vec2::new(bar_rect.width() - 3.0, thumb_h),
+        );
+        full_p.rect_filled(bar_rect, CornerRadius::ZERO, BG1);
+        let hot = resp.hovered() || resp.dragged();
+        full_p.rect_filled(
+            thumb,
+            CornerRadius::same(4),
+            if hot { TEXT_DIM } else { BORDER_HI },
+        );
+    }
+
+    // ---- 横向滚动条：时间轴的可视范围 ----
+    if max_scroll > 0.0 {
+        let lane_w = lane_right - lane_left;
+        let bar_rect = Rect::from_min_max(
+            pos2(lane_left, rect.bottom() - SCROLLBAR_H),
+            pos2(lane_right, rect.bottom()),
+        );
+        let resp = ui.interact(
+            bar_rect,
+            ui.scope_id().with("arrange_hscroll"),
+            Sense::click_and_drag(),
+        );
+        let thumb_w = (lane_w * (lane_w / content_w).min(1.0))
+            .max(MIN_THUMB)
+            .min(lane_w);
+        let travel = (lane_w - thumb_w).max(1.0);
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            let dx = ui.input(|i| i.pointer.delta().x);
+            app.scroll_x = (app.scroll_x + dx * max_scroll / travel).clamp(0.0, max_scroll);
+            ui.ctx().request_repaint();
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+        if resp.clicked()
+            && !resp.dragged()
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            let t = ((ptr.x - lane_left - thumb_w / 2.0) / travel).clamp(0.0, 1.0);
+            app.scroll_x = t * max_scroll;
+            ui.ctx().request_repaint();
+        }
+        let tx = lane_left + (app.scroll_x / max_scroll) * travel;
+        let thumb = Rect::from_min_size(
+            pos2(tx, bar_rect.top() + 1.5),
+            Vec2::new(thumb_w, bar_rect.height() - 3.0),
+        );
+        full_p.rect_filled(bar_rect, CornerRadius::ZERO, BG1);
+        let hot = resp.hovered() || resp.dragged();
+        full_p.rect_filled(
+            thumb,
+            CornerRadius::same(4),
+            if hot { TEXT_DIM } else { BORDER_HI },
+        );
     }
 
     if !ui.input(|i| i.pointer.primary_down())
@@ -713,8 +864,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if clip_rebuild {
         app.rebuild_audio();
     }
-
-    let _ = y;
 }
 
 // ---------------------------------------------------------------------------
@@ -944,14 +1093,25 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.right_bottom());
     p.rect_filled(body, CornerRadius::ZERO, BG2);
     let keys_w = 42.0;
-    let keys = Rect::from_min_max(body.min, pos2(body.left() + keys_w, body.bottom()));
-    let grid = Rect::from_min_max(pos2(body.left() + keys_w, body.top()), body.right_bottom());
+    // 卷帘自己的时间轴固定在顶部；下面的键列和网格同步横向滚动。
+    let timeline = Rect::from_min_max(body.min, pos2(body.right(), body.top() + EDITOR_TIMELINE_H));
+    let editor_body = Rect::from_min_max(pos2(body.left(), timeline.bottom()), body.right_bottom());
+    let keys = Rect::from_min_max(
+        editor_body.min,
+        pos2(editor_body.left() + keys_w, editor_body.bottom()),
+    );
+    let grid = Rect::from_min_max(
+        pos2(editor_body.left() + keys_w, editor_body.top()),
+        editor_body.right_bottom(),
+    );
+    let timeline_grid =
+        Rect::from_min_max(pos2(grid.left(), timeline.top()), timeline.right_bottom());
     if grid.width() <= 0.0 || grid.height() <= 0.0 {
         return;
     }
 
     let sem_h = app.editor_zoom_y;
-    let rows = (body.height() / sem_h).ceil() as i32;
+    let rows = (grid.height() / sem_h).ceil() as i32;
     let (mut lo, mut hi) = (127, 0);
     for n in &notes {
         lo = lo.min(n.pitch);
@@ -966,18 +1126,110 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    let scroll_x = app.editor_scroll_x;
     let grid_p = p.with_clip_rect(grid);
     let keys_p = p.with_clip_rect(keys);
+    let timeline_p = p.with_clip_rect(timeline);
+
+    // 时间轴：小节刻度 + 片段范围。拖动它平移卷帘，单击定位播放头。
+    timeline_p.rect_filled(timeline, CornerRadius::ZERO, BG1);
+    let tl_corner = Rect::from_min_max(timeline.min, pos2(grid.left(), timeline.bottom()));
+    timeline_p.rect_filled(tl_corner, CornerRadius::ZERO, BG1);
+    border_right(&timeline_p, tl_corner, BORDER_HI);
+    border_bottom(&timeline_p, timeline, BORDER);
+    text(
+        &timeline_p,
+        pos2(tl_corner.left() + 8.0, tl_corner.center().y),
+        Align2::LEFT_CENTER,
+        "小节",
+        f(8.5),
+        TEXT_FAINT,
+        0.5,
+    );
+    let timeline_resp = ui.interact(
+        timeline_grid,
+        ui.scope_id().with("ce_timeline"),
+        Sense::click_and_drag(),
+    );
+    if timeline_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        let dx = ui.input(|i| i.pointer.delta().x);
+        app.editor_scroll_x = (app.editor_scroll_x - dx).clamp(0.0, max_scroll_x);
+        ui.ctx().request_repaint();
+    } else if timeline_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    if timeline_resp.clicked()
+        && let Some(ptr) = timeline_resp.interact_pointer_pos()
+    {
+        let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
+            .clamp(0.0, clip_beats);
+        let bars = (clip_start as f32 + beat / 4.0).clamp(0.0, app.project.bars as f32);
+        app.seek_bars(bars);
+        ui.ctx().request_repaint();
+    }
+    let scroll_x = app.editor_scroll_x;
+    let bar_px = 4.0 * app.editor_zoom_x;
+    if bar_px > 0.5 {
+        let first_bar = ((scroll_x / bar_px).floor() as i32 - 1).max(0);
+        let last_bar = (first_bar as f32 + grid.width() / bar_px + 2.0).ceil() as i32;
+        let total_bars = (clip_beats / 4.0).ceil() as i32;
+        for local_bar in first_bar..=last_bar.min(total_bars) {
+            let x = grid.left() + local_bar as f32 * bar_px - scroll_x;
+            if x < grid.left() - 1.0 || x > grid.right() {
+                continue;
+            }
+            timeline_p.line_segment(
+                [pos2(x, timeline.top()), pos2(x, timeline.bottom())],
+                Stroke::new(1.0, BORDER_HI),
+            );
+            text(
+                &timeline_p,
+                pos2(x + 4.0, timeline.top() + 4.0),
+                Align2::LEFT_TOP,
+                (clip_start + local_bar as usize + 1).to_string(),
+                fsb(8.5),
+                TEXT_DIM,
+                0.0,
+            );
+            // 小节内的拍线。
+            for beat in 1..4 {
+                let bx = x + beat as f32 * app.editor_zoom_x;
+                if bx <= grid.left() || bx >= grid.right() {
+                    continue;
+                }
+                timeline_p.line_segment(
+                    [
+                        pos2(bx, timeline.bottom() - 6.0),
+                        pos2(bx, timeline.bottom()),
+                    ],
+                    Stroke::new(1.0, rgba(0xffffff, 0.10)),
+                );
+            }
+        }
+    }
+    // 片段内容范围提示。
+    let clip_x0 = grid.left() - scroll_x;
+    let clip_x1 = clip_x0 + clip_beats * app.editor_zoom_x;
+    let clip_band = Rect::from_min_max(
+        pos2(clip_x0.max(grid.left()), timeline.top()),
+        pos2(clip_x1.min(grid.right()), timeline.bottom()),
+    );
+    if clip_band.width() > 0.0 {
+        timeline_p.rect_filled(
+            clip_band.shrink2(Vec2::new(0.0, 1.0)),
+            CornerRadius::ZERO,
+            alpha(track_color, 0.08),
+        );
+    }
 
     // 键列
     keys_p.rect_filled(keys, CornerRadius::ZERO, BG1);
     border_right(&keys_p, keys, BORDER_HI);
     for r in 0..rows {
         let pitch = bottom_pitch + r;
-        let y0 = body.bottom() - (r + 1) as f32 * sem_h;
+        let y0 = grid.bottom() - (r + 1) as f32 * sem_h;
         let y1 = y0 + sem_h;
-        if y1 < body.top() {
+        if y1 < grid.top() {
             break;
         }
         let pc = pitch.rem_euclid(12);
@@ -1025,9 +1277,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 网格行
     for r in 0..rows {
         let pitch = bottom_pitch + r;
-        let y0 = body.bottom() - (r + 1) as f32 * sem_h;
+        let y0 = grid.bottom() - (r + 1) as f32 * sem_h;
         let y1 = y0 + sem_h;
-        if y1 < body.top() {
+        if y1 < grid.top() {
             break;
         }
         let pc = pitch.rem_euclid(12);
@@ -1064,23 +1316,29 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    // 网格本身也要可交互：双击空白建音符，拖动空白平移卷帘。
+    // 网格空白处只负责双击建音符；拖动保留给框选/画笔，
+    // 卷帘平移只走顶部时间轴和左侧键列。
     let grid_resp = ui.interact(grid, ui.scope_id().with("ce_grid"), Sense::click_and_drag());
     let keys_resp = ui.interact(keys, ui.scope_id().with("ce_keys"), Sense::drag());
-    piano_pan_update(
-        app,
-        ui,
-        &keys_resp,
-        max_scroll_x,
-        (min_offset, max_offset),
-        sem_h,
-        false,
-    );
+    piano_pan_vertical(app, ui, &keys_resp, (min_offset, max_offset), sem_h);
 
     if let Some(drag) = &app.note_drag
         && (drag.track != editor_ti || drag.clip != editor_ci || drag.note >= notes.len())
     {
         app.note_drag = None;
+    }
+    let draw_invalid = app.note_draw.as_ref().is_some_and(|draw| {
+        draw.track != editor_ti
+            || draw.clip != editor_ci
+            || app
+                .project
+                .tracks
+                .get(draw.track)
+                .and_then(|track| track.clips.get(draw.clip))
+                .is_none_or(|clip| draw.note >= clip.notes.len())
+    });
+    if draw_invalid {
+        app.note_draw = None;
     }
     if app.selected_note.is_some_and(|index| index >= notes.len()) {
         app.selected_note = None;
@@ -1092,14 +1350,22 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let step = app.snap_beats.max(0.0625);
     let zoom_x = app.editor_zoom_x;
     let zoom_y = sem_h;
+    let note_hit = |ptr: egui::Pos2| {
+        notes.iter().any(|note| {
+            let nx = grid.left() + note.beat * zoom_x - scroll_x;
+            let nw = (note.len * zoom_x).max(2.0);
+            let ny = grid.bottom() - ((note.pitch - bottom_pitch + 1) as f32 * zoom_y);
+            Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y)).contains(ptr)
+        })
+    };
 
     // 音符
     for (index, n) in notes.iter().enumerate() {
         let x = grid.left() + n.beat * zoom_x - scroll_x;
         let w = (n.len * zoom_x).max(2.0);
-        let y0 = body.bottom() - ((n.pitch - bottom_pitch + 1) as f32 * zoom_y);
+        let y0 = grid.bottom() - ((n.pitch - bottom_pitch + 1) as f32 * zoom_y);
         let h = (zoom_y - 1.0).max(2.0);
-        if y0 + h < body.top() || y0 > body.bottom() || x + w < grid.left() {
+        if y0 + h < grid.top() || y0 > grid.bottom() || x + w < grid.left() {
             continue;
         }
         let r = Rect::from_min_max(pos2(x, y0), pos2(x + w, y0 + h)).intersect(grid);
@@ -1245,35 +1511,38 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         rebuild |= drag.changed;
     }
 
-    // 放在音符交互之后：只有空白处拖动才平移，拖音符不会被抢走。
-    piano_pan_update(
-        app,
-        ui,
-        &grid_resp,
-        max_scroll_x,
-        (min_offset, max_offset),
-        sem_h,
-        true,
-    );
+    // 主网格：空白处单击/拖动画音符。平移只在顶部时间轴和左侧键列上。
+    if grid_resp.hovered()
+        && let Some(ptr) = pointer
+        && grid.contains(ptr)
+        && !note_hit(ptr)
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
 
-    // 双击空白：建音符
-    if grid_resp.double_clicked()
-        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
+    // 松开的那一帧收尾画笔；长度已经写进工程，再重建一次音频。
+    if !ui.input(|i| i.pointer.primary_down()) && app.note_draw.take().is_some() {
+        rebuild = true;
+    }
+
+    if (grid_resp.drag_started() || grid_resp.clicked())
+        && let Some(ptr) = grid_resp.interact_pointer_pos()
         && grid.contains(ptr)
     {
-        let hit_note = notes.iter().any(|note| {
-            let nx = grid.left() + note.beat * zoom_x - scroll_x;
-            let nw = (note.len * zoom_x).max(2.0);
-            let ny = body.bottom() - ((note.pitch - bottom_pitch + 1) as f32 * zoom_y);
-            Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y)).contains(ptr)
-        });
-        if !hit_note {
-            let raw_beat = (ptr.x - grid.left() + scroll_x) / zoom_x;
+        // 拖动超过阈值才触发 drag_started；音符应从真正按下的位置起笔，
+        // 而不是从阈值触发时的当前位置起笔。
+        let anchor = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|pos| grid.contains(*pos))
+            .unwrap_or(ptr);
+        if !note_hit(anchor) {
+            let raw_beat = (anchor.x - grid.left() + scroll_x) / zoom_x;
             let beat = snap(raw_beat, step).clamp(0.0, (clip_beats - step).max(0.0));
-            let row = ((body.bottom() - ptr.y) / zoom_y).floor() as i32;
+            let row = ((grid.bottom() - anchor.y) / zoom_y).floor() as i32;
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
             app.push_undo();
+            let mut created = None;
             if let Some(clip) = app
                 .project
                 .tracks
@@ -1283,14 +1552,49 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 clip.notes.push(data::ClipNote {
                     pitch,
                     beat,
-                    len: step.min((clip_beats - beat).max(step)),
+                    len: step,
                     vel: velocity,
                 });
-                app.selected_note = Some(clip.notes.len() - 1);
-                app.status_hint = format!("新建音符：{} · 第 {beat:.2} 拍", note_name(pitch));
-                rebuild = true;
+                created = Some(clip.notes.len() - 1);
+            }
+            if let Some(index) = created {
+                app.selected_note = Some(index);
+                app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
+                if grid_resp.drag_started() {
+                    app.note_draw = Some(super::NoteDraw {
+                        track: editor_ti,
+                        clip: editor_ci,
+                        note: index,
+                        start_beat: beat,
+                    });
+                } else {
+                    // 单击落一个吸附步长的音符。
+                    rebuild = true;
+                }
+                ui.ctx().request_repaint();
             }
         }
+    }
+
+    // 画笔拖动只改长度：音高和起点由落笔位置决定，向右拖到哪就画到哪。
+    if ui.input(|i| i.pointer.primary_down())
+        && let Some(draw) = app.note_draw.clone()
+        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
+    {
+        let raw_end = ((ptr.x - grid.left() + scroll_x) / zoom_x).clamp(0.0, clip_beats);
+        let end = snap(raw_end, step);
+        if let Some(note) = app
+            .project
+            .tracks
+            .get_mut(draw.track)
+            .and_then(|track| track.clips.get_mut(draw.clip))
+            .and_then(|clip| clip.notes.get_mut(draw.note))
+        {
+            let max_len = (clip_beats - draw.start_beat).max(step);
+            note.len = (end - draw.start_beat).max(step).min(max_len);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        ui.ctx().request_repaint();
     }
 
     // Delete/Backspace 删除选中音符
@@ -1348,32 +1652,26 @@ fn pitch_offset_bounds(auto_center: i32, rows: i32) -> (f32, f32) {
     )
 }
 
-/// 钢琴卷帘空白处/键列拖动：水平平移时间，垂直上下翻音域。
-fn piano_pan_update(
+/// 钢琴卷帘左侧键列拖动：上下翻音域。主网格不参与平移。
+fn piano_pan_vertical(
     app: &mut App,
     ui: &mut Ui,
     resp: &egui::Response,
-    max_scroll_x: f32,
     pitch_limits: (f32, f32),
     sem_h: f32,
-    horizontal: bool,
 ) {
     if resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    } else if resp.hovered() && !horizontal {
-        // 网格 hover 不覆盖音符的拖拽/改长光标；键列是明确的可拖动区域。
+    } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if app.note_drag.is_some() || !resp.dragged() {
+    if app.note_drag.is_some() || app.note_draw.is_some() || !resp.dragged() {
         return;
     }
 
     // 用每帧增量，而不是“起点 + 总位移”。到边界后继续拖只会在边界停住，
     // 反向拖会立刻产生视觉移动，不会积累一段看不见的偏移。
     let delta = ui.input(|i| i.pointer.delta());
-    if horizontal {
-        app.editor_scroll_x = (app.editor_scroll_x - delta.x).clamp(0.0, max_scroll_x);
-    }
     app.editor_pitch_offset =
         (app.editor_pitch_offset + delta.y / sem_h.max(1.0)).clamp(pitch_limits.0, pitch_limits.1);
     ui.ctx().request_repaint();

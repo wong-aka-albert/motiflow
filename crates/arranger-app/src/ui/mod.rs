@@ -54,6 +54,15 @@ pub enum NoteDragMode {
     Resize,
 }
 
+/// 在卷帘空白处用鼠标画的新音符。拖动只改长度，松开时才重建音频。
+#[derive(Clone, Debug)]
+pub struct NoteDraw {
+    pub track: usize,
+    pub clip: usize,
+    pub note: usize,
+    pub start_beat: f32,
+}
+
 /// 编排区正在拖的片段。片段仍以整小节表示，MVP 先做整小节移动/改长。
 #[derive(Clone, Debug)]
 pub struct ClipDrag {
@@ -74,6 +83,8 @@ pub struct App {
 
     pub bar_w: f32,
     pub scroll_x: f32,
+    /// 编排区轨道的纵向偏移。标尺/段落/和弦固定，轨道区单独滚动。
+    pub scroll_y: f32,
 
     pub sidebar_open: bool,
     pub inspector_open: bool,
@@ -107,6 +118,8 @@ pub struct App {
     pub mouse_notes: HashSet<u8>,
     pub pc_notes: HashSet<u8>,
     pub midi_notes: HashSet<u8>,
+    /// 电脑键盘演奏开关。默认关闭，避免编曲时和快捷键/文字输入抢键。
+    pub computer_keyboard: bool,
     pub octave: i32,
     pub note_velocity: u8,
 
@@ -124,6 +137,7 @@ pub struct App {
     pub redo_stack: Vec<data::Project>,
     pub selected_note: Option<usize>,
     pub note_drag: Option<NoteDrag>,
+    pub note_draw: Option<NoteDraw>,
     pub clip_drag: Option<ClipDrag>,
     pub clip_clipboard: Option<data::Clip>,
     pub snap_beats: f32,
@@ -155,7 +169,10 @@ impl App {
             Err(err) => (None, Some(err.to_string())),
         };
         let live = audio.as_ref().map(|audio| audio.engine.live_sender());
-        let midi = MidiState::new(LiveRelay::new(live.clone()));
+        let midi = MidiState::new(LiveRelay::new(live.clone()), {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        });
         let armed_track = project.tracks.iter().position(|track| track.armed);
         let selected_track = Some(1);
         let monitor_track = audio
@@ -181,7 +198,7 @@ impl App {
                     })
                     .collect();
                 if offline.is_empty() {
-                    "点键盘或接 MIDI 演奏 · 双击片段打开钢琴卷帘".to_owned()
+                    "接 MIDI / 点虚拟键盘演奏 · 电脑键盘开关在左下角 · 空白处拖动画音符".to_owned()
                 } else {
                     format!("音色离线：{}", offline.join("；"))
                 }
@@ -201,6 +218,7 @@ impl App {
             audio_error,
             bar_w: 88.0,
             scroll_x: 0.0,
+            scroll_y: 0.0,
             sidebar_open: true,
             inspector_open: true,
             editor_open: true,
@@ -227,6 +245,7 @@ impl App {
             mouse_notes: HashSet::new(),
             pc_notes: HashSet::new(),
             midi_notes: HashSet::new(),
+            computer_keyboard: false,
             octave: 4,
             note_velocity: 100,
             armed_track,
@@ -237,6 +256,7 @@ impl App {
             redo_stack: Vec::new(),
             selected_note: None,
             note_drag: None,
+            note_draw: None,
             clip_drag: None,
             clip_clipboard: None,
             snap_beats: 0.25,
@@ -260,31 +280,39 @@ impl App {
 
         self.sync_monitor_track();
         self.handle_clip_shortcuts(ctx);
-        self.handle_computer_keyboard(ctx);
+        if self.computer_keyboard {
+            self.handle_computer_keyboard(ctx);
+        }
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.release_mouse_notes();
         }
-        if !ctx.input(|i| i.focused) {
+        // 电脑/鼠标按住时失焦要收音；MIDI 是外部设备，失焦后仍允许继续演奏，
+        // 由键盘自己发 Note Off。
+        if !ctx.input(|i| i.focused) && (!self.mouse_notes.is_empty() || !self.pc_notes.is_empty())
+        {
             self.panic_live_notes();
         }
-        if let Some(monitor) = self.midi.poll() {
+        let midi_events = self.midi.poll();
+        if !midi_events.is_empty() {
             let now = ctx.input(|i| i.time);
-            if monitor.on {
-                self.midi_notes.insert(monitor.key);
-                self.held_notes.insert(monitor.key);
-                self.pressed_key = Some((monitor.key, now));
-                self.status_hint = format!(
-                    "MIDI 按下 {} · 力度 {} · {} 个声部",
-                    note_name(monitor.key),
-                    monitor.velocity,
-                    self.audio
-                        .as_ref()
-                        .map(|audio| audio.engine.active_voices())
-                        .unwrap_or(0)
-                );
-            } else {
-                self.midi_notes.remove(&monitor.key);
-                self.held_notes.remove(&monitor.key);
+            for monitor in midi_events {
+                if monitor.on {
+                    self.midi_notes.insert(monitor.key);
+                    self.held_notes.insert(monitor.key);
+                    self.pressed_key = Some((monitor.key, now));
+                    self.status_hint = format!(
+                        "MIDI 按下 {} · 力度 {} · {} 个声部",
+                        note_name(monitor.key),
+                        monitor.velocity,
+                        self.audio
+                            .as_ref()
+                            .map(|audio| audio.engine.active_voices())
+                            .unwrap_or(0)
+                    );
+                } else {
+                    self.midi_notes.remove(&monitor.key);
+                    self.held_notes.remove(&monitor.key);
+                }
             }
             ctx.request_repaint();
         }
@@ -304,8 +332,8 @@ impl App {
         }
         if self.recording {
             ctx.request_repaint();
-        } else if !self.midi.is_connected() {
-            // 空闲时也要偶尔轮询热插拔；500ms 足够，不拖累界面。
+        } else {
+            // 空闲时也轮询热插拔；500ms 足够，不拖累界面。
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -331,7 +359,8 @@ impl App {
                     live.note_off(Some(old), *key);
                 }
             }
-            self.mouse_notes.clear();
+            // 保留 mouse_notes：鼠标仍按着时下一帧不能重新触发 Note On。
+            // 电脑键盘/MIDI 的 key-up 可能已经丢失，清掉它们的物理状态。
             self.pc_notes.clear();
             self.midi_notes.clear();
             self.held_notes.clear();
@@ -362,6 +391,7 @@ impl App {
         if cancel {
             self.midi_popup = false;
             self.note_drag = None;
+            self.note_draw = None;
             self.clip_drag = None;
             self.selected_note = None;
         }
@@ -465,14 +495,12 @@ impl App {
             if pressed {
                 match key {
                     egui::Key::Z => {
-                        self.octave = (self.octave - 1).clamp(0, 8);
-                        self.status_hint = format!("键盘八度：C{}", self.octave);
+                        self.shift_octave(-1);
                         ctx.request_repaint();
                         continue;
                     }
                     egui::Key::X => {
-                        self.octave = (self.octave + 1).clamp(0, 8);
-                        self.status_hint = format!("键盘八度：C{}", self.octave);
+                        self.shift_octave(1);
                         ctx.request_repaint();
                         continue;
                     }
@@ -497,6 +525,29 @@ impl App {
         }
     }
 
+    /// 切换演奏八度。电脑键盘 Z/X 和左下角的 −/+ 共用。
+    pub fn shift_octave(&mut self, delta: i32) {
+        self.octave = (self.octave + delta).clamp(0, 8);
+        self.status_hint = format!("键盘八度：C{}", self.octave);
+    }
+
+    /// 开关电脑键盘演奏。关闭时把按住的电脑键盘音符松掉，避免挂音。
+    pub fn set_computer_keyboard(&mut self, enabled: bool) {
+        if self.computer_keyboard == enabled {
+            return;
+        }
+        self.computer_keyboard = enabled;
+        if enabled {
+            self.status_hint = "电脑键盘演奏已开启（A–; 演奏，Z/X 切八度）".to_owned();
+        } else {
+            let notes: Vec<u8> = self.pc_notes.drain().collect();
+            for key in notes {
+                self.note_off(key);
+            }
+            self.status_hint = "电脑键盘演奏已关闭（不再占用字母键）".to_owned();
+        }
+    }
+
     fn release_mouse_notes(&mut self) {
         let notes: Vec<u8> = self.mouse_notes.drain().collect();
         for key in notes {
@@ -509,7 +560,8 @@ impl App {
         for key in held {
             self.note_off(key);
         }
-        self.mouse_notes.clear();
+        // 保留 mouse_notes：鼠标还按着时不能重新触发，必须真的松开再按。
+        // 电脑键盘/MIDI 的 key-up 可能已经丢失，清掉它们的物理状态。
         self.pc_notes.clear();
         self.midi_notes.clear();
     }
@@ -518,7 +570,7 @@ impl App {
         if let Some(live) = &self.live {
             live.all_sound_off(None);
         }
-        self.mouse_notes.clear();
+        // 同上：鼠标物理状态保留到松开，键盘/MIDI 状态清掉避免丢 key-up。
         self.pc_notes.clear();
         self.midi_notes.clear();
         self.held_notes.clear();
@@ -778,6 +830,7 @@ impl App {
         self.editor_scroll_x = 0.0;
         self.editor_pitch_offset = 0.0;
         self.selected_note = None;
+        self.note_draw = None;
         self.selected_track = Some(index);
         self.recorded_events.clear();
         self.record_start = position;
@@ -882,6 +935,7 @@ impl App {
         self.editor_clip = (ti, ci);
         self.editor_open = true;
         self.selected_note = None;
+        self.note_draw = None;
         self.rebuild_audio();
         self.status_hint = format!("录音完成：{note_count} 个音符 · {len_bars} 小节");
     }
@@ -919,6 +973,7 @@ impl App {
     fn after_project_change(&mut self) {
         self.selected_note = None;
         self.note_drag = None;
+        self.note_draw = None;
         let (track, clip) = self.editor_clip;
         let valid = self
             .project

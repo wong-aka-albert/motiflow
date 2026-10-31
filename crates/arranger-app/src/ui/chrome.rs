@@ -785,16 +785,67 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
     border_right(&p, side, BORDER);
     text(
         &p,
-        pos2(side.left() + 10.0, rect.top() + 22.0),
+        pos2(side.left() + 10.0, rect.top() + 13.0),
         Align2::LEFT_CENTER,
         "MIDI 输入",
         f(9.0),
         TEXT_FAINT,
         0.7,
     );
+
+    // 电脑键盘演奏开关。默认关：编曲时 A–; 只作为快捷键/文字输入。
+    let kb_toggle = Rect::from_min_size(
+        pos2(side.right() - 10.0 - 66.0, rect.top() + 4.0),
+        Vec2::new(66.0, 17.0),
+    );
+    let kb_resp = ui.interact(
+        kb_toggle,
+        ui.scope_id().with("pc_kbd_toggle"),
+        Sense::click(),
+    );
+    let pc_on = app.computer_keyboard;
+    if kb_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.rect_filled(
+        kb_toggle,
+        CornerRadius::same(4),
+        if pc_on {
+            alpha(ACCENT, 0.16)
+        } else if kb_resp.hovered() {
+            HOVER
+        } else {
+            BG2
+        },
+    );
+    p.rect_stroke(
+        kb_toggle,
+        CornerRadius::same(4),
+        Stroke::new(1.0, if pc_on { ACCENT } else { BORDER_HI }),
+        egui::StrokeKind::Inside,
+    );
+    p.circle_filled(
+        pos2(kb_toggle.left() + 9.0, kb_toggle.center().y),
+        2.2,
+        if pc_on { GREEN } else { TEXT_FAINT },
+    );
+    text(
+        &p,
+        pos2(kb_toggle.left() + 16.0, kb_toggle.center().y),
+        Align2::LEFT_CENTER,
+        "电脑键盘",
+        f(8.5),
+        if pc_on { ACCENT } else { TEXT_DIM },
+        0.0,
+    );
+    if kb_resp.clicked() {
+        app.set_computer_keyboard(!pc_on);
+        ui.ctx().request_repaint();
+    }
+
     let pick = Rect::from_min_size(
-        pos2(side.left() + 10.0, rect.top() + 33.0),
-        Vec2::new(side.width() - 20.0, 23.0),
+        pos2(side.left() + 10.0, rect.top() + 25.0),
+        Vec2::new(side.width() - 20.0, 22.0),
     );
     let resp = ui.interact(pick, ui.scope_id().with("midi_pick"), Sense::click());
     let hot = resp.hovered();
@@ -853,28 +904,93 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    // 力度 / 八度 / 电脑键盘提示（键盘面板只有 72pt 高，必须贴着底边放）
-    let info_y = pick.bottom() + 3.0;
-    let mut velocity = app.note_velocity as f32;
-    let vel_rect = Rect::from_min_max(
-        pos2(side.left() + 10.0, info_y + 10.0),
-        pos2(side.right() - 10.0, info_y + 13.0),
-    );
-    widgets::slider(ui, vel_rect, "key_velocity", &mut velocity, 1.0, 127.0);
-    app.note_velocity = velocity.round().clamp(1.0, 127.0) as u8;
-    text_elided(
+    // 底部演奏控制条：力度滑杆 + 八度步进。三段固定列宽，不再让文字
+    // 和滑杆抢同一条底线。
+    let control_y = rect.top() + 51.0;
+    let control_cy = control_y + 9.0;
+    text(
         &p,
-        pos2(side.left() + 10.0, info_y),
+        pos2(side.left() + 10.0, control_cy),
         Align2::LEFT_CENTER,
-        format!(
-            "力度 {} · 八度 C{} · A–; 演奏",
-            app.note_velocity, app.octave
-        ),
+        "力度",
         f(8.5),
         TEXT_FAINT,
         0.0,
-        side.width() - 20.0,
     );
+    let mut velocity = app.note_velocity as f32;
+    let vel_rect = Rect::from_min_max(
+        pos2(side.left() + 31.0, control_cy - 1.5),
+        pos2(side.left() + 92.0, control_cy + 1.5),
+    );
+    widgets::slider(ui, vel_rect, "key_velocity", &mut velocity, 1.0, 127.0);
+    app.note_velocity = velocity.round().clamp(1.0, 127.0) as u8;
+    text(
+        &p,
+        pos2(side.left() + 96.0, control_cy),
+        Align2::LEFT_CENTER,
+        app.note_velocity.to_string(),
+        f(8.5),
+        TEXT_DIM,
+        0.0,
+    );
+
+    // 八度：− C4 +，和电脑键盘 Z/X 共用同一个 `shift_octave`。
+    let oct = Rect::from_min_size(
+        pos2(side.right() - 10.0 - 58.0, control_y),
+        Vec2::new(58.0, 18.0),
+    );
+    p.rect_filled(oct, CornerRadius::same(4), BG2);
+    p.rect_stroke(
+        oct,
+        CornerRadius::same(4),
+        Stroke::new(1.0, BORDER_HI),
+        egui::StrokeKind::Inside,
+    );
+    let minus = Rect::from_min_size(oct.min, Vec2::new(18.0, 18.0));
+    let plus = Rect::from_min_size(pos2(oct.right() - 18.0, oct.top()), Vec2::new(18.0, 18.0));
+    let minus_resp = ui.interact(minus, ui.scope_id().with("oct_down"), Sense::click());
+    let plus_resp = ui.interact(plus, ui.scope_id().with("oct_up"), Sense::click());
+    for (resp, btn) in [(&minus_resp, minus), (&plus_resp, plus)] {
+        if resp.hovered() {
+            p.rect_filled(btn, CornerRadius::same(3), HOVER);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+    text(
+        &p,
+        minus.center(),
+        Align2::CENTER_CENTER,
+        "−",
+        fbd(11.0),
+        TEXT_DIM,
+        0.0,
+    );
+    text(
+        &p,
+        plus.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        fsb(10.5),
+        TEXT_DIM,
+        0.0,
+    );
+    text(
+        &p,
+        oct.center(),
+        Align2::CENTER_CENTER,
+        format!("C{}", app.octave),
+        fsb(8.5),
+        TEXT_DIM,
+        0.0,
+    );
+    if minus_resp.clicked() {
+        app.shift_octave(-1);
+        ui.ctx().request_repaint();
+    }
+    if plus_resp.clicked() {
+        app.shift_octave(1);
+        ui.ctx().request_repaint();
+    }
 
     if app.midi_popup {
         midi_popup(app, ui);
@@ -949,12 +1065,11 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let pointer_down = resp.is_pointer_button_down_on();
-        if pointer_down && app.mouse_notes.insert(midi) {
+        // 只在这里触发按下；松开统一由 tick 的全局 primary_down 收尾。
+        // 不按单个键的 hover 状态收尾，长按时指针轻微漂移也不会提前 Note Off。
+        if resp.is_pointer_button_down_on() && app.mouse_notes.insert(midi) {
             app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
-        } else if !pointer_down && app.mouse_notes.remove(&midi) {
-            app.note_off(midi);
         }
     }
 
@@ -1001,12 +1116,9 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let pointer_down = resp.is_pointer_button_down_on();
-        if pointer_down && app.mouse_notes.insert(midi) {
+        if resp.is_pointer_button_down_on() && app.mouse_notes.insert(midi) {
             app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
-        } else if !pointer_down && app.mouse_notes.remove(&midi) {
-            app.note_off(midi);
         }
     }
 }

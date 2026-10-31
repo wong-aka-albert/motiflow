@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 use arranger_audio::{LiveEvent, LiveSender};
 use midir::{MidiInput, MidiInputConnection};
 
+/// MIDI 事件到达时唤醒 UI。MIDI 线程不能直接碰 UI，只能通过这个回调
+/// 请求重绘；否则空闲时没有帧循环，虚拟键盘不会跟着高亮。
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
 /// MIDI 回调可持有的一份“当前引擎发送端”。换引擎时只替换里面那一格，
 /// 回调线程不需要重连。
 #[derive(Clone)]
@@ -88,11 +92,12 @@ pub struct MidiState {
     monitor_tx: Sender<MidiMonitor>,
     monitor_rx: Receiver<MidiMonitor>,
     relay: LiveRelay,
+    repaint: Repaint,
     last_scan: Instant,
 }
 
 impl MidiState {
-    pub fn new(relay: LiveRelay) -> Self {
+    pub fn new(relay: LiveRelay, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (monitor_tx, monitor_rx) = mpsc::channel();
         let mut state = Self {
             devices: Vec::new(),
@@ -102,6 +107,7 @@ impl MidiState {
             monitor_tx,
             monitor_rx,
             relay,
+            repaint: Arc::new(repaint),
             last_scan: Instant::now(),
         };
         // refresh() 会枚举设备；只有一个输入设备时自动连上，
@@ -159,15 +165,15 @@ impl MidiState {
         self.connection.is_some()
     }
 
-    pub fn poll(&mut self) -> Option<MidiMonitor> {
+    /// 取出这一帧之前到达的所有 MIDI 反馈。
+    ///
+    /// 不能只保留最后一个：和弦会在一帧内产生多个 Note On，
+    /// 只处理最后一个会让其余按键永远不高亮；Note Off 被吞掉还会留下挂音。
+    pub fn poll(&mut self) -> Vec<MidiMonitor> {
         if self.last_scan.elapsed() >= Duration::from_secs(2) {
             self.refresh();
         }
-        let mut last = None;
-        while let Ok(monitor) = self.monitor_rx.try_recv() {
-            last = Some(monitor);
-        }
-        last
+        drain_monitors(&self.monitor_rx)
     }
 
     pub fn set_sender(&self, sender: Option<LiveSender>) {
@@ -177,6 +183,7 @@ impl MidiState {
     fn connect(&mut self, name: &str) {
         let relay = self.relay.clone();
         let monitor_tx = self.monitor_tx.clone();
+        let repaint = self.repaint.clone();
         let result = (|| -> Result<MidiInputConnection<()>, String> {
             let input = MidiInput::new("arranger-midi")
                 .map_err(|err| format!("创建 MIDI 输入失败：{err}"))?;
@@ -202,6 +209,7 @@ impl MidiState {
                                     velocity,
                                     on: true,
                                 });
+                                repaint();
                             }
                             Parsed::NoteOff { key } => {
                                 relay.send(LiveEvent::note_off(None, key));
@@ -210,6 +218,7 @@ impl MidiState {
                                     velocity: 0,
                                     on: false,
                                 });
+                                repaint();
                             }
                             Parsed::ControlChange { controller, value } => {
                                 relay.send(LiveEvent::control_change(None, controller, value));
@@ -235,6 +244,14 @@ impl MidiState {
             }
         }
     }
+}
+
+fn drain_monitors(rx: &Receiver<MidiMonitor>) -> Vec<MidiMonitor> {
+    let mut events = Vec::new();
+    while let Ok(monitor) = rx.try_recv() {
+        events.push(monitor);
+    }
+    events
 }
 
 fn list_ports() -> Result<Vec<String>, String> {
@@ -277,5 +294,34 @@ mod tests {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&[0x90, 60]), None);
         assert_eq!(parse(&[0xf8]), None);
+    }
+
+    #[test]
+    fn drains_all_pending_note_events_in_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(MidiMonitor {
+            key: 60,
+            velocity: 100,
+            on: true,
+        })
+        .unwrap();
+        tx.send(MidiMonitor {
+            key: 64,
+            velocity: 90,
+            on: true,
+        })
+        .unwrap();
+        tx.send(MidiMonitor {
+            key: 60,
+            velocity: 0,
+            on: false,
+        })
+        .unwrap();
+        let events = drain_monitors(&rx);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].key, 64);
+        assert!(events[1].on);
+        assert!(!events[2].on);
+        assert!(drain_monitors(&rx).is_empty());
     }
 }

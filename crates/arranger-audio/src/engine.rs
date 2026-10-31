@@ -159,6 +159,8 @@ struct Shared {
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
     record_track: AtomicU64,
+    /// 暂停时要求音频线程立即 all_sound_off，连释放尾巴也不要继续。
+    silence_pending: AtomicBool,
 }
 
 impl Shared {
@@ -447,6 +449,18 @@ impl Renderer {
         }
     }
 
+    /// 暂停/停止时立即静音。放在 `handle_live` 之后处理，保证暂停前已经
+    /// 排队的 Note On 也不会留下尾音；暂停后新按下的 key 仍可正常发声。
+    fn handle_silence(&mut self) {
+        if self.shared.silence_pending.swap(false, Ordering::AcqRel) {
+            for track in &mut self.tracks {
+                track.all_sound_off();
+            }
+            let at = self.transport.tick_f64();
+            self.metronome.reset(Tick(at.round() as i64));
+        }
+    }
+
     fn monitor_track(&self) -> Option<TrackId> {
         decode_track_id(self.shared.monitor_track.load(Ordering::Relaxed))
     }
@@ -517,6 +531,7 @@ impl Renderer {
         self.handle_control();
         self.apply_track_state();
         self.handle_live();
+        self.handle_silence();
         self.mix_l[..frames].fill(0.0);
         self.mix_r[..frames].fill(0.0);
 
@@ -911,6 +926,8 @@ impl Engine {
 
     pub fn pause(&self) {
         self.shared.playing.store(false, Ordering::Release);
+        // 只停 transport 会留下 release 尾巴；暂停必须立即静音。
+        self.shared.silence_pending.store(true, Ordering::Release);
     }
 
     /// 停止并回到循环起点，同时让所有音源立即静音。
@@ -1286,6 +1303,48 @@ mod tests {
             .iter()
             .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
         assert!(peak_after < 1e-6, "停止后仍有残留，peak={peak_after}");
+        assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pause_silences_release_tail() {
+        let project = internal_project();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::clone(&shared),
+            live: None,
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        for _ in 0..8 {
+            renderer.render_chunk(512);
+        }
+        assert!(shared.voices.load(Ordering::Relaxed) > 0);
+
+        // 暂停：transport 停住，同时要求音频线程立刻 all_sound_off。
+        shared.playing.store(false, Ordering::Relaxed);
+        shared.silence_pending.store(true, Ordering::Relaxed);
+        renderer.render_chunk(512);
+        let peak_after = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+        assert!(peak_after < 1e-6, "暂停后仍有残留，peak={peak_after}");
         assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
     }
 
