@@ -4,6 +4,7 @@
 //! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
 
 mod demo;
+mod library;
 mod midi;
 mod ui;
 
@@ -33,6 +34,10 @@ fn main() {
         print_output_devices();
         return;
     }
+    if cli.list_patches {
+        print_patches();
+        return;
+    }
 
     if cli.offline {
         run_offline(cli);
@@ -52,6 +57,7 @@ fn print_usage() {
   arranger --headless            跑 4 轨音频 demo
   arranger --offline             离线渲染，不开声卡
   arranger --list-devices        列出音频输出设备
+  arranger --list-patches        列出浏览器扫到的音色（.sfz）
 
 音频选项（headless / offline）:
   --device <下标>                选择输出设备（默认系统设备）
@@ -74,6 +80,7 @@ struct Cli {
     list_devices: bool,
     help: bool,
     device: Option<usize>,
+    list_patches: bool,
     sample_rate: Option<u32>,
     buffer: Option<u32>,
     seconds: Option<f32>,
@@ -89,6 +96,7 @@ impl Cli {
                 "--headless" => cli.headless = true,
                 "--offline" => cli.offline = true,
                 "--list-devices" => cli.list_devices = true,
+                "--list-patches" => cli.list_patches = true,
                 "--help" | "-h" => cli.help = true,
                 "--device" => {
                     let value = next_value(&mut args, "--device")?;
@@ -142,6 +150,33 @@ fn print_output_devices() {
     match Engine::output_devices() {
         Ok(devices) => print_device_list(&devices),
         Err(err) => eprintln!("枚举输出设备失败: {err}"),
+    }
+}
+
+/// 打印浏览器会看到的音色列表。排查「为什么不显示我的音色」时先跑这个。
+fn print_patches() {
+    let library = library::Library::scan();
+    let roots = if library.roots.is_empty() {
+        "（没有找到任何音色目录）".to_owned()
+    } else {
+        library
+            .roots
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("音色目录: {roots}");
+    if library.is_empty() {
+        println!("没有找到 .sfz；把音色放进上面任一目录，或用 ARRANGER_LIBRARY 指定。");
+        return;
+    }
+    println!("音色（{} 组 {} 个）:", library.groups.len(), library.len());
+    for group in &library.groups {
+        println!("  {} ({})", group.name, group.patches.len());
+        for patch in &group.patches {
+            println!("    {:<28} {}", patch.name, patch.path.display());
+        }
     }
 }
 

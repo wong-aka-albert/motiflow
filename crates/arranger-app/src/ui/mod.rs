@@ -10,14 +10,14 @@
 
 mod arrange;
 mod chrome;
-mod data;
+pub(crate) mod data;
 mod icons;
 mod storage;
 mod theme;
 mod widgets;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arranger_audio::{
@@ -124,8 +124,29 @@ pub struct TrackRename {
     pub rect: egui::Rect,
 }
 
+/// 浏览器/状态栏用的库概要。空库时把找过的目录列出来，便于用户排查。
+pub fn library_summary(library: &crate::library::Library) -> String {
+    if library.is_empty() {
+        let dirs = if library.roots.is_empty() {
+            "还没配置音色目录".to_owned()
+        } else {
+            library
+                .roots
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        return format!("没找到 .sfz（找过：{dirs}）");
+    }
+    format!(
+        "音色库：{} 组 {} 个 .sfz",
+        library.groups.len(),
+        library.len()
+    )
+}
+
 /// 删除一条轨道后修正其它「轨道下标」引用。
-///
 /// `value` 指向被删轨道时落到同位置的下一条（没有就落到最后一条）；
 /// 指向其后的轨道时前移一格。轨道全删光时返回 `None`。
 pub fn shift_after_remove(index: usize, value: Option<usize>, len: usize) -> Option<usize> {
@@ -182,7 +203,11 @@ pub struct App {
     pub editor_pitch_offset: f32,
 
     pub selected_track: Option<usize>,
+    /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
+    /// 直接从 `project.tracks[..].instrument` 推导，撤销/打开工程后不会错位。
     pub selected_browser: Option<(usize, usize)>,
+    /// 磁盘上扫到的音色库（`assets/`、`vendor/pianos/` 或 `ARRANGER_LIBRARY`）。
+    pub library: crate::library::Library,
 
     pub playing: bool,
     pub playhead: f32, // 单位：小节（0..bars）
@@ -233,6 +258,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        let library = crate::library::Library::scan();
         let pad_sfz = crate::demo::default_pad_sfz_path();
         let sfz_available = pad_sfz.is_file();
         let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
@@ -323,6 +349,7 @@ impl App {
             editor_pitch_offset: 0.0,
             selected_track,
             selected_browser: None,
+            library,
             playing: false,
             playhead: 0.0,
             loop_on,
@@ -1555,6 +1582,73 @@ impl App {
             }
         }
         self.playing = was_playing && self.audio.is_some();
+    }
+
+    // ---------------------------------------------------------------- 音色库
+
+    /// 重扫音色库（浏览器右上角「重扫」）。
+    pub fn rescan_library(&mut self) {
+        self.library = crate::library::Library::scan();
+        self.selected_browser = None;
+        self.status_hint = library_summary(&self.library);
+    }
+
+    /// 把音源装到指定轨道，只改工程数据、不动音频。已经是同一音源时返回 `false`。
+    pub fn assign_instrument(&mut self, index: usize, instrument: core::Instrument) -> bool {
+        let Some(track) = self.project.tracks.get(index) else {
+            return false;
+        };
+        if track.instrument == instrument {
+            return false;
+        }
+        self.push_undo();
+        self.project.tracks[index].instrument = instrument;
+        true
+    }
+
+    /// 双击浏览器里的音色：装到选中轨，重建音频，再按引擎回报写状态栏。
+    ///
+    /// 走 `rebuild_audio`：换音源要重新 `sfizz_load_file`，现在没有热替换，
+    /// 会停一下再回到原位置。加载失败也保留在工程里（离线轨），不静默回滚。
+    pub fn load_patch(&mut self, path: &Path) {
+        let name = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let Some(index) = self.selected_track else {
+            self.status_hint = format!("先选一条轨道，再双击「{name}」");
+            return;
+        };
+        let Some(track) = self.project.tracks.get(index) else {
+            return;
+        };
+        let (track_id, track_name) = (track.id, track.name.clone());
+        let instrument = core::Instrument::Sfizz {
+            sfz_path: path.to_path_buf(),
+        };
+        if !self.assign_instrument(index, instrument) {
+            self.status_hint = format!("{track_name} 已经在用「{name}」");
+            return;
+        }
+        self.rebuild_audio();
+        let source = self.audio.as_ref().and_then(|audio| {
+            audio
+                .engine
+                .track_statuses()
+                .iter()
+                .find(|status| status.id == track_id)
+                .map(|status| status.source.clone())
+        });
+        self.status_hint = match source {
+            Some(SourceStatus::Sfizz { regions }) => {
+                format!("「{name}」→ {track_name}（{regions} regions）")
+            }
+            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),
+            _ => match &self.audio_error {
+                Some(err) => format!("「{name}」已写入工程，但音频没起来：{err}"),
+                None => format!("「{name}」→ {track_name}"),
+            },
+        };
     }
 
     pub fn toggle_track_mute(&mut self, index: usize) {

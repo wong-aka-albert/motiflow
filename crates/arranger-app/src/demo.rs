@@ -41,11 +41,12 @@ pub fn default_pad_sfz_path() -> PathBuf {
     resolve_sfz_path(requested)
 }
 
-fn resolve_sfz_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-
+/// 解析相对路径时依次尝试的根目录。
+///
+/// 依次是：当前目录 → exe 所在目录及其祖先 → 工作区根（`cargo run` 之外的
+/// 开发方式兜底）。音色库扫描（[`crate::library::roots`]）也复用这套顺序，
+/// 保证从 `target/debug` 直接启动时能找到同一批音色。
+pub fn search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
@@ -55,10 +56,16 @@ fn resolve_sfz_path(path: PathBuf) -> PathBuf {
     {
         roots.extend(dir.ancestors().take(5).map(Path::to_path_buf));
     }
-    // `cargo run` 之外的开发方式（IDE、直接双击 exe）兜底。
     roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    roots
+}
 
-    for root in roots {
+fn resolve_sfz_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+
+    for root in search_roots() {
         let candidate = root.join(&path);
         if candidate.is_file() {
             return candidate;

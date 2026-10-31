@@ -7,7 +7,6 @@ use eframe::egui::{
 };
 
 use super::App;
-use super::data::BROWSER;
 use super::icons::{self, Icon};
 use super::theme::*;
 use super::widgets::{self, FieldKind};
@@ -1079,55 +1078,108 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         TEXT_FAINT,
         0.8,
     );
+    // 右上角「重扫」：列表来自磁盘，扫一次才知道有新音色。
+    let rescan = Rect::from_min_size(
+        pos2(rect.right() - 11.0 - 30.0, rect.top() + 6.0),
+        Vec2::new(30.0, 15.0),
+    );
+    let resp = ui.interact(rescan, ui.scope_id().with("browser_rescan"), Sense::click());
+    if resp.hovered() {
+        p.rect_filled(rescan, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     text(
         &p,
-        pos2(rect.right() - 11.0, rect.top() + 15.0),
-        Align2::RIGHT_CENTER,
-        "资源",
+        rescan.center(),
+        Align2::CENTER_CENTER,
+        "重扫",
         f(9.5),
-        TEXT_FAINT,
+        if resp.hovered() { TEXT } else { TEXT_FAINT },
         0.0,
     );
+    if resp.clicked() {
+        app.rescan_library();
+    }
 
     let mut y = rect.top() + head_h;
     let nx = rect.left() + 5.0;
     let nw = rect.width() - 10.0;
-    for (gi, group) in BROWSER.iter().enumerate() {
+
+    if app.library.is_empty() {
+        let hint = format!(
+            "没有找到 .sfz。\n{}\n把音色放进这些目录，或用 ARRANGER_LIBRARY 指向自己的音色库（`;` 分隔），再点右上角「重扫」。",
+            super::library_summary(&app.library)
+        );
+        wrapped(
+            &p,
+            Rect::from_min_max(pos2(nx + 5.0, y + 5.0), pos2(nx + nw - 5.0, rect.bottom())),
+            &hint,
+            f(10.0),
+            TEXT_FAINT,
+            16.5,
+        );
+        return;
+    }
+
+    // 列表要「画」也要「改 app」，先把绘制需要的最小数据拷出来（几十项）。
+    let in_use = app
+        .selected_track
+        .and_then(|index| app.project.tracks.get(index))
+        .and_then(|track| match &track.instrument {
+            arranger_core::project::Instrument::Sfizz { sfz_path } => Some(sfz_path.clone()),
+            arranger_core::project::Instrument::Internal => None,
+        });
+    let rows: Vec<(String, Vec<(String, PathBuf)>)> = app
+        .library
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.name.clone(),
+                group
+                    .patches
+                    .iter()
+                    .map(|patch| (patch.name.clone(), patch.path.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let mut load: Option<PathBuf> = None;
+    for (gi, (name, patches)) in rows.iter().enumerate() {
         let gr = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
-        let resp = ui.interact(gr, ui.scope_id().with(("bg", gi)), Sense::click());
-        if resp.hovered() {
-            p.rect_filled(gr, CornerRadius::same(4), HOVER);
-        }
         text(
             &p,
             pos2(gr.left() + 8.0, gr.center().y),
             Align2::LEFT_CENTER,
-            group.name,
+            name,
             fsb(11.0),
-            if resp.hovered() { TEXT } else { TEXT_DIM },
+            TEXT_DIM,
             0.0,
         );
         text(
             &p,
             pos2(gr.right() - 8.0, gr.center().y),
             Align2::RIGHT_CENTER,
-            group.items.len().to_string(),
+            patches.len().to_string(),
             f(9.0),
             TEXT_FAINT,
             0.0,
         );
         y += 23.0;
 
-        for (ii, item) in group.items.iter().enumerate() {
+        for (ii, (patch, path)) in patches.iter().enumerate() {
             let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
             let resp = ui.interact(r, ui.scope_id().with(("bi", gi, ii)), Sense::click());
-            let selected = app.selected_browser == Some((gi, ii));
-            if selected {
+            let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
+            let cursor = app.selected_browser == Some((gi, ii));
+            if used {
                 p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
-            } else if resp.hovered() {
+                p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
+            } else if cursor || resp.hovered() {
                 p.rect_filled(r, CornerRadius::same(4), HOVER);
             }
-            let color = if selected {
+            let color = if used {
                 ACCENT
             } else if resp.hovered() {
                 TEXT
@@ -1138,7 +1190,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 &p,
                 pos2(r.left() + 19.0, r.center().y),
                 Align2::LEFT_CENTER,
-                *item,
+                patch,
                 f(11.0),
                 color,
                 0.0,
@@ -1148,11 +1200,20 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
             if resp.clicked() {
                 app.selected_browser = Some((gi, ii));
-                app.status_hint = format!("浏览器选中：{item}");
+                // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
+                // 悬停时不动状态栏，否则会把「加载成功 / 失败」覆盖掉。
+                app.status_hint = format!("双击加载到轨道：{}", path.display());
+            }
+            if resp.double_clicked() {
+                load = Some(path.clone());
             }
             y += 23.0;
         }
         y += 8.0;
+    }
+
+    if let Some(path) = load {
+        app.load_patch(&path);
     }
 }
 

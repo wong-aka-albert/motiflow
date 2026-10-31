@@ -26,9 +26,12 @@
 - M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `arranger-audio::live`
   无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
   基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
-- 工程存盘已接：`.arranger` JSON、文件菜单、`Ctrl+N/O/S`；未保存关闭提示未做。
-- UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、轨道改名/删除、
-  未保存提示、编辑/视图/轨道菜单、设置、浏览器/检查器里的假数据未接。
+- 工程存盘已接：`.arranger` JSON、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
+- 轨道可增删改名；检查器音量/声像可拖；实机声卡已确认出声（UI 默认设备）。
+- 浏览器已接真实音色库：启动时扫 `assets/`、`vendor/pianos/`、`ARRANGER_LIBRARY`，
+  按父目录分组列出 `.sfz`，双击装到选中轨（走 `rebuild_audio`），右上角「重扫」。
+- UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、编辑/视图/播放三个菜单、
+  设置面板、BPM/拍号/调性输入、浏览器搜索/拖拽/轨道树未接。
 
 ## 1. 分层与硬约束
 
@@ -60,6 +63,9 @@
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `arranger.exe` 同目录，或设置 `ARRANGER_SFIZZ_DLL`。
 - UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `ARRANGER_PAD_SFZ` 覆盖；
   headless 默认钢琴音色用 `ARRANGER_SFZ` 覆盖。
+- 浏览器扫音色库：`ARRANGER_LIBRARY`（`;` 分隔多个目录）优先，否则
+  `assets/` + `vendor/pianos/`；递归最多 4 层、跳过 `Samples/`、最多 1000 个，
+  不要在 UI 线程扫全盘或跟进去读采样目录。排查用 `arranger --list-patches`。
 - **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
 - 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
 - 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。

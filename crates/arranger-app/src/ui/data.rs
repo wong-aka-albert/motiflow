@@ -255,32 +255,6 @@ pub fn new_project() -> core::Project {
     project
 }
 
-// ---------------------------------------------------------------- 浏览器（M3 待接真实 SFZ）
-
-pub struct BrowserGroup {
-    pub name: &'static str,
-    pub items: &'static [&'static str],
-}
-
-pub const BROWSER: &[BrowserGroup] = &[
-    BrowserGroup {
-        name: "鼓组",
-        items: &["Acoustic Kit", "Electronic Kit"],
-    },
-    BrowserGroup {
-        name: "贝斯",
-        items: &["Fingered Bass", "Sub Bass"],
-    },
-    BrowserGroup {
-        name: "键盘 / 铺底",
-        items: &["Warm Pad", "Glass Pad"],
-    },
-    BrowserGroup {
-        name: "合成器主音",
-        items: &["Soft Lead", "Square Lead"],
-    },
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
