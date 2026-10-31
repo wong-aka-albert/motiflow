@@ -18,11 +18,14 @@ pub struct TrackId(pub u64);
 pub struct ClipId(pub u64);
 
 /// 一轨使用什么音源。
+///
+/// 轨道默认**没有**音源：新轨道、以及还没导入音色的工程都停在 [`Instrument::Unloaded`]，
+/// 剪辑照常可编辑，只是不发声。音源只能通过「导入音源」登记 `.sfz` 后挂上去。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Instrument {
-    /// 内置复音合成器。用于节拍器、兜底和没有 SFZ 的快速验证。
-    Internal,
+    /// 还没加载音源。
+    Unloaded,
     /// sfizz 采样器。工程只存路径，加载失败时由音频层把轨道标成离线。
     Sfizz { sfz_path: PathBuf },
 }
@@ -30,9 +33,14 @@ pub enum Instrument {
 impl Instrument {
     pub fn kind_name(&self) -> &'static str {
         match self {
-            Self::Internal => "Internal",
+            Self::Unloaded => "None",
             Self::Sfizz { .. } => "SFZ",
         }
+    }
+
+    /// 有没有挂上音源（离线是引擎侧状态，这里只看工程数据）。
+    pub fn is_loaded(&self) -> bool {
+        matches!(self, Self::Sfizz { .. })
     }
 }
 
@@ -243,7 +251,7 @@ mod tests {
 
     #[test]
     fn solo_and_mute_decide_audibility() {
-        let mut track = Track::new(TrackId(1), "Piano", Instrument::Internal);
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Unloaded);
         assert!(track.is_audible(false));
         track.muted = true;
         assert!(!track.is_audible(false));
@@ -251,7 +259,7 @@ mod tests {
         track.solo = true;
         assert!(track.is_audible(true));
 
-        let mut other = Track::new(TrackId(2), "Bass", Instrument::Internal);
+        let mut other = Track::new(TrackId(2), "Bass", Instrument::Unloaded);
         assert!(!other.is_audible(true));
         other.solo = true;
         assert!(other.is_audible(true));

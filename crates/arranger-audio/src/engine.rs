@@ -25,7 +25,6 @@ use cpal::{FromSample, Sample, SizedSample};
 use crate::live::{LiveEventKind, LiveReceiver, LiveSender};
 use crate::metronome::Metronome;
 use crate::record::{RecordReceiver, RecordSender, RecordedEvent};
-use crate::synth::PolySynth;
 use crate::timeline::{Segment, TrackTimeline, Transport};
 
 /// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
@@ -60,7 +59,8 @@ pub enum SourceStatus {
     Sfizz {
         regions: i32,
     },
-    Internal,
+    /// 轨道还没挂音源。
+    Unloaded,
     /// SFZ 找不到/DLL 加载失败等。轨道保留在工程里，但不发声。
     Offline {
         error: String,
@@ -206,7 +206,8 @@ struct TrackNode {
 
 enum Source {
     Sfizz(SfizzSynth),
-    Internal(Box<PolySynth>),
+    /// 轨道还没挂音源：不发声，但事件照常消费。
+    Unloaded,
     Offline,
 }
 
@@ -218,33 +219,28 @@ impl Source {
     fn active_voices(&self) -> u32 {
         match self {
             Self::Sfizz(synth) => synth.active_voices().max(0) as u32,
-            Self::Internal(synth) => synth.active_voices() as u32,
-            Self::Offline => 0,
+            Self::Unloaded | Self::Offline => 0,
         }
     }
 
     fn all_sound_off(&mut self) {
         match self {
             Self::Sfizz(synth) => synth.all_sound_off(),
-            Self::Internal(synth) => synth.all_sound_off(),
-            Self::Offline => {}
+            Self::Unloaded | Self::Offline => {}
         }
     }
 
     fn note_on(&mut self, offset: u32, key: u8, velocity: u8) {
         match self {
             Self::Sfizz(synth) => synth.note_on(offset, key, velocity),
-            // 内置合成器按块内偏移切开渲染，实时事件目前都落在块开头。
-            Self::Internal(synth) => synth.note_on(key, velocity, u32::MAX),
-            Self::Offline => {}
+            Self::Unloaded | Self::Offline => {}
         }
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
         match self {
             Self::Sfizz(synth) => synth.note_off(offset, key, 0),
-            Self::Internal(synth) => synth.note_off(key),
-            Self::Offline => {}
+            Self::Unloaded | Self::Offline => {}
         }
     }
 
@@ -328,31 +324,11 @@ impl TrackNode {
                     scratch_r[..frames].fill(0.0);
                 }
             }
-            Source::Internal(synth) => {
-                // 内置合成器没有 sample-offset 参数，按事件把段切开渲染，
-                // 保证短音符不会被压成“同一采样上 on/off”。
-                let mut frame = 0usize;
-                timeline.for_each_in_segment(
-                    segment.start_tick,
-                    segment.frames,
-                    ticks_per_sample,
-                    |event, offset| {
-                        let offset = (offset as usize).min(frames.saturating_sub(1));
-                        if offset > frame {
-                            synth.render(&mut scratch_l[frame..offset]);
-                            frame = offset;
-                        }
-                        match event.kind {
-                            EventKind::NoteOn => {
-                                synth.note_on(event.key, event.velocity, u32::MAX);
-                            }
-                            EventKind::NoteOff => synth.note_off(event.key),
-                        }
-                    },
-                );
-                if frame < frames {
-                    synth.render(&mut scratch_l[frame..frames]);
-                }
+            Source::Unloaded => {
+                // 没挂音源的轨道：事件照常消费（否则播放头/调度会错位），但不发声。
+                timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+                scratch_l[..frames].fill(0.0);
+                scratch_r[..frames].fill(0.0);
             }
             Source::Offline => {
                 timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
@@ -375,10 +351,7 @@ impl TrackNode {
                     self.scratch_r[..frames].fill(0.0);
                 }
             }
-            Source::Internal(synth) => {
-                synth.render(&mut self.scratch_l[..frames]);
-            }
-            Source::Offline => {
+            Source::Unloaded | Source::Offline => {
                 self.scratch_l[..frames].fill(0.0);
                 self.scratch_r[..frames].fill(0.0);
             }
@@ -1175,10 +1148,7 @@ fn build_tracks(
         let audible = track.is_audible(any_solo);
         let timeline = TrackTimeline::new(flatten_track(track));
         let (source, status) = match &track.instrument {
-            Instrument::Internal => (
-                Source::Internal(Box::new(PolySynth::new(sample_rate as f32))),
-                SourceStatus::Internal,
-            ),
+            Instrument::Unloaded => (Source::Unloaded, SourceStatus::Unloaded),
             Instrument::Sfizz { sfz_path } => match &sfizz_library {
                 Some(library) => match library.create(sfz_path, sample_rate as f32, max_block) {
                     Ok(synth) => {
@@ -1202,7 +1172,7 @@ fn build_tracks(
         };
 
         let instrument = match &track.instrument {
-            Instrument::Internal => "Internal".to_owned(),
+            Instrument::Unloaded => "None".to_owned(),
             Instrument::Sfizz { sfz_path } => sfz_path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1302,12 +1272,13 @@ mod tests {
         assert!((t.ticks_per_sample() - 100.0 / 60.0 * PPQ as f64 / 48_000.0).abs() < 1e-12);
     }
 
-    fn internal_project() -> Project {
+    /// 只测调度/混音结构的工程：轨道没挂音源，不出声，也不需要音色库。
+    fn silent_project() -> Project {
         use arranger_core::project::{Clip, ClipId, Note, Track};
         use arranger_core::time::TimeSignature;
 
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
-        let mut track = Track::new(TrackId(1), "Lead", Instrument::Internal);
+        let mut track = Track::new(TrackId(1), "Lead", Instrument::Unloaded);
         track.volume = 1.0;
         track.pan = 0.0;
         let mut clip = Clip::new(ClipId(1), "Clip", Tick::ZERO, Tick(3840));
@@ -1322,9 +1293,26 @@ mod tests {
         project
     }
 
+    /// 会出声的工程：用 `arranger-sfizz` 的正弦夹具。
+    /// 内置合成器删掉之后，引擎里唯一能发声的音源就是 SFZ。
+    /// 夹具不在（比如只 checkout 了部分目录）就跳过，别让测试假装通过。
+    fn sounding_project() -> Option<Project> {
+        let sfz = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../arranger-sfizz/tests/fixtures/sine.sfz");
+        if !sfz.is_file() {
+            eprintln!("跳过：找不到 {}", sfz.display());
+            return None;
+        }
+        let mut project = silent_project();
+        project.tracks[0].instrument = Instrument::Sfizz { sfz_path: sfz };
+        Some(project)
+    }
+
     #[test]
-    fn renderer_plays_internal_track_and_stop_silences_it() {
-        let project = internal_project();
+    fn renderer_plays_sfz_track_and_stop_silences_it() {
+        let Some(project) = sounding_project() else {
+            return;
+        };
         let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
@@ -1355,7 +1343,7 @@ mod tests {
                 peak = peak.max(sample.abs());
             }
         }
-        assert!(peak > 0.001, "内置轨没有出声，peak={peak}");
+        assert!(peak > 0.001, "SFZ 轨没有出声，peak={peak}");
         assert!(shared.pos_milli.load(Ordering::Relaxed) > 0);
 
         // 停止并定位到 0：音频线程应 all_sound_off，随后段输出全零。
@@ -1372,7 +1360,9 @@ mod tests {
 
     #[test]
     fn pause_silences_release_tail() {
-        let project = internal_project();
+        let Some(project) = sounding_project() else {
+            return;
+        };
         let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
@@ -1421,7 +1411,9 @@ mod tests {
 
     #[test]
     fn live_note_plays_and_records_with_audio_timestamps() {
-        let mut project = internal_project();
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
         project.tracks[0].clips.clear();
         let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
         let (live_tx, live_rx) = crate::live::channel();
@@ -1477,7 +1469,7 @@ mod tests {
 
     #[test]
     fn shared_track_state_drives_mute_and_solo() {
-        let mut project = internal_project();
+        let mut project = silent_project();
         let mut second = project.tracks[0].clone();
         second.id = TrackId(2);
         second.name = "Pad".to_owned();
@@ -1527,7 +1519,7 @@ mod tests {
 
     #[test]
     fn shared_track_gain_follows_mix_atomics() {
-        let project = internal_project();
+        let project = silent_project();
         let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks);
@@ -1677,7 +1669,7 @@ mod tests {
                 eprintln!("跳过 sfizz 引擎测试：{error}");
                 return;
             }
-            SourceStatus::Internal => panic!("SFZ 轨被错误地建成内置音源"),
+            SourceStatus::Unloaded => panic!("SFZ 轨被错误地建成未加载音源"),
         }
 
         let shared = Arc::new(Shared::default());
@@ -1749,7 +1741,9 @@ mod tests {
 
     #[test]
     fn public_offline_render_returns_signal() {
-        let project = internal_project();
+        let Some(project) = sounding_project() else {
+            return;
+        };
         let out = Engine::render_offline(&project, 48_000, 0.1).expect("离线渲染");
         assert_eq!(out.frames, 4_800);
         assert!(out.peak > 0.001, "离线渲染 peak={}", out.peak);

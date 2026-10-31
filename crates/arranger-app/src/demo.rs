@@ -186,13 +186,23 @@ pub fn build(sfz_path: Option<PathBuf>) -> Demo {
     bass_track.pan = 0.12;
     bass_track.clips.push(bass);
 
-    let mut pad_track = Track::new(TrackId(3), "Pad", Instrument::Internal);
+    // 内置合成器已经去掉：pad/lead 用项目自带的 warm_pad，没有就留空。
+    let pad_sfz_path = default_pad_sfz_path();
+    let pad_instrument = if pad_sfz_path.is_file() {
+        Instrument::Sfizz {
+            sfz_path: pad_sfz_path,
+        }
+    } else {
+        Instrument::Unloaded
+    };
+
+    let mut pad_track = Track::new(TrackId(3), "Pad", pad_instrument.clone());
     pad_track.color = 0x9a7ad6;
     pad_track.volume = 0.32;
     pad_track.pan = 0.35;
     pad_track.clips.push(pad);
 
-    let mut lead_track = Track::new(TrackId(4), "Lead", Instrument::Internal);
+    let mut lead_track = Track::new(TrackId(4), "Lead", pad_instrument);
     lead_track.color = 0x5ad68a;
     lead_track.volume = 0.42;
     lead_track.pan = -0.35;

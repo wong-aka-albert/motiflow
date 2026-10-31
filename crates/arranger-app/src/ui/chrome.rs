@@ -171,13 +171,15 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         Open,
         Save,
         SaveAs,
+        ImportInstrument,
         Recent(PathBuf),
     }
-    let commands: [(&str, &str, Action); 4] = [
+    let commands: [(&str, &str, Action); 5] = [
         ("新建工程", "Ctrl+N", Action::New),
         ("打开工程…", "Ctrl+O", Action::Open),
         ("保存", "Ctrl+S", Action::Save),
         ("另存为…", "Ctrl+Shift+S", Action::SaveAs),
+        ("导入音源…", "", Action::ImportInstrument),
     ];
     let recents: Vec<PathBuf> = app.recent.iter().take(5).cloned().collect();
 
@@ -336,6 +338,7 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             Action::Open => app.open_dialog(),
             Action::Save => app.save_project(),
             Action::SaveAs => app.save_as_dialog(),
+            Action::ImportInstrument => app.open_import_dialog(),
             // 最近工程同样要过「未保存改动」这一关。
             Action::Recent(path) => app.request_action(super::PendingAction::Open(path)),
         }
@@ -347,10 +350,14 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let selected = app
         .selected_track
         .filter(|index| *index < app.project.tracks.len());
-    let items: [(&str, &str, bool); 3] = [
+    let loaded = selected
+        .and_then(|index| app.project.tracks.get(index))
+        .is_some_and(|track| track.instrument.is_loaded());
+    let items: [(&str, &str, bool); 4] = [
         ("添加轨道", "", true),
         ("重命名轨道", "F2", selected.is_some()),
         ("删除轨道", "", selected.is_some()),
+        ("卸载音源", "", loaded),
     ];
     let row_h = 26.0;
     let width = 218.0;
@@ -440,11 +447,12 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
                     app.begin_track_rename(track);
                 }
             }
-            _ => {
+            2 => {
                 if let Some(track) = selected {
                     app.delete_track(track);
                 }
             }
+            _ => app.unload_instrument(),
         }
     }
 }
@@ -498,9 +506,27 @@ pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(mut dialog) = app.file_dialog.clone() else {
         return;
     };
-    let open = dialog.mode == super::FileDialogMode::Open;
+    use super::FileDialogMode;
+    let open = matches!(dialog.mode, FileDialogMode::Open);
+    let import = matches!(dialog.mode, FileDialogMode::ImportInstrument);
+    let title = match dialog.mode {
+        FileDialogMode::Open => "打开工程",
+        FileDialogMode::SaveAs => "另存为",
+        FileDialogMode::ImportInstrument => "导入音源",
+    };
+    let confirm_label = match dialog.mode {
+        FileDialogMode::Open => "打开",
+        FileDialogMode::SaveAs => "保存",
+        FileDialogMode::ImportInstrument => "导入",
+    };
     let screen = ctx.content_rect();
-    let height = if open { 310.0 } else { 170.0 };
+    let height = if open {
+        310.0
+    } else if import {
+        208.0
+    } else {
+        170.0
+    };
     let rect = Rect::from_center_size(screen.center(), Vec2::new(470.0, height));
     let input_rect = Rect::from_min_size(
         pos2(rect.left() + 16.0, rect.top() + 56.0),
@@ -544,7 +570,7 @@ pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
                 p,
                 pos2(rect.left() + 16.0, rect.top() + 21.0),
                 Align2::LEFT_CENTER,
-                if open { "打开工程" } else { "另存为" },
+                title,
                 fbd(11.0),
                 TEXT,
                 0.0,
@@ -570,6 +596,27 @@ pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
             );
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 confirm = true;
+            }
+
+            if import {
+                text(
+                    p,
+                    pos2(rect.left() + 16.0, rect.top() + 96.0),
+                    Align2::LEFT_CENTER,
+                    "填 .sfz 文件或音色目录（目录会扫出里面的 .sfz）",
+                    f(9.5),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                text(
+                    p,
+                    pos2(rect.left() + 16.0, rect.top() + 114.0),
+                    Align2::LEFT_CENTER,
+                    "只登记路径，不复制采样；导入后直接挂到选中的轨道",
+                    f(9.5),
+                    TEXT_FAINT,
+                    0.0,
+                );
             }
 
             if open {
@@ -648,14 +695,7 @@ pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
             if dialog_button(ui, p, cancel_rect, "file_cancel", "取消", false) {
                 cancel = true;
             }
-            if dialog_button(
-                ui,
-                p,
-                confirm_rect,
-                "file_confirm",
-                if open { "打开" } else { "保存" },
-                true,
-            ) {
+            if dialog_button(ui, p, confirm_rect, "file_confirm", confirm_label, true) {
                 confirm = true;
             }
         });
@@ -1078,27 +1118,27 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         TEXT_FAINT,
         0.8,
     );
-    // 右上角「重扫」：列表来自磁盘，扫一次才知道有新音色。
-    let rescan = Rect::from_min_size(
+    // 右上角「导入」：音源只有导入之后才进列表（文件菜单里也有同一个入口）。
+    let import = Rect::from_min_size(
         pos2(rect.right() - 11.0 - 30.0, rect.top() + 6.0),
         Vec2::new(30.0, 15.0),
     );
-    let resp = ui.interact(rescan, ui.scope_id().with("browser_rescan"), Sense::click());
+    let resp = ui.interact(import, ui.scope_id().with("browser_import"), Sense::click());
     if resp.hovered() {
-        p.rect_filled(rescan, CornerRadius::same(4), HOVER);
+        p.rect_filled(import, CornerRadius::same(4), HOVER);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     text(
         &p,
-        rescan.center(),
+        import.center(),
         Align2::CENTER_CENTER,
-        "重扫",
+        "导入",
         f(9.5),
         if resp.hovered() { TEXT } else { TEXT_FAINT },
         0.0,
     );
     if resp.clicked() {
-        app.rescan_library();
+        app.open_import_dialog();
     }
 
     let mut y = rect.top() + head_h;
@@ -1109,143 +1149,131 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         .selected_track
         .and_then(|index| app.project.tracks.get(index))
         .map(|track| track.instrument.clone());
-    // 列表要「画」也要「改 app」，先把绘制需要的最小数据拷出来（几十项）。
-    let rows = browser_rows(&app.library);
+    let in_use = match &current {
+        Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path.clone()),
+        _ => None,
+    };
+    // 列表要「画」也要「改 app」，先拷出绘制需要的最小数据。
+    let entries: Vec<(String, PathBuf)> = app
+        .instruments
+        .entries
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.path.clone()))
+        .collect();
 
-    let mut load: Option<BrowserItem> = None;
-    for (gi, (name, items)) in rows.iter().enumerate() {
-        let gr = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
-        text(
-            &p,
-            pos2(gr.left() + 8.0, gr.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            fsb(11.0),
-            TEXT_DIM,
-            0.0,
-        );
-        text(
-            &p,
-            pos2(gr.right() - 8.0, gr.center().y),
-            Align2::RIGHT_CENTER,
-            items.len().to_string(),
-            f(9.0),
-            TEXT_FAINT,
-            0.0,
-        );
-        y += 23.0;
+    text(
+        &p,
+        pos2(nx + 8.0, y + 11.5),
+        Align2::LEFT_CENTER,
+        "已导入",
+        fsb(11.0),
+        TEXT_DIM,
+        0.0,
+    );
+    text(
+        &p,
+        pos2(nx + nw - 8.0, y + 11.5),
+        Align2::RIGHT_CENTER,
+        entries.len().to_string(),
+        f(9.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    y += 23.0;
 
-        for (ii, (label, item)) in items.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
-            let resp = ui.interact(r, ui.scope_id().with(("bi", gi, ii)), Sense::click());
-            let used = current
-                .as_ref()
-                .is_some_and(|in_use| item.is_in_use(in_use));
-            let cursor = app.selected_browser == Some((gi, ii));
-            if used {
-                p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
-                p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
-            } else if cursor || resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(4), HOVER);
-            }
-            let color = if used {
-                ACCENT
-            } else if resp.hovered() {
-                TEXT
-            } else {
-                TEXT_DIM
-            };
-            text(
-                &p,
-                pos2(r.left() + 19.0, r.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                f(11.0),
-                color,
-                0.0,
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                app.selected_browser = Some((gi, ii));
-                // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
-                // 悬停时不动状态栏，否则会把「加载成功 / 失败」覆盖掉。
-                app.status_hint = match item {
-                    BrowserItem::Internal => format!("双击切回「{label}」"),
-                    BrowserItem::Patch(path) => format!("双击加载到轨道：{}", path.display()),
-                };
-            }
-            if resp.double_clicked() {
-                load = Some(item.clone());
-            }
-            y += 23.0;
-        }
-        y += 8.0;
-    }
+    if entries.is_empty() {
+        let hint = "还没有导入音源。
+点右上角「导入」，或 文件 → 导入音源…
+填一个 .sfz 文件，或装音色的目录。
 
-    if app.library.is_empty() {
-        let hint = format!(
-            "没有找到 .sfz。\n{}\n把音色放进这些目录，或用 ARRANGER_LIBRARY 指向自己的音色库（`;` 分隔），再点右上角「重扫」。",
-            super::library_summary(&app.library)
-        );
+没有音源的轨道照常显示，但不会发声。";
         wrapped(
             &p,
             Rect::from_min_max(pos2(nx + 5.0, y + 3.0), pos2(nx + nw - 5.0, rect.bottom())),
-            &hint,
+            hint,
             f(10.0),
             TEXT_FAINT,
             16.5,
         );
     }
 
-    match load {
-        Some(BrowserItem::Patch(path)) => app.load_patch(&path),
-        Some(BrowserItem::Internal) => app.load_internal(),
-        None => {}
-    }
-}
-
-/// 浏览器里的一项：磁盘上的 `.sfz`，或者内置合成器。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum BrowserItem {
-    Internal,
-    Patch(PathBuf),
-}
-
-impl BrowserItem {
-    /// 这条轨道现在用的音源是不是这一项。
-    fn is_in_use(&self, instrument: &arranger_core::project::Instrument) -> bool {
-        match (self, instrument) {
-            (Self::Internal, arranger_core::project::Instrument::Internal) => true,
-            (Self::Patch(path), arranger_core::project::Instrument::Sfizz { sfz_path: in_use }) => {
-                path == in_use
-            }
-            _ => false,
+    let mut load: Option<PathBuf> = None;
+    let mut remove: Option<PathBuf> = None;
+    for (index, (name, path)) in entries.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
+        let resp = ui.interact(r, ui.scope_id().with(("bi", index)), Sense::click());
+        let close = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
+        let close_resp = ui.interact(close, ui.scope_id().with(("birm", index)), Sense::click());
+        let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
+        let cursor = app.selected_browser == Some((0, index));
+        if used {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
+            p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
+        } else if cursor || resp.hovered() || close_resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(4), HOVER);
         }
+        // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
+        let missing = !path.is_file();
+        let color = if missing {
+            REC
+        } else if used {
+            ACCENT
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        text_elided(
+            &p,
+            pos2(r.left() + 19.0, r.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            f(11.0),
+            color,
+            0.0,
+            r.width() - 40.0,
+        );
+        if close_resp.hovered() || resp.hovered() {
+            ui.ctx().set_cursor_icon(if close_resp.hovered() {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if close_resp.hovered() {
+            text(
+                &p,
+                close.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                f(11.0),
+                TEXT,
+                0.0,
+            );
+        }
+        if close_resp.clicked() {
+            remove = Some(path.clone());
+        } else if resp.clicked() {
+            app.selected_browser = Some((0, index));
+            // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
+            app.status_hint = if missing {
+                format!("文件不在了：{}", path.display())
+            } else {
+                format!("双击加载到轨道：{}", path.display())
+            };
+            if resp.double_clicked() {
+                load = Some(path.clone());
+            }
+        }
+        y += 23.0;
     }
-}
 
-/// 浏览器列表：**第一组永远是内置音源**，后面才是磁盘上的 `.sfz`。
-///
-/// 内置音源不是磁盘资源，但它是工程的默认音源，没有这一项的话轨道换成 SFZ
-/// 之后就再也切不回来了（M3 出口「每个可见控件都有真实行为」的反面）。
-fn browser_rows(library: &crate::library::Library) -> Vec<(String, Vec<(String, BrowserItem)>)> {
-    let mut rows = vec![(
-        "内置".to_owned(),
-        vec![(super::data::BUILTIN_LABEL.to_owned(), BrowserItem::Internal)],
-    )];
-    rows.extend(library.groups.iter().map(|group| {
-        (
-            group.name.clone(),
-            group
-                .patches
-                .iter()
-                .map(|patch| (patch.name.clone(), BrowserItem::Patch(patch.path.clone())))
-                .collect(),
-        )
-    }));
-    rows
+    if let Some(path) = remove {
+        app.remove_instrument(&path);
+    }
+    if let Some(path) = load {
+        app.load_patch(&path);
+    }
 }
 
 pub fn inspector(app: &mut App, ui: &mut Ui) {
@@ -1350,7 +1378,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let Some(track) = app.project.tracks.get(ti) else {
         return;
     };
-    let (name, color, instrument, volume, gain, pan, armed) = (
+    let (name, color, instrument, volume, gain, pan, armed, loaded) = (
         track.name.clone(),
         track.color,
         super::data::instrument_label(&track.instrument),
@@ -1358,6 +1386,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         track.gain,
         track.pan,
         track.armed,
+        track.instrument.is_loaded(),
     );
 
     let title_y = body.top() + 9.0 + 8.0;
@@ -1386,7 +1415,15 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let mut y = sep_y + 10.0;
-    simple_row(&p, body, y, "音色", &instrument, TEXT);
+    // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了。
+    simple_row(
+        &p,
+        body,
+        y,
+        "音色",
+        &instrument,
+        if loaded { TEXT } else { TEXT_FAINT },
+    );
     y += 25.0;
 
     // 音量：整行可点/可拖，双击回到 100%。
@@ -2181,60 +2218,5 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
             0.0,
         );
         x += widths[i] + 14.0;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::library::{Group, Library, Patch};
-
-    fn library_with_one_patch() -> Library {
-        Library {
-            roots: Vec::new(),
-            groups: vec![Group {
-                name: "headroom".to_owned(),
-                patches: vec![Patch {
-                    name: "Piano".to_owned(),
-                    path: PathBuf::from("vendor/pianos/headroom/Piano.sfz"),
-                }],
-            }],
-        }
-    }
-
-    /// 列表第一组必须是内置音源，否则轨道换成 SFZ 之后就切不回来。
-    #[test]
-    fn browser_rows_puts_internal_first() {
-        let rows = browser_rows(&library_with_one_patch());
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, "内置");
-        assert_eq!(rows[0].1.len(), 1);
-        assert_eq!(rows[0].1[0].0, crate::ui::data::BUILTIN_LABEL);
-        assert_eq!(rows[0].1[0].1, BrowserItem::Internal);
-        assert_eq!(rows[1].0, "headroom");
-        assert_eq!(
-            rows[1].1[0].1,
-            BrowserItem::Patch(PathBuf::from("vendor/pianos/headroom/Piano.sfz"))
-        );
-    }
-
-    #[test]
-    fn browser_rows_keeps_internal_when_library_is_empty() {
-        let rows = browser_rows(&Library::default());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1[0].1, BrowserItem::Internal);
-    }
-
-    #[test]
-    fn browser_item_matches_the_track_instrument() {
-        let internal = arranger_core::project::Instrument::Internal;
-        let sfz = arranger_core::project::Instrument::Sfizz {
-            sfz_path: PathBuf::from("a.sfz"),
-        };
-        assert!(BrowserItem::Internal.is_in_use(&internal));
-        assert!(!BrowserItem::Internal.is_in_use(&sfz));
-        assert!(BrowserItem::Patch(PathBuf::from("a.sfz")).is_in_use(&sfz));
-        assert!(!BrowserItem::Patch(PathBuf::from("b.sfz")).is_in_use(&sfz));
-        assert!(!BrowserItem::Patch(PathBuf::from("a.sfz")).is_in_use(&internal));
     }
 }

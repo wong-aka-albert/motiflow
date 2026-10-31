@@ -12,7 +12,7 @@ mod arrange;
 mod chrome;
 pub(crate) mod data;
 mod icons;
-mod storage;
+pub(crate) mod storage;
 mod theme;
 mod widgets;
 
@@ -80,6 +80,8 @@ pub struct ClipDrag {
 pub enum FileDialogMode {
     Open,
     SaveAs,
+    /// 导入音源：路径可以是 `.sfz` 文件，也可以是装音色的目录。
+    ImportInstrument,
 }
 
 /// 自绘的文件对话框状态。路径用 egui `TextEdit` 叠层输入。
@@ -122,28 +124,6 @@ pub struct TrackRename {
     pub text: String,
     /// 轨道头在屏幕上的矩形，输入框直接盖在这里。
     pub rect: egui::Rect,
-}
-
-/// 浏览器/状态栏用的库概要。空库时把找过的目录列出来，便于用户排查。
-pub fn library_summary(library: &crate::library::Library) -> String {
-    if library.is_empty() {
-        let dirs = if library.roots.is_empty() {
-            "还没配置音色目录".to_owned()
-        } else {
-            library
-                .roots
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join("、")
-        };
-        return format!("没找到 .sfz（找过：{dirs}）");
-    }
-    format!(
-        "音色库：{} 组 {} 个 .sfz",
-        library.groups.len(),
-        library.len()
-    )
 }
 
 /// 删除一条轨道后修正其它「轨道下标」引用。
@@ -206,8 +186,8 @@ pub struct App {
     /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
     /// 直接从 `project.tracks[..].instrument` 推导，撤销/打开工程后不会错位。
     pub selected_browser: Option<(usize, usize)>,
-    /// 磁盘上扫到的音色库（`assets/`、`vendor/pianos/` 或 `ARRANGER_LIBRARY`）。
-    pub library: crate::library::Library,
+    /// 已导入的音源登记表（配置目录里的 `instruments.json`）。
+    pub instruments: storage::Registry,
 
     pub playing: bool,
     pub playhead: f32, // 单位：小节（0..bars）
@@ -258,7 +238,11 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
-        let library = crate::library::Library::scan();
+        let mut instruments = storage::Registry::load();
+        // 首次启动把随程序自带的 pad 登记进来；以后自带的音源都加到这个列表。
+        if instruments.seed(&[crate::demo::default_pad_sfz_path()]) {
+            let _ = instruments.save();
+        }
         let pad_sfz = crate::demo::default_pad_sfz_path();
         let sfz_available = pad_sfz.is_file();
         let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
@@ -312,11 +296,21 @@ impl App {
             }
             (None, None) => "音频未就绪".to_owned(),
         };
-        if !sfz_available {
-            status_hint = format!(
-                "Warm Pad 音色未找到（{}），Pad 已降级为内置音色",
-                pad_sfz.display()
-            );
+        // 没挂音源的轨道照常显示，但不会出声：启动时直接把下一步告诉用户。
+        let unloaded = project
+            .tracks
+            .iter()
+            .filter(|track| !track.instrument.is_loaded())
+            .count();
+        if unloaded > 0 {
+            status_hint = if instruments.is_empty() {
+                format!(
+                    "{unloaded} 轨没有音源 · 文件 → 导入音源…（找不到 warm_pad：{}）",
+                    pad_sfz.display()
+                )
+            } else {
+                format!("{unloaded} 轨没有音源 · 在浏览器里双击一个已导入音色挂上")
+            };
         }
 
         Self {
@@ -349,7 +343,7 @@ impl App {
             editor_pitch_offset: 0.0,
             selected_track,
             selected_browser: None,
-            library,
+            instruments,
             playing: false,
             playhead: 0.0,
             loop_on,
@@ -1293,6 +1287,26 @@ impl App {
         self.request_action(PendingAction::NewProject);
     }
 
+    /// 打开「导入音源」对话框。预填上次导入的目录或随程序自带的音色目录。
+    pub fn open_import_dialog(&mut self) {
+        let path = self
+            .instruments
+            .entries
+            .first()
+            .and_then(|entry| entry.path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| {
+                crate::demo::default_pad_sfz_path()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            });
+        self.file_dialog = Some(FileDialog {
+            mode: FileDialogMode::ImportInstrument,
+            path: path.display().to_string(),
+            error: None,
+        });
+    }
+
     pub fn open_dialog(&mut self) {
         let dir = storage::default_dir();
         let path = self
@@ -1491,6 +1505,13 @@ impl App {
                 self.open_project(&path)
             }
             FileDialogMode::SaveAs => self.save_project_to(&path),
+            FileDialogMode::ImportInstrument => {
+                let ok = self.import_instrument(&path);
+                if ok {
+                    self.file_dialog = None;
+                }
+                ok
+            }
         };
         if !ok {
             let message = self.status_hint.clone();
@@ -1586,11 +1607,67 @@ impl App {
 
     // ---------------------------------------------------------------- 音色库
 
-    /// 重扫音色库（浏览器右上角「重扫」）。
-    pub fn rescan_library(&mut self) {
-        self.library = crate::library::Library::scan();
+    // ---------------------------------------------------------------- 已导入音源
+
+    /// 导入音源：`.sfz` 文件直接登记，目录则把里面所有 `.sfz` 都扫出来登记。
+    ///
+    /// 只登记路径、不复制采样。导入成功后立刻挂到选中轨（没有选中轨就只入列表），
+    /// 所以「导入 → 能听到」是一步。
+    pub fn import_instrument(&mut self, path: &Path) -> bool {
+        let files = if path.is_dir() {
+            crate::library::sfz_files_in(path)
+        } else {
+            vec![path.to_path_buf()]
+        };
+        if files.is_empty() {
+            self.status_hint = format!("{} 里没有 .sfz", path.display());
+            return false;
+        }
+
+        let mut added = 0usize;
+        for file in &files {
+            if self.instruments.insert(file) {
+                added += 1;
+            }
+        }
+        if let Err(err) = self.instruments.save() {
+            self.status_hint = format!("音源已登记，但写配置失败：{err}");
+            return false;
+        }
+        // 导入的最后一个（目录导入时是排序后的最后一个）直接挂到选中轨。
+        let first = files.first().cloned();
+        match (added, first) {
+            (0, _) => {
+                self.status_hint = format!("已经在列表里：{}", path.display());
+            }
+            (_, Some(file)) => {
+                if self.selected_track.is_some() {
+                    self.load_patch(&file);
+                } else {
+                    self.status_hint = format!("已导入 {added} 个音源（选一条轨道再双击挂上）");
+                }
+            }
+            (_, None) => {}
+        }
+        true
+    }
+
+    /// 从列表里取消登记。工程里已经挂着的轨道不变——那只跟工程文件有关。
+    pub fn remove_instrument(&mut self, path: &Path) {
+        if !self.instruments.remove(path) {
+            return;
+        }
         self.selected_browser = None;
-        self.status_hint = library_summary(&self.library);
+        let saved = self.instruments.save();
+        self.status_hint = match saved {
+            Ok(()) => format!("已从列表移除：{}（文件没动）", path.display()),
+            Err(err) => format!("已移除，但写配置失败：{err}"),
+        };
+    }
+
+    /// 卸载选中轨的音源：轨道留在工程里，但不再发声。
+    pub fn unload_instrument(&mut self) {
+        self.install_instrument(core::Instrument::Unloaded, "未加载音源");
     }
 
     /// 把音源装到指定轨道，只改工程数据、不动音频。已经是同一音源时返回 `false`。
@@ -1621,11 +1698,6 @@ impl App {
         self.install_instrument(instrument, &name);
     }
 
-    /// 切回内置合成器。
-    pub fn load_internal(&mut self) {
-        self.install_instrument(core::Instrument::Internal, data::BUILTIN_LABEL);
-    }
-
     /// 换音源 + 重建引擎 + 回报结果。浏览器双击的两种音源共用这一段。
     fn install_instrument(&mut self, instrument: core::Instrument, name: &str) {
         let Some(index) = self.selected_track else {
@@ -1654,6 +1726,7 @@ impl App {
                 format!("「{name}」→ {track_name}（{regions} regions）")
             }
             Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),
+            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
             _ => match &self.audio_error {
                 Some(err) => format!("「{name}」已写入工程，但音频没起来：{err}"),
                 None => format!("「{name}」→ {track_name}"),
@@ -1736,10 +1809,11 @@ impl App {
         self.push_undo();
         let index = self.project.tracks.len();
         let id = data::next_track_id(&self.project);
+        // 新轨道默认不带音源：从浏览器双击一个已导入音色才会有声音。
         let mut track = core::Track::new(
             id,
             format!("轨道 {}", index + 1),
-            core::Instrument::Internal,
+            core::Instrument::Unloaded,
         );
         track.color = data::color_u32(theme::BLUE);
         track.volume = 0.75;

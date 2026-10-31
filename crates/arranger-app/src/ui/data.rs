@@ -53,18 +53,13 @@ pub fn color_u32(color: Color32) -> u32 {
 
 pub fn instrument_label(instrument: &core::Instrument) -> String {
     match instrument {
-        core::Instrument::Internal => "内置音源".to_owned(),
+        core::Instrument::Unloaded => "未加载音源".to_owned(),
         core::Instrument::Sfizz { sfz_path } => sfz_path
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "SFZ".to_owned()),
     }
 }
-
-/// 浏览器顶部「内置」那组的项目名，和检查器里的音色名保持一致。
-///
-/// 它不是磁盘资源，但确实是一个可选音源：没有它，轨道一旦换成 SFZ 就切不回来。
-pub const BUILTIN_LABEL: &str = "内置音源";
 
 pub fn pan_text(pan: f32) -> String {
     if pan.abs() < 0.005 {
@@ -245,12 +240,12 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
     project.loop_range = Some((Tick::ZERO, project.length));
     project.key = "A 小调".to_owned();
 
-    let mut drums = core::Track::new(core::TrackId(1), "Drums", core::Instrument::Internal);
+    let mut drums = core::Track::new(core::TrackId(1), "Drums", core::Instrument::Unloaded);
     drums.color = color_u32(ACCENT);
     drums.volume = 0.78;
     drums.clips = vec![clip(1, "Drums 1", 2, 1, drum_notes(), bar)];
 
-    let mut bass = core::Track::new(core::TrackId(2), "Bass", core::Instrument::Internal);
+    let mut bass = core::Track::new(core::TrackId(2), "Bass", core::Instrument::Unloaded);
     bass.color = color_u32(BLUE);
     bass.volume = 0.64;
     bass.armed = true;
@@ -260,7 +255,7 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
         Some(path) => core::Instrument::Sfizz {
             sfz_path: path.to_path_buf(),
         },
-        None => core::Instrument::Internal,
+        None => core::Instrument::Unloaded,
     };
     let mut pad = core::Track::new(core::TrackId(3), "Pad", pad_instrument);
     pad.color = color_u32(PURPLE);
@@ -273,7 +268,7 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
     }
     pad.clips = vec![clip(3, "Pad 1", 0, 8, pad_notes(), bar)];
 
-    let mut lead = core::Track::new(core::TrackId(4), "Lead", core::Instrument::Internal);
+    let mut lead = core::Track::new(core::TrackId(4), "Lead", core::Instrument::Unloaded);
     lead.color = color_u32(GREEN);
     lead.volume = 0.70;
     lead.clips = vec![clip(4, "Lead 1", 4, 2, lead_notes(), bar)];
@@ -307,7 +302,7 @@ pub fn new_project() -> core::Project {
     let ts = TimeSignature::new(4, 4);
     let mut project = core::Project::new(120.0, ts, 8);
     project.key = "C 大调".to_owned();
-    let mut track = core::Track::new(core::TrackId(1), "轨道 1", core::Instrument::Internal);
+    let mut track = core::Track::new(core::TrackId(1), "轨道 1", core::Instrument::Unloaded);
     track.armed = true;
     project.tracks.push(track);
     project
@@ -325,7 +320,7 @@ mod tests {
         assert_eq!(project.tracks[0].name, "Drums");
         assert!(matches!(
             project.tracks[0].instrument,
-            core::Instrument::Internal
+            core::Instrument::Unloaded
         ));
         assert!(!project.tracks[0].clips[0].notes.is_empty());
         assert_eq!(project.tracks[0].clips[0].start, Tick(2 * 4 * PPQ));
@@ -339,7 +334,7 @@ mod tests {
         let project = demo_project(None);
         assert!(matches!(
             project.tracks[2].instrument,
-            core::Instrument::Internal
+            core::Instrument::Unloaded
         ));
         let project = demo_project(Some(Path::new("assets/pads/warm_pad/warm_pad.sfz")));
         assert!(matches!(
@@ -374,7 +369,7 @@ mod tests {
         project.tracks.push(core::Track::new(
             track_id,
             "New",
-            core::Instrument::Internal,
+            core::Instrument::Unloaded,
         ));
     }
 
@@ -400,7 +395,7 @@ mod tests {
 
     #[test]
     fn instrument_and_pan_labels_are_readable() {
-        assert_eq!(instrument_label(&core::Instrument::Internal), "内置音源");
+        assert_eq!(instrument_label(&core::Instrument::Unloaded), "未加载音源");
         assert_eq!(
             instrument_label(&core::Instrument::Sfizz {
                 sfz_path: "a/b/warm_pad.sfz".into()
@@ -412,11 +407,10 @@ mod tests {
         assert_eq!(pan_text(0.25), "R25");
     }
 
-    /// 逐轨离线渲染，确认演示工程每一层真的能出声。
-    /// 覆盖默认 SFZ 路径解析：测试进程的 cwd 是 crate 目录，
-    /// 只写相对 workspace 根的路径会让 Pad 变 Offline（之前踩过）。
+    /// 逐轨离线渲染：挂了音源的轨道必须出声，没挂音源的必须**安静**——
+    /// 不能出现「界面上没音源、实际有声音」这种假象。
     #[test]
-    fn demo_tracks_each_make_sound() {
+    fn only_loaded_tracks_make_sound() {
         let sfz = crate::demo::default_pad_sfz_path();
         let has_sfz = sfz.is_file();
         let project = demo_project(has_sfz.then_some(sfz.as_path()));
@@ -424,21 +418,32 @@ mod tests {
             let mut solo = project.clone();
             solo.tracks = vec![track.clone()];
             let out = arranger_audio::Engine::render_offline(&solo, 48_000, 12.0).unwrap();
-            let offline = matches!(
-                out.statuses[0].source,
-                arranger_audio::SourceStatus::Offline { .. }
-            );
-            assert!(
-                !offline,
-                "{} 音色离线: {:?}",
-                track.name, out.statuses[0].source
-            );
-            assert!(
-                out.peak > 1e-4,
-                "{} 层离线渲染没有声音，peak={}",
-                track.name,
-                out.peak
-            );
+            match track.instrument {
+                core::Instrument::Sfizz { .. } => {
+                    assert!(
+                        !matches!(
+                            out.statuses[0].source,
+                            arranger_audio::SourceStatus::Offline { .. }
+                        ),
+                        "{} 音色离线: {:?}",
+                        track.name,
+                        out.statuses[0].source
+                    );
+                    assert!(
+                        out.peak > 1e-4,
+                        "{} 层离线渲染没有声音，peak={}",
+                        track.name,
+                        out.peak
+                    );
+                }
+                core::Instrument::Unloaded => {
+                    assert!(matches!(
+                        out.statuses[0].source,
+                        arranger_audio::SourceStatus::Unloaded
+                    ));
+                    assert_eq!(out.peak, 0.0, "{} 没挂音源却有声音", track.name);
+                }
+            }
         }
 
         let full = arranger_audio::Engine::render_offline(&project, 48_000, 12.0).unwrap();

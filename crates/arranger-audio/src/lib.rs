@@ -7,7 +7,6 @@ pub mod engine;
 pub mod live;
 pub mod metronome;
 pub mod record;
-pub mod synth;
 pub mod timeline;
 
 pub use engine::{
@@ -15,5 +14,4 @@ pub use engine::{
 };
 pub use live::{LiveEvent, LiveEventKind, LiveSender};
 pub use record::RecordedEvent;
-pub use synth::PolySynth;
 pub use timeline::{Segment, TrackTimeline, Transport};

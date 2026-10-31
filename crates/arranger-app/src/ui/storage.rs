@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use arranger_core::project::Project;
 
 pub const FORMAT: &str = "arranger-project";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const EXTENSION: &str = "arranger";
 /// 最近工程列表保留的条数。
 pub const RECENT_LIMIT: usize = 8;
@@ -137,13 +137,33 @@ pub fn load(path: &Path) -> Result<Project, String> {
             "工程版本 {version} 比当前程序支持的 {VERSION} 新，请升级 arranger"
         ));
     }
-    let project_value = value
+    let mut project_value = value
         .get("project")
+        .cloned()
         .ok_or_else(|| "工程文件缺少 project 字段".to_owned())?;
-    let project: Project = serde_json::from_value(project_value.clone())
-        .map_err(|err| format!("工程数据不完整：{err}"))?;
+    if version < 2 {
+        migrate_v1_instruments(&mut project_value);
+    }
+    let project: Project =
+        serde_json::from_value(project_value).map_err(|err| format!("工程数据不完整：{err}"))?;
     project.validate()?;
     Ok(project)
+}
+
+/// v1 的 `Instrument::Internal`（内置合成器）在 v2 被删了：老工程里的这类轨道
+/// 迁移成「未加载音源」——轨道和音符都保留，只是不再假装有个音色。
+fn migrate_v1_instruments(project: &mut serde_json::Value) {
+    let Some(tracks) = project.get_mut("tracks").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
+    for track in tracks {
+        let Some(instrument) = track.get_mut("instrument") else {
+            continue;
+        };
+        if instrument.as_str() == Some("Internal") {
+            *instrument = serde_json::Value::String("Unloaded".to_owned());
+        }
+    }
 }
 
 /// 列出目录下可打开的工程文件，按文件名排序。
@@ -240,6 +260,120 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
     list
 }
 
+// ---------------------------------------------------------------- 已导入音源
+
+/// 已导入的音源登记表。
+///
+/// 「导入」只**登记路径**，不复制采样：工程文件和登记表都只存路径，
+/// 和 `docs/MVP_PLAN.md` §2.1 的约束一致。音色库被挪走/删除时条目保留，
+/// 挂到轨道上时由引擎报「离线」，UI 标红。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Registry {
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// 显示名：`.sfz` 文件名去掉扩展名。
+    pub name: String,
+    pub path: PathBuf,
+}
+
+pub fn instruments_file() -> PathBuf {
+    config_dir().join("instruments.json")
+}
+
+impl Registry {
+    /// 从配置目录读。坏文件/坏条目直接跳过，不让一个手改坏的 JSON 挡住启动。
+    pub fn load() -> Self {
+        Self::load_from(&instruments_file())
+    }
+
+    pub fn load_from(file: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(file) else {
+            return Self::default();
+        };
+        let Ok(values) = serde_json::from_str::<Vec<String>>(&text) else {
+            return Self::default();
+        };
+        let mut registry = Self::default();
+        for value in values {
+            // 这里不校验文件存在：音色库可能放在没挂载的移动硬盘上，
+            // 条目丢了比标红更烦人。
+            registry.push(PathBuf::from(value));
+        }
+        registry
+    }
+
+    /// 写回配置目录。失败只影响下次启动的列表，不影响当前会话。
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&instruments_file())
+    }
+
+    pub fn save_to(&self, file: &Path) -> Result<(), String> {
+        let values: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.display().to_string())
+            .collect();
+        let text = serde_json::to_string_pretty(&values).map_err(|err| err.to_string())?;
+        if let Some(dir) = file.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("创建目录 {} 失败：{err}", dir.display()))?;
+        }
+        write_atomic(file, text.as_bytes())
+    }
+
+    /// 登记一个 `.sfz`。已经登记过（同一路径）返回 `false`。
+    pub fn insert(&mut self, path: &Path) -> bool {
+        let before = self.entries.len();
+        self.push(path.to_path_buf());
+        self.entries.len() != before
+    }
+
+    /// 取消登记。工程里已经挂上的轨道不受影响。
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.path != path);
+        self.entries.len() != before
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 首次启动时把随程序自带的音色登记进来（现在只有项目内的 warm_pad）。
+    pub fn seed(&mut self, defaults: &[PathBuf]) -> bool {
+        let mut changed = false;
+        for path in defaults {
+            if path.is_file() && self.insert(path) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 去重 + 按名字排序。路径统一成绝对路径，避免同一个音色用不同写法登记两次。
+    fn push(&mut self, path: PathBuf) {
+        let path = absolute(&path);
+        if self.contains(&path) {
+            return;
+        }
+        let name = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.entries.push(Entry { name, path });
+        self.entries.sort_by_key(|entry| entry.name.to_lowercase());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,7 +390,7 @@ mod tests {
     fn sample_project() -> Project {
         let mut project = Project::new(100.0, arranger_core::time::TimeSignature::new(4, 4), 8);
         project.key = "A 小调".to_owned();
-        let mut track = core::Track::new(core::TrackId(7), "Piano", core::Instrument::Internal);
+        let mut track = core::Track::new(core::TrackId(7), "Piano", core::Instrument::Unloaded);
         track.volume = 0.42;
         track.pan = -0.5;
         let mut clip = core::Clip::new(core::ClipId(9), "Piano 1", Tick(0), Tick(4 * PPQ));
@@ -413,6 +547,84 @@ mod tests {
         let project = dir.join("demo.arranger");
         save(&sample_project(), &project).unwrap();
         assert_eq!(remember_in(&file, &project), vec![absolute(&project)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 登记表：去重、按名字排序、取消登记。
+    #[test]
+    fn registry_dedupes_sorts_and_removes() {
+        let dir = temp_dir("registry");
+        let file = dir.join("instruments.json");
+        let a = dir.join("Pads/Warm Pad.sfz");
+        let b = dir.join("Pianos/Piano.sfz");
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        fs::write(&a, b"//").unwrap();
+        fs::write(&b, b"//").unwrap();
+
+        let mut registry = Registry::default();
+        assert!(registry.insert(&b));
+        assert!(registry.insert(&a));
+        assert!(!registry.insert(&a), "同一路径不能登记两次");
+        registry.save_to(&file).unwrap();
+
+        let loaded = Registry::load_from(&file);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[0].name, "Piano", "按名字排序");
+        assert_eq!(loaded.entries[1].name, "Warm Pad");
+        assert!(loaded.contains(&absolute(&b)));
+
+        let mut loaded = loaded;
+        assert!(loaded.remove(&absolute(&b)));
+        assert!(!loaded.remove(&absolute(&b)));
+        assert_eq!(loaded.entries.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_load_tolerates_broken_files() {
+        let dir = temp_dir("registry-broken");
+        let file = dir.join("instruments.json");
+        fs::write(&file, "not json").unwrap();
+        assert!(Registry::load_from(&file).is_empty());
+        // 不存在的文件同样当空表。
+        assert!(Registry::load_from(&dir.join("nope.json")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_seed_only_takes_existing_files() {
+        let dir = temp_dir("registry-seed");
+        let real = dir.join("real.sfz");
+        fs::write(&real, b"//").unwrap();
+        let missing = dir.join("missing.sfz");
+
+        let mut registry = Registry::default();
+        assert!(registry.seed(&[real.clone(), missing]));
+        assert_eq!(registry.entries.len(), 1);
+        assert!(registry.contains(&absolute(&real)));
+        // 第二次种同样的东西不再变。
+        assert!(!registry.seed(&[real]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// v1 工程里的 `Instrument::Internal` 迁移成「未加载音源」，其余字段不动。
+    #[test]
+    fn v1_project_migrates_internal_to_unloaded() {
+        let dir = temp_dir("migrate-v1");
+        let path = dir.join("old.arranger");
+        save(&sample_project(), &path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["version"] = serde_json::json!(1);
+        value["project"]["tracks"][0]["instrument"] = serde_json::json!("Internal");
+        fs::write(&path, value.to_string()).unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tracks[0].instrument, core::Instrument::Unloaded);
+        assert_eq!(loaded.tracks[0].name, "Piano", "迁移只改 instrument");
+        assert_eq!(loaded.tracks[0].clips[0].notes.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

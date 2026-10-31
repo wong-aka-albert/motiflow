@@ -57,7 +57,7 @@ fn print_usage() {
   arranger --headless            跑 4 轨音频 demo
   arranger --offline             离线渲染，不开声卡
   arranger --list-devices        列出音频输出设备
-  arranger --list-patches        列出浏览器扫到的音色（.sfz）
+  arranger --list-patches        列出已导入的音源
 
 音频选项（headless / offline）:
   --device <下标>                选择输出设备（默认系统设备）
@@ -153,30 +153,23 @@ fn print_output_devices() {
     }
 }
 
-/// 打印浏览器会看到的音色列表。排查「为什么不显示我的音色」时先跑这个。
+/// 打印已导入的音源。排查「浏览器里为什么没有我的音色」时先跑这个：
+/// 音源必须先导入（文件 → 导入音源…）才会进列表。
 fn print_patches() {
-    let library = library::Library::scan();
-    let roots = if library.roots.is_empty() {
-        "（没有找到任何音色目录）".to_owned()
-    } else {
-        library
-            .roots
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    println!("音色目录: {roots}");
-    if library.is_empty() {
-        println!("没有找到 .sfz；把音色放进上面任一目录，或用 ARRANGER_LIBRARY 指定。");
+    let registry = ui::storage::Registry::load();
+    println!("登记表: {}", ui::storage::instruments_file().display());
+    if registry.is_empty() {
+        println!("还没有导入音源：UI 里 文件 → 导入音源…，或把 .sfz 路径写进上面的文件。");
         return;
     }
-    println!("音色（{} 组 {} 个）:", library.groups.len(), library.len());
-    for group in &library.groups {
-        println!("  {} ({})", group.name, group.patches.len());
-        for patch in &group.patches {
-            println!("    {:<28} {}", patch.name, patch.path.display());
-        }
+    println!("已导入音源（{} 个）:", registry.entries.len());
+    for entry in &registry.entries {
+        let state = if entry.path.is_file() {
+            ""
+        } else {
+            "  [文件不在了]"
+        };
+        println!("    {:<28} {}{state}", entry.name, entry.path.display());
     }
 }
 
@@ -336,8 +329,8 @@ fn print_track_statuses(statuses: &[TrackStatus]) {
                     status.name, status.instrument
                 );
             }
-            SourceStatus::Internal => {
-                println!("  [{audible}] {:<8} 内置合成器", status.name);
+            SourceStatus::Unloaded => {
+                println!("  [{audible}] {:<8} 未加载音源", status.name);
             }
             SourceStatus::Offline { error } => {
                 println!("  [{audible}] {:<8} 离线: {error}", status.name);

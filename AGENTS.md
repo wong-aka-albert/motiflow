@@ -14,8 +14,9 @@
 - UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
 - 音源路线已确定：**sfizz + SFZ**，走 sfizz 原生 C API，不做 VST3 宿主。
 - `crates/arranger-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
-- `crates/arranger-audio` 已是多轨引擎：块调度、每轨 SFZ/内置音源、混音
+- `crates/arranger-audio` 已是多轨引擎：块调度、每轨 SFZ 音源、混音
   （volume/gain/pan/mute/solo）、transport、节拍器、设备选择、`render_offline()`。
+  **内置合成器已删除**：轨道没挂 SFZ 就是不发声（`Instrument::Unloaded`）。
 - `crates/arranger-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
 - `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
 - portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
@@ -29,9 +30,9 @@
 - 工程存盘已接：`.arranger` JSON、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
 - 轨道可增删改名；检查器音量/声像/增益可拖（增益是采样库电平补偿，±36 dB，实时生效）；
   实机声卡已确认出声（UI 默认设备）。
-- 浏览器已接真实音色库：启动时扫 `assets/`、`vendor/pianos/`、`ARRANGER_LIBRARY`，
-  按父目录分组列出 `.sfz`，双击装到选中轨（走 `rebuild_audio`），右上角「重扫」；
-  第一组固定「内置 / 内置音源」，双击可把轨道切回内置合成器。
+- 音源走**导入登记**：浏览器只列已导入的 `.sfz`（配置目录 `instruments.json`），
+  入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（走 `rebuild_audio`）；
+  首次启动自动登记随程序自带的 `assets/pads/warm_pad/`。新轨道默认不带音源。
 - UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、编辑/视图/播放三个菜单、
   设置面板、BPM/拍号/调性输入、浏览器搜索/拖拽/轨道树未接。
 
@@ -65,9 +66,10 @@
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `arranger.exe` 同目录，或设置 `ARRANGER_SFIZZ_DLL`。
 - UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `ARRANGER_PAD_SFZ` 覆盖；
   headless 默认钢琴音色用 `ARRANGER_SFZ` 覆盖。
-- 浏览器扫音色库：`ARRANGER_LIBRARY`（`;` 分隔多个目录）优先，否则
-  `assets/` + `vendor/pianos/`；递归最多 4 层、跳过 `Samples/`、最多 1000 个，
-  不要在 UI 线程扫全盘或跟进去读采样目录。排查用 `arranger --list-patches`。
+- 音源必须**先导入**才进列表：导入只登记路径，不复制采样；登记表在
+  `%APPDATA%/arranger/instruments.json`（`ARRANGER_CONFIG_DIR` 可覆盖）。
+  导入目录时递归最多 4 层、跳过 `Samples/`、最多 1000 个，不要在 UI 线程扫全盘。
+  排查用 `arranger --list-patches`。
 - **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
 - 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
 - 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。

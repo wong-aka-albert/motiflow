@@ -83,7 +83,7 @@ mod tests {
     use crate::time::{Tick, TimeSignature};
 
     fn track_with_notes(notes: Vec<Note>) -> Track {
-        let mut track = Track::new(TrackId(1), "Piano", Instrument::Internal);
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Unloaded);
         let mut clip = Clip::new(ClipId(1), "Clip", Tick(3840), Tick(4 * 3840));
         clip.notes = notes;
         track.clips.push(clip);
@@ -150,7 +150,7 @@ mod tests {
         project.tracks.push(track_with_notes(vec![]));
         project
             .tracks
-            .push(Track::new(TrackId(2), "Bass", Instrument::Internal));
+            .push(Track::new(TrackId(2), "Bass", Instrument::Unloaded));
         let flat = flatten_project(&project);
         assert_eq!(flat.len(), 2);
         assert_eq!(flat[0].track_id, TrackId(1));

@@ -22,17 +22,19 @@
 - 文件菜单新建/打开/保存/另存为（`.arranger` JSON），`Ctrl+N/O/S/Shift+S`；
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做。
 
-仍未接：录音量化、卷帘框选/音符复制粘贴、轨道改名/删除、未保存关闭提示、
-菜单/设置、浏览器/检查器里的假数据。
+仍未接：录音量化、卷帘框选/音符复制粘贴、编辑/视图/播放三个菜单、设置面板、
+BPM/拍号/调性输入。
 
 音源路线已从 Kontakt 改为 **sfizz + SFZ**。`arranger-audio` 现在是多轨引擎：
-core 工程模型 → 每轨 `SfizzSynth`/内置合成器 → 512 frame 块调度 → 混音 →
-cpal。默认 UI demo 的 Pad 轨用项目内生成的 `assets/pads/warm_pad/` SFZ，
-其余轨用内置合成器；headless demo 是 8 小节 4 轨：2 轨 Headroom Piano
-SFZ + 2 轨内置合成器。
+core 工程模型 → 每轨 `SfizzSynth` → 512 frame 块调度 → 混音 → cpal。
+**内置合成器已删除**：轨道没挂音源就不发声（`Instrument::Unloaded`，新轨道默认如此）。
+音源要先导入：文件 → 导入音源…（只登记路径，不复制采样），登记表在
+`%APPDATA%/arranger/instruments.json`；首次启动会自动登记项目内生成的
+`assets/pads/warm_pad/`。headless demo 是 8 小节 4 轨：2 轨 Headroom Piano +
+2 轨 warm_pad。
 默认 SFZ 路径会从当前目录、exe 目录及其祖先、workspace 根依次解析，因此从
-IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pad 会降级为
-内置音色并在状态栏提示。轨道头的 `M`/`S` 已接实时引擎。
+IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pad 就没有音源，
+状态栏会提示去导入。轨道头的 `M`/`S` 已接实时引擎。
 
 ```
 cargo run -p arranger-app                          # 开窗口，看 UI demo
