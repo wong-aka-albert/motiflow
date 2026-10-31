@@ -4,11 +4,14 @@
 //! 直接写进音频引擎的无锁实时队列，保证按下到发声的延迟只有音频块大小。
 //! 同时把一份轻量通知发给 UI，用于键盘按下反馈和状态栏。
 //!
-//! 设备枚举/连接/断连都在 UI 线程；回调线程只做解析和 send，不碰 UI。
+//! 连接/断连在 UI 线程；回调线程只做解析和 send，不碰 UI。
+//!
+//! 热插拔由一条独立的扫描线程盯着：它只在设备列表**真的变了**的时候
+//! 请求重绘。所以空闲时 UI 一帧都不用画，CPU 归零，插拔仍然秒级响应。
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arranger_audio::{LiveEvent, LiveSender};
 use midir::{MidiInput, MidiInputConnection};
@@ -83,6 +86,10 @@ fn parse(message: &[u8]) -> Option<Parsed> {
     }
 }
 
+/// 请求重绘的间隔上限决定热插拔延迟；2 s 对插线/拔线足够快，
+/// 而扫描在后台线程上，不占 UI 线程也不算忙轮询。
+const PORT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
 /// MIDI 输入管理。设备名是稳定标识；热插拔后端口下标会变，不能按 index 保存。
 pub struct MidiState {
     pub devices: Vec<String>,
@@ -91,43 +98,50 @@ pub struct MidiState {
     connection: Option<MidiInputConnection<()>>,
     monitor_tx: Sender<MidiMonitor>,
     monitor_rx: Receiver<MidiMonitor>,
+    /// 扫描线程推来的新设备列表；只有列表变化时才可能收到东西。
+    scan_rx: Receiver<Vec<String>>,
     relay: LiveRelay,
     repaint: Repaint,
-    last_scan: Instant,
 }
 
 impl MidiState {
     pub fn new(relay: LiveRelay, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (monitor_tx, monitor_rx) = mpsc::channel();
+        let repaint: Repaint = Arc::new(repaint);
+        let initial = list_ports().unwrap_or_default();
+        let scan_rx = spawn_port_watcher(Arc::clone(&repaint), initial.clone());
         let mut state = Self {
-            devices: Vec::new(),
+            devices: initial,
             selected: None,
             error: None,
             connection: None,
             monitor_tx,
             monitor_rx,
+            scan_rx,
             relay,
-            repaint: Arc::new(repaint),
-            last_scan: Instant::now(),
+            repaint,
         };
-        // refresh() 会枚举设备；只有一个输入设备时自动连上，
+        // refresh() 会重新枚举并自动连上唯一的输入设备，
         // 省得用户每次开工程都要点一下。
         state.refresh();
         state
     }
 
-    /// 重新枚举设备。选中的设备消失时主动断开，避免 UI 误以为还连着。
+    /// 立刻重新枚举设备（手点「刷新」时用）。扫描线程每 2 s 也会走同一条路。
     pub fn refresh(&mut self) {
-        self.last_scan = Instant::now();
-        let names = match list_ports() {
-            Ok(names) => names,
+        match list_ports() {
+            Ok(names) => self.apply_ports(names),
             Err(err) => {
                 self.error = Some(err);
                 self.devices.clear();
                 self.disconnect();
-                return;
             }
-        };
+        }
+    }
+
+    /// 按一份新的设备列表调整连接。选中的设备消失时主动断开，
+    /// 避免 UI 误以为还连着；出现新设备时自动接上第一个。
+    fn apply_ports(&mut self, names: Vec<String>) {
         self.devices = names;
         if let Some(selected) = self.selected.clone() {
             if !self.devices.iter().any(|name| name == &selected) {
@@ -170,8 +184,14 @@ impl MidiState {
     /// 不能只保留最后一个：和弦会在一帧内产生多个 Note On，
     /// 只处理最后一个会让其余按键永远不高亮；Note Off 被吞掉还会留下挂音。
     pub fn poll(&mut self) -> Vec<MidiMonitor> {
-        if self.last_scan.elapsed() >= Duration::from_secs(2) {
-            self.refresh();
+        // 扫描线程只在设备列表变化时推一份；中间态没有意义，
+        // 连着插拔两次也只按最后那份列表重连。
+        let mut latest = None;
+        while let Ok(names) = self.scan_rx.try_recv() {
+            latest = Some(names);
+        }
+        if let Some(names) = latest {
+            self.apply_ports(names);
         }
         drain_monitors(&self.monitor_rx)
     }
@@ -244,6 +264,38 @@ impl MidiState {
             }
         }
     }
+}
+
+/// 热插拔扫描线程：每 [`PORT_SCAN_INTERVAL`] 枚举一次端口，
+/// 只有列表真的变了才推给 UI 并请求重绘。UI 线程因此不必为了轮询
+/// 而空转重绘——空闲时一帧都没有。
+fn spawn_port_watcher(repaint: Repaint, initial: Vec<String>) -> Receiver<Vec<String>> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("midi-ports".to_owned())
+        .spawn(move || {
+            let mut last = initial;
+            loop {
+                std::thread::sleep(PORT_SCAN_INTERVAL);
+                // 拔插瞬间枚举可能失败，那不算状态变化，下一轮再看。
+                let Ok(ports) = list_ports() else {
+                    continue;
+                };
+                if ports == last {
+                    continue;
+                }
+                last = ports.clone();
+                // UI 已经关掉（接收端没了）就退出线程。
+                if tx.send(ports).is_err() {
+                    break;
+                }
+                repaint();
+            }
+        });
+    if spawned.is_err() {
+        // 起不了线程只是没有热插拔自动检测，手动「刷新」照常可用。
+    }
+    rx
 }
 
 fn drain_monitors(rx: &Receiver<MidiMonitor>) -> Vec<MidiMonitor> {

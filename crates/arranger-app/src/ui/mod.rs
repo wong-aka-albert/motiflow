@@ -196,6 +196,9 @@ pub struct App {
     pub midi: MidiState,
     pub midi_popup: bool,
     pub midi_popup_pos: egui::Pos2,
+    /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
+    /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
+    pub window_title_sent: Option<String>,
 
     /// 实时演奏落点与各输入源当前按住的键。
     pub live: Option<LiveSender>,
@@ -358,6 +361,7 @@ impl App {
             midi,
             midi_popup: false,
             midi_popup_pos: egui::Pos2::ZERO,
+            window_title_sent: None,
             live,
             held_notes: HashSet::new(),
             mouse_notes: HashSet::new(),
@@ -433,26 +437,38 @@ impl App {
             }
             ctx.request_repaint();
         }
+        // 设备断开后再也收不到 key-up，挂着的 MIDI 音会永远留在 held_notes 里，
+        // 界面就会一直保持"有音按住"的状态。这里主动收掉，并让音频侧一起清音。
+        if !self.midi.is_connected() && !self.midi_notes.is_empty() {
+            self.panic_live_notes();
+            self.status_hint = "MIDI 已断开，挂起的音符已释放".to_owned();
+        }
         self.drain_recorded_events();
         if self.recording {
             self.update_recording_clip();
         }
 
-        if self.held_notes.is_empty() {
-            if let Some((_, t)) = self.pressed_key
-                && ctx.input(|i| i.time) - t > 0.18
-            {
+        if self.held_notes.is_empty()
+            && let Some((_, t)) = self.pressed_key
+        {
+            let elapsed = ctx.input(|i| i.time) - t;
+            if elapsed > 0.18 {
                 self.pressed_key = None;
+                ctx.request_repaint();
+            } else {
+                // 到点还要把按下高亮收起来，排一次就够——不能挂在这里每帧轮询。
+                ctx.request_repaint_after(Duration::from_secs_f32((0.18 - elapsed) as f32));
             }
-        } else {
-            ctx.request_repaint();
         }
+        // 按住音只在高亮上体现，松键时 MIDI/鼠标事件本身会请求重绘，
+        // 所以这里不需要任何周期性重绘。
         if self.recording {
             ctx.request_repaint();
-        } else {
-            // 空闲时也轮询热插拔；500ms 足够，不拖累界面。
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
+        // 空闲时故意不排任何重绘：MIDI 热插拔由 midi.rs 的扫描线程在
+        // 设备真的变化时唤醒 UI，播放/录音各自在自己开始的时候请求重绘。
+        // 早先这里每 500ms request_repaint_after 轮询热插拔，代价是
+        // 空闲也一直 1~2% CPU——2 fps 的全量重绘并不便宜。
     }
 
     fn sync_monitor_track(&mut self) {
@@ -2096,7 +2112,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        // 标题只在变化时发：send_viewport_cmd 内部会 request_repaint，
+        // 每帧发一次就等于界面永远不停帧（空闲 CPU 就是这么烧起来的）。
+        let title = self.window_title();
+        if self.window_title_sent.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title_sent = Some(title);
+        }
 
         // 1. 顶部：菜单栏、工具栏
         egui::Panel::top("menubar")
