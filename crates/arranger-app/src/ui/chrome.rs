@@ -1253,36 +1253,42 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     }
     y += 25.0;
 
-    // 增益：采样库电平补偿，±24 dB，0 dB 在正中。真实音色库比内置音源安静得多，
-    // 推子拉满 100% 也救不回来，所以单独给一条补偿（写 `Track::gain`）。
+    // 音源增益：这是**音源**的属性（同一个 .sfz 不管挂哪条轨电平都一样），
+    // 改它会同步所有正在用这个音源的轨道。没有音源的轨道没有可调的对象。
     let gain_rect = mix_row_rect(body, y);
-    let gain_resp = ui.interact(
-        gain_rect,
-        ui.scope_id().with("ins_gain"),
-        Sense::click_and_drag(),
-    );
-    mix_row(
-        &p,
-        gain_rect,
-        "增益",
-        &super::data::gain_text(gain),
-        GREEN,
-        Some((0.5, super::data::gain_fraction(gain))),
-    );
-    if gain_resp.hovered() || gain_resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-    if gain_resp.double_clicked() {
-        app.push_undo();
-        app.set_track_gain(ti, 1.0);
-    } else if (gain_resp.dragged() || gain_resp.clicked())
-        && let Some(ptr) = gain_resp.interact_pointer_pos()
-    {
-        if gain_resp.drag_started() || gain_resp.clicked() {
-            app.push_undo();
+    if loaded {
+        let gain_resp = ui.interact(
+            gain_rect,
+            ui.scope_id().with("ins_gain"),
+            Sense::click_and_drag(),
+        );
+        mix_row(
+            &p,
+            gain_rect,
+            "音源增益",
+            &super::data::gain_text(gain),
+            GREEN,
+            Some((0.5, super::data::gain_fraction(gain))),
+        );
+        if gain_resp.hovered() || gain_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        let t = ((ptr.x - gain_rect.left()) / gain_rect.width().max(1.0)).clamp(0.0, 1.0);
-        app.set_track_gain(ti, super::data::gain_from_fraction(t));
+        if gain_resp.double_clicked() {
+            app.push_undo();
+            app.set_instrument_gain(0.0);
+        } else if (gain_resp.dragged() || gain_resp.clicked())
+            && let Some(ptr) = gain_resp.interact_pointer_pos()
+        {
+            if gain_resp.drag_started() || gain_resp.clicked() {
+                app.push_undo();
+            }
+            let t = ((ptr.x - gain_rect.left()) / gain_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let db = super::data::GAIN_MIN_DB
+                + t * (super::data::GAIN_MAX_DB - super::data::GAIN_MIN_DB);
+            app.set_instrument_gain(db);
+        }
+    } else {
+        mix_row(&p, gain_rect, "音源增益", "—", TEXT_FAINT, None);
     }
     y += 25.0;
 

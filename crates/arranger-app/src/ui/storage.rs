@@ -267,16 +267,24 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
 /// 「导入」只**登记路径**，不复制采样：工程文件和登记表都只存路径，
 /// 和 `docs/MVP_PLAN.md` §2.1 的约束一致。音色库被挪走/删除时条目保留，
 /// 挂到轨道上时由引擎报「离线」，UI 标红。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// **增益放在音源这一维**：同一个 `.sfz` 不管挂到哪条轨，天生的电平都是同一个，
+/// 所以校准值跟着音源走；音轨之间的平衡由各自的推子负责。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Registry {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     /// 显示名：`.sfz` 文件名去掉扩展名。
     pub name: String,
     pub path: PathBuf,
+    /// 这个音源的校准增益（dB）。0 = 不补偿。
+    ///
+    /// 挂到轨道时作为 `Track.gain` 的初始值写入工程；之后调它会把所有正在用
+    /// 这个音源的轨道一起改——一次校准，处处一致。
+    pub gain_db: f32,
 }
 
 pub fn instruments_file() -> PathBuf {
@@ -293,14 +301,28 @@ impl Registry {
         let Ok(text) = fs::read_to_string(file) else {
             return Self::default();
         };
-        let Ok(values) = serde_json::from_str::<Vec<String>>(&text) else {
+        let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
             return Self::default();
         };
         let mut registry = Self::default();
         for value in values {
             // 这里不校验文件存在：音色库可能放在没挂载的移动硬盘上，
             // 条目丢了比标红更烦人。
-            registry.push(PathBuf::from(value));
+            match value {
+                // 只有路径的老格式（还没引入音源增益时写的）。
+                serde_json::Value::String(path) => registry.push(PathBuf::from(path)),
+                serde_json::Value::Object(fields) => {
+                    let Some(path) = fields.get("path").and_then(|path| path.as_str()) else {
+                        continue;
+                    };
+                    let gain_db = fields
+                        .get("gain_db")
+                        .and_then(|gain| gain.as_f64())
+                        .unwrap_or(0.0) as f32;
+                    registry.push_with_gain(PathBuf::from(path), gain_db);
+                }
+                _ => {}
+            }
         }
         registry
     }
@@ -311,10 +333,15 @@ impl Registry {
     }
 
     pub fn save_to(&self, file: &Path) -> Result<(), String> {
-        let values: Vec<String> = self
+        let values: Vec<serde_json::Value> = self
             .entries
             .iter()
-            .map(|entry| entry.path.display().to_string())
+            .map(|entry| {
+                serde_json::json!({
+                    "path": entry.path.display().to_string(),
+                    "gain_db": entry.gain_db,
+                })
+            })
             .collect();
         let text = serde_json::to_string_pretty(&values).map_err(|err| err.to_string())?;
         if let Some(dir) = file.parent()
@@ -333,6 +360,31 @@ impl Registry {
         self.entries.len() != before
     }
 
+    /// 改某个音源的校准增益（dB）。音源不在表里返回 `false`。
+    pub fn set_gain(&mut self, path: &Path, gain_db: f32) -> bool {
+        let path = absolute(path);
+        let gain_db = if gain_db.is_finite() { gain_db } else { 0.0 };
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) else {
+            return false;
+        };
+        entry.gain_db = gain_db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB);
+        true
+    }
+
+    /// 某个音源的校准增益（dB）。没登记过返回 `None`。
+    pub fn gain_db_of(&self, path: &Path) -> Option<f32> {
+        let path = absolute(path);
+        self.entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.gain_db)
+    }
+
+    /// 某个音源的校准增益（线性）。没登记过按 0 dB 处理。
+    pub fn gain_of(&self, path: &Path) -> f32 {
+        super::data::db_to_gain(self.gain_db_of(path).unwrap_or(0.0))
+    }
+
     /// 取消登记。工程里已经挂上的轨道不受影响。
     pub fn remove(&mut self, path: &Path) -> bool {
         let before = self.entries.len();
@@ -349,18 +401,27 @@ impl Registry {
     }
 
     /// 首次启动时把随程序自带的音色登记进来（现在只有项目内的 warm_pad）。
-    pub fn seed(&mut self, defaults: &[PathBuf]) -> bool {
+    ///
+    /// 自带音源可以带出厂校准增益——这正是「音源维度」的意义：
+    /// 谁用这个文件，电平都是同一个基准。
+    pub fn seed(&mut self, defaults: &[(PathBuf, f32)]) -> bool {
         let mut changed = false;
-        for path in defaults {
-            if path.is_file() && self.insert(path) {
-                changed = true;
+        for (path, gain_db) in defaults {
+            if !path.is_file() || self.contains(&absolute(path)) {
+                continue;
             }
+            self.push_with_gain(path.clone(), *gain_db);
+            changed = true;
         }
         changed
     }
 
     /// 去重 + 按名字排序。路径统一成绝对路径，避免同一个音色用不同写法登记两次。
     fn push(&mut self, path: PathBuf) {
+        self.push_with_gain(path, 0.0);
+    }
+
+    fn push_with_gain(&mut self, path: PathBuf, gain_db: f32) {
         let path = absolute(&path);
         if self.contains(&path) {
             return;
@@ -369,7 +430,12 @@ impl Registry {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        self.entries.push(Entry { name, path });
+        let gain_db = if gain_db.is_finite() { gain_db } else { 0.0 };
+        self.entries.push(Entry {
+            name,
+            path,
+            gain_db: gain_db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB),
+        });
         self.entries.sort_by_key(|entry| entry.name.to_lowercase());
     }
 }
@@ -581,6 +647,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 音源增益跟着登记表走：读写、夹范围、没登记的音源按 0 dB。
+    #[test]
+    fn registry_gain_roundtrips_and_clamps() {
+        let dir = temp_dir("registry-gain");
+        let file = dir.join("instruments.json");
+        let path = dir.join("Piano.sfz");
+        fs::write(&path, b"//").unwrap();
+
+        let mut registry = Registry::default();
+        assert!(registry.insert(&path));
+        assert_eq!(registry.gain_db_of(&path), Some(0.0));
+        assert!(registry.set_gain(&path, 18.0));
+        registry.save_to(&file).unwrap();
+
+        let loaded = Registry::load_from(&file);
+        assert_eq!(loaded.gain_db_of(&path), Some(18.0));
+        assert!((loaded.gain_of(&path) - crate::ui::data::db_to_gain(18.0)).abs() < 1e-5);
+
+        let mut loaded = loaded;
+        loaded.set_gain(&path, 999.0);
+        assert_eq!(loaded.gain_db_of(&path), Some(crate::ui::data::GAIN_MAX_DB));
+        // 没登记的音源没有增益，但按 0 dB 用。
+        assert_eq!(loaded.gain_db_of(&dir.join("nope.sfz")), None);
+        assert_eq!(loaded.gain_of(&dir.join("nope.sfz")), 1.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 老格式（只有路径的字符串数组）要能读，增益按 0 dB。
+    #[test]
+    fn registry_reads_legacy_path_only_files() {
+        let dir = temp_dir("registry-legacy");
+        let file = dir.join("instruments.json");
+        let path = dir.join("Pad.sfz");
+        fs::write(&path, b"//").unwrap();
+        let text = serde_json::to_string(&vec![path.display().to_string()]).unwrap();
+        fs::write(&file, text).unwrap();
+
+        let registry = Registry::load_from(&file);
+        assert_eq!(registry.entries.len(), 1);
+        assert_eq!(registry.entries[0].gain_db, 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn registry_load_tolerates_broken_files() {
         let dir = temp_dir("registry-broken");
@@ -600,11 +709,12 @@ mod tests {
         let missing = dir.join("missing.sfz");
 
         let mut registry = Registry::default();
-        assert!(registry.seed(&[real.clone(), missing]));
+        assert!(registry.seed(&[(real.clone(), 6.0), (missing, 0.0)]));
         assert_eq!(registry.entries.len(), 1);
         assert!(registry.contains(&absolute(&real)));
-        // 第二次种同样的东西不再变。
-        assert!(!registry.seed(&[real]));
+        assert_eq!(registry.entries[0].gain_db, 6.0, "自带音源带出厂校准");
+        // 第二次种同样的东西不再变（不会把用户改过的校准冲掉）。
+        assert!(!registry.seed(&[(real, 6.0)]));
         let _ = fs::remove_dir_all(&dir);
     }
 

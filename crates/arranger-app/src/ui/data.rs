@@ -77,13 +77,14 @@ pub fn volume_percent(volume: f32) -> u8 {
 
 // ---------------------------------------------------------------- 增益（采样库补偿）
 
-/// 增益滑块的下限/上限（dB）。
+/// 音源校准增益的下限/上限（dB）。
 ///
-/// 真实音色库的采样电平能差 20 dB 以上，光靠 0..100% 的推子救不回来，所以单独给
-/// 一条补偿。范围比 DAW 的推子宽：Ableton Live 推子只到 +6 dB（靠 Utility 的
-/// ±35 dB 补），Pro Tools 推子 +12 dB，本工程的推子固定 0..100%（= 0 dB），
-/// 所以补偿这条要一次覆盖到「库比内置音源安静 30 dB」这种极端情况。
-/// 要更宽的话，下一步是给这条加数值输入框，而不是继续拉长滑块。
+/// 增益是**音源**的属性：同一个 `.sfz` 不管挂到哪条轨，天生电平都一样，所以校准值
+/// 跟着音源走（`instruments.json` 里每条一个），挂到轨道时写进 `Track.gain`。
+/// 音轨之间的平衡由各自的推子负责，不再重复一条轨道增益。
+/// 范围要比 DAW 的推子宽——Ableton 推子只到 +6 dB（靠 Utility ±35 dB 补）、
+/// Pro Tools +12 dB；实测 Headroom 钢琴比内置音源低 19 dB，要一次覆盖到这种极端情况。
+/// 再要更宽就加数值输入框，而不是继续拉长滑块。
 pub const GAIN_MIN_DB: f32 = -36.0;
 pub const GAIN_MAX_DB: f32 = 36.0;
 
@@ -260,12 +261,7 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
     let mut pad = core::Track::new(core::TrackId(3), "Pad", pad_instrument);
     pad.color = color_u32(PURPLE);
     pad.volume = 0.52;
-    // 真实 SFZ 的采样电平比内置合成器低一截（Headroom 钢琴在 demo 力度下差 19 dB，
-    // warm_pad 差 5 dB）。演示工程补 6 dB，否则 Pad 在四轨混音里几乎听不见；
-    // 用户自己的音色用检查器「增益」调，不在这里猜。
-    if matches!(pad.instrument, core::Instrument::Sfizz { .. }) {
-        pad.gain = db_to_gain(6.0);
-    }
+    // 音源校准（warm_pad 的 +6 dB）由 `App::new` 从登记表写进 `gain`，这里不猜数字。
     pad.clips = vec![clip(3, "Pad 1", 0, 8, pad_notes(), bar)];
 
     let mut lead = core::Track::new(core::TrackId(4), "Lead", core::Instrument::Unloaded);
