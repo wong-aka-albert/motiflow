@@ -5,6 +5,7 @@ use eframe::egui::{
 };
 
 use super::App;
+use super::data;
 use super::icons;
 use super::theme::*;
 use super::widgets;
@@ -19,12 +20,24 @@ fn pitch_y(pitch: i32, inner: Rect) -> f32 {
 
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
+    let mut clip_rebuild = false;
+    let mut delete_clip: Option<(usize, usize)> = None;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
     let lane_left = rect.left() + HEADER_W;
     let lane_right = rect.right();
     let lane = Rect::from_min_max(pos2(lane_left, rect.top()), rect.right_bottom());
+    if let Some(drag) = &app.clip_drag
+        && app
+            .project
+            .tracks
+            .get(drag.track)
+            .and_then(|track| track.clips.get(drag.clip))
+            .is_none()
+    {
+        app.clip_drag = None;
+    }
     let content_w = app.project.bars as f32 * app.bar_w;
     let max_scroll = (content_w - lane.width()).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
@@ -257,7 +270,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
 
         // 片段
-        let (tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo) = {
+        let (tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo, tarmed) = {
             let t = &app.project.tracks[ti];
             (
                 t.name,
@@ -267,6 +280,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 t.clips.clone(),
                 t.muted,
                 t.solo,
+                t.armed,
             )
         };
         let audible = !tmuted && (!any_solo || tsolo);
@@ -281,14 +295,27 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(x, row.top() + 4.0),
                 pos2(x + w, row.top() + 4.0 + (TRACK_H - 9.0)),
             );
-            let resp = ui.interact(r, ui.scope_id().with(("clip", ti, ci)), Sense::click());
+            let resp = ui.interact(
+                r,
+                ui.scope_id().with(("clip", ti, ci)),
+                Sense::click_and_drag(),
+            );
             if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                let near_edge = resp.hover_pos().is_some_and(|pos| pos.x >= r.right() - 7.0);
+                ui.ctx().set_cursor_icon(if near_edge {
+                    CursorIcon::ResizeHorizontal
+                } else {
+                    CursorIcon::Grab
+                });
             }
             if resp.clicked() {
                 app.selected_track = Some(ti);
                 app.editor_clip = (ti, ci);
-                app.status_hint = format!("选中片段：{} · {}", tname, tinstr);
+                app.selected_note = None;
+                app.status_hint = format!(
+                    "选中片段：{} · {} · Ctrl+C/V 复制粘贴，右键删除",
+                    tname, tinstr
+                );
                 ui.ctx().request_repaint();
             }
             if resp.double_clicked() {
@@ -297,6 +324,68 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.editor_open = true;
                 app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
                 ui.ctx().request_repaint();
+            }
+            if resp.secondary_clicked() {
+                delete_clip = Some((ti, ci));
+            }
+            if resp.drag_started()
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                let mode = if ptr.x >= r.right() - 7.0 {
+                    super::NoteDragMode::Resize
+                } else {
+                    super::NoteDragMode::Move
+                };
+                app.push_undo();
+                app.editor_clip = (ti, ci);
+                app.selected_track = Some(ti);
+                app.clip_drag = Some(super::ClipDrag {
+                    track: ti,
+                    clip: ci,
+                    mode,
+                    start_pointer: ptr,
+                    start_bar: clip.start_bar,
+                    start_len: clip.len_bars,
+                    changed: false,
+                });
+            }
+            if resp.dragged()
+                && let Some(drag) = app.clip_drag.clone()
+                && drag.track == ti
+                && drag.clip == ci
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i32;
+                let bars = app.project.bars;
+                if let Some(clip) = app
+                    .project
+                    .tracks
+                    .get_mut(ti)
+                    .and_then(|track| track.clips.get_mut(ci))
+                {
+                    match drag.mode {
+                        super::NoteDragMode::Move => {
+                            let max_bar = bars.saturating_sub(clip.len_bars) as i32;
+                            clip.start_bar =
+                                (drag.start_bar as i32 + delta).clamp(0, max_bar) as usize;
+                        }
+                        super::NoteDragMode::Resize => {
+                            let max_len = bars.saturating_sub(clip.start_bar).max(1);
+                            clip.len_bars =
+                                (drag.start_len as i32 + delta).clamp(1, max_len as i32) as usize;
+                        }
+                    }
+                    if (clip.start_bar != drag.start_bar || clip.len_bars != drag.start_len)
+                        && let Some(current) = &mut app.clip_drag
+                    {
+                        current.changed = true;
+                    }
+                }
+            }
+            if resp.drag_stopped()
+                && let Some(drag) = app.clip_drag.take()
+            {
+                clip_rebuild |= drag.changed;
             }
 
             vgrad(&lane_p, r, rgba(0xffffff, 0.07), rgba(0xffffff, 0.012));
@@ -414,6 +503,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             Vec2::splat(14.0),
         );
         let m = Rect::from_min_size(pos2(s.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
+        let r = Rect::from_min_size(pos2(m.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
+        let arm = widgets::mini(ui, r, ("r", ti), "R", tarmed, REC);
+        if arm.clicked() {
+            app.toggle_track_arm(ti);
+            app.selected_track = Some(ti);
+            ui.ctx().request_repaint();
+        }
         let mute = widgets::mini(ui, m, ("m", ti), "M", tmuted, RED);
         if mute.clicked() {
             app.toggle_track_mute(ti);
@@ -472,7 +568,23 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         0.0,
     );
     if resp.clicked() {
-        app.status_hint = "添加轨道：UI 演示暂未实现".to_owned();
+        app.push_undo();
+        let index = app.project.tracks.len();
+        app.project.tracks.push(data::Track {
+            name: "New Track",
+            instr: "Internal",
+            color: BLUE,
+            vol: 75,
+            gain: 1.0,
+            pan: "C",
+            muted: false,
+            solo: false,
+            armed: false,
+            clips: Vec::new(),
+        });
+        app.selected_track = Some(index);
+        app.rebuild_audio();
+        app.status_hint = format!("已添加轨道 {}", index + 1);
     }
     lane_p.rect_filled(
         Rect::from_min_max(pos2(lane_left, add.top()), pos2(lane_right, add.bottom())),
@@ -507,6 +619,34 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         ));
     }
 
+    if !ui.input(|i| i.pointer.primary_down())
+        && let Some(drag) = app.clip_drag.take()
+    {
+        clip_rebuild |= drag.changed;
+    }
+    if let Some((ti, ci)) = delete_clip {
+        let exists = app
+            .project
+            .tracks
+            .get(ti)
+            .is_some_and(|track| ci < track.clips.len());
+        if exists {
+            app.push_undo();
+            if let Some(track) = app.project.tracks.get_mut(ti) {
+                track.clips.remove(ci);
+            }
+            if app.editor_clip == (ti, ci) {
+                let next = app.project.tracks[ti].clips.len().saturating_sub(1);
+                app.editor_clip = (ti, next);
+            }
+            app.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
+            clip_rebuild = true;
+        }
+    }
+    if clip_rebuild {
+        app.rebuild_audio();
+    }
+
     let _ = y;
 }
 
@@ -516,6 +656,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
+    let (editor_ti, editor_ci) = app.editor_clip;
+    let mut header_rebuild = false;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
     border_top(&p, rect, BORDER_HI);
@@ -615,6 +757,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let xz_left = xz_right - group_w;
 
     let meta_x = head.left() + 25.0 + title_w + 8.0;
+    let velocity_right = xz_left - 12.0;
+    let velocity_left = velocity_right - 116.0;
     let meta = format!(
         "{} · 第 {}-{} 小节 · {:.0} 拍 · {} 个音符",
         track_name,
@@ -631,8 +775,52 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         f(9.5),
         TEXT_FAINT,
         0.0,
-        (xz_left - 8.0 - meta_x).max(40.0),
+        (velocity_left - 8.0 - meta_x).max(20.0),
     );
+
+    if let Some(index) = app.selected_note.filter(|index| *index < notes.len()) {
+        text(
+            &p,
+            pos2(velocity_left, head.center().y),
+            Align2::LEFT_CENTER,
+            "力度",
+            f(9.0),
+            TEXT_FAINT,
+            0.0,
+        );
+        let mut velocity = notes[index].vel as f32;
+        let slider = Rect::from_min_max(
+            pos2(velocity_left + 25.0, head.center().y - 1.5),
+            pos2(velocity_right - 28.0, head.center().y + 1.5),
+        );
+        let resp = widgets::slider(ui, slider, "ce_velocity", &mut velocity, 1.0, 127.0);
+        let value = velocity.round().clamp(1.0, 127.0) as u8;
+        if resp.drag_started() || resp.clicked() {
+            app.push_undo();
+        }
+        if value != notes[index].vel
+            && let Some(note) = app
+                .project
+                .tracks
+                .get_mut(editor_ti)
+                .and_then(|track| track.clips.get_mut(editor_ci))
+                .and_then(|clip| clip.notes.get_mut(index))
+        {
+            note.vel = value;
+        }
+        if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
+            header_rebuild = true;
+        }
+        text(
+            &p,
+            pos2(velocity_right, head.center().y),
+            Align2::RIGHT_CENTER,
+            value.to_string(),
+            f(9.5),
+            TEXT_DIM,
+            0.0,
+        );
+    }
 
     let zoom_group = |ui: &mut Ui,
                       p: &eframe::egui::Painter,
@@ -795,17 +983,44 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    // 音符
+    // 网格本身也要可交互：双击空白建音符。
+    let grid_resp = ui.interact(grid, ui.scope_id().with("ce_grid"), Sense::click());
+
+    if let Some(drag) = &app.note_drag
+        && (drag.track != editor_ti || drag.clip != editor_ci || drag.note >= notes.len())
+    {
+        app.note_drag = None;
+    }
+    if app.selected_note.is_some_and(|index| index >= notes.len()) {
+        app.selected_note = None;
+    }
+
     let pointer = ui.input(|i| i.pointer.hover_pos());
-    for n in &notes {
-        let x = grid.left() + n.beat * app.editor_zoom_x;
-        let w = (n.len * app.editor_zoom_x).max(2.0);
-        let y0 = body.bottom() - ((n.pitch - bottom_pitch + 1) as f32 * sem_h);
-        let h = (sem_h - 1.0).max(2.0);
+    let mut rebuild = false;
+    let mut delete_selected = false;
+    let step = app.snap_beats.max(0.0625);
+    let zoom_x = app.editor_zoom_x;
+    let zoom_y = sem_h;
+
+    // 音符
+    for (index, n) in notes.iter().enumerate() {
+        let x = grid.left() + n.beat * zoom_x;
+        let w = (n.len * zoom_x).max(2.0);
+        let y0 = body.bottom() - ((n.pitch - bottom_pitch + 1) as f32 * zoom_y);
+        let h = (zoom_y - 1.0).max(2.0);
         if y0 + h < body.top() || y0 > body.bottom() || x + w < grid.left() {
             continue;
         }
-        let r = Rect::from_min_max(pos2(x, y0), pos2(x + w, y0 + h));
+        let r = Rect::from_min_max(pos2(x, y0), pos2(x + w, y0 + h)).intersect(grid);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(("note", editor_ti, editor_ci, index)),
+            Sense::click_and_drag(),
+        );
+        let selected = app.selected_note == Some(index);
         let hot = pointer.is_some_and(|q| r.contains(q));
         let color = if hot {
             track_color.gamma_multiply(1.22)
@@ -827,9 +1042,166 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             ],
             Stroke::new(1.0, rgba(0x000000, 0.38)),
         );
-        if hot {
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        if selected {
+            grid_p.rect_stroke(
+                r.expand(1.0),
+                CornerRadius::same(3),
+                Stroke::new(1.5, Color32::WHITE),
+                egui::StrokeKind::Outside,
+            );
         }
+
+        if resp.clicked() {
+            app.selected_note = Some(index);
+            app.status_hint = format!("音符 {} · 第 {:.2} 拍 · 力度 {}", index + 1, n.beat, n.vel);
+        }
+        if resp.secondary_clicked() {
+            delete_selected = true;
+        }
+        if resp.drag_started() {
+            let Some(ptr) = resp.interact_pointer_pos() else {
+                continue;
+            };
+            let mode = if ptr.x >= r.right() - 6.0 {
+                super::NoteDragMode::Resize
+            } else {
+                super::NoteDragMode::Move
+            };
+            app.push_undo();
+            app.selected_note = Some(index);
+            app.note_drag = Some(super::NoteDrag {
+                track: editor_ti,
+                clip: editor_ci,
+                note: index,
+                mode,
+                start_pointer: ptr,
+                start_beat: n.beat,
+                start_len: n.len,
+                start_pitch: n.pitch,
+                changed: false,
+            });
+        }
+        if resp.dragged()
+            && let Some(drag) = app.note_drag.clone()
+            && drag.note == index
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            let delta_beats = ((ptr.x - drag.start_pointer.x) / zoom_x / step).round() * step;
+            let delta_pitch = (-(ptr.y - drag.start_pointer.y) / zoom_y).round() as i32;
+            if let Some(note) = app
+                .project
+                .tracks
+                .get_mut(editor_ti)
+                .and_then(|track| track.clips.get_mut(editor_ci))
+                .and_then(|clip| clip.notes.get_mut(index))
+            {
+                match drag.mode {
+                    super::NoteDragMode::Move => {
+                        let max_beat = (clip_beats - note.len).max(0.0);
+                        note.beat = snap(drag.start_beat + delta_beats, step).clamp(0.0, max_beat);
+                        note.pitch = (drag.start_pitch + delta_pitch).clamp(0, 127);
+                    }
+                    super::NoteDragMode::Resize => {
+                        let max_len = (clip_beats - note.beat).max(step);
+                        note.len = snap(drag.start_len + delta_beats, step).clamp(step, max_len);
+                    }
+                }
+                if ((note.beat - drag.start_beat).abs() > 1e-4
+                    || (note.len - drag.start_len).abs() > 1e-4
+                    || note.pitch != drag.start_pitch)
+                    && let Some(current) = &mut app.note_drag
+                {
+                    current.changed = true;
+                }
+            }
+        }
+        if resp.drag_stopped()
+            && let Some(drag) = app.note_drag.take()
+        {
+            rebuild |= drag.changed;
+        }
+        if hot {
+            ui.ctx().set_cursor_icon(if selected {
+                CursorIcon::ResizeHorizontal
+            } else {
+                CursorIcon::Grab
+            });
+        }
+    }
+    // 指针在音符外松开也要收尾，避免 drag 状态卡住。
+    if !ui.input(|i| i.pointer.primary_down())
+        && let Some(drag) = app.note_drag.take()
+    {
+        rebuild |= drag.changed;
+    }
+
+    // 双击空白：建音符
+    if grid_resp.double_clicked()
+        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
+        && grid.contains(ptr)
+    {
+        let hit_note = notes.iter().any(|note| {
+            let nx = grid.left() + note.beat * zoom_x;
+            let nw = (note.len * zoom_x).max(2.0);
+            let ny = body.bottom() - ((note.pitch - bottom_pitch + 1) as f32 * zoom_y);
+            Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y)).contains(ptr)
+        });
+        if !hit_note {
+            let raw_beat = (ptr.x - grid.left()) / zoom_x;
+            let beat = snap(raw_beat, step).clamp(0.0, (clip_beats - step).max(0.0));
+            let row = ((body.bottom() - ptr.y) / zoom_y).floor() as i32;
+            let pitch = (bottom_pitch + row).clamp(0, 127);
+            let velocity = app.note_velocity;
+            app.push_undo();
+            if let Some(clip) = app
+                .project
+                .tracks
+                .get_mut(editor_ti)
+                .and_then(|track| track.clips.get_mut(editor_ci))
+            {
+                clip.notes.push(data::ClipNote {
+                    pitch,
+                    beat,
+                    len: step.min((clip_beats - beat).max(step)),
+                    vel: velocity,
+                });
+                app.selected_note = Some(clip.notes.len() - 1);
+                app.status_hint = format!("新建音符：{} · 第 {beat:.2} 拍", note_name(pitch));
+                rebuild = true;
+            }
+        }
+    }
+
+    // Delete/Backspace 删除选中音符
+    if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+        delete_selected = true;
+    }
+    if delete_selected && let Some(index) = app.selected_note {
+        let exists = app
+            .project
+            .tracks
+            .get(editor_ti)
+            .and_then(|track| track.clips.get(editor_ci))
+            .is_some_and(|clip| index < clip.notes.len());
+        if exists {
+            app.push_undo();
+            if let Some(clip) = app
+                .project
+                .tracks
+                .get_mut(editor_ti)
+                .and_then(|track| track.clips.get_mut(editor_ci))
+            {
+                clip.notes.remove(index);
+            }
+            app.selected_note = None;
+            app.note_drag = None;
+            app.status_hint = "已删除音符".to_owned();
+            rebuild = true;
+        }
+    }
+
+    if rebuild || header_rebuild {
+        app.rebuild_audio();
     }
 
     // 卷帘内的播放头
@@ -841,4 +1213,19 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             Stroke::new(1.5, ACCENT),
         );
     }
+}
+
+fn snap(value: f32, step: f32) -> f32 {
+    (value / step.max(1e-6)).round() * step
+}
+
+fn note_name(pitch: i32) -> String {
+    const N: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!(
+        "{}{}",
+        N[pitch.rem_euclid(12) as usize],
+        pitch.div_euclid(12) - 1
+    )
 }

@@ -23,7 +23,11 @@
   M/S 也接实时 mute/solo。UI 的 Pad 用 `assets/pads/warm_pad/` 的 SFZ，
   headless demo 用 Headroom。UI 绘制仍用 `ui/data.rs` 的轻量结构，启动时通过
   `to_core_project()` 转成 core 工程。
-- UI 仍不是完整产品：编辑、存盘、真实 MIDI、浏览器/检查器里的假数据未接。
+- M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `arranger-audio::live`
+  无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
+  基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
+- UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、轨道改名/删除、存盘、
+  菜单/设置、浏览器/检查器里的假数据未接。
 
 ## 1. 分层与硬约束
 
@@ -32,7 +36,7 @@
 | `arranger-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
 | `arranger-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
 | `arranger-audio` | cpal、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
-| `arranger-app` | egui UI、Session、工程文件、MIDI 管理 | 不直接碰音频线程内部状态，只发命令/读原子量 |
+| `arranger-app` | egui UI、Session、工程文件、MIDI 管理（`midir`） | 不直接碰音频线程内部状态，只发命令/读原子量 |
 
 - 工程数据里的位置一律用 `Tick`（`PPQ = 960`），**不要把 `f64` 秒写进工程**。
 - `arranger-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。
@@ -79,7 +83,8 @@
 ## 5. 依赖与许可
 
 - `arranger-core` 默认零第三方；新增依赖先说明理由。
-- 音频只允许 `cpal` + `arranger-sfizz`；UI 只允许 `eframe`/`egui`（及必要的小工具）。
+- 音频只允许 `cpal` + `arranger-sfizz`；UI 只允许 `eframe`/`egui` + `midir`
+  （及必要的小工具）。
 - 不要为 MVP 引入 VST3 宿主、Kontakt、插件扫描器；以后作为可选模块。
 - `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
 - 音色库授权要记录：Headroom Piano 是 CC-BY 4.0，发布时要署名；不要把大库提交仓库。
@@ -149,3 +154,5 @@
 | sfizz 测试找不到 DLL | `cargo test` 会跳过；设置 `ARRANGER_SFIZZ_DLL` 或放到 `vendor/sfizz/bin` |
 | portable Kontakt VST2 静音 | 已验证，不再投入；Kontakt VST3 以后可选 |
 | 大钢琴库加载慢/占内存 | 先测 4 轨；必要时做共享/流式优化，不要盲目加实例 |
+| `then_some` 在哨兵值上立即求值 | `decode_track_id(0)` 曾因此下溢 panic；用 `then(|| ...)` |
+| UI/MIDI 实时事件走音频回调 | 只允许无锁队列；不要用 UI 帧轮询推进演奏时间 |

@@ -12,3 +12,4 @@ path = "src/main.rs"
 arranger-core.workspace = true
 arranger-audio.workspace = true
 eframe = "0.37.0"
+midir = "0.11.1"

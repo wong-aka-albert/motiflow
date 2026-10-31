@@ -43,6 +43,8 @@ pub struct Track {
     pub pan: &'static str,
     pub muted: bool,
     pub solo: bool,
+    /// 录音准备。MVP 同时只允许一轨 armed。
+    pub armed: bool,
     pub clips: Vec<Clip>,
 }
 
@@ -255,6 +257,7 @@ pub fn demo_project() -> Project {
                 pan: "C",
                 muted: false,
                 solo: false,
+                armed: false,
                 clips: vec![drums],
             },
             Track {
@@ -266,6 +269,7 @@ pub fn demo_project() -> Project {
                 pan: "C",
                 muted: false,
                 solo: false,
+                armed: true,
                 clips: vec![bass],
             },
             Track {
@@ -277,6 +281,7 @@ pub fn demo_project() -> Project {
                 pan: "C",
                 muted: false,
                 solo: false,
+                armed: false,
                 clips: vec![pad_clip()],
             },
             Track {
@@ -288,6 +293,7 @@ pub fn demo_project() -> Project {
                 pan: "C",
                 muted: false,
                 solo: false,
+                armed: false,
                 clips: vec![lead],
             },
         ],
@@ -336,6 +342,7 @@ pub fn to_core_project(project: &Project, sfz_path: Option<PathBuf>) -> core::Pr
         };
         core_track.muted = track.muted;
         core_track.solo = track.solo;
+        core_track.armed = track.armed;
 
         for (clip_index, clip) in track.clips.iter().enumerate() {
             let mut core_clip = core::Clip::new(

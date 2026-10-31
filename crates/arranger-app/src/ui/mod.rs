@@ -15,14 +15,55 @@ mod icons;
 mod theme;
 mod widgets;
 
-use arranger_audio::{Engine, EngineOptions, SourceStatus};
-use arranger_core::time::Tick;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use arranger_audio::{
+    Engine, EngineOptions, LiveEventKind, LiveSender, RecordedEvent, SourceStatus,
+};
+use arranger_core::project::TrackId;
+use arranger_core::time::{PPQ, Tick};
 use eframe::egui::{self, Frame, Ui};
+
+use crate::midi::{LiveRelay, MidiState};
 
 /// 已加载的音频会话。工程和引擎一起保存，UI 只通过这里的原子量读播放头。
 pub struct AudioState {
     pub engine: Engine,
     pub project: arranger_core::project::Project,
+}
+
+/// 钢琴卷帘里正在拖的音符。拖动开始只压一次 undo，松开时才重建音频。
+#[derive(Clone, Debug)]
+pub struct NoteDrag {
+    pub track: usize,
+    pub clip: usize,
+    pub note: usize,
+    pub mode: NoteDragMode,
+    pub start_pointer: egui::Pos2,
+    pub start_beat: f32,
+    pub start_len: f32,
+    pub start_pitch: i32,
+    pub changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteDragMode {
+    Move,
+    Resize,
+}
+
+/// 编排区正在拖的片段。片段仍以整小节表示，MVP 先做整小节移动/改长。
+#[derive(Clone, Debug)]
+pub struct ClipDrag {
+    pub track: usize,
+    pub clip: usize,
+    pub mode: NoteDragMode,
+    pub start_pointer: egui::Pos2,
+    pub start_bar: usize,
+    pub start_len: usize,
+    pub changed: bool,
 }
 
 pub struct App {
@@ -50,23 +91,54 @@ pub struct App {
     pub playhead: f32, // 单位：小节（0..bars）
     pub loop_on: bool,
     pub metro_on: bool,
-    pub recording: bool,
 
     pub status_hint: String,
     pub pressed_key: Option<(u8, f64)>,
-    pub midi_device: usize,
+    pub midi: MidiState,
+    pub midi_popup: bool,
+    pub midi_popup_pos: egui::Pos2,
+
+    /// 实时演奏落点与各输入源当前按住的键。
+    pub live: Option<LiveSender>,
+    pub held_notes: HashSet<u8>,
+    pub mouse_notes: HashSet<u8>,
+    pub pc_notes: HashSet<u8>,
+    pub midi_notes: HashSet<u8>,
+    pub octave: i32,
+    pub note_velocity: u8,
+
+    /// 录音：目标轨由 armed 决定；事件时间戳来自音频线程。
+    pub armed_track: Option<usize>,
+    pub recording: bool,
+    pub record_start: Tick,
+    pub recorded_events: Vec<RecordedEvent>,
+
+    /// 编辑与撤销。
+    pub undo_stack: Vec<data::Project>,
+    pub redo_stack: Vec<data::Project>,
+    pub selected_note: Option<usize>,
+    pub note_drag: Option<NoteDrag>,
+    pub clip_drag: Option<ClipDrag>,
+    pub clip_clipboard: Option<data::Clip>,
+    pub snap_beats: f32,
+
+    /// 重建音频引擎需要保留的配置/音色路径。
+    pub audio_options: EngineOptions,
+    pad_sfz: PathBuf,
+    monitor_track: Option<TrackId>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let project = data::demo_project();
-        let sfz_path = crate::demo::default_pad_sfz_path();
-        let sfz_available = sfz_path.is_file();
+        let pad_sfz = crate::demo::default_pad_sfz_path();
+        let sfz_available = pad_sfz.is_file();
         let core_project =
-            data::to_core_project(&project, sfz_available.then_some(sfz_path.clone()));
+            data::to_core_project(&project, sfz_available.then_some(pad_sfz.clone()));
         let loop_on = core_project.is_looping();
-        let (audio, audio_error) = match Engine::new(&core_project, EngineOptions::default()) {
+        let audio_options = EngineOptions::default();
+        let (audio, audio_error) = match Engine::new(&core_project, audio_options.clone()) {
             Ok(engine) => (
                 Some(AudioState {
                     engine,
@@ -76,6 +148,18 @@ impl App {
             ),
             Err(err) => (None, Some(err.to_string())),
         };
+        let live = audio.as_ref().map(|audio| audio.engine.live_sender());
+        let midi = MidiState::new(LiveRelay::new(live.clone()));
+        let armed_track = project.tracks.iter().position(|track| track.armed);
+        let selected_track = Some(1);
+        let monitor_track = audio
+            .as_ref()
+            .zip(selected_track)
+            .and_then(|(audio, index)| audio.project.tracks.get(index).map(|track| track.id));
+        if let Some(audio) = &audio {
+            audio.engine.set_monitor_track(monitor_track);
+        }
+
         let mut status_hint = match (&audio_error, &audio) {
             (Some(err), _) => format!("音频未启动：{err}"),
             (None, Some(audio)) => {
@@ -91,7 +175,7 @@ impl App {
                     })
                     .collect();
                 if offline.is_empty() {
-                    "双击片段打开钢琴卷帘 · 点击轨道头查看属性".to_owned()
+                    "点键盘或接 MIDI 演奏 · 双击片段打开钢琴卷帘".to_owned()
                 } else {
                     format!("音色离线：{}", offline.join("；"))
                 }
@@ -101,7 +185,7 @@ impl App {
         if !sfz_available {
             status_hint = format!(
                 "Warm Pad 音色未找到（{}），Pad 已降级为内置音色",
-                sfz_path.display()
+                pad_sfz.display()
             );
         }
 
@@ -118,7 +202,7 @@ impl App {
             editor_zoom_x: 30.0,
             editor_zoom_y: 10.0,
             editor_clip: (2, 0),
-            selected_track: Some(1),
+            selected_track,
             selected_browser: None,
             playing: false,
             playhead: 0.0,
@@ -127,7 +211,29 @@ impl App {
             recording: false,
             status_hint,
             pressed_key: None,
-            midi_device: 0,
+            midi,
+            midi_popup: false,
+            midi_popup_pos: egui::Pos2::ZERO,
+            live,
+            held_notes: HashSet::new(),
+            mouse_notes: HashSet::new(),
+            pc_notes: HashSet::new(),
+            midi_notes: HashSet::new(),
+            octave: 4,
+            note_velocity: 100,
+            armed_track,
+            record_start: Tick::ZERO,
+            recorded_events: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            selected_note: None,
+            note_drag: None,
+            clip_drag: None,
+            clip_clipboard: None,
+            snap_beats: 0.25,
+            audio_options,
+            pad_sfz,
+            monitor_track,
         }
     }
 
@@ -143,12 +249,312 @@ impl App {
             }
         }
 
-        if let Some((_, t)) = self.pressed_key {
-            if ctx.input(|i| i.time) - t > 0.18 {
-                self.pressed_key = None;
+        self.sync_monitor_track();
+        self.handle_clip_shortcuts(ctx);
+        self.handle_computer_keyboard(ctx);
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.release_mouse_notes();
+        }
+        if !ctx.input(|i| i.focused) {
+            self.panic_live_notes();
+        }
+        if let Some(monitor) = self.midi.poll() {
+            let now = ctx.input(|i| i.time);
+            if monitor.on {
+                self.midi_notes.insert(monitor.key);
+                self.held_notes.insert(monitor.key);
+                self.pressed_key = Some((monitor.key, now));
+                self.status_hint = format!(
+                    "MIDI 按下 {} · 力度 {} · {} 个声部",
+                    note_name(monitor.key),
+                    monitor.velocity,
+                    self.audio
+                        .as_ref()
+                        .map(|audio| audio.engine.active_voices())
+                        .unwrap_or(0)
+                );
             } else {
-                ctx.request_repaint();
+                self.midi_notes.remove(&monitor.key);
+                self.held_notes.remove(&monitor.key);
             }
+            ctx.request_repaint();
+        }
+        self.drain_recorded_events();
+
+        if self.held_notes.is_empty() {
+            if let Some((_, t)) = self.pressed_key
+                && ctx.input(|i| i.time) - t > 0.18
+            {
+                self.pressed_key = None;
+            }
+        } else {
+            ctx.request_repaint();
+        }
+        if self.recording {
+            ctx.request_repaint();
+        } else if !self.midi.is_connected() {
+            // 空闲时也要偶尔轮询热插拔；500ms 足够，不拖累界面。
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn sync_monitor_track(&mut self) {
+        // 录音时监听必须锁定在 armed 轨，点其它轨不能把输入带走。
+        let index = if self.recording {
+            self.armed_track
+        } else {
+            self.selected_track
+        };
+        let id = self
+            .audio
+            .as_ref()
+            .zip(index)
+            .and_then(|(audio, index)| audio.project.tracks.get(index).map(|track| track.id));
+        if id != self.monitor_track {
+            // 切轨/换监听前把正在按住的实时音在旧轨上松掉，否则旧轨会挂音。
+            if let Some(old) = self.monitor_track
+                && let Some(live) = &self.live
+            {
+                for key in &self.held_notes {
+                    live.note_off(Some(old), *key);
+                }
+            }
+            self.mouse_notes.clear();
+            self.pc_notes.clear();
+            self.midi_notes.clear();
+            self.held_notes.clear();
+            self.pressed_key = None;
+            self.monitor_track = id;
+            if let Some(audio) = &self.audio {
+                audio.engine.set_monitor_track(id);
+            }
+        }
+    }
+
+    fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
+        let (copy, paste, duplicate, undo, redo, cancel, play, record) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::C),
+                i.modifiers.command && i.key_pressed(egui::Key::V),
+                i.modifiers.command && i.key_pressed(egui::Key::D),
+                i.modifiers.command && i.key_pressed(egui::Key::Z),
+                i.modifiers.command && i.key_pressed(egui::Key::Y),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Space),
+                !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::R),
+            )
+        });
+        if cancel {
+            self.midi_popup = false;
+            self.note_drag = None;
+            self.clip_drag = None;
+            self.selected_note = None;
+        }
+        if play {
+            self.toggle_play();
+        }
+        if record {
+            self.toggle_recording();
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if copy {
+            let (track, clip) = self.editor_clip;
+            if let Some(clip) = self
+                .project
+                .tracks
+                .get(track)
+                .and_then(|track| track.clips.get(clip))
+            {
+                self.clip_clipboard = Some(clip.clone());
+                self.status_hint = "已复制片段".to_owned();
+            }
+        }
+        if paste || duplicate {
+            let source = if paste {
+                self.clip_clipboard.clone()
+            } else {
+                let (track, clip) = self.editor_clip;
+                self.project
+                    .tracks
+                    .get(track)
+                    .and_then(|track| track.clips.get(clip))
+                    .cloned()
+            };
+            let Some(mut clip) = source else {
+                return;
+            };
+            let track_index = self
+                .editor_clip
+                .0
+                .min(self.project.tracks.len().saturating_sub(1));
+            if self.project.tracks.is_empty() {
+                return;
+            }
+            let at_bar = if paste {
+                self.playhead.floor().max(0.0) as usize
+            } else {
+                self.editor_clip
+                    .1
+                    .checked_add(1)
+                    .and_then(|next| {
+                        self.project
+                            .tracks
+                            .get(track_index)
+                            .and_then(|track| track.clips.get(next))
+                            .map(|clip| clip.start_bar)
+                    })
+                    .unwrap_or_else(|| {
+                        self.project.tracks[track_index]
+                            .clips
+                            .get(self.editor_clip.1)
+                            .map(|clip| clip.start_bar + clip.len_bars)
+                            .unwrap_or(0)
+                    })
+            };
+            clip.start_bar = at_bar.min(self.project.bars.saturating_sub(1));
+            clip.len_bars = clip.len_bars.min(self.project.bars - clip.start_bar).max(1);
+            self.push_undo();
+            self.project.tracks[track_index].clips.push(clip);
+            let index = self.project.tracks[track_index].clips.len() - 1;
+            self.editor_clip = (track_index, index);
+            self.selected_track = Some(track_index);
+            self.rebuild_audio();
+            self.status_hint = "已粘贴片段".to_owned();
+        }
+    }
+
+    fn handle_computer_keyboard(&mut self, ctx: &egui::Context) {
+        if self.midi_popup {
+            return;
+        }
+        let (events, now) = ctx.input(|i| (i.events.clone(), i.time));
+        for event in events {
+            let egui::Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if repeat || modifiers.command || modifiers.ctrl || modifiers.alt {
+                continue;
+            }
+            if pressed {
+                match key {
+                    egui::Key::Z => {
+                        self.octave = (self.octave - 1).clamp(0, 8);
+                        self.status_hint = format!("键盘八度：C{}", self.octave);
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    egui::Key::X => {
+                        self.octave = (self.octave + 1).clamp(0, 8);
+                        self.status_hint = format!("键盘八度：C{}", self.octave);
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(offset) = computer_key_offset(key) else {
+                continue;
+            };
+            let note = (self.octave + 1) * 12 + offset;
+            if !(0..=127).contains(&note) {
+                continue;
+            }
+            if pressed {
+                if self.pc_notes.insert(note as u8) {
+                    self.note_on(note as u8, self.note_velocity);
+                    self.pressed_key = Some((note as u8, now));
+                }
+            } else if self.pc_notes.remove(&(note as u8)) {
+                self.note_off(note as u8);
+            }
+        }
+    }
+
+    fn release_mouse_notes(&mut self) {
+        let notes: Vec<u8> = self.mouse_notes.drain().collect();
+        for key in notes {
+            self.note_off(key);
+        }
+    }
+
+    fn release_held_notes(&mut self) {
+        let held: Vec<u8> = self.held_notes.iter().copied().collect();
+        for key in held {
+            self.note_off(key);
+        }
+        self.mouse_notes.clear();
+        self.pc_notes.clear();
+        self.midi_notes.clear();
+    }
+
+    fn panic_live_notes(&mut self) {
+        if let Some(live) = &self.live {
+            live.all_sound_off(None);
+        }
+        self.mouse_notes.clear();
+        self.pc_notes.clear();
+        self.midi_notes.clear();
+        self.held_notes.clear();
+        self.pressed_key = None;
+    }
+
+    fn note_on(&mut self, key: u8, velocity: u8) {
+        if !self.held_notes.insert(key) {
+            return;
+        }
+        if let Some(live) = &self.live {
+            live.note_on(None, key, velocity);
+        }
+        self.status_hint = format!(
+            "演奏 {} · 力度 {} · {}",
+            note_name(key),
+            velocity,
+            self.monitor_name()
+        );
+    }
+
+    fn note_off(&mut self, key: u8) {
+        if !self.held_notes.remove(&key) {
+            return;
+        }
+        if let Some(live) = &self.live {
+            live.note_off(None, key);
+        }
+    }
+
+    fn monitor_name(&self) -> String {
+        self.selected_track
+            .and_then(|index| self.project.tracks.get(index))
+            .map(|track| format!("{} · {}", track.name, track.instr))
+            .unwrap_or_else(|| "未选择轨道".to_owned())
+    }
+
+    fn drain_recorded_events(&mut self) {
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        let events = audio.engine.drain_recorded();
+        let dropped = audio.engine.recorded_dropped();
+        if !events.is_empty() && self.recording {
+            self.recorded_events.extend(events);
+        }
+        if dropped > 0 {
+            self.status_hint = format!("录音事件队列溢出：已丢 {dropped} 个事件");
         }
     }
 
@@ -169,6 +575,10 @@ impl App {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.recording {
+            self.stop_recording();
+            return;
+        }
         let Some(audio) = &self.audio else {
             if let Some(err) = &self.audio_error {
                 self.status_hint = format!("无法播放：{err}");
@@ -177,6 +587,7 @@ impl App {
         };
         if audio.engine.is_playing() {
             audio.engine.pause();
+            self.release_held_notes();
             self.playing = false;
         } else {
             audio.engine.play();
@@ -185,14 +596,22 @@ impl App {
     }
 
     pub fn stop(&mut self) {
+        if self.recording {
+            self.stop_recording();
+            return;
+        }
         if let Some(audio) = &self.audio {
             audio.engine.stop();
         }
+        self.panic_live_notes();
         self.playing = false;
         self.playhead = 0.0;
     }
 
     pub fn seek_bars(&mut self, bars: f32) {
+        if self.recording {
+            self.stop_recording();
+        }
         let Some(audio) = &self.audio else {
             self.playhead = bars.max(0.0);
             return;
@@ -205,6 +624,9 @@ impl App {
     }
 
     pub fn seek_end(&mut self) {
+        if self.recording {
+            self.stop_recording();
+        }
         if let Some(audio) = &self.audio {
             audio.engine.pause();
             audio.engine.seek_unwrapped(audio.project.length);
@@ -225,6 +647,251 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.set_metronome(self.metro_on);
         }
+    }
+
+    pub fn select_track(&mut self, index: usize) {
+        if index >= self.project.tracks.len() {
+            return;
+        }
+        self.selected_track = Some(index);
+        self.sync_monitor_track();
+    }
+
+    /// 录音准备：同一时间只有一轨 armed。再次点同一轨取消。
+    pub fn toggle_track_arm(&mut self, index: usize) {
+        let Some(track) = self.project.tracks.get(index) else {
+            return;
+        };
+        let new_state = !track.armed;
+        for (i, track) in self.project.tracks.iter_mut().enumerate() {
+            track.armed = i == index && new_state;
+        }
+        self.armed_track = new_state.then_some(index);
+        let name = self.project.tracks[index].name;
+        self.status_hint = if new_state {
+            format!("录音准备：{name}")
+        } else {
+            format!("取消录音准备：{name}")
+        };
+    }
+
+    pub fn toggle_recording(&mut self) {
+        if self.recording {
+            self.stop_recording();
+        } else {
+            self.start_recording();
+        }
+    }
+
+    pub fn start_recording(&mut self) {
+        let Some(index) = self.armed_track.or(self.selected_track) else {
+            self.status_hint = "录音前先选中一条轨道".to_owned();
+            return;
+        };
+        if index >= self.project.tracks.len() {
+            return;
+        }
+        let (track_id, position) = {
+            let Some(audio) = &self.audio else {
+                self.status_hint = self
+                    .audio_error
+                    .clone()
+                    .map(|err| format!("无法录音：{err}"))
+                    .unwrap_or_else(|| "无法录音：音频未就绪".to_owned());
+                return;
+            };
+            (audio.project.tracks[index].id, audio.engine.position())
+        };
+        if !self.project.tracks[index].armed {
+            self.toggle_track_arm(index);
+        }
+        self.selected_track = Some(index);
+        self.recorded_events.clear();
+        self.record_start = position;
+        self.recording = true;
+        self.playing = true;
+        self.loop_on = false;
+        if let Some(audio) = &self.audio {
+            audio.engine.set_loop_enabled(false);
+            audio.engine.set_monitor_track(Some(track_id));
+            audio.engine.set_recording(Some(track_id));
+            audio.engine.play();
+        }
+        self.status_hint = format!(
+            "录音中 → {} · 再按录音停止",
+            self.project.tracks[index].name
+        );
+    }
+
+    pub fn stop_recording(&mut self) {
+        if !self.recording {
+            return;
+        }
+        let stop_at = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.position())
+            .unwrap_or(self.record_start);
+        // 先把音频线程已排队的事件取干净，再关闭录音，避免漏掉最后的 note-off。
+        self.drain_recorded_events();
+        if let Some(audio) = &self.audio {
+            audio.engine.set_recording(None);
+            audio.engine.stop();
+        }
+        self.panic_live_notes();
+        self.recording = false;
+        self.playing = false;
+        let events = std::mem::take(&mut self.recorded_events);
+        let Some(index) = self.armed_track.or(self.selected_track) else {
+            self.status_hint = "录音停止：没有录音目标轨".to_owned();
+            return;
+        };
+        if index >= self.project.tracks.len() {
+            return;
+        }
+        let notes = pair_recorded_notes(&events, stop_at);
+        if notes.is_empty() {
+            self.status_hint = "录音停止：没有收到音符".to_owned();
+            return;
+        }
+        let bar_ticks = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.project.meter.ts_at(self.record_start).ticks_per_bar())
+            .unwrap_or(4 * PPQ)
+            .max(1);
+        self.push_undo();
+        let clip_start_tick = self.record_start.0.div_euclid(bar_ticks) * bar_ticks;
+        let start_bar = (clip_start_tick / bar_ticks).max(0) as usize;
+        let mut clip_notes = Vec::with_capacity(notes.len());
+        let mut end_tick = stop_at.0.max(clip_start_tick + bar_ticks);
+        for note in &notes {
+            let at = (note.at.0 - clip_start_tick).max(0);
+            end_tick = end_tick.max(note.at.0 + note.length.0);
+            clip_notes.push(data::ClipNote {
+                pitch: note.key as i32,
+                beat: at as f32 / PPQ as f32,
+                len: (note.length.0.max(1) as f32 / PPQ as f32).max(1.0 / PPQ as f32),
+                vel: note.velocity,
+            });
+        }
+        let bars = ((end_tick - clip_start_tick + bar_ticks - 1) / bar_ticks).max(1) as usize;
+        let len_bars = bars.min(self.project.bars.saturating_sub(start_bar).max(1));
+        let clip = data::Clip {
+            start_bar,
+            len_bars,
+            notes: clip_notes,
+        };
+        let track = &mut self.project.tracks[index];
+        track.clips.push(clip);
+        let clip_index = track.clips.len() - 1;
+        self.selected_track = Some(index);
+        self.editor_clip = (index, clip_index);
+        self.editor_open = true;
+        self.selected_note = None;
+        self.rebuild_audio();
+        self.status_hint = format!("录音完成：{} 个音符 · {} 小节", notes.len(), len_bars);
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo_stack.push(self.project.clone());
+        if self.undo_stack.len() > 64 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            self.status_hint = "没有可撤销的操作".to_owned();
+            return;
+        };
+        self.redo_stack.push(self.project.clone());
+        self.project = previous;
+        self.after_project_change();
+        self.status_hint = "已撤销".to_owned();
+    }
+
+    pub fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.status_hint = "没有可重做的操作".to_owned();
+            return;
+        };
+        self.undo_stack.push(self.project.clone());
+        self.project = next;
+        self.after_project_change();
+        self.status_hint = "已重做".to_owned();
+    }
+
+    fn after_project_change(&mut self) {
+        self.selected_note = None;
+        self.note_drag = None;
+        let (track, clip) = self.editor_clip;
+        let valid = self
+            .project
+            .tracks
+            .get(track)
+            .and_then(|track| track.clips.get(clip))
+            .is_some();
+        if !valid {
+            self.editor_clip = (0, 0);
+        }
+        if let Some(index) = self.selected_track
+            && index >= self.project.tracks.len()
+        {
+            self.selected_track = self.project.tracks.len().checked_sub(1);
+        }
+        self.rebuild_audio();
+    }
+
+    /// 把 UI 工程重新装进音频引擎。结构性编辑后调用；拖动过程中不要调。
+    pub fn rebuild_audio(&mut self) {
+        let was_playing = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.engine.is_playing());
+        let position = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.position())
+            .unwrap_or(Tick::ZERO);
+        if let Some(audio) = &self.audio {
+            audio.engine.stop();
+        }
+        let core_project = data::to_core_project(
+            &self.project,
+            self.pad_sfz.is_file().then(|| self.pad_sfz.clone()),
+        );
+        let monitor = self
+            .selected_track
+            .and_then(|index| core_project.tracks.get(index).map(|track| track.id));
+        match Engine::new(&core_project, self.audio_options.clone()) {
+            Ok(engine) => {
+                engine.set_loop_enabled(self.loop_on);
+                engine.set_metronome(self.metro_on);
+                engine.set_monitor_track(monitor);
+                engine.seek(position);
+                if was_playing {
+                    engine.play();
+                }
+                self.live = Some(engine.live_sender());
+                self.midi.set_sender(self.live.clone());
+                self.monitor_track = monitor;
+                self.audio = Some(AudioState {
+                    engine,
+                    project: core_project,
+                });
+                self.audio_error = None;
+            }
+            Err(err) => {
+                self.audio = None;
+                self.live = None;
+                self.midi.set_sender(None);
+                self.audio_error = Some(err.to_string());
+                self.status_hint = format!("音频重建失败：{err}");
+            }
+        }
+        self.playing = was_playing && self.audio.is_some();
     }
 
     pub fn toggle_track_mute(&mut self, index: usize) {
@@ -334,6 +1001,89 @@ impl App {
     }
 }
 
+/// 录音事件配对后的绝对音符。用于把音频线程的时间戳落成 clip。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedNote {
+    at: Tick,
+    key: u8,
+    velocity: u8,
+    length: Tick,
+}
+
+fn pair_recorded_notes(events: &[RecordedEvent], stop_at: Tick) -> Vec<RecordedNote> {
+    use std::collections::BTreeMap;
+
+    let mut open: BTreeMap<u8, (Tick, u8)> = BTreeMap::new();
+    let mut notes = Vec::new();
+    for event in events {
+        match event.kind {
+            LiveEventKind::NoteOn => {
+                if let Some((at, velocity)) = open.insert(event.key, (event.at, event.velocity)) {
+                    // 同音重复 note-on：把前一个音在当前位置收掉，避免丢音。
+                    notes.push(RecordedNote {
+                        at,
+                        key: event.key,
+                        velocity,
+                        length: (event.at - at).max(Tick(1)),
+                    });
+                }
+            }
+            LiveEventKind::NoteOff => {
+                if let Some((at, velocity)) = open.remove(&event.key) {
+                    notes.push(RecordedNote {
+                        at,
+                        key: event.key,
+                        velocity,
+                        length: (event.at - at).max(Tick(1)),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (key, (at, velocity)) in open {
+        notes.push(RecordedNote {
+            at,
+            key,
+            velocity,
+            length: (stop_at - at).max(Tick(1)),
+        });
+    }
+    notes.sort_by_key(|note| (note.at.0, note.key));
+    notes
+}
+
+fn note_name(midi: u8) -> String {
+    const N: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!("{}{}", N[(midi % 12) as usize], midi as i32 / 12 - 1)
+}
+
+/// 电脑键盘 → 相对 C 的半音偏移。A/W/S/E/D/F/T/G/Y/H/U/J/K/O/L/P/;。
+fn computer_key_offset(key: egui::Key) -> Option<i32> {
+    Some(match key {
+        egui::Key::A => 0,
+        egui::Key::W => 1,
+        egui::Key::S => 2,
+        egui::Key::E => 3,
+        egui::Key::D => 4,
+        egui::Key::F => 5,
+        egui::Key::T => 6,
+        egui::Key::G => 7,
+        egui::Key::Y => 8,
+        egui::Key::H => 9,
+        egui::Key::U => 10,
+        egui::Key::J => 11,
+        egui::Key::K => 12,
+        egui::Key::O => 13,
+        egui::Key::L => 14,
+        egui::Key::P => 15,
+        egui::Key::Semicolon => 16,
+        _ => return None,
+    })
+}
+
 fn paint_panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.set_clip_rect(ui.max_rect());
     add(ui);
@@ -412,5 +1162,62 @@ impl eframe::App for App {
             });
 
         self.window_resize(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(at: i64, kind: LiveEventKind, key: u8) -> RecordedEvent {
+        RecordedEvent {
+            at: Tick(at),
+            kind,
+            key,
+            velocity: 100,
+        }
+    }
+
+    #[test]
+    fn pairs_note_on_and_off_with_audio_timestamps() {
+        let events = [
+            event(120, LiveEventKind::NoteOn, 60),
+            event(480, LiveEventKind::NoteOff, 60),
+            event(240, LiveEventKind::NoteOn, 64),
+        ];
+        let notes = pair_recorded_notes(&events, Tick(960));
+        assert_eq!(
+            notes,
+            vec![
+                RecordedNote {
+                    at: Tick(120),
+                    key: 60,
+                    velocity: 100,
+                    length: Tick(360)
+                },
+                RecordedNote {
+                    at: Tick(240),
+                    key: 64,
+                    velocity: 100,
+                    length: Tick(720)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn note_held_at_stop_is_closed_at_stop_tick() {
+        let events = [event(100, LiveEventKind::NoteOn, 67)];
+        let notes = pair_recorded_notes(&events, Tick(500));
+        assert_eq!(notes[0].at, Tick(100));
+        assert_eq!(notes[0].length, Tick(400));
+    }
+
+    #[test]
+    fn computer_keyboard_maps_to_semitones() {
+        assert_eq!(computer_key_offset(egui::Key::A), Some(0));
+        assert_eq!(computer_key_offset(egui::Key::J), Some(11));
+        assert_eq!(computer_key_offset(egui::Key::Semicolon), Some(16));
+        assert_eq!(computer_key_offset(egui::Key::Z), None);
     }
 }

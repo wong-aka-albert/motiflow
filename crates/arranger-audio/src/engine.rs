@@ -22,7 +22,9 @@ use arranger_sfizz::{SfizzLibrary, SfizzSynth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 
+use crate::live::{LiveEventKind, LiveReceiver, LiveSender};
 use crate::metronome::Metronome;
+use crate::record::{RecordReceiver, RecordSender, RecordedEvent};
 use crate::synth::PolySynth;
 use crate::timeline::{Segment, TrackTimeline, Transport};
 
@@ -153,6 +155,10 @@ struct Shared {
     /// 空向量表示这是离线渲染/测试，直接使用工程里的初始 audible。
     track_muted: Vec<AtomicBool>,
     track_solo: Vec<AtomicBool>,
+    /// 当前监听轨（实时演奏落点），存 `TrackId + 1`，0 表示没有。
+    monitor_track: AtomicU64,
+    /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
+    record_track: AtomicU64,
 }
 
 impl Shared {
@@ -170,6 +176,7 @@ impl Shared {
 
 /// 一个轨道在音频线程里的节点。
 struct TrackNode {
+    id: TrackId,
     timeline: TrackTimeline,
     source: Source,
     scratch_l: Vec<f32>,
@@ -205,10 +212,34 @@ impl Source {
             Self::Offline => {}
         }
     }
+
+    fn note_on(&mut self, offset: u32, key: u8, velocity: u8) {
+        match self {
+            Self::Sfizz(synth) => synth.note_on(offset, key, velocity),
+            // 内置合成器按块内偏移切开渲染，实时事件目前都落在块开头。
+            Self::Internal(synth) => synth.note_on(key, velocity, u32::MAX),
+            Self::Offline => {}
+        }
+    }
+
+    fn note_off(&mut self, offset: u32, key: u8) {
+        match self {
+            Self::Sfizz(synth) => synth.note_off(offset, key, 0),
+            Self::Internal(synth) => synth.note_off(key),
+            Self::Offline => {}
+        }
+    }
+
+    fn control_change(&mut self, offset: u32, controller: u8, value: u8) {
+        if let Self::Sfizz(synth) = self {
+            synth.cc(offset, controller, value);
+        }
+    }
 }
 
 impl TrackNode {
     fn new(
+        id: TrackId,
         timeline: TrackTimeline,
         source: Source,
         volume: f32,
@@ -219,6 +250,7 @@ impl TrackNode {
         let (gain_l, gain_r) = pan_gains(volume, pan);
         let gain = gain.max(0.0);
         Self {
+            id,
             timeline,
             source,
             scratch_l: vec![0.0; MAX_BLOCK],
@@ -360,6 +392,8 @@ struct Renderer {
     transport: Transport,
     tracks: Vec<TrackNode>,
     shared: Arc<Shared>,
+    live: Option<LiveReceiver>,
+    recorded: Option<RecordSender>,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     metronome: Metronome,
@@ -413,11 +447,76 @@ impl Renderer {
         }
     }
 
+    fn monitor_track(&self) -> Option<TrackId> {
+        decode_track_id(self.shared.monitor_track.load(Ordering::Relaxed))
+    }
+
+    fn record_track(&self) -> Option<TrackId> {
+        decode_track_id(self.shared.record_track.load(Ordering::Relaxed))
+    }
+
+    /// 消费实时演奏事件。播放头和录音时间戳都在音频线程里取，UI 只负责发。
+    fn handle_live(&mut self) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let monitor = self.monitor_track();
+        let record_target = self.record_track();
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        let at = self.transport.tick();
+        while let Some(event) = live.try_pop() {
+            // MIDI 回调不知道 UI 当前选中轨；没有显式 track 时落到监听轨。
+            // 录音目标也作为兜底，避免监听轨未设置时录不到键盘。
+            let target = event.track.or(monitor).or(record_target);
+            let Some(target) = target else {
+                continue;
+            };
+
+            if playing
+                && let Some(record_target) = record_target
+                && target == record_target
+                && let Some(sink) = &self.recorded
+            {
+                match event.kind {
+                    LiveEventKind::NoteOn => {
+                        sink.send(RecordedEvent {
+                            at,
+                            kind: LiveEventKind::NoteOn,
+                            key: event.key,
+                            velocity: event.velocity,
+                        });
+                    }
+                    LiveEventKind::NoteOff => {
+                        sink.send(RecordedEvent {
+                            at,
+                            kind: LiveEventKind::NoteOff,
+                            key: event.key,
+                            velocity: 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(track) = self.tracks.iter_mut().find(|track| track.id == target) {
+                match event.kind {
+                    LiveEventKind::NoteOn => track.source.note_on(0, event.key, event.velocity),
+                    LiveEventKind::NoteOff => track.source.note_off(0, event.key),
+                    LiveEventKind::AllSoundOff => track.source.all_sound_off(),
+                    LiveEventKind::ControlChange => {
+                        track.source.control_change(0, event.key, event.velocity);
+                    }
+                }
+            }
+        }
+    }
+
     /// 渲染一个不超过 [`MAX_BLOCK`] 的块，结果放在 `mix_l/mix_r`。
     fn render_chunk(&mut self, frames: usize) {
         debug_assert!(frames <= MAX_BLOCK);
         self.handle_control();
         self.apply_track_state();
+        self.handle_live();
         self.mix_l[..frames].fill(0.0);
         self.mix_r[..frames].fill(0.0);
 
@@ -524,6 +623,8 @@ impl Renderer {
 pub struct Engine {
     _stream: cpal::Stream,
     shared: Arc<Shared>,
+    live: LiveSender,
+    recorded: RecordReceiver,
     sample_rate: u32,
     channels: u16,
     device_name: String,
@@ -604,6 +705,8 @@ impl Engine {
             transport,
             tracks,
             shared,
+            live: None,
+            recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
@@ -674,6 +777,8 @@ impl Engine {
         let channels = config.channels;
 
         let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK);
+        let (live_tx, live_rx) = crate::live::channel();
+        let (record_tx, record_rx) = crate::record::channel();
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks);
         let shared = Arc::new(shared);
@@ -694,6 +799,8 @@ impl Engine {
             transport,
             tracks,
             shared: Arc::clone(&shared),
+            live: Some(live_rx),
+            recorded: Some(record_tx),
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
@@ -741,6 +848,8 @@ impl Engine {
         Ok(Self {
             _stream: stream,
             shared,
+            live: live_tx,
+            recorded: record_rx,
             sample_rate,
             channels,
             device_name,
@@ -884,6 +993,35 @@ impl Engine {
         self.shared.voices.load(Ordering::Relaxed)
     }
 
+    /// UI/MIDI 线程用来发实时 Note On/Off 的生产者句柄。
+    pub fn live_sender(&self) -> LiveSender {
+        self.live.clone()
+    }
+
+    /// 设置实时演奏落点。`None` 时 MIDI/虚拟键盘事件不会发声。
+    pub fn set_monitor_track(&self, id: Option<TrackId>) {
+        self.shared
+            .monitor_track
+            .store(encode_track_id(id), Ordering::Release);
+    }
+
+    /// 开始/停止录音。音频线程按自己的播放头给事件打时间戳。
+    pub fn set_recording(&self, id: Option<TrackId>) {
+        self.shared
+            .record_track
+            .store(encode_track_id(id), Ordering::Release);
+    }
+
+    /// UI 每帧取走音频线程录到的 note on/off 事件。
+    pub fn drain_recorded(&self) -> Vec<RecordedEvent> {
+        self.recorded.drain().collect()
+    }
+
+    /// 录音队列溢出数量；非零表示 UI 取事件太慢。
+    pub fn recorded_dropped(&self) -> usize {
+        self.recorded.dropped()
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -1017,6 +1155,7 @@ fn build_tracks(
             source: status,
         });
         nodes.push(TrackNode::new(
+            track.id,
             timeline,
             source,
             track.volume,
@@ -1027,6 +1166,16 @@ fn build_tracks(
     }
 
     (nodes, statuses)
+}
+
+fn encode_track_id(id: Option<TrackId>) -> u64 {
+    id.map_or(0, |id| id.0.saturating_add(1))
+}
+
+fn decode_track_id(value: u64) -> Option<TrackId> {
+    // 注意必须用 `then` 延迟求值：`then_some` 在 value == 0 时也会计算
+    // `value - 1`，debug 构建会在音频回调里下溢 panic。
+    (value > 0).then(|| TrackId(value - 1))
 }
 
 fn pan_gains(volume: f32, pan: f32) -> (f32, f32) {
@@ -1109,6 +1258,8 @@ mod tests {
             transport,
             tracks,
             shared: Arc::clone(&shared),
+            live: None,
+            recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
@@ -1139,6 +1290,69 @@ mod tests {
     }
 
     #[test]
+    fn zero_track_sentinel_does_not_underflow() {
+        assert_eq!(decode_track_id(0), None);
+        assert_eq!(decode_track_id(1), Some(TrackId(0)));
+        assert_eq!(decode_track_id(8), Some(TrackId(7)));
+    }
+
+    #[test]
+    fn live_note_plays_and_records_with_audio_timestamps() {
+        let mut project = internal_project();
+        project.tracks[0].clips.clear();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (live_tx, live_rx) = crate::live::channel();
+        let (record_tx, record_rx) = crate::record::channel();
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        shared
+            .record_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::clone(&shared),
+            live: Some(live_rx),
+            recorded: Some(record_tx),
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        live_tx.note_on(None, 60, 100);
+        renderer.render_chunk(512);
+        let peak = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+        assert!(peak > 0.001, "实时 Note On 没有出声，peak={peak}");
+        assert!(shared.voices.load(Ordering::Relaxed) > 0);
+
+        let recorded: Vec<_> = record_rx.drain().collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, LiveEventKind::NoteOn);
+        assert_eq!(recorded[0].at, Tick::ZERO);
+
+        live_tx.note_off(None, 60);
+        renderer.render_chunk(512);
+        let recorded: Vec<_> = record_rx.drain().collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, LiveEventKind::NoteOff);
+        assert!(recorded[0].at > Tick::ZERO, "note-off 应带音频线程时间戳");
+    }
+
+    #[test]
     fn shared_track_state_drives_mute_and_solo() {
         let mut project = internal_project();
         let mut second = project.tracks[0].clone();
@@ -1160,6 +1374,8 @@ mod tests {
             transport,
             tracks,
             shared: Arc::new(shared),
+            live: None,
+            recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
@@ -1242,6 +1458,8 @@ mod tests {
             transport,
             tracks,
             shared,
+            live: None,
+            recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
@@ -1279,6 +1497,8 @@ mod tests {
             transport,
             tracks,
             shared,
+            live: None,
+            recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),

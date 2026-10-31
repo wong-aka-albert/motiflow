@@ -158,9 +158,9 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         app.stop();
         ui.ctx().request_repaint();
     }
-    if btn(ui, &mut x, "rec", Icon::Record, false, REC).clicked() {
-        // 录音要等 M2 的 MIDI 时间戳/写 clip 后才开放，先明确告知，不做假状态。
-        app.status_hint = "录音功能在 M2 实现（需要 MIDI 输入 + 写 clip）".to_owned();
+    if btn(ui, &mut x, "rec", Icon::Record, app.recording, REC).clicked() {
+        app.toggle_recording();
+        ui.ctx().request_repaint();
     }
     if btn(ui, &mut x, "end", Icon::End, false, TEXT_DIM).clicked() {
         app.seek_end();
@@ -209,8 +209,30 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     );
     x += 11.0;
 
-    btn(ui, &mut x, "undo", Icon::Undo, false, TEXT_DIM);
-    btn(ui, &mut x, "redo", Icon::Redo, false, TEXT_DIM);
+    if btn(
+        ui,
+        &mut x,
+        "undo",
+        Icon::Undo,
+        !app.undo_stack.is_empty(),
+        TEXT_DIM,
+    )
+    .clicked()
+    {
+        app.undo();
+    }
+    if btn(
+        ui,
+        &mut x,
+        "redo",
+        Icon::Redo,
+        !app.redo_stack.is_empty(),
+        TEXT_DIM,
+    )
+    .clicked()
+    {
+        app.redo();
+    }
 
     x += 5.0;
     p.line_segment(
@@ -219,9 +241,30 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     );
     x += 11.0;
 
-    btn(ui, &mut x, "magnet", Icon::Magnet, true, TEXT_DIM);
+    if btn(ui, &mut x, "magnet", Icon::Magnet, true, TEXT_DIM).clicked() {
+        app.snap_beats = match app.snap_beats {
+            value if value <= 0.25 => 0.5,
+            value if value <= 0.5 => 1.0,
+            _ => 0.25,
+        };
+        app.status_hint = format!("吸附：{} 拍", app.snap_beats);
+    }
+    let snap_text = if app.snap_beats <= 0.25 {
+        "1/16"
+    } else if app.snap_beats <= 0.5 {
+        "1/8"
+    } else {
+        "1/4"
+    };
     let r = Rect::from_min_size(pos2(x + 2.0, fy), Vec2::new(52.0, fh));
-    widgets::plain_field(ui, r, "snap", "1/4");
+    if widgets::plain_field(ui, r, "snap", snap_text).clicked() {
+        app.snap_beats = match app.snap_beats {
+            value if value <= 0.25 => 0.5,
+            value if value <= 0.5 => 1.0,
+            _ => 0.25,
+        };
+        app.status_hint = format!("吸附：{} 拍", app.snap_beats);
+    }
     x += 54.0;
 
     // 右侧缩放
@@ -541,6 +584,11 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         ("音色", track.instr.to_string(), TEXT),
         ("音量", format!("{}%", track.vol), ACCENT),
         ("声像", track.pan.to_string(), TEXT),
+        (
+            "录音准备",
+            if track.armed { "ON" } else { "OFF" }.to_owned(),
+            if track.armed { REC } else { TEXT_FAINT },
+        ),
     ];
     let mut y = sep_y + 10.0;
     for (label, value, color) in rows {
@@ -563,6 +611,166 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             0.0,
         );
         y += 25.0;
+    }
+}
+
+fn midi_popup(app: &mut App, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.midi_popup = false;
+        return;
+    }
+    let names = app.midi.devices.clone();
+    let selected = app.midi.selected.clone();
+    let error = app.midi.error.clone();
+    let pos = app.midi_popup_pos;
+    let width = 268.0;
+    let row_h = 24.0;
+    let height = 28.0
+        + (names.len().max(1) as f32) * row_h
+        + 26.0
+        + if error.is_some() { 22.0 } else { 0.0 };
+    let mut action: Option<Result<String, ()>> = None;
+
+    egui::Area::new(egui::Id::new("midi_popup_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(&ctx, |ui| {
+            let rect = Rect::from_min_size(pos, Vec2::new(width, height));
+            ui.set_clip_rect(rect.expand(2.0));
+            let pp = ui.painter();
+            glow(
+                pp,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            pp.rect_filled(rect, CornerRadius::same(7), BG1);
+            pp.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                pp,
+                pos2(rect.left() + 12.0, rect.top() + 14.0),
+                Align2::LEFT_CENTER,
+                "MIDI 输入设备",
+                fbd(9.5),
+                TEXT_FAINT,
+                0.6,
+            );
+
+            let mut y = rect.top() + 28.0;
+            if names.is_empty() {
+                text(
+                    pp,
+                    pos2(rect.left() + 12.0, y + 12.0),
+                    Align2::LEFT_CENTER,
+                    "没有发现 MIDI 输入",
+                    f(10.5),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                y += row_h;
+            }
+            for (index, name) in names.iter().enumerate() {
+                let row = Rect::from_min_size(
+                    pos2(rect.left() + 6.0, y),
+                    Vec2::new(rect.width() - 12.0, row_h),
+                );
+                let resp =
+                    ui.interact(row, ui.scope_id().with(("midi_dev", index)), Sense::click());
+                let active = selected.as_deref() == Some(name.as_str());
+                if active {
+                    pp.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.14));
+                } else if resp.hovered() {
+                    pp.rect_filled(row, CornerRadius::same(4), HOVER);
+                }
+                pp.circle_filled(
+                    pos2(row.left() + 9.0, row.center().y),
+                    2.5,
+                    if active { GREEN } else { TEXT_FAINT },
+                );
+                text_elided(
+                    pp,
+                    pos2(row.left() + 20.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    name,
+                    f(10.5),
+                    if active || resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_DIM
+                    },
+                    0.0,
+                    row.width() - 28.0,
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    action = Some(Ok(name.clone()));
+                }
+                y += row_h;
+            }
+
+            let refresh = Rect::from_min_size(
+                pos2(rect.left() + 6.0, y + 2.0),
+                Vec2::new(rect.width() - 12.0, row_h),
+            );
+            let resp = ui.interact(refresh, ui.scope_id().with("midi_refresh"), Sense::click());
+            if resp.hovered() {
+                pp.rect_filled(refresh, CornerRadius::same(4), HOVER);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text(
+                pp,
+                pos2(refresh.left() + 14.0, refresh.center().y),
+                Align2::LEFT_CENTER,
+                "↻ 重新扫描设备",
+                f(10.5),
+                if resp.hovered() { TEXT } else { TEXT_DIM },
+                0.0,
+            );
+            if resp.clicked() {
+                action = Some(Err(()));
+            }
+
+            if let Some(error) = &error {
+                text_elided(
+                    pp,
+                    pos2(rect.left() + 12.0, rect.bottom() - 12.0),
+                    Align2::LEFT_CENTER,
+                    error,
+                    f(9.0),
+                    REC,
+                    0.0,
+                    rect.width() - 24.0,
+                );
+            }
+        });
+
+    match action {
+        Some(Ok(name)) => {
+            app.midi.select(&name);
+            app.midi_popup = false;
+            app.status_hint = match &app.midi.error {
+                Some(error) => format!("MIDI：{error}"),
+                None => format!("MIDI 输入：{name}"),
+            };
+        }
+        Some(Err(())) => {
+            app.midi.refresh();
+            app.status_hint = if app.midi.devices.is_empty() {
+                "没有发现 MIDI 输入设备".to_owned()
+            } else {
+                format!("发现 {} 个 MIDI 输入设备", app.midi.devices.len())
+            };
+        }
+        None => {}
     }
 }
 
@@ -602,19 +810,27 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         egui::StrokeKind::Inside,
     );
     let dot = pos2(pick.left() + 10.0, pick.center().y);
-    glow(
-        &p,
-        Rect::from_center_size(dot, Vec2::splat(5.0)).expand(2.0),
-        CornerRadius::same(3),
-        alpha(GREEN, 0.7),
-        5.0,
-    );
-    p.circle_filled(dot, 2.5, GREEN);
+    let connected = app.midi.is_connected();
+    if connected {
+        glow(
+            &p,
+            Rect::from_center_size(dot, Vec2::splat(5.0)).expand(2.0),
+            CornerRadius::same(3),
+            alpha(GREEN, 0.7),
+            5.0,
+        );
+    }
+    p.circle_filled(dot, 2.5, if connected { GREEN } else { TEXT_FAINT });
+    let device_text = app
+        .midi
+        .selected
+        .clone()
+        .unwrap_or_else(|| "无设备（点此选择）".to_owned());
     text_elided(
         &p,
         pos2(pick.left() + 21.0, pick.center().y),
         Align2::LEFT_CENTER,
-        "Arturia KeyStep 37",
+        &device_text,
         f(10.5),
         if hot { TEXT } else { TEXT_DIM },
         0.0,
@@ -630,12 +846,38 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if resp.clicked() {
-        app.midi_device = (app.midi_device + 1) % 2;
-        app.status_hint = if app.midi_device == 0 {
-            "MIDI 输入：Arturia KeyStep 37".to_owned()
-        } else {
-            "MIDI 输入：无设备（虚拟键盘仍可点）".to_owned()
-        };
+        app.midi_popup = !app.midi_popup;
+        app.midi_popup_pos = pos2(
+            pick.left(),
+            (pick.top() - (app.midi.devices.len().max(1) as f32 * 24.0 + 68.0)).max(8.0),
+        );
+    }
+
+    // 力度 / 八度 / 电脑键盘提示（键盘面板只有 72pt 高，必须贴着底边放）
+    let info_y = pick.bottom() + 3.0;
+    let mut velocity = app.note_velocity as f32;
+    let vel_rect = Rect::from_min_max(
+        pos2(side.left() + 10.0, info_y + 10.0),
+        pos2(side.right() - 10.0, info_y + 13.0),
+    );
+    widgets::slider(ui, vel_rect, "key_velocity", &mut velocity, 1.0, 127.0);
+    app.note_velocity = velocity.round().clamp(1.0, 127.0) as u8;
+    text_elided(
+        &p,
+        pos2(side.left() + 10.0, info_y),
+        Align2::LEFT_CENTER,
+        format!(
+            "力度 {} · 八度 C{} · A–; 演奏",
+            app.note_velocity, app.octave
+        ),
+        f(8.5),
+        TEXT_FAINT,
+        0.0,
+        side.width() - 20.0,
+    );
+
+    if app.midi_popup {
+        midi_popup(app, ui);
     }
 
     // 88 键
@@ -660,7 +902,6 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
     }
 
     let now = ui.input(|i| i.time);
-    let pressed = app.pressed_key.map(|(k, _)| k);
 
     for (i, &midi) in whites.iter().enumerate() {
         let r = Rect::from_min_max(
@@ -668,7 +909,7 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
             pos2(area.left() + (i + 1) as f32 * white_w, area.bottom()),
         );
         let resp = ui.interact(r, ui.scope_id().with(("wk", midi)), Sense::click());
-        let down = pressed == Some(midi);
+        let down = app.held_notes.contains(&midi);
         let (top, bottom) = if down {
             (ACCENT, Color32::from_rgb(0xc9, 0x6f, 0x2c))
         } else if resp.hovered() {
@@ -708,9 +949,12 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.clicked() {
+        let pointer_down = resp.is_pointer_button_down_on();
+        if pointer_down && app.mouse_notes.insert(midi) {
+            app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
-            app.status_hint = format!("按下 {} · MIDI {}", note_name(midi), midi);
+        } else if !pointer_down && app.mouse_notes.remove(&midi) {
+            app.note_off(midi);
         }
     }
 
@@ -723,7 +967,7 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
             pos2(cx + black_w / 2.0, area.top() + black_h),
         );
         let resp = ui.interact(r, ui.scope_id().with(("bk", midi)), Sense::click());
-        let down = pressed == Some(midi);
+        let down = app.held_notes.contains(&midi);
         let (top, bottom) = if down {
             (
                 Color32::from_rgb(0xc9, 0x6f, 0x2c),
@@ -757,9 +1001,12 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.clicked() {
+        let pointer_down = resp.is_pointer_button_down_on();
+        if pointer_down && app.mouse_notes.insert(midi) {
+            app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
-            app.status_hint = format!("按下 {} · MIDI {}", note_name(midi), midi);
+        } else if !pointer_down && app.mouse_notes.remove(&midi) {
+            app.note_off(midi);
         }
     }
 }
@@ -772,26 +1019,40 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
     let cy = rect.center().y;
 
     let led = pos2(rect.left() + 13.5, cy);
-    if app.playing {
+    let status_text = if app.recording {
+        "录音中"
+    } else if app.playing {
+        "播放中"
+    } else {
+        "就绪"
+    };
+    let status_color = if app.recording {
+        REC
+    } else if app.playing {
+        ACCENT
+    } else {
+        TEXT_FAINT
+    };
+    if app.playing || app.recording {
         glow(
             &p,
             Rect::from_center_size(led, Vec2::splat(5.0)).expand(2.0),
             CornerRadius::same(3),
-            alpha(ACCENT, 0.7),
+            alpha(status_color, 0.7),
             5.0,
         );
     }
-    p.circle_filled(led, 2.5, if app.playing { ACCENT } else { TEXT_FAINT });
+    p.circle_filled(led, 2.5, status_color);
     text(
         &p,
         pos2(rect.left() + 21.0, cy),
         Align2::LEFT_CENTER,
-        if app.playing { "播放中" } else { "就绪" },
+        status_text,
         fsb(9.5),
-        TEXT_DIM,
+        if app.recording { REC } else { TEXT_DIM },
         0.0,
     );
-    let status_w = text_size(&p, "播放中", fsb(9.5), 0.0).x;
+    let status_w = text_size(&p, status_text, fsb(9.5), 0.0).x;
     text(
         &p,
         pos2(rect.left() + 21.0 + status_w + 14.0, cy),
@@ -804,13 +1065,25 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
 
     let pos_text = app.position_text();
     let audio_text = app.audio_status_text();
+    let midi_text = app
+        .midi
+        .selected
+        .clone()
+        .unwrap_or_else(|| "MIDI 未连接".to_owned());
+    let voice_text = app
+        .audio
+        .as_ref()
+        .map(|audio| format!("v={}", audio.engine.active_voices()))
+        .unwrap_or_else(|| "v=0".to_owned());
     let build = if app.audio.is_some() {
-        "M1 AUDIO"
+        "M2 MIDI"
     } else {
         "NO AUDIO"
     };
     let items = [
+        (midi_text.as_str(), f(9.5), TEXT_FAINT),
         (audio_text.as_str(), f(9.5), TEXT_FAINT),
+        (voice_text.as_str(), f(9.5), TEXT_FAINT),
         (pos_text.as_str(), f(9.5), TEXT_FAINT),
         (build, fbd(9.5), ACCENT),
     ];
