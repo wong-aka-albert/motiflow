@@ -295,12 +295,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(x, row.top() + 4.0),
                 pos2(x + w, row.top() + 4.0 + (TRACK_H - 9.0)),
             );
+            let recording_clip = app.recording && app.record_clip == Some((ti, ci));
+            let clip_color = if recording_clip { REC } else { tcolor };
             let resp = ui.interact(
                 r,
                 ui.scope_id().with(("clip", ti, ci)),
                 Sense::click_and_drag(),
             );
-            if resp.hovered() {
+            if resp.hovered() && !recording_clip {
                 let near_edge = resp.hover_pos().is_some_and(|pos| pos.x >= r.right() - 7.0);
                 ui.ctx().set_cursor_icon(if near_edge {
                     CursorIcon::ResizeHorizontal
@@ -308,7 +310,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     CursorIcon::Grab
                 });
             }
-            if resp.clicked() {
+            if !recording_clip && resp.clicked() {
                 app.selected_track = Some(ti);
                 app.editor_clip = (ti, ci);
                 app.selected_note = None;
@@ -318,17 +320,18 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 );
                 ui.ctx().request_repaint();
             }
-            if resp.double_clicked() {
+            if !recording_clip && resp.double_clicked() {
                 app.selected_track = Some(ti);
                 app.editor_clip = (ti, ci);
                 app.editor_open = true;
                 app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
                 ui.ctx().request_repaint();
             }
-            if resp.secondary_clicked() {
+            if !recording_clip && resp.secondary_clicked() {
                 delete_clip = Some((ti, ci));
             }
-            if resp.drag_started()
+            if !recording_clip
+                && resp.drag_started()
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let mode = if ptr.x >= r.right() - 7.0 {
@@ -349,7 +352,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     changed: false,
                 });
             }
-            if resp.dragged()
+            if !recording_clip
+                && resp.dragged()
                 && let Some(drag) = app.clip_drag.clone()
                 && drag.track == ti
                 && drag.clip == ci
@@ -382,17 +386,27 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                 }
             }
-            if resp.drag_stopped()
+            if !recording_clip
+                && resp.drag_stopped()
                 && let Some(drag) = app.clip_drag.take()
             {
                 clip_rebuild |= drag.changed;
             }
 
-            vgrad(&lane_p, r, rgba(0xffffff, 0.07), rgba(0xffffff, 0.012));
+            vgrad(
+                &lane_p,
+                r,
+                if recording_clip {
+                    alpha(REC, 0.16)
+                } else {
+                    rgba(0xffffff, 0.07)
+                },
+                rgba(0xffffff, 0.012),
+            );
             lane_p.rect_stroke(
                 r,
                 CornerRadius::same(4),
-                Stroke::new(1.0, tcolor),
+                Stroke::new(1.0, clip_color),
                 egui::StrokeKind::Inside,
             );
             lane_p.rect_filled(
@@ -403,15 +417,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     sw: 2,
                     se: 0,
                 },
-                tcolor,
+                clip_color,
             );
             text_elided(
                 &lane_p,
                 pos2(r.left() + 5.0, r.top() + 4.0),
                 Align2::LEFT_CENTER,
-                tname,
+                if recording_clip { "● REC" } else { tname },
                 fsb(8.0),
-                tcolor,
+                clip_color,
                 0.0,
                 r.width() - 10.0,
             );
@@ -431,7 +445,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     lane_p.rect_filled(
                         Rect::from_min_size(pos2(nx, ny), Vec2::new(nw, 2.0)),
                         CornerRadius::same(1),
-                        alpha(tcolor, 0.62),
+                        alpha(clip_color, 0.78),
                     );
                 }
             }
@@ -657,6 +671,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let (editor_ti, editor_ci) = app.editor_clip;
+    let recording_clip = app.recording && app.record_clip == Some((editor_ti, editor_ci));
     let mut header_rebuild = false;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
@@ -719,16 +734,21 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         CornerRadius::same(2),
         track_color,
     );
+    let title = if recording_clip {
+        "● 录音中"
+    } else {
+        "未命名片段"
+    };
     text(
         &p,
         pos2(head.left() + 25.0, head.center().y),
         Align2::LEFT_CENTER,
-        "未命名片段",
+        title,
         fsb(10.5),
-        TEXT,
+        if recording_clip { REC } else { TEXT },
         0.0,
     );
-    let title_w = text_size(&p, "未命名片段", fsb(10.5), 0.0).x;
+    let title_w = text_size(&p, title, fsb(10.5), 0.0).x;
 
     // 右侧：关闭 + 两个缩放
     let close = Rect::from_min_size(

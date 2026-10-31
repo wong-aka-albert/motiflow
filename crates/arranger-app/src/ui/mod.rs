@@ -112,6 +112,9 @@ pub struct App {
     pub recording: bool,
     pub record_start: Tick,
     pub recorded_events: Vec<RecordedEvent>,
+    /// 录音时先放进工程里的临时 clip；不重建引擎，所以它不会回放，
+    /// 只用于编排区/钢琴卷帘实时显示。停止时原地收尾，不重复创建。
+    pub record_clip: Option<(usize, usize)>,
 
     /// 编辑与撤销。
     pub undo_stack: Vec<data::Project>,
@@ -224,6 +227,7 @@ impl App {
             armed_track,
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
+            record_clip: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             selected_note: None,
@@ -280,6 +284,9 @@ impl App {
             ctx.request_repaint();
         }
         self.drain_recorded_events();
+        if self.recording {
+            self.update_recording_clip();
+        }
 
         if self.held_notes.is_empty() {
             if let Some((_, t)) = self.pressed_key
@@ -359,13 +366,13 @@ impl App {
         if record {
             self.toggle_recording();
         }
-        if undo {
+        if undo && !self.recording {
             self.undo();
         }
-        if redo {
+        if redo && !self.recording {
             self.redo();
         }
-        if copy {
+        if copy && !self.recording {
             let (track, clip) = self.editor_clip;
             if let Some(clip) = self
                 .project
@@ -377,7 +384,7 @@ impl App {
                 self.status_hint = "已复制片段".to_owned();
             }
         }
-        if paste || duplicate {
+        if (paste || duplicate) && !self.recording {
             let source = if paste {
                 self.clip_clipboard.clone()
             } else {
@@ -558,6 +565,43 @@ impl App {
         }
     }
 
+    /// 录音中把已收到的事件实时写进临时 clip；只改 UI 工程，不重建音频，
+    /// 所以不会打断正在录的播放。停止时才把它变成正式 clip。
+    fn update_recording_clip(&mut self) {
+        let Some((ti, ci)) = self.record_clip else {
+            return;
+        };
+        let (end_at, bar_ticks) = match &self.audio {
+            Some(audio) => (
+                audio.engine.position(),
+                audio
+                    .project
+                    .meter
+                    .ts_at(self.record_start)
+                    .ticks_per_bar()
+                    .max(1),
+            ),
+            None => (self.record_start, (4 * PPQ).max(1)),
+        };
+        let preview = recording_clip_from_events(
+            &self.recorded_events,
+            self.record_start,
+            end_at,
+            bar_ticks,
+            self.project.bars,
+        );
+        let Some(clip) = self
+            .project
+            .tracks
+            .get_mut(ti)
+            .and_then(|track| track.clips.get_mut(ci))
+        else {
+            self.record_clip = None;
+            return;
+        };
+        *clip = preview;
+    }
+
     pub fn position_text(&self) -> String {
         if let Some(audio) = &self.audio {
             return audio
@@ -691,7 +735,7 @@ impl App {
         if index >= self.project.tracks.len() {
             return;
         }
-        let (track_id, position) = {
+        let (track_id, position, bar_ticks) = {
             let Some(audio) = &self.audio else {
                 self.status_hint = self
                     .audio_error
@@ -700,11 +744,33 @@ impl App {
                     .unwrap_or_else(|| "无法录音：音频未就绪".to_owned());
                 return;
             };
-            (audio.project.tracks[index].id, audio.engine.position())
+            let position = audio.engine.position();
+            (
+                audio.project.tracks[index].id,
+                position,
+                audio.project.meter.ts_at(position).ticks_per_bar().max(1),
+            )
         };
         if !self.project.tracks[index].armed {
             self.toggle_track_arm(index);
         }
+        // 先把空 clip 放进 UI 工程。录音期间不重建引擎，所以它不会回放，
+        // 但编排区和钢琴卷帘能立刻看到它，并随着音符输入实时变长。
+        self.push_undo();
+        let clip_start_tick = position.0.div_euclid(bar_ticks) * bar_ticks;
+        let start_bar = (clip_start_tick / bar_ticks).max(0) as usize;
+        let clip = data::Clip {
+            start_bar,
+            len_bars: 1,
+            notes: Vec::new(),
+        };
+        let track = &mut self.project.tracks[index];
+        track.clips.push(clip);
+        let clip_index = track.clips.len() - 1;
+        self.record_clip = Some((index, clip_index));
+        self.editor_clip = (index, clip_index);
+        self.editor_open = true;
+        self.selected_note = None;
         self.selected_track = Some(index);
         self.recorded_events.clear();
         self.record_start = position;
@@ -742,16 +808,16 @@ impl App {
         self.recording = false;
         self.playing = false;
         let events = std::mem::take(&mut self.recorded_events);
-        let Some(index) = self.armed_track.or(self.selected_track) else {
+        let preview_clip = self.record_clip.take();
+        let Some(index) = preview_clip
+            .map(|(ti, _)| ti)
+            .or(self.armed_track)
+            .or(self.selected_track)
+        else {
             self.status_hint = "录音停止：没有录音目标轨".to_owned();
             return;
         };
         if index >= self.project.tracks.len() {
-            return;
-        }
-        let notes = pair_recorded_notes(&events, stop_at);
-        if notes.is_empty() {
-            self.status_hint = "录音停止：没有收到音符".to_owned();
             return;
         }
         let bar_ticks = self
@@ -760,37 +826,57 @@ impl App {
             .map(|audio| audio.project.meter.ts_at(self.record_start).ticks_per_bar())
             .unwrap_or(4 * PPQ)
             .max(1);
-        self.push_undo();
-        let clip_start_tick = self.record_start.0.div_euclid(bar_ticks) * bar_ticks;
-        let start_bar = (clip_start_tick / bar_ticks).max(0) as usize;
-        let mut clip_notes = Vec::with_capacity(notes.len());
-        let mut end_tick = stop_at.0.max(clip_start_tick + bar_ticks);
-        for note in &notes {
-            let at = (note.at.0 - clip_start_tick).max(0);
-            end_tick = end_tick.max(note.at.0 + note.length.0);
-            clip_notes.push(data::ClipNote {
-                pitch: note.key as i32,
-                beat: at as f32 / PPQ as f32,
-                len: (note.length.0.max(1) as f32 / PPQ as f32).max(1.0 / PPQ as f32),
-                vel: note.velocity,
-            });
+        let clip = recording_clip_from_events(
+            &events,
+            self.record_start,
+            stop_at,
+            bar_ticks,
+            self.project.bars,
+        );
+        if clip.notes.is_empty() {
+            if let Some((ti, ci)) = preview_clip
+                && let Some(track) = self.project.tracks.get_mut(ti)
+                && ci < track.clips.len()
+            {
+                track.clips.remove(ci);
+                if self.editor_clip == (ti, ci) {
+                    self.editor_clip = (ti, track.clips.len().saturating_sub(1));
+                }
+            }
+            self.status_hint = "录音停止：没有收到音符".to_owned();
+            return;
         }
-        let bars = ((end_tick - clip_start_tick + bar_ticks - 1) / bar_ticks).max(1) as usize;
-        let len_bars = bars.min(self.project.bars.saturating_sub(start_bar).max(1));
-        let clip = data::Clip {
-            start_bar,
-            len_bars,
-            notes: clip_notes,
+        let len_bars = clip.len_bars;
+        let note_count = clip.notes.len();
+
+        // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
+        let existing_target = preview_clip.filter(|(ti, ci)| {
+            self.project
+                .tracks
+                .get(*ti)
+                .is_some_and(|track| *ci < track.clips.len())
+        });
+        let (ti, ci) = if let Some((ti, ci)) = existing_target {
+            if let Some(existing) = self
+                .project
+                .tracks
+                .get_mut(ti)
+                .and_then(|track| track.clips.get_mut(ci))
+            {
+                *existing = clip;
+            }
+            (ti, ci)
+        } else {
+            let track = &mut self.project.tracks[index];
+            track.clips.push(clip);
+            (index, track.clips.len() - 1)
         };
-        let track = &mut self.project.tracks[index];
-        track.clips.push(clip);
-        let clip_index = track.clips.len() - 1;
-        self.selected_track = Some(index);
-        self.editor_clip = (index, clip_index);
+        self.selected_track = Some(ti);
+        self.editor_clip = (ti, ci);
         self.editor_open = true;
         self.selected_note = None;
         self.rebuild_audio();
-        self.status_hint = format!("录音完成：{} 个音符 · {} 小节", notes.len(), len_bars);
+        self.status_hint = format!("录音完成：{note_count} 个音符 · {len_bars} 小节");
     }
 
     pub fn push_undo(&mut self) {
@@ -846,6 +932,11 @@ impl App {
 
     /// 把 UI 工程重新装进音频引擎。结构性编辑后调用；拖动过程中不要调。
     pub fn rebuild_audio(&mut self) {
+        if self.recording {
+            // 录音期间不能重建音频，否则会打断正在录的 transport；
+            // 临时 clip 只是 UI 预览，本来就还没有进引擎。
+            return;
+        }
         let was_playing = self
             .audio
             .as_ref()
@@ -1008,6 +1099,41 @@ struct RecordedNote {
     key: u8,
     velocity: u8,
     length: Tick,
+}
+
+/// 把录音事件压成一根 UI clip。录音预览和停止收尾共用同一套转换，
+/// 避免“预览里有、停止后少一拍”的两套逻辑。
+fn recording_clip_from_events(
+    events: &[RecordedEvent],
+    record_start: Tick,
+    end_at: Tick,
+    bar_ticks: i64,
+    project_bars: usize,
+) -> data::Clip {
+    let bar_ticks = bar_ticks.max(1);
+    let clip_start_tick = record_start.0.div_euclid(bar_ticks) * bar_ticks;
+    let start_bar =
+        ((clip_start_tick / bar_ticks).max(0) as usize).min(project_bars.saturating_sub(1));
+    let notes = pair_recorded_notes(events, end_at);
+    let mut end_tick = end_at.0.max(clip_start_tick + bar_ticks);
+    let mut clip_notes = Vec::with_capacity(notes.len());
+    for note in &notes {
+        let at = (note.at.0 - clip_start_tick).max(0);
+        end_tick = end_tick.max(note.at.0 + note.length.0);
+        clip_notes.push(data::ClipNote {
+            pitch: note.key as i32,
+            beat: at as f32 / PPQ as f32,
+            len: (note.length.0.max(1) as f32 / PPQ as f32).max(1.0 / PPQ as f32),
+            vel: note.velocity,
+        });
+    }
+    let bars = ((end_tick - clip_start_tick + bar_ticks - 1) / bar_ticks).max(1) as usize;
+    let len_bars = bars.min(project_bars.saturating_sub(start_bar).max(1));
+    data::Clip {
+        start_bar,
+        len_bars,
+        notes: clip_notes,
+    }
 }
 
 fn pair_recorded_notes(events: &[RecordedEvent], stop_at: Tick) -> Vec<RecordedNote> {
@@ -1211,6 +1337,32 @@ mod tests {
         let notes = pair_recorded_notes(&events, Tick(500));
         assert_eq!(notes[0].at, Tick(100));
         assert_eq!(notes[0].length, Tick(400));
+    }
+
+    #[test]
+    fn recording_clip_is_visible_while_note_is_still_held() {
+        // 录音预览：note 还没松开时，也要以当前播放头为结尾出现在 clip 里。
+        let events = [event(120, LiveEventKind::NoteOn, 60)];
+        let clip = recording_clip_from_events(&events, Tick::ZERO, Tick(960), 3840, 8);
+        assert_eq!(clip.start_bar, 0);
+        assert_eq!(clip.len_bars, 1);
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].pitch, 60);
+        assert!((clip.notes[0].beat - 0.125).abs() < 1e-6);
+        assert!((clip.notes[0].len - 0.875).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recording_clip_starts_at_the_bar_of_record_start() {
+        let events = [
+            event(3840 + 240, LiveEventKind::NoteOn, 62),
+            event(3840 + 480, LiveEventKind::NoteOff, 62),
+        ];
+        let clip = recording_clip_from_events(&events, Tick(3840 + 100), Tick(7680), 3840, 8);
+        assert_eq!(clip.start_bar, 1);
+        assert_eq!(clip.len_bars, 1);
+        assert!((clip.notes[0].beat - 0.25).abs() < 1e-6);
+        assert!((clip.notes[0].len - 0.25).abs() < 1e-6);
     }
 
     #[test]
