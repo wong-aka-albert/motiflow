@@ -172,14 +172,16 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         Save,
         SaveAs,
         ImportInstrument,
+        ImportInstrumentDir,
         Recent(PathBuf),
     }
-    let commands: [(&str, &str, Action); 5] = [
+    let commands: [(&str, &str, Action); 6] = [
         ("新建工程", "Ctrl+N", Action::New),
         ("打开工程…", "Ctrl+O", Action::Open),
         ("保存", "Ctrl+S", Action::Save),
         ("另存为…", "Ctrl+Shift+S", Action::SaveAs),
         ("导入音源…", "", Action::ImportInstrument),
+        ("导入音源目录…", "", Action::ImportInstrumentDir),
     ];
     let recents: Vec<PathBuf> = app.recent.iter().take(5).cloned().collect();
 
@@ -339,6 +341,7 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             Action::Save => app.save_project(),
             Action::SaveAs => app.save_as_dialog(),
             Action::ImportInstrument => app.open_import_dialog(),
+            Action::ImportInstrumentDir => app.open_import_dir_dialog(),
             // 最近工程同样要过「未保存改动」这一关。
             Action::Recent(path) => app.request_action(super::PendingAction::Open(path)),
         }
@@ -502,214 +505,6 @@ fn dialog_button(
 }
 
 /// 工程打开/另存为对话框。路径用 egui TextEdit 叠层，其余自绘。
-pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
-    let Some(mut dialog) = app.file_dialog.clone() else {
-        return;
-    };
-    use super::FileDialogMode;
-    let open = matches!(dialog.mode, FileDialogMode::Open);
-    let import = matches!(dialog.mode, FileDialogMode::ImportInstrument);
-    let title = match dialog.mode {
-        FileDialogMode::Open => "打开工程",
-        FileDialogMode::SaveAs => "另存为",
-        FileDialogMode::ImportInstrument => "导入音源",
-    };
-    let confirm_label = match dialog.mode {
-        FileDialogMode::Open => "打开",
-        FileDialogMode::SaveAs => "保存",
-        FileDialogMode::ImportInstrument => "导入",
-    };
-    let screen = ctx.content_rect();
-    let height = if open {
-        310.0
-    } else if import {
-        208.0
-    } else {
-        170.0
-    };
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(470.0, height));
-    let input_rect = Rect::from_min_size(
-        pos2(rect.left() + 16.0, rect.top() + 56.0),
-        Vec2::new(rect.width() - 32.0, 26.0),
-    );
-    let input_id = egui::Id::new("file_dialog_path");
-    let files = if open {
-        super::storage::list(&super::storage::default_dir())
-    } else {
-        Vec::new()
-    };
-    let mut confirm = false;
-    let mut cancel = false;
-
-    egui::Area::new(egui::Id::new("file_dialog_area"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.set_clip_rect(screen);
-            // 全屏遮罩：挡住下面所有面板的点击。
-            let _overlay =
-                ui.interact(screen, egui::Id::new("file_dialog_overlay"), Sense::click());
-            let painter = ui.painter().clone();
-            let p = &painter;
-            p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(150));
-            glow(
-                p,
-                rect.translate(Vec2::new(0.0, 6.0)),
-                CornerRadius::same(9),
-                rgba(0x000000, 0.65),
-                16.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(9), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(9),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
-            text(
-                p,
-                pos2(rect.left() + 16.0, rect.top() + 21.0),
-                Align2::LEFT_CENTER,
-                title,
-                fbd(11.0),
-                TEXT,
-                0.0,
-            );
-            text(
-                p,
-                pos2(rect.left() + 16.0, rect.top() + 43.0),
-                Align2::LEFT_CENTER,
-                "路径",
-                f(9.0),
-                TEXT_FAINT,
-                0.0,
-            );
-
-            if ui.memory(|m| m.focused()).is_none() {
-                ui.memory_mut(|m| m.request_focus(input_id));
-            }
-            let edit = ui.put(
-                input_rect,
-                egui::TextEdit::singleline(&mut dialog.path)
-                    .id(input_id)
-                    .font(egui::FontId::proportional(12.0)),
-            );
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                confirm = true;
-            }
-
-            if import {
-                text(
-                    p,
-                    pos2(rect.left() + 16.0, rect.top() + 96.0),
-                    Align2::LEFT_CENTER,
-                    "填 .sfz 文件或音色目录（目录会扫出里面的 .sfz）",
-                    f(9.5),
-                    TEXT_FAINT,
-                    0.0,
-                );
-                text(
-                    p,
-                    pos2(rect.left() + 16.0, rect.top() + 114.0),
-                    Align2::LEFT_CENTER,
-                    "只登记路径，不复制采样；导入后直接挂到选中的轨道",
-                    f(9.5),
-                    TEXT_FAINT,
-                    0.0,
-                );
-            }
-
-            if open {
-                let dir = super::storage::default_dir();
-                let mut y = rect.top() + 96.0;
-                text(
-                    p,
-                    pos2(rect.left() + 16.0, y),
-                    Align2::LEFT_CENTER,
-                    format!("{}（点击文件填入路径）", dir.display()),
-                    f(9.0),
-                    TEXT_FAINT,
-                    0.0,
-                );
-                y += 17.0;
-                if files.is_empty() {
-                    text(
-                        p,
-                        pos2(rect.left() + 16.0, y + 9.0),
-                        Align2::LEFT_CENTER,
-                        "目录里还没有 .arranger 工程",
-                        f(10.0),
-                        TEXT_FAINT,
-                        0.0,
-                    );
-                }
-                for (index, file) in files.iter().take(5).enumerate() {
-                    let row = Rect::from_min_size(
-                        pos2(rect.left() + 12.0, y + index as f32 * 24.0),
-                        Vec2::new(rect.width() - 24.0, 24.0),
-                    );
-                    let resp = ui.interact(row, egui::Id::new(("file_row", index)), Sense::click());
-                    let selected = dialog.path == file.display().to_string();
-                    if selected {
-                        p.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.16));
-                    } else if resp.hovered() {
-                        p.rect_filled(row, CornerRadius::same(4), HOVER);
-                    }
-                    text_elided(
-                        p,
-                        pos2(row.left() + 8.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        file.display().to_string(),
-                        f(10.5),
-                        if selected { ACCENT } else { TEXT_DIM },
-                        0.0,
-                        row.width() - 16.0,
-                    );
-                    if resp.clicked() {
-                        dialog.path = file.display().to_string();
-                    }
-                }
-            }
-
-            if let Some(error) = &dialog.error {
-                text_elided(
-                    p,
-                    pos2(rect.left() + 16.0, rect.bottom() - 45.0),
-                    Align2::LEFT_CENTER,
-                    error,
-                    f(9.5),
-                    REC,
-                    0.0,
-                    rect.width() - 32.0,
-                );
-            }
-
-            let confirm_rect = Rect::from_min_size(
-                pos2(rect.right() - 16.0 - 92.0, rect.bottom() - 16.0 - 26.0),
-                Vec2::new(92.0, 26.0),
-            );
-            let cancel_rect = Rect::from_min_size(
-                pos2(confirm_rect.left() - 8.0 - 80.0, confirm_rect.top()),
-                Vec2::new(80.0, 26.0),
-            );
-            if dialog_button(ui, p, cancel_rect, "file_cancel", "取消", false) {
-                cancel = true;
-            }
-            if dialog_button(ui, p, confirm_rect, "file_confirm", confirm_label, true) {
-                confirm = true;
-            }
-        });
-
-    if cancel {
-        app.cancel_file_dialog();
-        return;
-    }
-    app.file_dialog = Some(dialog);
-    if confirm {
-        app.confirm_file_dialog();
-    }
-}
-
 /// 「有未保存改动」的确认弹窗：保存并继续 / 放弃修改 / 取消。
 pub fn confirm_unsaved(app: &mut App, ctx: &egui::Context) {
     let Some(action) = app.pending.clone() else {

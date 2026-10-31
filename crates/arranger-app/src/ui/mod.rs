@@ -76,22 +76,6 @@ pub struct ClipDrag {
     pub changed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileDialogMode {
-    Open,
-    SaveAs,
-    /// 导入音源：路径可以是 `.sfz` 文件，也可以是装音色的目录。
-    ImportInstrument,
-}
-
-/// 自绘的文件对话框状态。路径用 egui `TextEdit` 叠层输入。
-#[derive(Clone, Debug)]
-pub struct FileDialog {
-    pub mode: FileDialogMode,
-    pub path: String,
-    pub error: Option<String>,
-}
-
 /// 会丢弃当前未保存改动的操作。执行前先问「保存 / 放弃 / 取消」。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingAction {
@@ -147,7 +131,6 @@ pub struct App {
     pub project_path: Option<PathBuf>,
     /// 最近一次保存/打开时的工程快照，用来判断是否有未保存改动。
     pub saved_project: core::Project,
-    pub file_dialog: Option<FileDialog>,
     pub file_menu_open: bool,
     pub track_menu_open: bool,
     /// 编排区每帧写入的轨道头矩形（屏幕坐标），内联改名用。
@@ -319,7 +302,6 @@ impl App {
             audio_error,
             project_path: None,
             saved_project,
-            file_dialog: None,
             file_menu_open: false,
             track_menu_open: false,
             track_heads: Vec::new(),
@@ -491,13 +473,6 @@ impl App {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pending = None;
                 self.track_rename = None;
-            }
-            return;
-        }
-        // 文件对话框打开时只响应 Esc，避免空格/Delete 等穿透到工程。
-        if self.file_dialog.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.cancel_file_dialog();
             }
             return;
         }
@@ -1287,52 +1262,32 @@ impl App {
         self.request_action(PendingAction::NewProject);
     }
 
-    /// 打开「导入音源」对话框。预填上次导入的目录或随程序自带的音色目录。
+    /// 「导入音源…」：系统对话框选 `.sfz`，登记后直接挂到选中轨。
     pub fn open_import_dialog(&mut self) {
-        let path = self
-            .instruments
-            .entries
-            .first()
-            .and_then(|entry| entry.path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| {
-                crate::demo::default_pad_sfz_path()
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default()
-            });
-        self.file_dialog = Some(FileDialog {
-            mode: FileDialogMode::ImportInstrument,
-            path: path.display().to_string(),
-            error: None,
-        });
+        if let Some(path) = crate::dialogs::pick_instrument() {
+            self.import_instrument(&path);
+        }
     }
 
+    /// 「导入音源目录…」：选一个目录，把里面的 `.sfz` 全部登记。
+    pub fn open_import_dir_dialog(&mut self) {
+        if let Some(dir) = crate::dialogs::pick_instrument_dir() {
+            self.import_instrument(&dir);
+        }
+    }
+
+    /// 「打开工程…」：系统对话框选文件，有未保存改动时先过确认弹窗。
     pub fn open_dialog(&mut self) {
-        let dir = storage::default_dir();
-        let path = self
-            .recent
-            .first()
-            .filter(|path| path.is_file())
-            .cloned()
-            .or_else(|| storage::list(&dir).first().cloned())
-            .unwrap_or_default();
-        self.file_dialog = Some(FileDialog {
-            mode: FileDialogMode::Open,
-            path: path.display().to_string(),
-            error: None,
-        });
+        if let Some(path) = crate::dialogs::pick_project() {
+            self.request_action(PendingAction::Open(path));
+        }
     }
 
+    /// 「另存为…」：系统对话框选路径后直接写盘。
     pub fn save_as_dialog(&mut self) {
-        let path = self
-            .project_path
-            .clone()
-            .unwrap_or_else(|| storage::default_file(&storage::default_dir(), "未命名工程"));
-        self.file_dialog = Some(FileDialog {
-            mode: FileDialogMode::SaveAs,
-            path: path.display().to_string(),
-            error: None,
-        });
+        if let Some(path) = crate::dialogs::pick_save_path(&self.project_name()) {
+            self.save_project_to(&path);
+        }
     }
 
     pub fn save_project(&mut self) {
@@ -1429,7 +1384,6 @@ impl App {
                 self.project_path = Some(path.clone());
                 self.saved_project = self.project.clone();
                 self.recent = storage::remember_recent(&path);
-                self.file_dialog = None;
                 self.status_hint = format!("已保存：{}", path.display());
                 // 「保存并继续」：保存成功后接着执行用户原本要做的操作。
                 if let Some(action) = self.save_then.take() {
@@ -1439,9 +1393,6 @@ impl App {
             }
             Err(err) => {
                 self.status_hint = format!("保存失败：{err}");
-                if let Some(dialog) = &mut self.file_dialog {
-                    dialog.error = Some(err);
-                }
                 false
             }
         }
@@ -1458,65 +1409,12 @@ impl App {
                 let path = storage::absolute(path);
                 self.replace_project(Some(path.clone()));
                 self.recent = storage::remember_recent(&path);
-                self.file_dialog = None;
                 self.status_hint = format!("已打开：{}", path.display());
                 true
             }
             Err(err) => {
                 self.status_hint = format!("打开失败：{err}");
-                if let Some(dialog) = &mut self.file_dialog {
-                    dialog.error = Some(err);
-                }
                 false
-            }
-        }
-    }
-
-    /// 关掉文件对话框，同时放弃「保存并继续」留下的一次性动作。
-    pub fn cancel_file_dialog(&mut self) {
-        self.file_dialog = None;
-        self.save_then = None;
-        self.status_hint = "已取消".to_owned();
-    }
-
-    pub fn confirm_file_dialog(&mut self) {
-        // 确认弹窗还开着时，文件对话框的 Enter 不能再触发一次打开。
-        if self.pending.is_some() {
-            return;
-        }
-        let Some(dialog) = self.file_dialog.clone() else {
-            return;
-        };
-        let raw = dialog.path.trim();
-        if raw.is_empty() {
-            if let Some(current) = &mut self.file_dialog {
-                current.error = Some("路径不能为空".to_owned());
-            }
-            return;
-        }
-        let path = PathBuf::from(raw);
-        let ok = match dialog.mode {
-            FileDialogMode::Open => {
-                if self.is_dirty() {
-                    // 先确认，再决定要不要真的换工程。
-                    self.request_action(PendingAction::Open(path));
-                    return;
-                }
-                self.open_project(&path)
-            }
-            FileDialogMode::SaveAs => self.save_project_to(&path),
-            FileDialogMode::ImportInstrument => {
-                let ok = self.import_instrument(&path);
-                if ok {
-                    self.file_dialog = None;
-                }
-                ok
-            }
-        };
-        if !ok {
-            let message = self.status_hint.clone();
-            if let Some(current) = &mut self.file_dialog {
-                current.error = Some(message);
             }
         }
     }
@@ -2235,7 +2133,6 @@ impl eframe::App for App {
                 paint_panel(ui, |ui| arrange::arrangement(self, ui))
             });
 
-        chrome::file_dialog(self, &ctx);
         chrome::confirm_unsaved(self, &ctx);
         chrome::track_rename_editor(self, &ctx);
         if self.close_now {
