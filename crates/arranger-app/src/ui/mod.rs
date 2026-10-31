@@ -1863,7 +1863,7 @@ impl App {
         );
     }
 
-    /// 把工程里的音量/声像同步到音频线程和 `audio.project`。
+    /// 把工程里的音量/增益/声像同步到音频线程和 `audio.project`。
     fn sync_track_mix(&mut self, index: usize) {
         let Some((id, volume, gain, pan)) = self
             .project
@@ -1876,6 +1876,7 @@ impl App {
         if let Some(audio) = &mut self.audio {
             if let Some(core_track) = audio.project.tracks.get_mut(index) {
                 core_track.volume = volume;
+                core_track.gain = gain;
                 core_track.pan = pan;
             }
             audio.engine.set_track_mix(id, volume, gain, pan);
