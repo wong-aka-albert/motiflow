@@ -350,7 +350,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.selected_track = Some(ti);
                 if app.editor_clip != (ti, ci) {
                     app.editor_scroll_x = 0.0;
-                    app.editor_pitch_offset = 0;
+                    app.editor_pitch_offset = 0.0;
                 }
                 app.editor_clip = (ti, ci);
                 app.selected_note = None;
@@ -364,7 +364,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.selected_track = Some(ti);
                 if app.editor_clip != (ti, ci) {
                     app.editor_scroll_x = 0.0;
-                    app.editor_pitch_offset = 0;
+                    app.editor_pitch_offset = 0.0;
                 }
                 app.editor_clip = (ti, ci);
                 app.editor_open = true;
@@ -411,22 +411,31 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     .get_mut(ti)
                     .and_then(|track| track.clips.get_mut(ci))
                 {
+                    let rebase;
                     match drag.mode {
                         super::NoteDragMode::Move => {
                             let max_bar = bars.saturating_sub(clip.len_bars) as i32;
-                            clip.start_bar =
-                                (drag.start_bar as i32 + delta).clamp(0, max_bar) as usize;
+                            let desired = drag.start_bar as i32 + delta;
+                            clip.start_bar = desired.clamp(0, max_bar) as usize;
+                            rebase = clip.start_bar as i32 != desired;
                         }
                         super::NoteDragMode::Resize => {
-                            let max_len = bars.saturating_sub(clip.start_bar).max(1);
-                            clip.len_bars =
-                                (drag.start_len as i32 + delta).clamp(1, max_len as i32) as usize;
+                            let max_len = bars.saturating_sub(clip.start_bar).max(1) as i32;
+                            let desired = drag.start_len as i32 + delta;
+                            clip.len_bars = desired.clamp(1, max_len) as usize;
+                            rebase = clip.len_bars as i32 != desired;
                         }
                     }
                     if (clip.start_bar != drag.start_bar || clip.len_bars != drag.start_len)
                         && let Some(current) = &mut app.clip_drag
                     {
                         current.changed = true;
+                    }
+                    // 边界反拖立即可动，不积累不可见位移。
+                    if rebase && let Some(current) = &mut app.clip_drag {
+                        current.start_pointer = ptr;
+                        current.start_bar = clip.start_bar;
+                        current.start_len = clip.len_bars;
                     }
                 }
             }
@@ -949,8 +958,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         hi = hi.max(n.pitch);
     }
     let auto_center = if notes.is_empty() { 48 } else { (lo + hi) / 2 };
-    let center = auto_center + app.editor_pitch_offset;
-    let bottom_pitch = (center - rows / 2).clamp(21, (108 - rows).max(21));
+    // 可视边界对应的偏移范围；把 offset 本身钳进去，不能只钳 bottom_pitch，
+    // 否则到顶后计数继续涨，回拖会先出现一段“看不见的偏移”。
+    let (min_offset, max_offset) = pitch_offset_bounds(auto_center, rows);
+    app.editor_pitch_offset = app.editor_pitch_offset.clamp(min_offset, max_offset);
+    let center = auto_center + app.editor_pitch_offset.round() as i32;
+    let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
     let scroll_x = app.editor_scroll_x;
@@ -1054,7 +1067,15 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 网格本身也要可交互：双击空白建音符，拖动空白平移卷帘。
     let grid_resp = ui.interact(grid, ui.scope_id().with("ce_grid"), Sense::click_and_drag());
     let keys_resp = ui.interact(keys, ui.scope_id().with("ce_keys"), Sense::drag());
-    piano_pan_update(app, ui, &keys_resp, max_scroll_x, sem_h, false);
+    piano_pan_update(
+        app,
+        ui,
+        &keys_resp,
+        max_scroll_x,
+        (min_offset, max_offset),
+        sem_h,
+        false,
+    );
 
     if let Some(drag) = &app.note_drag
         && (drag.track != editor_ti || drag.clip != editor_ci || drag.note >= notes.len())
@@ -1139,7 +1160,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             };
             app.push_undo();
             app.selected_note = Some(index);
-            app.piano_pan = None;
             app.note_drag = Some(super::NoteDrag {
                 track: editor_ti,
                 clip: editor_ci,
@@ -1166,15 +1186,25 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .and_then(|track| track.clips.get_mut(editor_ci))
                 .and_then(|clip| clip.notes.get_mut(index))
             {
+                let mut rebase = None;
                 match drag.mode {
                     super::NoteDragMode::Move => {
+                        let desired_beat = snap(drag.start_beat + delta_beats, step);
+                        let desired_pitch = drag.start_pitch + delta_pitch;
                         let max_beat = (clip_beats - note.len).max(0.0);
-                        note.beat = snap(drag.start_beat + delta_beats, step).clamp(0.0, max_beat);
-                        note.pitch = (drag.start_pitch + delta_pitch).clamp(0, 127);
+                        note.beat = desired_beat.clamp(0.0, max_beat);
+                        note.pitch = desired_pitch.clamp(0, 127);
+                        if note.beat != desired_beat || note.pitch != desired_pitch {
+                            rebase = Some((note.beat, note.pitch, note.len));
+                        }
                     }
                     super::NoteDragMode::Resize => {
+                        let desired_len = snap(drag.start_len + delta_beats, step);
                         let max_len = (clip_beats - note.beat).max(step);
-                        note.len = snap(drag.start_len + delta_beats, step).clamp(step, max_len);
+                        note.len = desired_len.clamp(step, max_len);
+                        if note.len != desired_len {
+                            rebase = Some((note.beat, note.pitch, note.len));
+                        }
                     }
                 }
                 if ((note.beat - drag.start_beat).abs() > 1e-4
@@ -1183,6 +1213,15 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                     && let Some(current) = &mut app.note_drag
                 {
                     current.changed = true;
+                }
+                // 到边界后把拖动原点挪到当前值/指针，避免积累不可见位移。
+                if let Some((beat, pitch, len)) = rebase
+                    && let Some(current) = &mut app.note_drag
+                {
+                    current.start_pointer = ptr;
+                    current.start_beat = beat;
+                    current.start_pitch = pitch;
+                    current.start_len = len;
                 }
             }
         }
@@ -1207,7 +1246,15 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 
     // 放在音符交互之后：只有空白处拖动才平移，拖音符不会被抢走。
-    piano_pan_update(app, ui, &grid_resp, max_scroll_x, sem_h, true);
+    piano_pan_update(
+        app,
+        ui,
+        &grid_resp,
+        max_scroll_x,
+        (min_offset, max_offset),
+        sem_h,
+        true,
+    );
 
     // 双击空白：建音符
     if grid_resp.double_clicked()
@@ -1289,12 +1336,25 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// 视口中心对应的偏移边界。把偏移限制在“可视音域还能动”的范围内，
+/// 而不是只限制画出来的 `bottom_pitch`。
+fn pitch_offset_bounds(auto_center: i32, rows: i32) -> (f32, f32) {
+    let max_bottom = (108 - rows).max(21);
+    let min_center = 21 + rows / 2;
+    let max_center = max_bottom + rows / 2;
+    (
+        (min_center - auto_center) as f32,
+        (max_center - auto_center) as f32,
+    )
+}
+
 /// 钢琴卷帘空白处/键列拖动：水平平移时间，垂直上下翻音域。
 fn piano_pan_update(
     app: &mut App,
     ui: &mut Ui,
     resp: &egui::Response,
     max_scroll_x: f32,
+    pitch_limits: (f32, f32),
     sem_h: f32,
     horizontal: bool,
 ) {
@@ -1304,34 +1364,19 @@ fn piano_pan_update(
         // 网格 hover 不覆盖音符的拖拽/改长光标；键列是明确的可拖动区域。
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if !ui.input(|i| i.pointer.primary_down()) {
-        app.piano_pan = None;
-    }
-    if app.note_drag.is_some() {
-        app.piano_pan = None;
+    if app.note_drag.is_some() || !resp.dragged() {
         return;
     }
-    if resp.drag_started()
-        && let Some(pointer) = resp.interact_pointer_pos()
-    {
-        app.piano_pan = Some((pointer, app.editor_scroll_x, app.editor_pitch_offset));
+
+    // 用每帧增量，而不是“起点 + 总位移”。到边界后继续拖只会在边界停住，
+    // 反向拖会立刻产生视觉移动，不会积累一段看不见的偏移。
+    let delta = ui.input(|i| i.pointer.delta());
+    if horizontal {
+        app.editor_scroll_x = (app.editor_scroll_x - delta.x).clamp(0.0, max_scroll_x);
     }
-    if resp.dragged()
-        && let Some((start_pointer, start_scroll, start_pitch)) = app.piano_pan
-        && let Some(pointer) = resp.interact_pointer_pos()
-    {
-        if horizontal {
-            let dx = pointer.x - start_pointer.x;
-            app.editor_scroll_x = (start_scroll - dx).clamp(0.0, max_scroll_x);
-        }
-        let dy = pointer.y - start_pointer.y;
-        app.editor_pitch_offset =
-            (start_pitch + (dy / sem_h.max(1.0)).round() as i32).clamp(-72, 72);
-        ui.ctx().request_repaint();
-    }
-    if resp.drag_stopped() {
-        app.piano_pan = None;
-    }
+    app.editor_pitch_offset =
+        (app.editor_pitch_offset + delta.y / sem_h.max(1.0)).clamp(pitch_limits.0, pitch_limits.1);
+    ui.ctx().request_repaint();
 }
 
 /// 标尺/空白处：单击定位播放头，水平拖动平移时间轴。
@@ -1345,29 +1390,15 @@ fn pan_or_seek(
 ) {
     if resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    } else if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-    }
-    if !ui.input(|i| i.pointer.primary_down()) {
-        app.arrange_pan = None;
-    }
-    if resp.drag_started()
-        && let Some(pointer) = resp.interact_pointer_pos()
-    {
-        app.arrange_pan = Some((pointer, app.scroll_x));
-    }
-    if resp.dragged()
-        && let Some((start_pointer, start_scroll)) = app.arrange_pan
-        && let Some(pointer) = resp.interact_pointer_pos()
-    {
-        let next = (start_scroll - (pointer.x - start_pointer.x)).clamp(0.0, max_scroll);
+        // 同样用增量拖动；滚到边界后反向立刻响应。
+        let dx = ui.input(|i| i.pointer.delta().x);
+        let next = (app.scroll_x - dx).clamp(0.0, max_scroll);
         if (next - app.scroll_x).abs() > 0.01 {
             app.scroll_x = next;
             ui.ctx().request_repaint();
         }
-    }
-    if resp.drag_stopped() {
-        app.arrange_pan = None;
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     if resp.clicked()
         && let Some(pointer) = resp.interact_pointer_pos()
@@ -1393,4 +1424,37 @@ fn note_name(pitch: i32) -> String {
         N[pitch.rem_euclid(12) as usize],
         pitch.div_euclid(12) - 1
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitch_offset_stops_at_boundary_and_reverses_immediately() {
+        let (min, max) = pitch_offset_bounds(48, 30);
+        assert!(min < 0.0 && max > 0.0);
+        let mut offset = 0.0f32;
+        // 一直往上拖：计数应停在边界，不能继续累积。
+        for _ in 0..100 {
+            offset = (offset + 10.0).clamp(min, max);
+        }
+        assert!((offset - max).abs() < 1e-6);
+        // 反向一帧就应该低于边界，而不是先补偿看不见的偏移。
+        offset = (offset - 1.0).clamp(min, max);
+        assert!(offset < max);
+    }
+
+    #[test]
+    fn pitch_offset_bounds_keep_the_view_inside_midi_range() {
+        for rows in [8, 30, 60, 90] {
+            let (min, max) = pitch_offset_bounds(48, rows);
+            for offset in [min, max] {
+                let center = 48 + offset.round() as i32;
+                let bottom = center - rows / 2;
+                assert!(bottom >= 21);
+                assert!(bottom <= (108 - rows).max(21));
+            }
+        }
+    }
 }
