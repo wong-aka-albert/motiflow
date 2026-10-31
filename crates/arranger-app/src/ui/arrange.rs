@@ -406,7 +406,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.selected_note = None;
                 app.note_draw = None;
                 app.status_hint = format!(
-                    "选中片段：{} · {} · Ctrl+C/V 复制粘贴，右键删除",
+                    "选中片段：{} · {} · 双击打开，Delete 删除，Ctrl+C/V 复制粘贴",
                     tname, tinstr
                 );
                 ui.ctx().request_repaint();
@@ -423,8 +423,24 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
                 ui.ctx().request_repaint();
             }
+            // 右键只负责选中并弹出菜单，不直接删除。
             if !recording_clip && resp.secondary_clicked() {
-                delete_clip = Some((ti, ci));
+                app.selected_track = Some(ti);
+                if app.editor_clip != (ti, ci) {
+                    app.editor_scroll_x = 0.0;
+                    app.editor_pitch_offset = 0.0;
+                }
+                app.editor_clip = (ti, ci);
+                app.selected_note = None;
+                app.note_draw = None;
+                ui.ctx().request_repaint();
+            }
+            if !recording_clip {
+                resp.context_menu(|ui| {
+                    if ui.button("删除片段（Delete）").clicked() {
+                        delete_clip = Some((ti, ci));
+                    }
+                });
             }
             if !recording_clip
                 && resp.drag_started()
@@ -843,23 +859,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         clip_rebuild |= drag.changed;
     }
     if let Some((ti, ci)) = delete_clip {
-        let exists = app
-            .project
-            .tracks
-            .get(ti)
-            .is_some_and(|track| ci < track.clips.len());
-        if exists {
-            app.push_undo();
-            if let Some(track) = app.project.tracks.get_mut(ti) {
-                track.clips.remove(ci);
-            }
-            if app.editor_clip == (ti, ci) {
-                let next = app.project.tracks[ti].clips.len().saturating_sub(1);
-                app.editor_clip = (ti, next);
-            }
-            app.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
-            clip_rebuild = true;
-        }
+        app.delete_clip_at(ti, ci);
     }
     if clip_rebuild {
         app.rebuild_audio();
@@ -1408,13 +1408,16 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             );
         }
 
-        if resp.clicked() {
+        // 左键/右键都先选中；右键再弹出菜单，删除走菜单或 Delete。
+        if resp.clicked() || resp.secondary_clicked() {
             app.selected_note = Some(index);
             app.status_hint = format!("音符 {} · 第 {:.2} 拍 · 力度 {}", index + 1, n.beat, n.vel);
         }
-        if resp.secondary_clicked() {
-            delete_selected = true;
-        }
+        resp.context_menu(|ui| {
+            if ui.button("删除音符（Delete）").clicked() {
+                delete_selected = true;
+            }
+        });
         if resp.drag_started() {
             let Some(ptr) = resp.interact_pointer_pos() else {
                 continue;
@@ -1597,8 +1600,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
 
-    // Delete/Backspace 删除选中音符
-    if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+    // Delete/Backspace 删除选中音符；正在输入文字时不拦截。
+    if !ui.ctx().text_edit_focused()
+        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+    {
         delete_selected = true;
     }
     if delete_selected && let Some(index) = app.selected_note {

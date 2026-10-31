@@ -373,7 +373,7 @@ impl App {
     }
 
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
-        let (copy, paste, duplicate, undo, redo, cancel, play, record) = ctx.input(|i| {
+        let (copy, paste, duplicate, undo, redo, cancel, play, record, delete) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::C),
                 i.modifiers.command && i.key_pressed(egui::Key::V),
@@ -386,6 +386,17 @@ impl App {
                     && !i.modifiers.ctrl
                     && !i.modifiers.alt
                     && i.key_pressed(egui::Key::R),
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Delete | egui::Key::Backspace,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }),
             )
         });
         if cancel {
@@ -406,6 +417,20 @@ impl App {
         }
         if redo && !self.recording {
             self.redo();
+        }
+        // Delete 删除当前选中的片段；卷帘开着且有音符选中时交给卷帘处理，
+        // 避免一次按键同时删掉音符和整个片段。
+        let note_selected = self.editor_open
+            && self.selected_note.is_some_and(|index| {
+                self.project
+                    .tracks
+                    .get(self.editor_clip.0)
+                    .and_then(|track| track.clips.get(self.editor_clip.1))
+                    .is_some_and(|clip| index < clip.notes.len())
+            });
+        if delete && !self.recording && !ctx.text_edit_focused() && !note_selected {
+            let (track, clip) = self.editor_clip;
+            self.delete_clip_at(track, clip);
         }
         if copy && !self.recording {
             let (track, clip) = self.editor_clip;
@@ -471,6 +496,49 @@ impl App {
             self.rebuild_audio();
             self.status_hint = "已粘贴片段".to_owned();
         }
+    }
+
+    /// 删除片段并修正选中状态。右键菜单和 Delete 键共用。
+    /// 返回是否真的删掉了。
+    pub fn delete_clip_at(&mut self, track: usize, clip: usize) -> bool {
+        let exists = self
+            .project
+            .tracks
+            .get(track)
+            .is_some_and(|track| clip < track.clips.len());
+        if !exists {
+            return false;
+        }
+        self.push_undo();
+        self.project.tracks[track].clips.remove(clip);
+        // 录音预览 clip 的索引会随删除前移，否则录音会被写进错误的片段。
+        if let Some((record_track, record_index)) = self.record_clip
+            && record_track == track
+        {
+            if record_index == clip {
+                self.record_clip = None;
+            } else if record_index > clip {
+                self.record_clip = Some((record_track, record_index - 1));
+            }
+        }
+        let (editor_track, editor_clip) = self.editor_clip;
+        if editor_track == track {
+            if editor_clip == clip {
+                // 删的是当前编辑的片段：让后面的片段顶上，没有就落到最后一个。
+                let remaining = self.project.tracks[track].clips.len();
+                self.editor_clip = (track, clip.min(remaining.saturating_sub(1)));
+                self.selected_note = None;
+                self.note_drag = None;
+                self.note_draw = None;
+            } else if editor_clip > clip {
+                // 删的是本轨更靠前的片段，选中索引跟着前移。
+                self.editor_clip = (editor_track, editor_clip - 1);
+            }
+        }
+        self.clip_drag = None;
+        self.rebuild_audio();
+        self.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
+        true
     }
 
     fn handle_computer_keyboard(&mut self, ctx: &egui::Context) {
