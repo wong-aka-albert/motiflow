@@ -1,0 +1,19 @@
+// Warm Pad — 项目内生成的简单 SFZ 音色。
+// 采样：tools/gen_warm_pad.py，4 秒立体声，无外部素材/授权依赖。
+// 4 秒足够覆盖 demo 音符 + release；当前按 one-shot 使用。
+
+<control>
+default_path=Samples/
+
+<global>
+ampeg_attack=0.02
+ampeg_decay=0
+ampeg_sustain=100
+ampeg_release=1.2
+volume=4
+
+<region>
+sample=warm_pad_c3.wav
+pitch_keycenter=48
+lokey=21
+hikey=108

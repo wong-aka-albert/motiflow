@@ -13,10 +13,17 @@
 
 - UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
 - 音源路线已确定：**sfizz + SFZ**，走 sfizz 原生 C API，不做 VST3 宿主。
+- `crates/arranger-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
+- `crates/arranger-audio` 已是多轨引擎：块调度、每轨 SFZ/内置音源、混音
+  （volume/gain/pan/mute/solo）、transport、节拍器、设备选择、`render_offline()`。
 - `crates/arranger-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
 - `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
 - portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
-- 主 UI 仍是演示层，音频/编辑/存盘尚未接线；下一步见 `docs/MVP_PLAN.md`。
+- 主 UI 的播放/暂停/停止/回开头/跳结尾/循环/节拍器已接音频引擎；轨道头
+  M/S 也接实时 mute/solo。UI 的 Pad 用 `assets/pads/warm_pad/` 的 SFZ，
+  headless demo 用 Headroom。UI 绘制仍用 `ui/data.rs` 的轻量结构，启动时通过
+  `to_core_project()` 转成 core 工程。
+- UI 仍不是完整产品：编辑、存盘、真实 MIDI、浏览器/检查器里的假数据未接。
 
 ## 1. 分层与硬约束
 
@@ -46,11 +53,14 @@
 ## 3. sfizz 使用规则
 
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `arranger.exe` 同目录，或设置 `ARRANGER_SFIZZ_DLL`。
+- UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `ARRANGER_PAD_SFZ` 覆盖；
+  headless 默认钢琴音色用 `ARRANGER_SFZ` 覆盖。
 - **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
 - 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
 - 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。
 - 一个 track 一个 `SfizzSynth`，stereo 输出；MVP 不做多输出/多通道 rack。
 - 工程只存 SFZ **路径**；找不到文件时轨道标记离线，不崩溃、不自动扫描全盘。
+  默认示例音色不能用裸相对路径，必须从 cwd / exe 祖先 / workspace 根解析。
 - 不要直接读 `.nki`；Ivory 要转换/另做映射，sfizz 只认 SFZ。
 - SFZ 的键位范围用 `lokey`/`hikey`，不要写 `key=21-108`（sfizz 会静音）。
 - 大音色库（`vendor/pianos/`）不进 git；只保留下载说明/署名。
@@ -73,6 +83,7 @@
 - 不要为 MVP 引入 VST3 宿主、Kontakt、插件扫描器；以后作为可选模块。
 - `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
 - 音色库授权要记录：Headroom Piano 是 CC-BY 4.0，发布时要署名；不要把大库提交仓库。
+  `assets/pads/warm_pad/` 是项目内生成音色，没有第三方采样。
 - `Cargo.lock` 要提交；`spikes/**/Cargo.lock`、`spikes/**/target`、`vendor/pianos/` 不提交。
 
 ## 6. 工作流
@@ -89,9 +100,10 @@
    新增警告要修；已有历史警告不要扩大。
 5. 涉及音频改动时，额外跑：
    ```bash
-   cargo run -p arranger-app -- --headless
-   cargo run --manifest-path spikes/sfizz-host/Cargo.toml -- --device 1 --seconds 5
+   cargo run -p arranger-app -- --offline --seconds 2
+   cargo run -p arranger-app -- --headless --device 1 --seconds 5
    ```
+   `--offline` 不打开声卡，必须有非零 peak/rms；`--headless` 才验证真实设备。
    记录输出/峰值/声部数；不要在没验证的情况下说“能响”。
 6. 更新 `devlog.md`：日期、阶段、做了什么、验证命令与结果、下一步/阻塞。
 7. 只有用户明确要求时才 `git commit`/`git push`。
@@ -127,6 +139,9 @@
 | 坑 | 处理 |
 |---|---|
 | SFZ `key=21-108` 静音 | 用 `lokey=21` + `hikey=108` |
+| 测试 SFZ 只有一个 `key=60`，却发 note 69 | 音频测试会 peak=0；音符必须在 `key/lokey/hikey` 内 |
+| 循环回绕后事件游标不回退 | 用 `TrackTimeline::reset(loop_start)`，不要写死 0 |
+| 离线能响、实时不响 | 两者共用 `build_tracks` + `Renderer`；先跑 `--offline` 排掉设备 |
 | Windows 默认输出是 HDMI | 设置里选设备；处理 cpal endpoint 错误 |
 | 笔记本扬声器 endpoint 打不开 | 记录错误码，提示用户换输出/检查驱动，不要静默 |
 | cpal 0.18 `config` 按值传 | 见 `engine.rs` |

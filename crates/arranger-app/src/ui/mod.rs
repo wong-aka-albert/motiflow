@@ -15,10 +15,21 @@ mod icons;
 mod theme;
 mod widgets;
 
+use arranger_audio::{Engine, EngineOptions, SourceStatus};
+use arranger_core::time::Tick;
 use eframe::egui::{self, Frame, Ui};
+
+/// 已加载的音频会话。工程和引擎一起保存，UI 只通过这里的原子量读播放头。
+pub struct AudioState {
+    pub engine: Engine,
+    pub project: arranger_core::project::Project,
+}
 
 pub struct App {
     pub project: data::Project,
+    /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
+    pub audio: Option<AudioState>,
+    pub audio_error: Option<String>,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -49,8 +60,55 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        let project = data::demo_project();
+        let sfz_path = crate::demo::default_pad_sfz_path();
+        let sfz_available = sfz_path.is_file();
+        let core_project =
+            data::to_core_project(&project, sfz_available.then_some(sfz_path.clone()));
+        let loop_on = core_project.is_looping();
+        let (audio, audio_error) = match Engine::new(&core_project, EngineOptions::default()) {
+            Ok(engine) => (
+                Some(AudioState {
+                    engine,
+                    project: core_project,
+                }),
+                None,
+            ),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let mut status_hint = match (&audio_error, &audio) {
+            (Some(err), _) => format!("音频未启动：{err}"),
+            (None, Some(audio)) => {
+                let offline: Vec<String> = audio
+                    .engine
+                    .track_statuses()
+                    .iter()
+                    .filter_map(|status| match &status.source {
+                        SourceStatus::Offline { error } => {
+                            Some(format!("{}: {error}", status.name))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if offline.is_empty() {
+                    "双击片段打开钢琴卷帘 · 点击轨道头查看属性".to_owned()
+                } else {
+                    format!("音色离线：{}", offline.join("；"))
+                }
+            }
+            (None, None) => "音频未就绪".to_owned(),
+        };
+        if !sfz_available {
+            status_hint = format!(
+                "Warm Pad 音色未找到（{}），Pad 已降级为内置音色",
+                sfz_path.display()
+            );
+        }
+
         Self {
-            project: data::demo_project(),
+            project,
+            audio,
+            audio_error,
             bar_w: 88.0,
             scroll_x: 0.0,
             sidebar_open: true,
@@ -64,29 +122,25 @@ impl App {
             selected_browser: None,
             playing: false,
             playhead: 0.0,
-            loop_on: true,
+            loop_on,
             metro_on: false,
             recording: false,
-            status_hint: "双击片段打开钢琴卷帘 · 点击轨道头查看属性".to_owned(),
+            status_hint,
             pressed_key: None,
             midi_device: 0,
         }
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
-        if self.playing {
-            let bars_per_sec = self.project.bpm as f32 / 60.0 / 4.0;
-            self.playhead += dt * bars_per_sec;
-            if self.playhead >= self.project.bars as f32 {
-                if self.loop_on {
-                    self.playhead %= self.project.bars as f32;
-                } else {
-                    self.playhead = self.project.bars as f32;
-                    self.playing = false;
-                }
+        // 播放头归音频线程所有；UI 只读原子量，绝不再用 stable_dt 推进。
+        if let Some(audio) = &self.audio {
+            self.playing = audio.engine.is_playing();
+            let tick = audio.engine.position();
+            let bar_ticks = audio.project.meter.ts_at(tick).ticks_per_bar().max(1) as f32;
+            self.playhead = tick.0 as f32 / bar_ticks;
+            if self.playing {
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
 
         if let Some((_, t)) = self.pressed_key {
@@ -99,12 +153,133 @@ impl App {
     }
 
     pub fn position_text(&self) -> String {
+        if let Some(audio) = &self.audio {
+            return audio
+                .project
+                .meter
+                .position(audio.engine.position())
+                .to_string();
+        }
         let p = self.playhead.clamp(0.0, self.project.bars as f32);
         let bar = p.floor() as i64 + 1;
         let beat_f = p.fract() * 4.0;
         let beat = beat_f.floor() as i64 + 1;
         let tick = ((beat_f.fract() * 960.0).floor() as i64).min(959);
         format!("{bar}.{beat}.{tick:03}")
+    }
+
+    pub fn toggle_play(&mut self) {
+        let Some(audio) = &self.audio else {
+            if let Some(err) = &self.audio_error {
+                self.status_hint = format!("无法播放：{err}");
+            }
+            return;
+        };
+        if audio.engine.is_playing() {
+            audio.engine.pause();
+            self.playing = false;
+        } else {
+            audio.engine.play();
+            self.playing = true;
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(audio) = &self.audio {
+            audio.engine.stop();
+        }
+        self.playing = false;
+        self.playhead = 0.0;
+    }
+
+    pub fn seek_bars(&mut self, bars: f32) {
+        let Some(audio) = &self.audio else {
+            self.playhead = bars.max(0.0);
+            return;
+        };
+        let ticks = (bars.max(0.0) as f64
+            * audio.project.meter.ts_at(Tick::ZERO).ticks_per_bar() as f64)
+            .round() as i64;
+        audio.engine.seek(Tick(ticks));
+        self.playhead = bars.max(0.0);
+    }
+
+    pub fn seek_end(&mut self) {
+        if let Some(audio) = &self.audio {
+            audio.engine.pause();
+            audio.engine.seek_unwrapped(audio.project.length);
+        }
+        self.playing = false;
+        self.playhead = self.project.bars as f32;
+    }
+
+    pub fn toggle_loop(&mut self) {
+        self.loop_on = !self.loop_on;
+        if let Some(audio) = &self.audio {
+            audio.engine.set_loop_enabled(self.loop_on);
+        }
+    }
+
+    pub fn toggle_metronome(&mut self) {
+        self.metro_on = !self.metro_on;
+        if let Some(audio) = &self.audio {
+            audio.engine.set_metronome(self.metro_on);
+        }
+    }
+
+    pub fn toggle_track_mute(&mut self, index: usize) {
+        let Some(track) = self.project.tracks.get_mut(index) else {
+            return;
+        };
+        track.muted = !track.muted;
+        let (name, muted) = (track.name, track.muted);
+
+        if let Some(audio) = &mut self.audio {
+            if let Some(core_track) = audio.project.tracks.get_mut(index) {
+                core_track.muted = muted;
+            }
+            if let Some(core_track) = audio.project.tracks.get(index) {
+                audio.engine.set_track_muted(core_track.id, muted);
+            }
+        }
+        self.status_hint = if muted {
+            format!("已静音：{name}")
+        } else {
+            format!("取消静音：{name}")
+        };
+    }
+
+    pub fn toggle_track_solo(&mut self, index: usize) {
+        let Some(track) = self.project.tracks.get_mut(index) else {
+            return;
+        };
+        track.solo = !track.solo;
+        let (name, solo) = (track.name, track.solo);
+
+        if let Some(audio) = &mut self.audio {
+            if let Some(core_track) = audio.project.tracks.get_mut(index) {
+                core_track.solo = solo;
+            }
+            if let Some(core_track) = audio.project.tracks.get(index) {
+                audio.engine.set_track_solo(core_track.id, solo);
+            }
+        }
+        self.status_hint = if solo {
+            format!("独奏：{name}")
+        } else {
+            format!("取消独奏：{name}")
+        };
+    }
+
+    pub fn audio_status_text(&self) -> String {
+        match &self.audio {
+            Some(audio) => format!(
+                "{} kHz / {} ch",
+                audio.engine.sample_rate() as f32 / 1000.0,
+                audio.engine.channels()
+            ),
+            None => "音频未就绪".to_owned(),
+        }
     }
 
     pub fn editor_clip(&self) -> Option<&data::Clip> {

@@ -1,0 +1,238 @@
+//! 工程数据模型。
+//!
+//! 这里只放「可保存、可测试」的数据：位置一律 [`Tick`]，不出现秒、采样率、
+//! 音频设备或线程。音源只保存 SFZ 路径，采样数据永远不进工程文件。
+
+use std::path::PathBuf;
+
+use crate::time::{MeterMap, TempoMap, Tick, TimeSignature};
+
+/// 轨道的稳定 ID。删除/重排轨道后，UI 的选择不能跟着 `Vec` 下标漂移。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TrackId(pub u64);
+
+/// 片段的稳定 ID。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClipId(pub u64);
+
+/// 一轨使用什么音源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Instrument {
+    /// 内置复音合成器。用于节拍器、兜底和没有 SFZ 的快速验证。
+    Internal,
+    /// sfizz 采样器。工程只存路径，加载失败时由音频层把轨道标成离线。
+    Sfizz { sfz_path: PathBuf },
+}
+
+impl Instrument {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Internal => "Internal",
+            Self::Sfizz { .. } => "SFZ",
+        }
+    }
+}
+
+/// 片段内的音符。`at` 与 `length` 都相对片段起点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub at: Tick,
+    pub key: u8,
+    pub velocity: u8,
+    pub length: Tick,
+}
+
+impl Note {
+    /// 音符结束位置（片段内坐标）。长度至少 1 tick，避免零长度音符。
+    pub fn end(&self) -> Tick {
+        self.at + Tick(self.length.0.max(1))
+    }
+}
+
+/// 一个 MIDI/音频片段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub id: ClipId,
+    pub name: String,
+    pub start: Tick,
+    pub length: Tick,
+    pub notes: Vec<Note>,
+}
+
+impl Clip {
+    pub fn new(id: ClipId, name: impl Into<String>, start: Tick, length: Tick) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            start,
+            length,
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn end(&self) -> Tick {
+        self.start + self.length
+    }
+}
+
+/// 一条轨道。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: TrackId,
+    pub name: String,
+    /// `0xRRGGBB`，UI 用。
+    pub color: u32,
+    pub instrument: Instrument,
+    /// 0.0..=1.0。推子位置。
+    pub volume: f32,
+    /// 线性增益补偿，1.0 为不补偿。用于采样库本身偏小的情况。
+    pub gain: f32,
+    /// -1.0（左）..=1.0（右）。
+    pub pan: f32,
+    pub muted: bool,
+    pub solo: bool,
+    pub armed: bool,
+    pub clips: Vec<Clip>,
+}
+
+impl Track {
+    pub fn new(id: TrackId, name: impl Into<String>, instrument: Instrument) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            color: 0x7aa2f7,
+            instrument,
+            volume: 0.8,
+            gain: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            armed: false,
+            clips: Vec::new(),
+        }
+    }
+
+    /// 有任意轨道 solo 时，只有 solo 轨可听。
+    pub fn is_audible(&self, any_solo: bool) -> bool {
+        !self.muted && (!any_solo || self.solo)
+    }
+}
+
+/// 段落标记。只用于编排区，不参与调度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub start: Tick,
+    pub length: Tick,
+    pub name: String,
+}
+
+/// 和弦标记。只用于编排区，不参与调度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub at: Tick,
+    pub length: Tick,
+    pub symbol: String,
+}
+
+/// 一个完整工程。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub tempo: TempoMap,
+    pub meter: MeterMap,
+    /// 工程总长度。为空工程时可以是 0。
+    pub length: Tick,
+    /// `None` 表示不循环；`Some((start, end))` 必须满足 `end > start`。
+    pub loop_range: Option<(Tick, Tick)>,
+    pub tracks: Vec<Track>,
+    pub sections: Vec<Section>,
+    pub chords: Vec<Chord>,
+}
+
+impl Project {
+    pub fn new(bpm: f64, ts: TimeSignature, bars: i64) -> Self {
+        let meter = MeterMap::constant(ts);
+        let length = Tick(bars.max(0) * ts.ticks_per_bar());
+        Self {
+            tempo: TempoMap::constant(bpm),
+            meter,
+            length,
+            loop_range: Some((Tick::ZERO, length)),
+            tracks: Vec::new(),
+            sections: Vec::new(),
+            chords: Vec::new(),
+        }
+    }
+
+    /// 有效循环区间。没有设置循环时返回整个工程。
+    pub fn loop_bounds(&self) -> (Tick, Tick) {
+        match self.loop_range {
+            Some((start, end)) if end > start => (start, end),
+            _ => (Tick::ZERO, self.length),
+        }
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.loop_range.is_some_and(|(start, end)| end > start)
+    }
+
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|track| track.solo)
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.id == id)
+    }
+
+    pub fn track_mut(&mut self, id: TrackId) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|track| track.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_project_has_valid_loop() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        assert_eq!(project.length, Tick(4 * 3840));
+        assert_eq!(project.loop_bounds(), (Tick::ZERO, project.length));
+        assert!(project.is_looping());
+    }
+
+    #[test]
+    fn invalid_loop_falls_back_to_project_length() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        project.loop_range = Some((Tick(100), Tick(100)));
+        assert_eq!(project.loop_bounds(), (Tick::ZERO, project.length));
+        project.loop_range = None;
+        assert!(!project.is_looping());
+    }
+
+    #[test]
+    fn solo_and_mute_decide_audibility() {
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Internal);
+        assert!(track.is_audible(false));
+        track.muted = true;
+        assert!(!track.is_audible(false));
+        track.muted = false;
+        track.solo = true;
+        assert!(track.is_audible(true));
+
+        let mut other = Track::new(TrackId(2), "Bass", Instrument::Internal);
+        assert!(!other.is_audible(true));
+        other.solo = true;
+        assert!(other.is_audible(true));
+    }
+
+    #[test]
+    fn note_length_is_at_least_one_tick() {
+        let note = Note {
+            at: Tick(10),
+            key: 60,
+            velocity: 100,
+            length: Tick(0),
+        };
+        assert_eq!(note.end(), Tick(11));
+    }
+}

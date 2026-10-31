@@ -1,7 +1,7 @@
 # Arranger MVP 方案
 
-> 状态：M0 完成，进入 M1  
-> 更新：2026-10-31  
+> 状态：M1 音频 + UI transport 接线完成；实机听音待复测（显示器曾关闭）
+> 更新：2026-10-31
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
 
 ## 1. 目标
@@ -31,9 +31,11 @@
 - 使用 **sfizz 1.2.3**（BSD-2-Clause）的原生 C API，而不是 VST3 宿主。
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；一个轨道一个 `SfizzSynth`。
 - 工程只保存 SFZ 路径，不保存采样数据。
-- 默认示例音色：`vendor/pianos/headroom/Headroom Piano (NoFX).sfz`
-  - Headroom Piano，5 层力度，约 150MB，CC-BY 4.0；
-  - 本地音色库，不进 git；发布时要署名。
+- 默认示例音色：
+  - headless：`vendor/pianos/headroom/Headroom Piano (NoFX).sfz`，5 层力度，
+    约 150MB，CC-BY 4.0；本地音色库，不进 git；发布时要署名。
+  - UI pad：`assets/pads/warm_pad/warm_pad.sfz`，项目内生成的 4 秒单采样，
+    没有第三方素材，随仓库提交。
 - 备选：Salamander Grand Piano（CC-BY）、Ivory 转换后的 SFZ。
 
 本地音色库复现：
@@ -103,9 +105,32 @@ MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offs
 ```bash
 cargo test --workspace
 
-cargo run --manifest-path spikes/sfizz-host/Cargo.toml -- \
-  --device 1 --seconds 5 --gain 4 --note 60
+# 不开声卡，验证 4 轨工程、SFZ 加载、块调度、循环和混音
+cargo run -p arranger-app -- --offline --seconds 10
+
+# 实机播放；设备下标用 --list-devices 查
+cargo run -p arranger-app -- --headless --device 1 --seconds 5
 ```
+
+## 3.1 M1 当前进度
+
+| 项 | 状态 |
+|---|---|
+| core 工程模型 / 事件摊平 | ✅ 已完成 |
+| 多轨 `SfizzSynth` + 内置兜底 | ✅ 已完成 |
+| 512 frame 块调度、显式 note-off | ✅ 已完成 |
+| volume/pan/mute/solo 混音 | ✅ 已完成 |
+| play/pause/stop/seek/loop | ✅ 已完成 |
+| 节拍器 | ✅ 已完成（可开关） |
+| 输出设备/采样率/buffer 选择 | ✅ 已完成 |
+| 离线渲染 `render_offline()` | ✅ 已完成 |
+| headless 8 小节 4 轨 demo | ✅ 已完成 |
+| `ui/data.rs` 换 core 模型 | ⚠️ 部分：启动时 `to_core_project()` 转 core，绘制仍用轻量结构 |
+| UI 播放/暂停/停止/定位/循环/节拍器接线 | ✅ 已完成 |
+| UI 轨道 M/S 接实时 mute/solo | ✅ 已完成 |
+| 默认 SFZ 路径跨 cwd 解析 / 缺失降级 | ✅ 已完成 |
+| 实机声卡确认 | ⚠️ 待复测：之前显示器关闭；设备 0 endpoint 仍打不开 |
+| `TempoMap` 变速接调度 | ⬜ 未完成 |
 
 ## 4. 数据模型
 
@@ -136,10 +161,11 @@ Track {
     color: u32,
     instrument: Instrument,
     volume: f32,
+    gain: f32,
     pan: f32,
-    mute: bool,
+    muted: bool,
     solo: bool,
-    arm: bool,
+    armed: bool,
     clips: Vec<Clip>,
 }
 
@@ -166,15 +192,26 @@ enum Instrument {
 
 ### M1：工程模型 + 音频引擎 2.0（10~15 人日）
 
-- `arranger-core` 加 `project`/`schedule`；
-- 把 `ui/data.rs` 的演示数据换成 core 类型；
-- `arranger-audio`：
-  - cpal 块渲染；
-  - transport（play/pause/stop/seek/loop/metronome）；
-  - 每轨 `SfizzSynth` + 混音；
-  - 播放头/电平/声部数原子量；
-  - 设备选择（输出设备、采样率、缓冲）。
-- 先做 headless 4 轨 demo：至少 2 轨 SFZ，能循环播放。
+已完成：
+
+- [x] `arranger-core` 加 `project`/`schedule`；
+- [x] `arranger-audio` 块渲染（内部 512 frame）；
+- [x] transport（play/pause/stop/seek/loop/metronome）；
+- [x] 每轨 `SfizzSynth`/内置音源 + 混音 + volume/pan/mute/solo；
+- [x] 播放头/电平/声部数原子量；
+- [x] 设备选择（输出设备、采样率、缓冲）；
+- [x] headless 4 轨 demo：2 轨 SFZ + 2 轨内置，循环播放；
+- [x] 离线渲染，便于无设备验证；
+- [x] UI 播放/暂停/停止/回开头/跳结尾/循环/节拍器接引擎；
+- [x] UI 轨道 M/S 接实时 mute/solo；
+- [x] UI 启动时把轻量工程转成 core 工程（Pad 轨用 `assets/pads/warm_pad/` SFZ）；
+- [x] 默认 SFZ 路径跨 cwd 解析；文件缺失时 Pad 降级内置音色。
+
+剩余：
+
+- [ ] 把 `ui/data.rs` 的绘制字段完全换成 core 类型（当前是 adapter）；
+- [ ] 实机声卡听音确认（显示器开启后复测）；
+- [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM）。
 
 **出口**：`cargo run -p arranger-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
 

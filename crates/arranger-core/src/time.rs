@@ -100,7 +100,7 @@ impl std::fmt::Display for MusicalPosition {
 
 // ---------------------------------------------------------------- tempo map
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TempoSeg {
     start: Tick,
     /// 该段起点对应的绝对秒数（前缀和缓存，避免每次换算都从头累加）。
@@ -109,7 +109,7 @@ struct TempoSeg {
 }
 
 /// 速度变化表。至少含一段；第一段必须从 tick 0 开始。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TempoMap {
     segs: Vec<TempoSeg>,
 }
@@ -204,7 +204,7 @@ impl TempoMap {
 
 // ---------------------------------------------------------------- meter map
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeterSeg {
     start: Tick,
     /// 该段起点的 0-based 小节号
@@ -213,7 +213,7 @@ struct MeterSeg {
 }
 
 /// 拍号 / 小节划分表。小节号在小节线变化处是连续的。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeterMap {
     segs: Vec<MeterSeg>,
 }

@@ -131,6 +131,24 @@ impl PolySynth {
         v.base_vel = 0.25 + 0.75 * (velocity as f32 / 127.0);
     }
 
+    /// 显式松开一个音符。传 `hold_samples = u32::MAX` 的 `note_on` 用它结尾，
+    /// 与 sfizz 的 note-off 事件语义保持一致。
+    pub fn note_off(&mut self, note: u8) {
+        for v in self.voices.iter_mut() {
+            if v.note == note && !v.is_free() {
+                v.stage = Stage::Release;
+            }
+        }
+    }
+
+    /// 所有声部立即静音。停止/定位/循环回绕时调用。
+    pub fn all_sound_off(&mut self) {
+        for v in self.voices.iter_mut() {
+            *v = Voice::silent();
+        }
+        self.lp_state = 0.0;
+    }
+
     /// 生成一个采样。所有通道共用（单声道进调音台之前）。
     #[inline]
     pub fn next_sample(&mut self) -> f32 {
@@ -185,6 +203,14 @@ impl PolySynth {
         (self.lp_state * self.master).tanh()
     }
 
+    /// 批量生成单声道采样。输出长度必须由调音台预先分配好。
+    #[inline]
+    pub fn render(&mut self, out: &mut [f32]) {
+        for sample in out {
+            *sample = self.next_sample();
+        }
+    }
+
     pub fn active_voices(&self) -> usize {
         self.voices.iter().filter(|v| !v.is_free()).count()
     }
@@ -223,5 +249,35 @@ mod tests {
             s.next_sample();
         }
         assert_eq!(s.active_voices(), 0, "包络结束后声部没回收");
+    }
+
+    #[test]
+    fn explicit_note_off_releases_held_note() {
+        let mut s = PolySynth::new(48000.0);
+        s.note_on(69, 100, u32::MAX);
+        for _ in 0..4800 {
+            s.next_sample();
+        }
+        assert!(s.active_voices() > 0);
+        s.note_off(69);
+        for _ in 0..24_000 {
+            s.next_sample();
+        }
+        assert_eq!(s.active_voices(), 0, "显式 note-off 后声部没回收");
+    }
+
+    #[test]
+    fn all_sound_off_clears_voices_and_filter() {
+        let mut s = PolySynth::new(48000.0);
+        s.note_on(60, 100, u32::MAX);
+        s.note_on(64, 100, u32::MAX);
+        for _ in 0..1000 {
+            s.next_sample();
+        }
+        s.all_sound_off();
+        assert_eq!(s.active_voices(), 0);
+        for _ in 0..100 {
+            assert_eq!(s.next_sample(), 0.0);
+        }
     }
 }

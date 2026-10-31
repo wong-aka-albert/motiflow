@@ -146,39 +146,33 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         };
 
     if btn(ui, &mut x, "rew", Icon::Start, false, TEXT_DIM).clicked() {
-        app.playing = false;
-        app.playhead = 0.0;
+        app.seek_bars(0.0);
+        ui.ctx().request_repaint();
     }
     let play_icon = if app.playing { Icon::Pause } else { Icon::Play };
     if btn(ui, &mut x, "play", play_icon, app.playing, TEXT_DIM).clicked() {
-        if !app.playing && app.playhead >= app.project.bars as f32 {
-            app.playhead = 0.0;
-        }
-        app.playing = !app.playing;
+        app.toggle_play();
         ui.ctx().request_repaint();
     }
     if btn(ui, &mut x, "stop", Icon::Stop, false, TEXT_DIM).clicked() {
-        app.playing = false;
-        app.playhead = 0.0;
+        app.stop();
         ui.ctx().request_repaint();
     }
-    if btn(ui, &mut x, "rec", Icon::Record, app.recording, REC).clicked() {
-        app.recording = !app.recording;
-        app.status_hint = if app.recording {
-            "录音已就绪（UI 演示，不写盘）".to_owned()
-        } else {
-            "录音已关闭".to_owned()
-        };
+    if btn(ui, &mut x, "rec", Icon::Record, false, REC).clicked() {
+        // 录音要等 M2 的 MIDI 时间戳/写 clip 后才开放，先明确告知，不做假状态。
+        app.status_hint = "录音功能在 M2 实现（需要 MIDI 输入 + 写 clip）".to_owned();
     }
     if btn(ui, &mut x, "end", Icon::End, false, TEXT_DIM).clicked() {
-        app.playing = false;
-        app.playhead = app.project.bars as f32;
+        app.seek_end();
+        ui.ctx().request_repaint();
     }
     if btn(ui, &mut x, "loop", Icon::Loop, app.loop_on, TEXT_DIM).clicked() {
-        app.loop_on = !app.loop_on;
+        app.toggle_loop();
+        ui.ctx().request_repaint();
     }
     if btn(ui, &mut x, "metro", Icon::Metro, app.metro_on, TEXT_DIM).clicked() {
-        app.metro_on = !app.metro_on;
+        app.toggle_metronome();
+        ui.ctx().request_repaint();
     }
 
     x += 5.0;
@@ -809,10 +803,16 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
     );
 
     let pos_text = app.position_text();
+    let audio_text = app.audio_status_text();
+    let build = if app.audio.is_some() {
+        "M1 AUDIO"
+    } else {
+        "NO AUDIO"
+    };
     let items = [
-        ("48 kHz / 24 bit", f(9.5), TEXT_FAINT),
+        (audio_text.as_str(), f(9.5), TEXT_FAINT),
         (pos_text.as_str(), f(9.5), TEXT_FAINT),
-        ("BUILD UI-DEMO", fbd(9.5), ACCENT),
+        (build, fbd(9.5), ACCENT),
     ];
     let widths: Vec<f32> = items
         .iter()

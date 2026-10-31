@@ -4,9 +4,12 @@
 //! 上层所有位置都是 [`arranger_core::time::Tick`]。
 
 pub mod engine;
-pub mod schedule;
+pub mod metronome;
 pub mod synth;
+pub mod timeline;
 
-pub use engine::{Engine, EngineError, Note};
-pub use schedule::Scheduler;
+pub use engine::{
+    Engine, EngineError, EngineOptions, OfflineRender, OutputDeviceInfo, SourceStatus, TrackStatus,
+};
 pub use synth::PolySynth;
+pub use timeline::{Segment, TrackTimeline, Transport};

@@ -242,6 +242,7 @@ name = "arranger-audio"
 version = "0.1.0"
 dependencies = [
  "arranger-core",
+ "arranger-sfizz",
  "cpal",
 ]
 

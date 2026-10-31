@@ -1,121 +1,523 @@
-//! 实时引擎。
+//! 实时音频引擎。
 //!
 //! 线程模型（整个项目的命脉，动这里之前先想清楚）：
 //!
 //! ```text
-//!   UI 线程 ──── AtomicBool play/pause ───▶ 音频线程 (cpal 回调)
-//!          ◀─── 播放头 / 电平 / 声部数 ────
+//!   UI 线程 ── play/pause/seek 原子量 + 预加载好的 SfizzSynth ──▶ 音频线程
+//!          ◀──────── 播放头 / 电平 / 声部数（原子量） ──────────
 //! ```
 //!
-//! - 播放头**由音频线程拥有**。UI 只读，绝不驱动。否则拖窗口 / 重绘就会卡音。
-//! - 回调里不做分配、不加锁、不打印、不 panic。
-//! - 具体调度逻辑在 [`crate::schedule`]，那里可以离线单测；这里只负责
-//!   把 `Scheduler` 接到 cpal 上，并做采样格式转换。
+//! - 播放头**由音频线程拥有**。UI 只读，绝不驱动。
+//! - SFZ 加载在控制线程完成，加载好的 `SfizzSynth` 整体移交给音频线程。
+//! - 音频回调里不做分配、不加锁、不打印、不 panic。
+//! - 每个渲染段不跨循环终点；回绕时 `all_sound_off()` 并重置事件游标。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use arranger_core::project::{Instrument, Project, TrackId};
+use arranger_core::schedule::{EventKind, flatten_track};
 use arranger_core::time::Tick;
+use arranger_sfizz::{SfizzLibrary, SfizzSynth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 
-use crate::schedule::Scheduler;
+use crate::metronome::Metronome;
 use crate::synth::PolySynth;
+use crate::timeline::{Segment, TrackTimeline, Transport};
 
-/// 一个已经定好绝对位置的音符。引擎只管播，不关心它来自哪条轨。
-#[derive(Clone, Copy, Debug)]
-pub struct Note {
-    pub at: Tick,
-    pub key: u8,
-    pub velocity: u8,
-    pub len: Tick,
+/// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
+const MAX_BLOCK: usize = 512;
+/// 混音总线保留的余量，避免几轨叠加直接数字削顶。
+const MASTER_GAIN: f32 = 0.8;
+/// 原子量发布间隔（frame）。UI 每帧读取，不需要每个采样都写。
+const PUBLISH_EVERY: u64 = 512;
+
+/// 一个可选的输出设备。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDeviceInfo {
+    pub index: usize,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// 创建引擎时的设备/流配置。默认值会选系统默认输出。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineOptions {
+    /// `output_devices()` 返回的下标；`None` 用系统默认设备。
+    pub device_index: Option<usize>,
+    /// 覆盖默认采样率；设备不支持时返回错误。
+    pub sample_rate: Option<u32>,
+    /// 固定缓冲帧数；`None` 用后端默认值。
+    pub buffer_size: Option<u32>,
+}
+
+/// 轨道音源在运行时的实际状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceStatus {
+    Sfizz {
+        regions: i32,
+    },
+    Internal,
+    /// SFZ 找不到/DLL 加载失败等。轨道保留在工程里，但不发声。
+    Offline {
+        error: String,
+    },
+}
+
+/// 控制线程可读的轨道状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackStatus {
+    pub id: TrackId,
+    pub name: String,
+    pub instrument: String,
+    pub audible: bool,
+    pub source: SourceStatus,
+}
+
+/// 不经过声卡的离线渲染结果。用于自动验证、CI 和排掉设备问题。
+#[derive(Clone, Debug)]
+pub struct OfflineRender {
+    pub sample_rate: u32,
+    pub frames: usize,
+    pub peak: f32,
+    pub rms: f32,
+    pub statuses: Vec<TrackStatus>,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
 }
 
 #[derive(Debug)]
 pub enum EngineError {
     NoOutputDevice,
-    /// cpal 0.18 把各操作的错误统一成了一个 `Error`，靠 `ErrorKind` 区分
-    Audio(cpal::Error),
+    DeviceNotFound {
+        index: usize,
+        count: usize,
+    },
+    UnsupportedConfig(String),
     UnsupportedSampleFormat(cpal::SampleFormat),
+    EmptyProject,
+    Audio {
+        context: &'static str,
+        source: cpal::Error,
+    },
 }
 
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoOutputDevice => write!(f, "找不到音频输出设备"),
-            Self::Audio(e) => write!(f, "音频后端错误: {e}"),
-            Self::UnsupportedSampleFormat(sf) => write!(f, "暂不支持的采样格式: {sf}"),
+            Self::DeviceNotFound { index, count } => {
+                write!(f, "输出设备下标 {index} 不存在（共 {count} 个设备）")
+            }
+            Self::UnsupportedConfig(msg) => write!(f, "不支持的音频配置: {msg}"),
+            Self::UnsupportedSampleFormat(format) => {
+                write!(f, "暂不支持的采样格式: {format}")
+            }
+            Self::EmptyProject => write!(f, "工程长度必须大于 0"),
+            Self::Audio { context, source } => write!(f, "{context}: {source}"),
         }
     }
 }
 
-impl std::error::Error for EngineError {}
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Audio { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 /// 音频线程与 UI 线程之间唯一的共享面。
 #[derive(Default)]
 struct Shared {
     playing: AtomicBool,
-    /// 播放头，单位 tick × 1000（原子只能存整数，避免浮点原子）
+    /// 播放头，单位 tick × 1000。原子只能存整数，避免浮点原子。
     pos_milli: AtomicU64,
-    /// 最近一段的平均绝对幅度 × 1e6。既是电平表的数据源，
-    /// 也是「链路到底有没有出声」的自检口。
+    /// seek 目标，单位 tick × 1000。
+    seek_milli: AtomicU64,
+    seek_pending: AtomicBool,
+    /// true = 折回循环区间；false = 直接 clamp 到工程范围（用于“跳到结尾”）。
+    seek_wrap: AtomicBool,
+    /// 最近一段的平均绝对幅度 × 1e6。
     level_micros: AtomicU64,
-    /// 当前活跃声部数（调试 / 电平表用）
+    /// 所有轨道活跃声部数之和。
     voices: AtomicU32,
-    /// 调度游标，已触发到第几个音符（调试用，能一眼看出回绕是否漏音）
-    next_idx: AtomicU32,
+    /// 节拍器开关。
+    metronome: AtomicBool,
+    /// 循环开关，以及等待音频线程应用的一次变更。
+    loop_enabled: AtomicBool,
+    loop_pending: AtomicBool,
+    /// 每轨的运行时 mute/solo 开关，顺序与 `Project::tracks` 一致。
+    /// 空向量表示这是离线渲染/测试，直接使用工程里的初始 audible。
+    track_muted: Vec<AtomicBool>,
+    track_solo: Vec<AtomicBool>,
+}
+
+impl Shared {
+    fn configure_tracks(&mut self, tracks: &[arranger_core::project::Track]) {
+        self.track_muted = tracks
+            .iter()
+            .map(|track| AtomicBool::new(track.muted))
+            .collect();
+        self.track_solo = tracks
+            .iter()
+            .map(|track| AtomicBool::new(track.solo))
+            .collect();
+    }
+}
+
+/// 一个轨道在音频线程里的节点。
+struct TrackNode {
+    timeline: TrackTimeline,
+    source: Source,
+    scratch_l: Vec<f32>,
+    scratch_r: Vec<f32>,
+    gain_l: f32,
+    gain_r: f32,
+    audible: bool,
+}
+
+enum Source {
+    Sfizz(SfizzSynth),
+    Internal(Box<PolySynth>),
+    Offline,
+}
+
+impl Source {
+    fn is_stereo(&self) -> bool {
+        matches!(self, Self::Sfizz(_))
+    }
+
+    fn active_voices(&self) -> u32 {
+        match self {
+            Self::Sfizz(synth) => synth.active_voices().max(0) as u32,
+            Self::Internal(synth) => synth.active_voices() as u32,
+            Self::Offline => 0,
+        }
+    }
+
+    fn all_sound_off(&mut self) {
+        match self {
+            Self::Sfizz(synth) => synth.all_sound_off(),
+            Self::Internal(synth) => synth.all_sound_off(),
+            Self::Offline => {}
+        }
+    }
+}
+
+impl TrackNode {
+    fn new(
+        timeline: TrackTimeline,
+        source: Source,
+        volume: f32,
+        gain: f32,
+        pan: f32,
+        audible: bool,
+    ) -> Self {
+        let (gain_l, gain_r) = pan_gains(volume, pan);
+        let gain = gain.max(0.0);
+        Self {
+            timeline,
+            source,
+            scratch_l: vec![0.0; MAX_BLOCK],
+            scratch_r: vec![0.0; MAX_BLOCK],
+            gain_l: gain_l * gain,
+            gain_r: gain_r * gain,
+            audible,
+        }
+    }
+
+    fn reset(&mut self, at_tick: f64) {
+        self.timeline.reset(at_tick);
+    }
+
+    fn all_sound_off(&mut self) {
+        self.source.all_sound_off();
+    }
+
+    fn active_voices(&self) -> u32 {
+        self.source.active_voices()
+    }
+
+    /// 处理一个不跨循环边界的段，结果写入 scratch。
+    fn render_segment(&mut self, segment: Segment, ticks_per_sample: f64) {
+        let frames = segment.frames as usize;
+        if frames == 0 {
+            return;
+        }
+        debug_assert!(frames <= MAX_BLOCK);
+        let Self {
+            timeline,
+            source,
+            scratch_l,
+            scratch_r,
+            ..
+        } = self;
+
+        match source {
+            Source::Sfizz(synth) => {
+                timeline.for_each_in_segment(
+                    segment.start_tick,
+                    segment.frames,
+                    ticks_per_sample,
+                    |event, offset| match event.kind {
+                        EventKind::NoteOn => {
+                            synth.note_on(offset, event.key, event.velocity);
+                        }
+                        EventKind::NoteOff => {
+                            synth.note_off(offset, event.key, 0);
+                        }
+                    },
+                );
+                if synth
+                    .render(&mut scratch_l[..frames], &mut scratch_r[..frames])
+                    .is_err()
+                {
+                    scratch_l[..frames].fill(0.0);
+                    scratch_r[..frames].fill(0.0);
+                }
+            }
+            Source::Internal(synth) => {
+                // 内置合成器没有 sample-offset 参数，按事件把段切开渲染，
+                // 保证短音符不会被压成“同一采样上 on/off”。
+                let mut frame = 0usize;
+                timeline.for_each_in_segment(
+                    segment.start_tick,
+                    segment.frames,
+                    ticks_per_sample,
+                    |event, offset| {
+                        let offset = (offset as usize).min(frames.saturating_sub(1));
+                        if offset > frame {
+                            synth.render(&mut scratch_l[frame..offset]);
+                            frame = offset;
+                        }
+                        match event.kind {
+                            EventKind::NoteOn => {
+                                synth.note_on(event.key, event.velocity, u32::MAX);
+                            }
+                            EventKind::NoteOff => synth.note_off(event.key),
+                        }
+                    },
+                );
+                if frame < frames {
+                    synth.render(&mut scratch_l[frame..frames]);
+                }
+            }
+            Source::Offline => {
+                timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+                scratch_l[..frames].fill(0.0);
+                scratch_r[..frames].fill(0.0);
+            }
+        }
+    }
+
+    /// 暂停时只渲染释放尾巴，不推进事件。
+    fn render_tail(&mut self, frames: usize) {
+        debug_assert!(frames <= MAX_BLOCK);
+        match &mut self.source {
+            Source::Sfizz(synth) => {
+                if synth
+                    .render(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames])
+                    .is_err()
+                {
+                    self.scratch_l[..frames].fill(0.0);
+                    self.scratch_r[..frames].fill(0.0);
+                }
+            }
+            Source::Internal(synth) => {
+                synth.render(&mut self.scratch_l[..frames]);
+            }
+            Source::Offline => {
+                self.scratch_l[..frames].fill(0.0);
+                self.scratch_r[..frames].fill(0.0);
+            }
+        }
+    }
+
+    fn mix_into(&self, out_l: &mut [f32], out_r: &mut [f32], frames: usize) {
+        if !self.audible {
+            return;
+        }
+        if self.source.is_stereo() {
+            for i in 0..frames {
+                out_l[i] += self.scratch_l[i] * self.gain_l;
+                out_r[i] += self.scratch_r[i] * self.gain_r;
+            }
+        } else {
+            for i in 0..frames {
+                let sample = self.scratch_l[i];
+                out_l[i] += sample * self.gain_l;
+                out_r[i] += sample * self.gain_r;
+            }
+        }
+    }
 }
 
 /// 音频回调的全部状态。只在音频线程里被触碰。
 struct Renderer {
-    synth: PolySynth,
-    sched: Scheduler,
+    transport: Transport,
+    tracks: Vec<TrackNode>,
     shared: Arc<Shared>,
+    mix_l: Vec<f32>,
+    mix_r: Vec<f32>,
+    metronome: Metronome,
     frames_since_publish: u64,
     level_acc: f32,
-    was_playing: bool,
 }
 
 impl Renderer {
-    /// 产出一个采样，并推进一次调度。这是热路径，任何分配都会变成爆音。
-    #[inline]
-    fn next_sample(&mut self) -> f32 {
-        let s = self.synth.next_sample();
-        self.level_acc += s.abs();
-
-        if self.shared.playing.load(Ordering::Relaxed) {
-            // 停止→播放的瞬间回到循环起点，避免从半路开始
-            if !self.was_playing {
-                self.was_playing = true;
-                self.sched.rewind();
+    fn handle_control(&mut self) {
+        if self.shared.seek_pending.swap(false, Ordering::AcqRel) {
+            let target = Tick(self.shared.seek_milli.load(Ordering::Relaxed) as i64 / 1000);
+            if self.shared.seek_wrap.load(Ordering::Relaxed) {
+                self.transport.seek(target);
+            } else {
+                self.transport.seek_clamped(target);
             }
-            // 分离借用：sched 与 synth 是不同字段，可以同时可变借用
-            let Self { sched, synth, .. } = self;
-            sched.advance(|n, hold| synth.note_on(n.key, n.velocity, hold));
+            let at = self.transport.tick_f64();
+            self.metronome.reset(Tick(at.round() as i64));
+            for track in &mut self.tracks {
+                track.reset(at);
+                track.all_sound_off();
+            }
+        }
+        if self.shared.loop_pending.swap(false, Ordering::AcqRel) {
+            let enabled = self.shared.loop_enabled.load(Ordering::Relaxed);
+            self.transport.set_looping(enabled);
+            let at = self.transport.tick_f64();
+            self.metronome.reset(Tick(at.round() as i64));
+            for track in &mut self.tracks {
+                track.reset(at);
+                track.all_sound_off();
+            }
+        }
+    }
+
+    /// 把 UI 线程写入的 mute/solo 原子量同步到轨道节点。
+    fn apply_track_state(&mut self) {
+        let count = self.tracks.len();
+        if self.shared.track_muted.len() != count || self.shared.track_solo.len() != count {
+            return;
+        }
+        let any_solo = self
+            .shared
+            .track_solo
+            .iter()
+            .any(|solo| solo.load(Ordering::Relaxed));
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let muted = self.shared.track_muted[index].load(Ordering::Relaxed);
+            let solo = self.shared.track_solo[index].load(Ordering::Relaxed);
+            track.audible = !muted && (!any_solo || solo);
+        }
+    }
+
+    /// 渲染一个不超过 [`MAX_BLOCK`] 的块，结果放在 `mix_l/mix_r`。
+    fn render_chunk(&mut self, frames: usize) {
+        debug_assert!(frames <= MAX_BLOCK);
+        self.handle_control();
+        self.apply_track_state();
+        self.mix_l[..frames].fill(0.0);
+        self.mix_r[..frames].fill(0.0);
+
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        if playing {
+            let Self {
+                transport,
+                tracks,
+                shared,
+                mix_l,
+                mix_r,
+                metronome,
+                ..
+            } = self;
+            let metro_on = shared.metronome.load(Ordering::Relaxed);
+            let mut done = 0usize;
+            while done < frames {
+                let segment = transport.next_segment((frames - done) as u32);
+                if segment.frames == 0 {
+                    break;
+                }
+                let n = segment.frames as usize;
+                let tps = transport.ticks_per_sample();
+                for track in tracks.iter_mut() {
+                    track.render_segment(segment, tps);
+                    track.mix_into(&mut mix_l[done..done + n], &mut mix_r[done..done + n], n);
+                }
+                metronome.render(
+                    segment.start_tick,
+                    n,
+                    tps,
+                    metro_on,
+                    &mut mix_l[done..done + n],
+                    &mut mix_r[done..done + n],
+                );
+                done += n;
+
+                if segment.wraps {
+                    let loop_start = transport.loop_start();
+                    metronome.reset(Tick(loop_start.round() as i64));
+                    for track in tracks.iter_mut() {
+                        track.reset(loop_start);
+                        track.all_sound_off();
+                    }
+                }
+                if segment.finished {
+                    for track in tracks.iter_mut() {
+                        track.all_sound_off();
+                    }
+                    shared.playing.store(false, Ordering::Relaxed);
+                    break;
+                }
+            }
         } else {
-            self.was_playing = false;
+            self.metronome
+                .reset(Tick(self.transport.tick_f64().round() as i64));
+            for track in &mut self.tracks {
+                track.render_tail(frames);
+            }
+            let Self {
+                tracks,
+                mix_l,
+                mix_r,
+                ..
+            } = self;
+            for track in tracks.iter() {
+                track.mix_into(&mut mix_l[..frames], &mut mix_r[..frames], frames);
+            }
         }
 
-        self.frames_since_publish += 1;
-        if self.frames_since_publish >= 64 {
-            let frames = self.frames_since_publish as f32;
-            self.shared
-                .level_micros
-                .store((self.level_acc / frames * 1e6) as u64, Ordering::Relaxed);
-            self.shared
-                .pos_milli
-                .store((self.sched.tick_f64() * 1000.0) as u64, Ordering::Relaxed);
-            self.shared
-                .voices
-                .store(self.synth.active_voices() as u32, Ordering::Relaxed);
-            self.shared
-                .next_idx
-                .store(self.sched.cursor() as u32, Ordering::Relaxed);
-            self.frames_since_publish = 0;
-            self.level_acc = 0.0;
+        for i in 0..frames {
+            let l = self.mix_l[i] * MASTER_GAIN;
+            let r = self.mix_r[i] * MASTER_GAIN;
+            self.mix_l[i] = l;
+            self.mix_r[i] = r;
+            self.level_acc += (l.abs() + r.abs()) * 0.5;
         }
 
-        s
+        self.frames_since_publish += frames as u64;
+        if self.frames_since_publish >= PUBLISH_EVERY {
+            self.publish();
+        }
+    }
+
+    fn publish(&mut self) {
+        let frames = self.frames_since_publish as f32;
+        if frames > 0.0 {
+            self.shared.level_micros.store(
+                (self.level_acc / frames * 1e6).clamp(0.0, u32::MAX as f32) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        let tick = self.transport.tick_f64().max(0.0);
+        self.shared
+            .pos_milli
+            .store((tick * 1000.0) as u64, Ordering::Relaxed);
+        let voices: u32 = self.tracks.iter().map(TrackNode::active_voices).sum();
+        self.shared.voices.store(voices, Ordering::Relaxed);
+        self.frames_since_publish = 0;
+        self.level_acc = 0.0;
     }
 }
 
@@ -123,60 +525,228 @@ pub struct Engine {
     _stream: cpal::Stream,
     shared: Arc<Shared>,
     sample_rate: u32,
+    channels: u16,
+    device_name: String,
+    statuses: Vec<TrackStatus>,
+    loop_start: Tick,
+    length: Tick,
 }
 
 impl Engine {
-    /// 建流并启动输出（此时尚未播放，是静音运行的）。
-    pub fn new(
-        mut notes: Vec<Note>,
-        bpm: f64,
-        loop_range: (Tick, Tick),
-    ) -> Result<Self, EngineError> {
-        notes.sort_by_key(|n| n.at.0);
-        let notes = Arc::new(notes);
-
+    /// 枚举所有输出设备。默认设备会标 `is_default`，方便 UI 提示
+    /// “系统默认可能是显示器 HDMI”。
+    pub fn output_devices() -> Result<Vec<OutputDeviceInfo>, EngineError> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(EngineError::NoOutputDevice)?;
-        let supported = device.default_output_config().map_err(EngineError::Audio)?;
+        let default_name = host.default_output_device().map(|d| d.to_string());
+        let devices = host.output_devices().map_err(|source| EngineError::Audio {
+            context: "枚举输出设备",
+            source,
+        })?;
+        Ok(devices
+            .enumerate()
+            .map(|(index, device)| {
+                let name = device.to_string();
+                OutputDeviceInfo {
+                    index,
+                    is_default: default_name.as_deref() == Some(name.as_str()),
+                    name,
+                }
+            })
+            .collect())
+    }
 
-        let sample_format = supported.sample_format();
-        let config = supported.config();
-        let sample_rate = config.sample_rate;
-        let channels = config.channels as usize;
+    /// 不打开声卡，直接按工程渲染一段立体声。
+    ///
+    /// 这条路径和实时引擎共用 `build_tracks` / `Renderer`，可以用来验证
+    /// SFZ 加载、note-off、混音和循环，而不受 HDMI/默认设备影响。
+    pub fn render_offline(
+        project: &Project,
+        sample_rate: u32,
+        seconds: f32,
+    ) -> Result<OfflineRender, EngineError> {
+        if project.length <= Tick::ZERO {
+            return Err(EngineError::EmptyProject);
+        }
+        if sample_rate == 0 {
+            return Err(EngineError::UnsupportedConfig(
+                "离线渲染采样率不能为 0".to_owned(),
+            ));
+        }
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Err(EngineError::UnsupportedConfig(
+                "离线渲染时长必须为正数".to_owned(),
+            ));
+        }
+        let frames = ((sample_rate as f64 * seconds as f64).round() as usize).max(1);
+        // 防止误传 --seconds 把内存吃光；10 分钟离线渲染已经足够排查问题。
+        if frames > sample_rate as usize * 600 {
+            return Err(EngineError::UnsupportedConfig(
+                "离线渲染时长超过 10 分钟上限".to_owned(),
+            ));
+        }
 
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK);
         let shared = Arc::new(Shared::default());
-
-        let renderer = Renderer {
-            synth: PolySynth::new(sample_rate as f32),
-            sched: Scheduler::new(Arc::clone(&notes), bpm, sample_rate, loop_range),
-            shared: Arc::clone(&shared),
+        shared.playing.store(true, Ordering::Relaxed);
+        shared
+            .loop_enabled
+            .store(project.is_looping(), Ordering::Relaxed);
+        let bpm = project.tempo.bpm_at(Tick::ZERO);
+        let (loop_start, _) = project.loop_bounds();
+        let transport = Transport::new(
+            loop_start,
+            project.loop_range,
+            project.length,
+            bpm,
+            sample_rate,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
             frames_since_publish: 0,
             level_acc: 0.0,
-            was_playing: false,
+        };
+
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        let mut done = 0usize;
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        while done < frames {
+            let n = (frames - done).min(MAX_BLOCK);
+            renderer.render_chunk(n);
+            for i in 0..n {
+                let l = renderer.mix_l[i];
+                let r = renderer.mix_r[i];
+                left[done + i] = l;
+                right[done + i] = r;
+                peak = peak.max(l.abs()).max(r.abs());
+                sum_sq += (l as f64).powi(2) + (r as f64).powi(2);
+            }
+            done += n;
+        }
+        let rms = (sum_sq / (frames as f64 * 2.0)).sqrt() as f32;
+        Ok(OfflineRender {
+            sample_rate,
+            frames,
+            peak,
+            rms,
+            statuses,
+            left,
+            right,
+        })
+    }
+
+    /// 建流并启动输出。此时尚未播放，是静音运行的。
+    pub fn new(project: &Project, options: EngineOptions) -> Result<Self, EngineError> {
+        if project.length <= Tick::ZERO {
+            return Err(EngineError::EmptyProject);
+        }
+
+        let host = cpal::default_host();
+        let device = match options.device_index {
+            Some(index) => {
+                let devices: Vec<_> = host
+                    .output_devices()
+                    .map_err(|source| EngineError::Audio {
+                        context: "枚举输出设备",
+                        source,
+                    })?
+                    .collect();
+                let count = devices.len();
+                devices
+                    .into_iter()
+                    .nth(index)
+                    .ok_or(EngineError::DeviceNotFound { index, count })?
+            }
+            None => host
+                .default_output_device()
+                .ok_or(EngineError::NoOutputDevice)?,
+        };
+        let device_name = device.to_string();
+
+        let (config, sample_format) = choose_config(&device, &options)?;
+        let sample_rate = config.sample_rate;
+        let channels = config.channels;
+
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK);
+        let mut shared = Shared::default();
+        shared.configure_tracks(&project.tracks);
+        let shared = Arc::new(shared);
+        shared
+            .loop_enabled
+            .store(project.is_looping(), Ordering::Relaxed);
+        let bpm = project.tempo.bpm_at(Tick::ZERO);
+        let (loop_start, _) = project.loop_bounds();
+        let transport = Transport::new(
+            loop_start,
+            project.loop_range,
+            project.length,
+            bpm,
+            sample_rate,
+        );
+
+        let renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::clone(&shared),
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
+            frames_since_publish: 0,
+            level_acc: 0.0,
         };
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => {
-                Self::build_stream::<f32>(&device, config, renderer, channels)
+                Self::build_stream::<f32>(&device, config, renderer, channels as usize)
+            }
+            cpal::SampleFormat::F64 => {
+                Self::build_stream::<f64>(&device, config, renderer, channels as usize)
+            }
+            cpal::SampleFormat::I8 => {
+                Self::build_stream::<i8>(&device, config, renderer, channels as usize)
             }
             cpal::SampleFormat::I16 => {
-                Self::build_stream::<i16>(&device, config, renderer, channels)
+                Self::build_stream::<i16>(&device, config, renderer, channels as usize)
+            }
+            cpal::SampleFormat::I32 => {
+                Self::build_stream::<i32>(&device, config, renderer, channels as usize)
+            }
+            cpal::SampleFormat::U8 => {
+                Self::build_stream::<u8>(&device, config, renderer, channels as usize)
             }
             cpal::SampleFormat::U16 => {
-                Self::build_stream::<u16>(&device, config, renderer, channels)
+                Self::build_stream::<u16>(&device, config, renderer, channels as usize)
+            }
+            cpal::SampleFormat::U32 => {
+                Self::build_stream::<u32>(&device, config, renderer, channels as usize)
             }
             other => return Err(EngineError::UnsupportedSampleFormat(other)),
         }
-        .map_err(EngineError::Audio)?;
+        .map_err(|source| EngineError::Audio {
+            context: "创建输出流",
+            source,
+        })?;
 
-        stream.play().map_err(EngineError::Audio)?;
+        stream.play().map_err(|source| EngineError::Audio {
+            context: "启动输出流",
+            source,
+        })?;
 
         Ok(Self {
             _stream: stream,
             shared,
             sample_rate,
+            channels,
+            device_name,
+            statuses,
+            loop_start,
+            length: project.length,
         })
     }
 
@@ -192,12 +762,29 @@ impl Engine {
         device.build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                for frame in data.chunks_mut(channels) {
-                    // clamp 必须在转换之前：溢出的 f32 转整数会炸成反相尖刺
-                    let v: T = T::from_sample(renderer.next_sample().clamp(-1.0, 1.0));
-                    for sample in frame.iter_mut() {
-                        *sample = v;
+                if channels == 0 || data.is_empty() {
+                    return;
+                }
+                let frames = data.len() / channels;
+                let mut done = 0usize;
+                while done < frames {
+                    let n = (frames - done).min(MAX_BLOCK);
+                    renderer.render_chunk(n);
+                    for i in 0..n {
+                        let left = renderer.mix_l[i].clamp(-1.0, 1.0);
+                        let right = renderer.mix_r[i].clamp(-1.0, 1.0);
+                        let base = (done + i) * channels;
+                        if channels == 1 {
+                            // 单声道设备：L/R 取平均，避免只留左声道。
+                            data[base] = T::from_sample((left + right) * 0.5);
+                        } else {
+                            for ch in 0..channels {
+                                let sample = if ch % 2 == 0 { left } else { right };
+                                data[base + ch] = T::from_sample(sample);
+                            }
+                        }
                     }
+                    done += n;
                 }
             },
             |e| eprintln!("[audio] 流错误: {e}"),
@@ -206,15 +793,81 @@ impl Engine {
     }
 
     pub fn play(&self) {
-        self.shared.playing.store(true, Ordering::Relaxed);
+        // 非循环播放到结尾后再按播放，从工程开头重来；音频线程会在块边界处理 seek。
+        if self.position() >= self.length {
+            self.seek(Tick::ZERO);
+        }
+        self.shared.playing.store(true, Ordering::Release);
     }
 
     pub fn pause(&self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(false, Ordering::Release);
+    }
+
+    /// 停止并回到循环起点，同时让所有音源立即静音。
+    pub fn stop(&self) {
+        self.shared.playing.store(false, Ordering::Release);
+        self.seek(self.loop_start);
+    }
+
+    /// 定位。真正执行在音频线程的块边界，避免在 UI 线程碰播放头。
+    pub fn seek(&self, tick: Tick) {
+        self.shared.seek_wrap.store(true, Ordering::Relaxed);
+        let t = tick.0.max(0) as u64;
+        self.shared
+            .seek_milli
+            .store(t.saturating_mul(1000), Ordering::Relaxed);
+        self.shared.seek_pending.store(true, Ordering::Release);
+    }
+
+    /// 定位但不折回循环区间；“跳到结尾”用。
+    pub fn seek_unwrapped(&self, tick: Tick) {
+        self.shared.seek_wrap.store(false, Ordering::Relaxed);
+        let t = tick.0.max(0) as u64;
+        self.shared
+            .seek_milli
+            .store(t.saturating_mul(1000), Ordering::Relaxed);
+        self.shared.seek_pending.store(true, Ordering::Release);
     }
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    pub fn set_metronome(&self, on: bool) {
+        self.shared.metronome.store(on, Ordering::Relaxed);
+    }
+
+    /// 运行时静音/取消静音一轨。下一音频块生效，不重载音源。
+    pub fn set_track_muted(&self, id: TrackId, muted: bool) {
+        if let Some(index) = self.statuses.iter().position(|status| status.id == id)
+            && let Some(slot) = self.shared.track_muted.get(index)
+        {
+            slot.store(muted, Ordering::Release);
+        }
+    }
+
+    /// 运行时 solo/取消 solo 一轨。任意轨 solo 时，其它轨自动静音。
+    pub fn set_track_solo(&self, id: TrackId, solo: bool) {
+        if let Some(index) = self.statuses.iter().position(|status| status.id == id)
+            && let Some(slot) = self.shared.track_solo.get(index)
+        {
+            slot.store(solo, Ordering::Release);
+        }
+    }
+
+    pub fn metronome(&self) -> bool {
+        self.shared.metronome.load(Ordering::Relaxed)
+    }
+
+    /// 打开/关闭循环。切换会在音频线程块边界生效，并清掉当前音。
+    pub fn set_loop_enabled(&self, on: bool) {
+        self.shared.loop_enabled.store(on, Ordering::Release);
+        self.shared.loop_pending.store(true, Ordering::Release);
+    }
+
+    pub fn loop_enabled(&self) -> bool {
+        self.shared.loop_enabled.load(Ordering::Relaxed)
     }
 
     /// 当前播放头。UI 每帧读一次即可。
@@ -222,22 +875,431 @@ impl Engine {
         Tick(self.shared.pos_milli.load(Ordering::Relaxed) as i64 / 1000)
     }
 
-    /// 当前输出电平（平均绝对幅度，0.0..1.0）。用来画电平表，也用来判断链路是否出声。
+    /// 当前输出电平（平均绝对幅度，0.0..1.0）。
     pub fn level(&self) -> f32 {
         self.shared.level_micros.load(Ordering::Relaxed) as f32 / 1e6
     }
 
-    /// 调试用：当前活跃声部数。
     pub fn active_voices(&self) -> u32 {
         self.shared.voices.load(Ordering::Relaxed)
     }
 
-    /// 调试用：调度游标（已触发到第几个音符）。
-    pub fn cursor(&self) -> u32 {
-        self.shared.next_idx.load(Ordering::Relaxed)
-    }
-
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn track_statuses(&self) -> &[TrackStatus] {
+        &self.statuses
+    }
+}
+
+fn choose_config(
+    device: &cpal::Device,
+    options: &EngineOptions,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat), EngineError> {
+    let default = device
+        .default_output_config()
+        .map_err(|source| EngineError::Audio {
+            context: "读取默认输出配置",
+            source,
+        })?;
+    let format = default.sample_format();
+    let mut config = default.config();
+
+    if let Some(rate) = options.sample_rate {
+        if rate == 0 {
+            return Err(EngineError::UnsupportedConfig("采样率不能为 0".to_owned()));
+        }
+        let mut chosen = None;
+        if let Ok(ranges) = device.supported_output_configs() {
+            for range in ranges {
+                if range.sample_format() == format
+                    && range.min_sample_rate() <= rate
+                    && rate <= range.max_sample_rate()
+                {
+                    chosen = Some(range.with_sample_rate(rate).config());
+                    break;
+                }
+            }
+        }
+        match chosen {
+            Some(c) => config = c,
+            None => {
+                return Err(EngineError::UnsupportedConfig(format!(
+                    "设备不支持 {rate} Hz"
+                )));
+            }
+        }
+    }
+
+    if let Some(frames) = options.buffer_size {
+        config.buffer_size = cpal::BufferSize::Fixed(frames.max(1));
+    }
+    Ok((config, format))
+}
+
+fn build_tracks(
+    project: &Project,
+    sample_rate: u32,
+    max_block: usize,
+) -> (Vec<TrackNode>, Vec<TrackStatus>) {
+    let sfizz_library = if project
+        .tracks
+        .iter()
+        .any(|track| matches!(track.instrument, Instrument::Sfizz { .. }))
+    {
+        match SfizzLibrary::load_default() {
+            Ok(lib) => Some(lib),
+            Err(err) => {
+                // 没有 DLL 时不让整个引擎失败：SFZ 轨标离线，内置轨仍可跑。
+                eprintln!("[sfizz] {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let any_solo = project.any_solo();
+    let mut nodes = Vec::with_capacity(project.tracks.len());
+    let mut statuses = Vec::with_capacity(project.tracks.len());
+
+    for track in &project.tracks {
+        let audible = track.is_audible(any_solo);
+        let timeline = TrackTimeline::new(flatten_track(track));
+        let (source, status) = match &track.instrument {
+            Instrument::Internal => (
+                Source::Internal(Box::new(PolySynth::new(sample_rate as f32))),
+                SourceStatus::Internal,
+            ),
+            Instrument::Sfizz { sfz_path } => match &sfizz_library {
+                Some(library) => match library.create(sfz_path, sample_rate as f32, max_block) {
+                    Ok(synth) => {
+                        let regions = synth.num_regions();
+                        (Source::Sfizz(synth), SourceStatus::Sfizz { regions })
+                    }
+                    Err(err) => (
+                        Source::Offline,
+                        SourceStatus::Offline {
+                            error: err.to_string(),
+                        },
+                    ),
+                },
+                None => (
+                    Source::Offline,
+                    SourceStatus::Offline {
+                        error: "sfizz.dll 未加载".to_owned(),
+                    },
+                ),
+            },
+        };
+
+        let instrument = match &track.instrument {
+            Instrument::Internal => "Internal".to_owned(),
+            Instrument::Sfizz { sfz_path } => sfz_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sfz_path.display().to_string()),
+        };
+        statuses.push(TrackStatus {
+            id: track.id,
+            name: track.name.clone(),
+            instrument,
+            audible,
+            source: status,
+        });
+        nodes.push(TrackNode::new(
+            timeline,
+            source,
+            track.volume,
+            track.gain,
+            track.pan,
+            audible,
+        ));
+    }
+
+    (nodes, statuses)
+}
+
+fn pan_gains(volume: f32, pan: f32) -> (f32, f32) {
+    let volume = volume.clamp(0.0, 1.0);
+    let pan = pan.clamp(-1.0, 1.0);
+    // 恒功率声像；中心约 -3 dB，多轨相加留余量。
+    let l = ((1.0 - pan) * 0.5).sqrt() * volume;
+    let r = ((1.0 + pan) * 0.5).sqrt() * volume;
+    (l, r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arranger_core::time::PPQ;
+
+    #[test]
+    fn pan_center_is_equal_power() {
+        let (l, r) = pan_gains(1.0, 0.0);
+        assert!((l - r).abs() < 1e-6);
+        assert!((l * l + r * r - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pan_hard_left_and_right() {
+        let (l, r) = pan_gains(1.0, -1.0);
+        assert!((l - 1.0).abs() < 1e-6);
+        assert!(r < 1e-6);
+        let (l, r) = pan_gains(1.0, 1.0);
+        assert!(l < 1e-6);
+        assert!((r - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transport_accepts_bpm_and_sample_rate() {
+        let t = Transport::new(
+            Tick::ZERO,
+            Some((Tick(0), Tick(3840))),
+            Tick(3840),
+            100.0,
+            48_000,
+        );
+        assert!((t.ticks_per_sample() - 100.0 / 60.0 * PPQ as f64 / 48_000.0).abs() < 1e-12);
+    }
+
+    fn internal_project() -> Project {
+        use arranger_core::project::{Clip, ClipId, Note, Track};
+        use arranger_core::time::TimeSignature;
+
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let mut track = Track::new(TrackId(1), "Lead", Instrument::Internal);
+        track.volume = 1.0;
+        track.pan = 0.0;
+        let mut clip = Clip::new(ClipId(1), "Clip", Tick::ZERO, Tick(3840));
+        clip.notes.push(Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 110,
+            length: Tick(480),
+        });
+        track.clips.push(clip);
+        project.tracks.push(track);
+        project
+    }
+
+    #[test]
+    fn renderer_plays_internal_track_and_stop_silences_it() {
+        let project = internal_project();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::clone(&shared),
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        let mut peak = 0.0f32;
+        for _ in 0..10 {
+            renderer.render_chunk(512);
+            for sample in &renderer.mix_l[..512] {
+                peak = peak.max(sample.abs());
+            }
+        }
+        assert!(peak > 0.001, "内置轨没有出声，peak={peak}");
+        assert!(shared.pos_milli.load(Ordering::Relaxed) > 0);
+
+        // 停止并定位到 0：音频线程应 all_sound_off，随后段输出全零。
+        shared.playing.store(false, Ordering::Relaxed);
+        shared.seek_milli.store(0, Ordering::Relaxed);
+        shared.seek_pending.store(true, Ordering::Relaxed);
+        renderer.render_chunk(512);
+        let peak_after = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+        assert!(peak_after < 1e-6, "停止后仍有残留，peak={peak_after}");
+        assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_track_state_drives_mute_and_solo() {
+        let mut project = internal_project();
+        let mut second = project.tracks[0].clone();
+        second.id = TrackId(2);
+        second.name = "Pad".to_owned();
+        project.tracks.push(second);
+
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let mut shared = Shared::default();
+        shared.configure_tracks(&project.tracks);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::new(shared),
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        renderer.apply_track_state();
+        assert!(renderer.tracks[0].audible && renderer.tracks[1].audible);
+
+        renderer.shared.track_muted[0].store(true, Ordering::Release);
+        renderer.apply_track_state();
+        assert!(!renderer.tracks[0].audible, "mute 没生效");
+        assert!(renderer.tracks[1].audible);
+
+        renderer.shared.track_muted[0].store(false, Ordering::Release);
+        renderer.shared.track_solo[0].store(true, Ordering::Release);
+        renderer.apply_track_state();
+        assert!(renderer.tracks[0].audible);
+        assert!(!renderer.tracks[1].audible, "solo 没让其它轨静音");
+
+        renderer.shared.track_solo[1].store(true, Ordering::Release);
+        renderer.apply_track_state();
+        assert!(renderer.tracks[0].audible && renderer.tracks[1].audible);
+    }
+
+    #[test]
+    fn sfizz_track_renders_through_block_scheduler() {
+        use arranger_core::project::{Clip, ClipId, Note, Track};
+        use arranger_core::time::TimeSignature;
+        use std::path::PathBuf;
+
+        let sfz = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../arranger-sfizz/tests/fixtures/sine.sfz");
+        if !sfz.exists() {
+            eprintln!("跳过 sfizz 引擎测试：找不到 {}", sfz.display());
+            return;
+        }
+
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let mut track = Track::new(
+            TrackId(1),
+            "Sine",
+            Instrument::Sfizz {
+                sfz_path: sfz.clone(),
+            },
+        );
+        track.volume = 1.0;
+        track.pan = 0.0;
+        let mut clip = Clip::new(ClipId(1), "Clip", Tick::ZERO, Tick(3840));
+        clip.notes.push(Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 110,
+            length: Tick(480),
+        });
+        track.clips.push(clip);
+        project.tracks.push(track);
+
+        let (tracks, statuses) = build_tracks(&project, 48_000, MAX_BLOCK);
+        match &statuses[0].source {
+            SourceStatus::Sfizz { regions } => assert_eq!(*regions, 1),
+            SourceStatus::Offline { error } => {
+                eprintln!("跳过 sfizz 引擎测试：{error}");
+                return;
+            }
+            SourceStatus::Internal => panic!("SFZ 轨被错误地建成内置音源"),
+        }
+
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        let mut peak = 0.0f32;
+        for _ in 0..30 {
+            renderer.render_chunk(512);
+            for sample in &renderer.mix_l[..512] {
+                peak = peak.max(sample.abs());
+            }
+        }
+        assert!(peak > 0.001, "sfizz 轨道没有出声，peak={peak}");
+    }
+
+    #[test]
+    fn renderer_mixes_metronome_without_tracks() {
+        use arranger_core::time::TimeSignature;
+
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        shared.metronome.store(true, Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+        renderer.render_chunk(512);
+        let peak = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+        assert!(peak > 0.01, "节拍器没有混进总线，peak={peak}");
+    }
+
+    #[test]
+    fn public_offline_render_returns_signal() {
+        let project = internal_project();
+        let out = Engine::render_offline(&project, 48_000, 0.1).expect("离线渲染");
+        assert_eq!(out.frames, 4_800);
+        assert!(out.peak > 0.001, "离线渲染 peak={}", out.peak);
+        assert!(out.rms > 0.0);
+        assert!(out.left.iter().any(|sample| sample.abs() > 0.0));
+        assert_eq!(out.statuses.len(), 1);
     }
 }

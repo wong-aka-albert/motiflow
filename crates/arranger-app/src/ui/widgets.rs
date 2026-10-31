@@ -160,18 +160,32 @@ pub fn mini(
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
+    active: bool,
+    active_color: Color32,
 ) -> Response {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let p = ui.painter();
-    let bg = if resp.hovered() { HOVER } else { BG0 };
+    let bg = if active {
+        alpha(active_color, 0.20)
+    } else if resp.hovered() {
+        HOVER
+    } else {
+        BG0
+    };
     p.rect_filled(rect, CornerRadius::same(3), bg);
     p.rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, if active { active_color } else { BORDER }),
         egui::StrokeKind::Inside,
     );
-    let color = if resp.hovered() { TEXT } else { TEXT_FAINT };
+    let color = if active {
+        active_color
+    } else if resp.hovered() {
+        TEXT
+    } else {
+        TEXT_FAINT
+    };
     text(
         p,
         rect.center(),

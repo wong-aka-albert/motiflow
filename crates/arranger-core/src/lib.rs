@@ -5,4 +5,6 @@
 //! - 所有位置都是整数 [`time::Tick`]，秒只由 [`time::TempoMap`] 换算得出。
 //! - 纯函数优先，方便单测——乐理和调度的 bug 在音频线程里几乎无法调试。
 
+pub mod project;
+pub mod schedule;
 pub mod time;

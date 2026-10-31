@@ -6,16 +6,157 @@
 mod demo;
 mod ui;
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use arranger_audio::Engine;
-use arranger_core::time::MeterMap;
+use arranger_audio::{Engine, EngineOptions, OutputDeviceInfo, SourceStatus, TrackStatus};
+use arranger_core::project::Project;
+use arranger_core::time::Tick;
 
 fn main() {
-    if std::env::args().any(|a| a == "--headless") {
-        run_headless();
+    let cli = match Cli::parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("参数错误: {err}");
+            eprintln!();
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+
+    if cli.help {
+        print_usage();
+        return;
+    }
+    if cli.list_devices {
+        print_output_devices();
+        return;
+    }
+
+    if cli.offline {
+        run_offline(cli);
+    } else if cli.headless {
+        run_headless(cli);
     } else {
         run_gui();
+    }
+}
+
+fn print_usage() {
+    println!(
+        "arranger — MIDI 编曲工作台
+
+用法:
+  arranger                       打开 UI
+  arranger --headless            跑 4 轨音频 demo
+  arranger --offline             离线渲染，不开声卡
+  arranger --list-devices        列出音频输出设备
+
+音频选项（headless / offline）:
+  --device <下标>                选择输出设备（默认系统设备）
+  --sample-rate <Hz>             覆盖采样率
+  --buffer <frames>              固定缓冲帧数
+  --seconds <秒>                 播放/渲染指定时长后退出
+  --sfz <path>                   覆盖 demo 的 SFZ 音色路径
+
+环境变量:
+  ARRANGER_SFIZZ_DLL             sfizz.dll 路径
+  ARRANGER_SFZ                   headless demo 的钢琴 SFZ 路径
+  ARRANGER_PAD_SFZ               UI demo 的 Pad SFZ 路径"
+    );
+}
+
+#[derive(Debug, Default)]
+struct Cli {
+    headless: bool,
+    offline: bool,
+    list_devices: bool,
+    help: bool,
+    device: Option<usize>,
+    sample_rate: Option<u32>,
+    buffer: Option<u32>,
+    seconds: Option<f32>,
+    sfz: Option<PathBuf>,
+}
+
+impl Cli {
+    fn parse() -> Result<Self, String> {
+        let mut cli = Self::default();
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--headless" => cli.headless = true,
+                "--offline" => cli.offline = true,
+                "--list-devices" => cli.list_devices = true,
+                "--help" | "-h" => cli.help = true,
+                "--device" => {
+                    let value = next_value(&mut args, "--device")?;
+                    cli.device = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("--device 需要非负整数，收到 {value:?}"))?,
+                    );
+                }
+                "--sample-rate" => {
+                    let value = next_value(&mut args, "--sample-rate")?;
+                    cli.sample_rate = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("--sample-rate 需要整数，收到 {value:?}"))?,
+                    );
+                }
+                "--buffer" => {
+                    let value = next_value(&mut args, "--buffer")?;
+                    cli.buffer = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("--buffer 需要整数，收到 {value:?}"))?,
+                    );
+                }
+                "--seconds" => {
+                    let value = next_value(&mut args, "--seconds")?;
+                    let seconds: f32 = value
+                        .parse()
+                        .map_err(|_| format!("--seconds 需要数字，收到 {value:?}"))?;
+                    if !seconds.is_finite() || seconds <= 0.0 {
+                        return Err("--seconds 必须是正数".to_owned());
+                    }
+                    cli.seconds = Some(seconds);
+                }
+                "--sfz" => {
+                    cli.sfz = Some(PathBuf::from(next_value(&mut args, "--sfz")?));
+                }
+                other => return Err(format!("未知参数 {other:?}")),
+            }
+        }
+        Ok(cli)
+    }
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("{flag} 后面缺少参数"))
+}
+
+fn print_output_devices() {
+    match Engine::output_devices() {
+        Ok(devices) => print_device_list(&devices),
+        Err(err) => eprintln!("枚举输出设备失败: {err}"),
+    }
+}
+
+fn print_device_list(devices: &[OutputDeviceInfo]) {
+    if devices.is_empty() {
+        println!("没有找到输出设备");
+        return;
+    }
+    println!("输出设备:");
+    for device in devices {
+        println!(
+            "  {:>2}: {}{}",
+            device.index,
+            if device.is_default { "[默认] " } else { "" },
+            device.name
+        );
     }
 }
 
@@ -44,36 +185,127 @@ fn run_gui() {
     }
 }
 
-fn run_headless() {
-    let d = demo::build();
-    let meter = MeterMap::constant(d.ts);
+fn run_offline(cli: Cli) {
+    let d = demo::build(cli.sfz.clone());
+    print_project(&d.project, &d.sfz_path);
 
-    let engine = Engine::new(d.notes.clone(), demo::BPM, d.loop_range).expect("音频引擎启动失败");
+    let sample_rate = cli.sample_rate.unwrap_or(48_000);
+    let seconds = cli.seconds.unwrap_or(2.0);
+    println!("离线渲染 {seconds:.1}s / {sample_rate} Hz，不打开声卡…");
+    let out = match Engine::render_offline(&d.project, sample_rate, seconds) {
+        Ok(out) => out,
+        Err(err) => {
+            eprintln!("离线渲染失败: {err}");
+            std::process::exit(1);
+        }
+    };
     println!(
-        "输出已就绪：{} Hz，{} BPM，循环 {} 小节",
-        engine.sample_rate(),
-        demo::BPM,
-        d.bars
+        "离线结果: {} frames / peak {:.3} / rms {:.4}",
+        out.frames, out.peak, out.rms
     );
-    println!("播放中… （Ctrl+C 退出）");
+    print_track_statuses(&out.statuses);
+}
+
+fn run_headless(cli: Cli) {
+    let d = demo::build(cli.sfz.clone());
+    let project = &d.project;
+    print_project(project, &d.sfz_path);
+
+    println!("正在加载音源并打开输出设备…（大钢琴库可能需要几秒）");
+    let engine = match Engine::new(
+        project,
+        EngineOptions {
+            device_index: cli.device,
+            sample_rate: cli.sample_rate,
+            buffer_size: cli.buffer,
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("音频引擎启动失败: {err}");
+            println!();
+            print_output_devices();
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "输出: {} / {} Hz / {} ch",
+        engine.device_name(),
+        engine.sample_rate(),
+        engine.channels()
+    );
+    print_track_statuses(engine.track_statuses());
+    if let Some(seconds) = cli.seconds {
+        println!("播放 {seconds:.1} 秒…");
+    } else {
+        println!("播放中…（Ctrl+C 退出）");
+    }
     engine.play();
 
-    use std::io::Write;
+    let started = Instant::now();
     let mut last = String::new();
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        let pos = meter.position(engine.position());
+        if let Some(seconds) = cli.seconds
+            && started.elapsed().as_secs_f32() >= seconds
+        {
+            engine.stop();
+            // 让音频线程处理 seek/all_sound_off，再打印最终状态。
+            std::thread::sleep(Duration::from_millis(80));
+            println!();
+            println!(
+                "已停止：位置 {}，电平 {:.3}，声部 {}",
+                project.meter.position(engine.position()),
+                engine.level(),
+                engine.active_voices()
+            );
+            break;
+        }
+
+        let pos = project.meter.position(engine.position());
         let cells = ((engine.level() * 150.0) as usize).min(32);
         let now = format!(
-            "{pos}  [{}] v={} i={}",
+            "{pos}  [{}] v={}",
             "█".repeat(cells),
-            engine.active_voices(),
-            engine.cursor()
+            engine.active_voices()
         );
         if now != last {
             print!("\r  {:<64}", now);
+            use std::io::Write;
             let _ = std::io::stdout().flush();
             last = now;
+        }
+    }
+}
+
+fn print_project(project: &Project, sfz_path: &Path) {
+    let bars = project.length.0 / project.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+    println!(
+        "工程: {} 轨 / {} 小节 / {} BPM",
+        project.tracks.len(),
+        bars,
+        project.tempo.bpm_at(Tick::ZERO)
+    );
+    println!("SFZ: {}", sfz_path.display());
+}
+
+fn print_track_statuses(statuses: &[TrackStatus]) {
+    for status in statuses {
+        let audible = if status.audible { "on " } else { "off" };
+        match &status.source {
+            SourceStatus::Sfizz { regions } => {
+                println!(
+                    "  [{audible}] {:<8} SFZ  regions={regions}  {}",
+                    status.name, status.instrument
+                );
+            }
+            SourceStatus::Internal => {
+                println!("  [{audible}] {:<8} 内置合成器", status.name);
+            }
+            SourceStatus::Offline { error } => {
+                println!("  [{audible}] {:<8} 离线: {error}", status.name);
+            }
         }
     }
 }

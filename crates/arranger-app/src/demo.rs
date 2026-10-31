@@ -1,63 +1,245 @@
-//! 演示曲目数据。UI 和 headless 共用。
+//! headless 演示工程。
+//!
+//! 这里只构造 `arranger-core` 的工程数据，不接触音频线程。真实音色由
+//! `arranger-audio` 按每轨 `Instrument` 加载；headless 用 Headroom，
+//! UI 的 pad 用仓库内 `assets/pads/warm_pad/`。音色缺失时轨道离线，内置轨仍能跑。
 
-use arranger_audio::Note;
+use std::path::{Path, PathBuf};
+
+use arranger_core::project::{Clip, ClipId, Instrument, Note, Project, Track, TrackId};
 use arranger_core::time::{PPQ, Tick, TimeSignature};
 
 pub const BPM: f64 = 100.0;
+pub const BARS: i64 = 8;
+
+const DEFAULT_SFZ: &str = "vendor/pianos/headroom/Headroom Piano (NoFX).sfz";
+const DEFAULT_PAD_SFZ: &str = "assets/pads/warm_pad/warm_pad.sfz";
 
 pub struct Demo {
-    pub notes: Vec<Note>,
-    pub loop_range: (Tick, Tick),
-    pub bars: i64,
-    pub ts: TimeSignature,
+    pub project: Project,
+    pub sfz_path: PathBuf,
 }
 
-/// Am - F - C - G，每和弦一小节。
-pub fn build() -> Demo {
+/// 默认钢琴音色路径。可用 `ARRANGER_SFZ` 或命令行 `--sfz` 覆盖。
+///
+/// 默认路径是相对 workspace 根写的；从 IDE、`target/debug` 直接启动时
+/// 当前目录未必是根目录，所以这里会从当前目录、exe 所在目录及其祖先里
+/// 找第一个存在的文件。都找不到时保留原相对路径，让引擎给出可读的
+/// “SFZ 加载失败”状态。
+pub fn default_sfz_path() -> PathBuf {
+    let requested = std::env::var_os("ARRANGER_SFZ")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SFZ));
+    resolve_sfz_path(requested)
+}
+
+/// UI demo 的 Pad 音色。和 headless 用的 Headroom 钢琴分开。
+pub fn default_pad_sfz_path() -> PathBuf {
+    let requested = std::env::var_os("ARRANGER_PAD_SFZ")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PAD_SFZ));
+    resolve_sfz_path(requested)
+}
+
+fn resolve_sfz_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.extend(dir.ancestors().take(5).map(Path::to_path_buf));
+    }
+    // `cargo run` 之外的开发方式（IDE、直接双击 exe）兜底。
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+
+    for root in roots {
+        let candidate = root.join(&path);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    path
+}
+
+/// 构造 8 小节、4 轨的演示工程。
+///
+/// 两轨用 SFZ（同一架 Headroom Piano，便于验证多实例），两轨用内置合成器，
+/// 这样即使本机没有音色库，headless 也有一条能出声的兜底链路。
+pub fn build(sfz_path: Option<PathBuf>) -> Demo {
     let ts = TimeSignature::new(4, 4);
     let bar = ts.ticks_per_bar();
+    let sfz_path = sfz_path
+        .map(resolve_sfz_path)
+        .unwrap_or_else(default_sfz_path);
 
-    let chords: [[u8; 3]; 4] = [
-        [60, 64, 69], // Am
-        [60, 65, 69], // F
-        [60, 64, 67], // C
-        [59, 62, 67], // G
+    let mut project = Project::new(BPM, ts, BARS);
+    let bar_tick = Tick(bar);
+    let length = Tick(BARS * bar);
+    project.length = length;
+    project.loop_range = Some((Tick::ZERO, length));
+
+    let chords: [[u8; 4]; 4] = [
+        [57, 60, 64, 67], // Am7
+        [53, 57, 60, 64], // Fmaj7
+        [48, 52, 55, 59], // Cmaj7
+        [55, 59, 62, 65], // G7
     ];
     let roots: [u8; 4] = [45, 41, 48, 43]; // A2 F2 C3 G2
 
-    let mut notes = Vec::new();
-    for (i, (chord, root)) in chords.iter().zip(roots).enumerate() {
-        let base = Tick(i as i64 * bar);
+    let mut piano = Clip::new(ClipId(1), "Piano Chords", Tick::ZERO, length);
+    let mut bass = Clip::new(ClipId(2), "Bass Roots", Tick::ZERO, length);
+    let mut pad = Clip::new(ClipId(3), "Pad", Tick::ZERO, length);
+    let mut lead = Clip::new(ClipId(4), "Lead", Tick::ZERO, length);
 
-        // pad：整小节长音
-        for &k in chord {
-            notes.push(Note {
-                at: base,
-                key: k,
+    for bar_index in 0..BARS {
+        let base = bar_index as f32 * 4.0;
+        let chord = chords[(bar_index as usize) % chords.len()];
+        let root = roots[(bar_index as usize) % roots.len()];
+
+        // 钢琴：每小节四音和弦，留一点空隙避免循环边界糊在一起。
+        for key in chord {
+            piano.notes.push(Note {
+                at: beats_to_ticks(base),
+                key,
                 velocity: 78,
-                len: Tick(bar),
+                length: beats_to_ticks(3.85),
             });
         }
 
-        // bass：每小节两个二分音，第二个轻一点
-        notes.push(Note {
-            at: base,
+        // 贝斯：每小节两个二分音。
+        bass.notes.push(Note {
+            at: beats_to_ticks(base),
             key: root,
-            velocity: 108,
-            len: Tick(2 * PPQ),
+            velocity: 104,
+            length: beats_to_ticks(1.8),
         });
-        notes.push(Note {
-            at: base + Tick(2 * PPQ),
+        bass.notes.push(Note {
+            at: beats_to_ticks(base + 2.0),
             key: root,
-            velocity: 88,
-            len: Tick(2 * PPQ),
+            velocity: 82,
+            length: beats_to_ticks(1.8),
+        });
+
+        // 铺底：高八度的和弦长音，走内置合成器。
+        for key in chord {
+            pad.notes.push(Note {
+                at: beats_to_ticks(base),
+                key: key + 12,
+                velocity: 46,
+                length: beats_to_ticks(3.9),
+            });
+        }
+    }
+
+    // 主音只在后四小节出现，避免和钢琴抢得太满。
+    for (beat, key, len) in [
+        (16.0, 76, 0.9),
+        (17.0, 74, 0.9),
+        (18.0, 72, 1.8),
+        (20.0, 69, 0.9),
+        (21.0, 72, 0.9),
+        (22.0, 76, 1.8),
+    ] {
+        lead.notes.push(Note {
+            at: beats_to_ticks(beat),
+            key,
+            velocity: 92,
+            length: beats_to_ticks(len),
         });
     }
 
-    Demo {
-        notes,
-        loop_range: (Tick::ZERO, Tick(4 * bar)),
-        bars: 4,
-        ts,
-    }
+    // 第一部分：真实 SFZ 钢琴 + SFZ 贝斯（同一音色，验证多实例）。
+    let mut piano_track = Track::new(
+        TrackId(1),
+        "Piano",
+        Instrument::Sfizz {
+            sfz_path: sfz_path.clone(),
+        },
+    );
+    piano_track.color = 0xd6a84a;
+    piano_track.volume = 0.85;
+    piano_track.pan = -0.18;
+    piano_track.clips.push(piano);
+
+    let mut bass_track = Track::new(
+        TrackId(2),
+        "Bass",
+        Instrument::Sfizz {
+            sfz_path: sfz_path.clone(),
+        },
+    );
+    bass_track.color = 0x5aa7d6;
+    bass_track.volume = 0.7;
+    bass_track.pan = 0.12;
+    bass_track.clips.push(bass);
+
+    let mut pad_track = Track::new(TrackId(3), "Pad", Instrument::Internal);
+    pad_track.color = 0x9a7ad6;
+    pad_track.volume = 0.32;
+    pad_track.pan = 0.35;
+    pad_track.clips.push(pad);
+
+    let mut lead_track = Track::new(TrackId(4), "Lead", Instrument::Internal);
+    lead_track.color = 0x5ad68a;
+    lead_track.volume = 0.42;
+    lead_track.pan = -0.35;
+    lead_track.clips.push(lead);
+
+    project.tracks = vec![piano_track, bass_track, pad_track, lead_track];
+    project.sections = vec![
+        arranger_core::project::Section {
+            start: Tick::ZERO,
+            length: Tick(2 * bar),
+            name: "前奏".to_owned(),
+        },
+        arranger_core::project::Section {
+            start: Tick(2 * bar),
+            length: Tick(2 * bar),
+            name: "主歌".to_owned(),
+        },
+        arranger_core::project::Section {
+            start: Tick(4 * bar),
+            length: Tick(2 * bar),
+            name: "副歌".to_owned(),
+        },
+        arranger_core::project::Section {
+            start: Tick(6 * bar),
+            length: Tick(2 * bar),
+            name: "尾奏".to_owned(),
+        },
+    ];
+    project.chords = vec![
+        arranger_core::project::Chord {
+            at: Tick::ZERO,
+            length: bar_tick,
+            symbol: "Am7".to_owned(),
+        },
+        arranger_core::project::Chord {
+            at: bar_tick,
+            length: bar_tick,
+            symbol: "Fmaj7".to_owned(),
+        },
+        arranger_core::project::Chord {
+            at: Tick(2 * bar),
+            length: bar_tick,
+            symbol: "Cmaj7".to_owned(),
+        },
+        arranger_core::project::Chord {
+            at: Tick(3 * bar),
+            length: bar_tick,
+            symbol: "G7".to_owned(),
+        },
+    ];
+
+    Demo { project, sfz_path }
+}
+
+fn beats_to_ticks(beats: f32) -> Tick {
+    Tick((beats as f64 * PPQ as f64).round() as i64)
 }

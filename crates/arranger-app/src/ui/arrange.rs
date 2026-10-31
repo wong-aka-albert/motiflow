@@ -226,6 +226,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     // ---- 轨道 ----
+    let any_solo = app.project.tracks.iter().any(|track| track.solo);
     for ti in 0..app.project.tracks.len() {
         let row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), TRACK_H));
         y += TRACK_H;
@@ -256,10 +257,20 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
 
         // 片段
-        let (tname, tinstr, tcolor, tvol, tclips) = {
+        let (tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo) = {
             let t = &app.project.tracks[ti];
-            (t.name, t.instr, t.color, t.vol, t.clips.clone())
+            (
+                t.name,
+                t.instr,
+                t.color,
+                t.vol,
+                t.clips.clone(),
+                t.muted,
+                t.solo,
+            )
         };
+        let audible = !tmuted && (!any_solo || tsolo);
+        let tcolor = if audible { tcolor } else { alpha(tcolor, 0.30) };
         for (ci, clip) in tclips.iter().enumerate() {
             let x = lane_left + clip.start_bar as f32 * bar - scroll;
             let w = clip.len_bars as f32 * bar;
@@ -403,8 +414,16 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             Vec2::splat(14.0),
         );
         let m = Rect::from_min_size(pos2(s.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
-        widgets::mini(ui, m, ("m", ti), "M");
-        widgets::mini(ui, s, ("s", ti), "S");
+        let mute = widgets::mini(ui, m, ("m", ti), "M", tmuted, RED);
+        if mute.clicked() {
+            app.toggle_track_mute(ti);
+            ui.ctx().request_repaint();
+        }
+        let solo = widgets::mini(ui, s, ("s", ti), "S", tsolo, YELLOW);
+        if solo.clicked() {
+            app.toggle_track_solo(ti);
+            ui.ctx().request_repaint();
+        }
 
         let vol_bg = Rect::from_min_max(
             pos2(head.left() + 11.0, head.top() + 38.0),

@@ -2,8 +2,9 @@
 name = "arranger-audio"
 version.workspace = true
 edition.workspace = true
-description = "实时音频引擎：cpal 输出 + 采样内调度 + 极简合成器。"
+description = "实时音频引擎：cpal 输出 + 块调度 + 多轨 sfizz 混音。"
 
 [dependencies]
 arranger-core.workspace = true
+arranger-sfizz.workspace = true
 cpal = "0.18.2"

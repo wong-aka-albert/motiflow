@@ -2,20 +2,36 @@
 
 能跑回放的 MIDI 编曲工作台。
 
-**当前进度：M0 完成（UI demo + sfizz 音源链路）**
+**当前进度：M1 音频 + UI transport 接线完成（多轨 sfizz + 块调度 + 混音）**
 `design/autodemo.html` 的视觉稿已经用 egui 重画了一版：菜单栏、工具栏、浏览器、
-编排区、检查器、钢琴卷帘、88 键键盘、状态栏。交互只做到「看起来能用」：
-播放头动画、轨道/片段选中、片段切换卷帘、侧栏/检查器收起、缩放滑块、琴键按下态、
-无边框窗口的拖动与边缘缩放。编辑、音频、工程文件还没接进主界面。
+编排区、检查器、钢琴卷帘、88 键键盘、状态栏。**主界面的播放/暂停/停止/回开头/
+跳结尾/循环/节拍器已经接真实音频引擎**；播放头由音频线程拥有，UI 只读原子量。
+编辑、存盘、真实 MIDI 输入、浏览器/检查器里的假数据仍未接。
 
-音源路线已从 Kontakt 改为 **sfizz + SFZ**：`crates/arranger-sfizz` 已能通过
-`sfizz.dll` 加载真实钢琴（Headroom Piano）并出声；主界面还没接线。
+音源路线已从 Kontakt 改为 **sfizz + SFZ**。`arranger-audio` 现在是多轨引擎：
+core 工程模型 → 每轨 `SfizzSynth`/内置合成器 → 512 frame 块调度 → 混音 →
+cpal。默认 UI demo 的 Pad 轨用项目内生成的 `assets/pads/warm_pad/` SFZ，
+其余轨用内置合成器；headless demo 是 8 小节 4 轨：2 轨 Headroom Piano
+SFZ + 2 轨内置合成器。
+默认 SFZ 路径会从当前目录、exe 目录及其祖先、workspace 根依次解析，因此从
+IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pad 会降级为
+内置音色并在状态栏提示。轨道头的 `M`/`S` 已接实时引擎。
 
 ```
-cargo run -p arranger-app                  # 开窗口，看 UI demo
-cargo run -p arranger-app -- --headless    # 只跑音频链路，控制台看播放头
-cargo test --workspace                     # 12 个测试（含 sfizz smoke test）
+cargo run -p arranger-app                          # 开窗口，看 UI demo
+cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
+cargo run -p arranger-app -- --headless --device 1 --seconds 5
+cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
+cargo test --workspace                             # 37 个测试
 ```
+
+`--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
+`vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
+UI 的 pad 音色在仓库内，不依赖 Headroom。
+
+> 本机默认输出是显示器 HDMI。之前一次“没听到”是因为显示器被关了；设备 1
+> 能正常写入。另一个 `一个虚拟/板载声卡输出端点` 的 WASAPI endpoint 仍然创建失败
+> （`0x8889000F`）。实机听音需确认显示器扬声器/音量。
 
 开发文档：
 
@@ -41,7 +57,7 @@ cargo test --workspace                     # 12 个测试（含 sfizz smoke test
 |---|---|---|
 | `arranger-core` | 时间模型、乐理、工程数据 | **零第三方依赖**、不碰 IO、不知道采样率存在 |
 | `arranger-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
-| `arranger-audio` | cpal 输出、采样内调度、合成器 | 唯一允许知道「采样率」和「秒」的地方 |
+| `arranger-audio` | cpal 输出、块调度、多轨 sfizz/混音、离线渲染 | 唯一允许知道「采样率」和「秒」的地方 |
 | `arranger-app` | eframe/egui 界面 + 演示数据 | 不碰音频线程内部状态，只读原子量 |
 
 ## UI 选型：egui
@@ -87,7 +103,8 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 | 坑 | 症状 | 修法 |
 |---|---|---|
 | 回绕时用回绕后的 `tick_pos` 当扫描基准 | 每圈开头少一拍声音 | 基准必须是 `loop_start` |
-| `Scheduler::new` / `rewind` 把游标写死成 0 | 循环不从 0 开始时，区间外的音符被误触发 | 游标用 `partition_point(loop_start)` |
+| 事件游标写死成 0 | 循环不从 0 开始时，区间外的音符被误触发 | 游标用 `partition_point(loop_start)` |
+| 测试 SFZ 只有一个 `key=60`，却发 note 69 | 渲染结果 peak=0，误以为引擎坏了 | 测试音符必须落在 `key/lokey/hikey` 范围内 |
 | **egui 0.37 API 大改** | 照旧教程写 `App::update(ctx, frame)` 直接编译失败 | 改成 `App::ui(&mut Ui, frame)`；`TopBottomPanel`/`SidePanel` 合并为 `Panel`；panel 的 `show()` 接 `&mut Ui` 而非 `&Context` |
 | 以为中文字体要手动加载 | 白写一套字体加载代码，还会污染西文/图标字形 | 0.37 起 eframe 的 `system_fonts`（默认开启）自动从系统找字，**什么都不用做** |
 | cpal 0.18 改了 API | `config` 按值传、错误统一成 `cpal::Error`、`SampleRate` 就是 `u32` | 见 `engine.rs` |
@@ -97,7 +114,8 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 
 详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
 
-- **M1** 工程模型 + 音频引擎 2.0：`SfizzTrack`、块调度、混音、输出设备选择；
+- **M1 剩余**：把 `ui/data.rs` 彻底迁移到 core 工程模型（当前是 adapter）；
+  显示器开启后复测实机听音；`TempoMap` 变速接进调度。
 - **M2** MIDI 输入 + 录音 + 钢琴卷帘/编排区编辑；
 - **M3** UI 全量接线、工程保存/加载；
 - **M4** 4 轨压力测试、打包、署名/许可。
