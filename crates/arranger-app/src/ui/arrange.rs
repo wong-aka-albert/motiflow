@@ -604,7 +604,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
         app.track_heads[ti] = head;
         let selected = app.selected_track == Some(ti);
-        let resp = ui.interact(head, ui.scope_id().with(("thead", ti)), Sense::click());
+        // 整行一个控件：按位置分派——落在音量条上就是调音量，别处就是选中。
+        // 用两个重叠的 `interact` 会依赖 egui 的命中顺序，不值得赌。
+        let resp = ui.interact(
+            head,
+            ui.scope_id().with(("thead", ti)),
+            Sense::click_and_drag(),
+        );
         let bg = if selected {
             BG3
         } else if resp.hovered() {
@@ -622,14 +628,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CornerRadius::ZERO,
             tcolor,
         );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            app.selected_track = Some(ti);
-            app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);
-            ui.ctx().request_repaint();
-        }
         // 右键：选中这条轨道并弹出菜单。重命名/删除都从菜单走，
         // 和片段一样，右键本身不做破坏性操作。
         if resp.secondary_clicked() {
@@ -661,7 +659,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             &p,
             pos2(head.left() + 25.0, name_y),
             Align2::LEFT_CENTER,
-            tname,
+            &tname,
             f(11.0),
             TEXT,
             0.0,
@@ -671,7 +669,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             &p,
             pos2(head.left() + 11.0, head.top() + 28.0),
             Align2::LEFT_CENTER,
-            tinstr,
+            &tinstr,
             f(8.5),
             TEXT_FAINT,
             0.0,
@@ -703,7 +701,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
         let vol_bg = Rect::from_min_max(
             pos2(head.left() + 11.0, head.top() + 38.0),
-            pos2(head.right() - 10.0, head.top() + 40.5),
+            pos2(head.right() - 12.0, head.top() + 40.5),
         );
         p.rect_filled(vol_bg, CornerRadius::same(2), BG0);
         let vol = Rect::from_min_max(
@@ -714,6 +712,44 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ),
         );
         p.rect_filled(vol, CornerRadius::same(2), tcolor);
+
+        // 电平表贴在轨道头最右侧，只读；颜色随峰值从轨道色走到黄/红。
+        let meter = Rect::from_min_max(
+            pos2(head.right() - 6.0, head.top() + 6.0),
+            pos2(head.right() - 3.0, head.bottom() - 6.0),
+        );
+        widgets::level_meter_vertical(&p, meter, app.meters.track_level(ti), tcolor);
+
+        // 音量条的点击区放大到 12px 高：2.5px 的条实在太细。
+        let vol_hit = Rect::from_min_max(
+            pos2(vol_bg.left(), vol_bg.center().y - 6.0),
+            pos2(vol_bg.right(), vol_bg.center().y + 6.0),
+        );
+        let on_fader = resp
+            .interact_pointer_pos()
+            .is_some_and(|ptr| vol_hit.contains(ptr));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(if on_fader {
+                CursorIcon::ResizeHorizontal
+            } else {
+                CursorIcon::PointingHand
+            });
+        }
+        if on_fader && resp.double_clicked() {
+            app.push_undo();
+            app.set_track_volume(ti, 1.0);
+        } else if on_fader && (resp.dragged() || resp.clicked()) {
+            if resp.drag_started() || resp.clicked() {
+                app.push_undo();
+            }
+            let ptr = resp.interact_pointer_pos().unwrap_or(vol_bg.center());
+            let t = ((ptr.x - vol_bg.left()) / vol_bg.width().max(1.0)).clamp(0.0, 1.0);
+            app.set_track_volume(ti, t);
+        } else if resp.clicked() {
+            app.selected_track = Some(ti);
+            app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);
+            ui.ctx().request_repaint();
+        }
     }
 
     // ---- 添加轨道 ----
@@ -1787,6 +1823,58 @@ fn note_name(pitch: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 轨道头是"一个控件 + 按位置分派"：推子上的点击要能被认成推子操作，
+    /// 名称行的点击不能。这里用无头 egui 真正跑一遍点击，验证这个前提。
+    #[test]
+    fn header_click_reports_press_position_inside_fader() {
+        let head = Rect::from_min_max(pos2(0.0, 0.0), pos2(184.0, 46.0));
+        let vol_hit = Rect::from_min_max(pos2(11.0, 33.2), pos2(172.0, 45.2));
+
+        let click_at = |pos: egui::Pos2| -> Option<egui::Pos2> {
+            let ctx = egui::Context::default();
+            let mut got = None;
+            for frame in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(400.0, 300.0),
+                    )),
+                    time: Some(frame as f64 * 0.1),
+                    events: match frame {
+                        0 => vec![egui::Event::PointerMoved(pos)],
+                        1 => vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        }],
+                        _ => vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        }],
+                    },
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let resp = ui.interact(head, ui.id().with("head"), Sense::click_and_drag());
+                    if resp.clicked() {
+                        got = resp.interact_pointer_pos();
+                    }
+                });
+                // 无头跑测试没有真正的渲染器，纹理由我们自己"消费"掉。
+                out.textures_delta.clear();
+            }
+            got
+        };
+
+        let on_fader = click_at(pos2(90.0, 39.0)).expect("推子上的点击应当被识别");
+        assert!(vol_hit.contains(on_fader));
+        let on_name = click_at(pos2(90.0, 14.0)).expect("名称行的点击应当被识别");
+        assert!(!vol_hit.contains(on_name));
+    }
 
     #[test]
     fn pitch_offset_stops_at_boundary_and_reverses_immediately() {

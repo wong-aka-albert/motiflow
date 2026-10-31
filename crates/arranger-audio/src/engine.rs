@@ -144,6 +144,15 @@ struct Shared {
     seek_wrap: AtomicBool,
     /// 最近一段的平均绝对幅度 × 1e6。
     level_micros: AtomicU64,
+    /// 主输出峰值（左右各一），f32 以位模式存进原子量。
+    ///
+    /// 和 `level_micros` 的区别：那个是整段平均（用来画"快慢摇"的表），
+    /// 这个是**峰值**（用来画表头，宁可短促也不能漏掉瞬态）。
+    master_peak_l: AtomicU32,
+    master_peak_r: AtomicU32,
+    /// 每轨 post-fader 峰值，顺序与 `Project::tracks` 一致。
+    /// 空向量表示这是离线渲染/测试，不做电平统计。
+    track_peak: Vec<AtomicU32>,
     /// 所有轨道活跃声部数之和。
     voices: AtomicU32,
     /// 节拍器开关。
@@ -201,6 +210,7 @@ impl Shared {
                 )
             })
             .collect();
+        self.track_peak = tracks.iter().map(|_| AtomicU32::new(0)).collect();
     }
 }
 
@@ -247,6 +257,8 @@ struct TrackNode {
     gain_l: f32,
     gain_r: f32,
     audible: bool,
+    /// 自上次 publish 以来本轨的 post-fader 峰值。
+    peak: f32,
 }
 
 enum Source {
@@ -316,6 +328,7 @@ impl TrackNode {
             gain_l,
             gain_r,
             audible,
+            peak: 0.0,
         }
     }
 
@@ -403,20 +416,26 @@ impl TrackNode {
         }
     }
 
-    fn mix_into(&self, out_l: &mut [f32], out_r: &mut [f32], frames: usize) {
+    fn mix_into(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize) {
         if !self.audible {
             return;
         }
         if self.source.is_stereo() {
             for i in 0..frames {
-                out_l[i] += self.scratch_l[i] * self.gain_l;
-                out_r[i] += self.scratch_r[i] * self.gain_r;
+                let l = self.scratch_l[i] * self.gain_l;
+                let r = self.scratch_r[i] * self.gain_r;
+                out_l[i] += l;
+                out_r[i] += r;
+                self.peak = self.peak.max(l.abs()).max(r.abs());
             }
         } else {
             for i in 0..frames {
                 let sample = self.scratch_l[i];
-                out_l[i] += sample * self.gain_l;
-                out_r[i] += sample * self.gain_r;
+                let l = sample * self.gain_l;
+                let r = sample * self.gain_r;
+                out_l[i] += l;
+                out_r[i] += r;
+                self.peak = self.peak.max(l.abs()).max(r.abs());
             }
         }
     }
@@ -434,6 +453,9 @@ struct Renderer {
     metronome: Metronome,
     frames_since_publish: u64,
     level_acc: f32,
+    /// 自上次 publish 以来的主输出峰值。
+    peak_l: f32,
+    peak_r: f32,
 }
 
 impl Renderer {
@@ -643,7 +665,7 @@ impl Renderer {
                 mix_r,
                 ..
             } = self;
-            for track in tracks.iter() {
+            for track in tracks.iter_mut() {
                 track.mix_into(&mut mix_l[..frames], &mut mix_r[..frames], frames);
             }
         }
@@ -654,6 +676,8 @@ impl Renderer {
             self.mix_l[i] = l;
             self.mix_r[i] = r;
             self.level_acc += (l.abs() + r.abs()) * 0.5;
+            self.peak_l = self.peak_l.max(l.abs());
+            self.peak_r = self.peak_r.max(r.abs());
         }
 
         self.frames_since_publish += frames as u64;
@@ -674,10 +698,24 @@ impl Renderer {
         self.shared
             .pos_milli
             .store((tick * 1000.0) as u64, Ordering::Relaxed);
+        self.shared
+            .master_peak_l
+            .store(self.peak_l.to_bits(), Ordering::Relaxed);
+        self.shared
+            .master_peak_r
+            .store(self.peak_r.to_bits(), Ordering::Relaxed);
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            if let Some(slot) = self.shared.track_peak.get(index) {
+                slot.store(track.peak.to_bits(), Ordering::Relaxed);
+            }
+            track.peak = 0.0;
+        }
         let voices: u32 = self.tracks.iter().map(TrackNode::active_voices).sum();
         self.shared.voices.store(voices, Ordering::Relaxed);
         self.frames_since_publish = 0;
         self.level_acc = 0.0;
+        self.peak_l = 0.0;
+        self.peak_r = 0.0;
     }
 }
 
@@ -783,6 +821,8 @@ impl Engine {
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         let mut left = vec![0.0f32; frames];
@@ -881,6 +921,8 @@ impl Engine {
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         let stream = match sample_format {
@@ -1080,6 +1122,26 @@ impl Engine {
     /// 当前输出电平（平均绝对幅度，0.0..1.0）。
     pub fn level(&self) -> f32 {
         self.shared.level_micros.load(Ordering::Relaxed) as f32 / 1e6
+    }
+
+    /// 主输出峰值（左, 右），0.0..=1.0 左右（过载时可能 >1）。
+    ///
+    /// 每 ~10ms 由音频线程发布一次；UI 侧自己做峰值保持和回落，
+    /// 引擎不掺和时间常数。
+    pub fn master_peaks(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.shared.master_peak_l.load(Ordering::Relaxed)),
+            f32::from_bits(self.shared.master_peak_r.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// 第 `index` 轨的 post-fader 峰值。索引与 `Project::tracks` 一致。
+    pub fn track_peak(&self, index: usize) -> f32 {
+        self.shared
+            .track_peak
+            .get(index)
+            .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+            .unwrap_or(0.0)
     }
 
     pub fn active_voices(&self) -> u32 {
@@ -1394,6 +1456,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         let mut peak = 0.0f32;
@@ -1444,6 +1508,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         for _ in 0..8 {
@@ -1504,6 +1570,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         live_tx.note_on(None, 60, 100);
@@ -1556,6 +1624,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         renderer.apply_track_state();
@@ -1601,6 +1671,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         renderer.apply_track_state();
@@ -1753,6 +1825,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
 
         let mut peak = 0.0f32;
@@ -1792,6 +1866,8 @@ mod tests {
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
             frames_since_publish: 0,
             level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         };
         renderer.render_chunk(512);
         let peak = renderer.mix_l[..512]

@@ -201,6 +201,59 @@ pub fn mini(
     resp
 }
 
+/// 峰值 → 0..1 的显示位置。用 dB 刻度：-48 dB 在底、0 dB 在顶，
+/// 线性映射会让安静的东西全挤在底部看不出来。
+pub fn meter_fraction(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * peak.log10();
+    ((db + 48.0) / 48.0).clamp(0.0, 1.0)
+}
+
+/// 电平条颜色：正常用轨道色/绿，-9 dB 起变黄，-3 dB 起变红。
+pub fn meter_color(peak: f32, base: Color32) -> Color32 {
+    if !peak.is_finite() || peak <= 0.0 {
+        return base;
+    }
+    let db = 20.0 * peak.log10();
+    if db >= -3.0 {
+        REC
+    } else if db >= -9.0 {
+        YELLOW
+    } else {
+        base
+    }
+}
+
+/// 横向电平条（主输出用）：一条底槽里画 L/R 两条，右边留一格峰值保持。
+pub fn level_meter(p: &egui::Painter, rect: Rect, peak_l: f32, peak_r: f32, base: Color32) {
+    let h = ((rect.height() - 1.0) * 0.5).max(2.0);
+    for (i, peak) in [peak_l, peak_r].into_iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(rect.left(), rect.top() + i as f32 * (h + 1.0)),
+            Vec2::new(rect.width(), h),
+        );
+        p.rect_filled(row, CornerRadius::same(1), BG0);
+        let f = meter_fraction(peak);
+        if f > 0.0 {
+            let filled = Rect::from_min_size(row.min, Vec2::new(row.width() * f, row.height()));
+            p.rect_filled(filled, CornerRadius::same(1), meter_color(peak, base));
+        }
+    }
+}
+
+/// 竖向电平条（轨道头用）：从底往上长，刻度和颜色同横条。
+pub fn level_meter_vertical(p: &egui::Painter, rect: Rect, peak: f32, base: Color32) {
+    p.rect_filled(rect, CornerRadius::same(1), BG0);
+    let f = meter_fraction(peak);
+    if f > 0.0 {
+        let h = (rect.height() * f).max(1.0);
+        let filled = Rect::from_min_max(pos2(rect.left(), rect.bottom() - h), rect.right_bottom());
+        p.rect_filled(filled, CornerRadius::same(1), meter_color(peak, base));
+    }
+}
+
 /// 小圆角标签（结构 / 和弦 / 音色分组）。
 pub fn tag(p: &egui::Painter, rect: Rect, text_str: &str, fg: Color32, bg: Color32) {
     p.rect_filled(rect, CornerRadius::same(3), bg);

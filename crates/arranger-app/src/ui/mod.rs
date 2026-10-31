@@ -233,6 +233,106 @@ pub struct App {
     /// 重建音频引擎需要保留的配置/音色路径。
     pub audio_options: EngineOptions,
     monitor_track: Option<TrackId>,
+    /// 电平表显示值（峰值保持 + 回落都在 UI 侧算）。
+    pub meters: Meters,
+}
+
+/// 电平表的显示状态。音频线程只发布峰值，时间常数全在这里。
+#[derive(Default)]
+pub struct Meters {
+    pub master_l: f32,
+    pub master_r: f32,
+    pub master_hold_l: f32,
+    pub master_hold_r: f32,
+    pub master_hold_at: f64,
+    pub tracks: Vec<TrackMeter>,
+    last: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TrackMeter {
+    pub level: f32,
+    pub hold: f32,
+    pub hold_at: f64,
+}
+
+/// 峰值保持多久（秒）之后开始回落。
+const METER_HOLD: f64 = 0.9;
+/// 回落速度，满刻度/秒。
+const METER_FALL: f32 = 2.6;
+
+impl Meters {
+    /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
+    fn update(&mut self, audio: Option<&AudioState>, now: f64) -> bool {
+        let dt = if self.last > 0.0 {
+            ((now - self.last) as f32).clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        self.last = now;
+        let (pl, pr) = audio
+            .map(|audio| audio.engine.master_peaks())
+            .unwrap_or((0.0, 0.0));
+        let mut busy = false;
+        busy |= step_meter(
+            &mut self.master_l,
+            &mut self.master_hold_l,
+            &mut self.master_hold_at,
+            pl,
+            now,
+            dt,
+        );
+        busy |= step_meter(
+            &mut self.master_r,
+            &mut self.master_hold_r,
+            &mut self.master_hold_at,
+            pr,
+            now,
+            dt,
+        );
+        let count = audio.map(|audio| audio.project.tracks.len()).unwrap_or(0);
+        self.tracks.resize(count, TrackMeter::default());
+        self.tracks.truncate(count);
+        for (index, meter) in self.tracks.iter_mut().enumerate() {
+            let peak = audio
+                .map(|audio| audio.engine.track_peak(index))
+                .unwrap_or(0.0);
+            busy |= step_meter(&mut meter.level, &mut meter.hold, &mut meter.hold_at, peak, now, dt);
+        }
+        busy
+    }
+
+    /// 轨道头的显示值：取"瞬时"和"峰值保持"里大的那个，
+    /// 保证短促的瞬态也能被眼睛抓到。
+    pub fn track_level(&self, index: usize) -> f32 {
+        self.tracks
+            .get(index)
+            .map(|meter| meter.level.max(meter.hold))
+            .unwrap_or(0.0)
+    }
+}
+
+/// 单条电平的弹道：立刻起、慢慢落、峰值保持一段时间。
+fn step_meter(level: &mut f32, hold: &mut f32, hold_at: &mut f64, peak: f32, now: f64, dt: f32) -> bool {
+    if peak >= *level {
+        *level = peak;
+    } else {
+        *level = (*level - METER_FALL * dt).max(peak);
+    }
+    if peak >= *hold {
+        *hold = peak;
+        *hold_at = now;
+    } else if now - *hold_at > METER_HOLD {
+        *hold = (*hold - METER_FALL * dt).max(peak);
+    }
+    // 归零要彻底归零，否则 request_repaint_after 会一直排下去。
+    if *level < 1e-4 {
+        *level = 0.0;
+    }
+    if *hold < 1e-4 {
+        *hold = 0.0;
+    }
+    *level > 0.0 || *hold > 0.0
 }
 
 impl App {
@@ -384,6 +484,7 @@ impl App {
             snap_beats: 0.25,
             audio_options,
             monitor_track,
+            meters: Meters::default(),
         }
     }
 
@@ -397,6 +498,13 @@ impl App {
             if self.playing {
                 ctx.request_repaint();
             }
+        }
+
+        // 电平表：音频线程只给峰值，这里推进保持/回落。归零后就不再排帧，
+        // 空闲时仍然一帧不画。
+        let now = ctx.input(|i| i.time);
+        if self.meters.update(self.audio.as_ref(), now) {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         self.sync_monitor_track();
@@ -2200,6 +2308,47 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 电平表必须**彻底**归零：只要残留一个 1e-5 级的正数，
+    /// tick 里就会一直 request_repaint_after，空闲 CPU 又烧回去了。
+    #[test]
+    fn meter_decays_to_exact_zero() {
+        let (mut level, mut hold, mut at) = (0.5, 0.5, 0.0);
+        let mut now = 0.0;
+        let mut busy = true;
+        for _ in 0..80 {
+            now += 0.05;
+            busy = step_meter(&mut level, &mut hold, &mut at, 0.0, now, 0.05);
+        }
+        assert!(!busy, "静音 4 秒后还要求继续重绘");
+        assert_eq!(level, 0.0);
+        assert_eq!(hold, 0.0);
+    }
+
+    /// 起音立刻跟满（不许漏瞬态），峰值在保持窗口内不回落。
+    #[test]
+    fn meter_rises_instantly_and_holds_peak() {
+        let (mut level, mut hold, mut at) = (0.0, 0.0, 0.0);
+        assert!(step_meter(&mut level, &mut hold, &mut at, 0.4, 1.0, 0.016));
+        assert_eq!(level, 0.4);
+        assert_eq!(hold, 0.4);
+        // 峰值消失，但还在 0.9s 的保持窗口里。
+        step_meter(&mut level, &mut hold, &mut at, 0.0, 1.5, 0.016);
+        assert_eq!(hold, 0.4);
+        // 过了窗口才开始掉。
+        step_meter(&mut level, &mut hold, &mut at, 0.0, 2.2, 0.016);
+        assert!(hold < 0.4);
+    }
+
+    /// dB 刻度：-48 dB 在底、0 dB 在顶，超过 0 dB 也不再往上顶。
+    #[test]
+    fn meter_fraction_is_db_scaled() {
+        assert_eq!(widgets::meter_fraction(0.0), 0.0);
+        assert!((widgets::meter_fraction(1.0) - 1.0).abs() < 1e-6);
+        // -24 dB（振幅 0.0631）正好在条子正中：线性映射在这里只有 6%。
+        assert!((widgets::meter_fraction(0.0631) - 0.5).abs() < 0.01);
+        assert_eq!(widgets::meter_fraction(4.0), 1.0);
+    }
 
     /// 音源增益是音源维度的：只有用同一 `.sfz` 的轨道会被重新下发；
     /// 用别的音源、或者没挂音源的轨道不许被动到。

@@ -1997,6 +1997,9 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         app.project_name(),
         if app.is_dirty() { " *" } else { "" }
     );
+    // 主输出电平：占掉原来 `v=N` 的位置。声部数是诊断信息，挪进 tooltip。
+    let meter_w = 56.0;
+    let meter_at = 3;
     let items = [
         (
             project_text.as_str(),
@@ -2005,26 +2008,59 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         ),
         (midi_text.as_str(), f(9.5), TEXT_FAINT),
         (audio_text.as_str(), f(9.5), TEXT_FAINT),
-        (voice_text.as_str(), f(9.5), TEXT_FAINT),
+        ("", f(9.5), TEXT_FAINT),
         (pos_text.as_str(), f(9.5), TEXT_FAINT),
         (build, fbd(9.5), ACCENT),
     ];
     let widths: Vec<f32> = items
         .iter()
-        .map(|(s, font, _)| text_size(&p, s, font.clone(), 0.0).x)
+        .enumerate()
+        .map(|(i, (s, font, _))| {
+            if i == meter_at {
+                meter_w
+            } else {
+                text_size(&p, s, font.clone(), 0.0).x
+            }
+        })
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 14.0 * (items.len() as f32 - 1.0);
     let mut x = rect.right() - 11.0 - total;
     for (i, (s, font, color)) in items.iter().enumerate() {
-        text(
-            &p,
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            *s,
-            font.clone(),
-            *color,
-            0.0,
-        );
+        if i == meter_at {
+            let meter = Rect::from_center_size(pos2(x + meter_w * 0.5, cy), Vec2::new(meter_w, 9.0));
+            widgets::level_meter(&p, meter, app.meters.master_l, app.meters.master_r, GREEN);
+            let hit = ui.interact(
+                meter.expand2(Vec2::new(2.0, 4.0)),
+                ui.scope_id().with("master_meter"),
+                Sense::hover(),
+            );
+            let (pl, pr) = (app.meters.master_l, app.meters.master_r);
+            hit.on_hover_text(format!(
+                "主输出电平\nL {:.1} dB\nR {:.1} dB\n{}",
+                db_text(pl),
+                db_text(pr),
+                voice_text
+            ));
+        } else {
+            text(
+                &p,
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                *s,
+                font.clone(),
+                *color,
+                0.0,
+            );
+        }
         x += widths[i] + 14.0;
+    }
+}
+
+/// 电平 → 带符号的 dB 文本；静音时显示 `-∞`。
+fn db_text(peak: f32) -> String {
+    if peak <= 0.0 {
+        "-∞".to_owned()
+    } else {
+        format!("{:+.1}", 20.0 * peak.log10())
     }
 }
