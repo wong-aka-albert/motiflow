@@ -1105,48 +1105,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let nx = rect.left() + 5.0;
     let nw = rect.width() - 10.0;
 
-    if app.library.is_empty() {
-        let hint = format!(
-            "没有找到 .sfz。\n{}\n把音色放进这些目录，或用 ARRANGER_LIBRARY 指向自己的音色库（`;` 分隔），再点右上角「重扫」。",
-            super::library_summary(&app.library)
-        );
-        wrapped(
-            &p,
-            Rect::from_min_max(pos2(nx + 5.0, y + 5.0), pos2(nx + nw - 5.0, rect.bottom())),
-            &hint,
-            f(10.0),
-            TEXT_FAINT,
-            16.5,
-        );
-        return;
-    }
-
-    // 列表要「画」也要「改 app」，先把绘制需要的最小数据拷出来（几十项）。
-    let in_use = app
+    let current = app
         .selected_track
         .and_then(|index| app.project.tracks.get(index))
-        .and_then(|track| match &track.instrument {
-            arranger_core::project::Instrument::Sfizz { sfz_path } => Some(sfz_path.clone()),
-            arranger_core::project::Instrument::Internal => None,
-        });
-    let rows: Vec<(String, Vec<(String, PathBuf)>)> = app
-        .library
-        .groups
-        .iter()
-        .map(|group| {
-            (
-                group.name.clone(),
-                group
-                    .patches
-                    .iter()
-                    .map(|patch| (patch.name.clone(), patch.path.clone()))
-                    .collect(),
-            )
-        })
-        .collect();
+        .map(|track| track.instrument.clone());
+    // 列表要「画」也要「改 app」，先把绘制需要的最小数据拷出来（几十项）。
+    let rows = browser_rows(&app.library);
 
-    let mut load: Option<PathBuf> = None;
-    for (gi, (name, patches)) in rows.iter().enumerate() {
+    let mut load: Option<BrowserItem> = None;
+    for (gi, (name, items)) in rows.iter().enumerate() {
         let gr = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
         text(
             &p,
@@ -1161,17 +1128,19 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             &p,
             pos2(gr.right() - 8.0, gr.center().y),
             Align2::RIGHT_CENTER,
-            patches.len().to_string(),
+            items.len().to_string(),
             f(9.0),
             TEXT_FAINT,
             0.0,
         );
         y += 23.0;
 
-        for (ii, (patch, path)) in patches.iter().enumerate() {
+        for (ii, (label, item)) in items.iter().enumerate() {
             let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
             let resp = ui.interact(r, ui.scope_id().with(("bi", gi, ii)), Sense::click());
-            let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
+            let used = current
+                .as_ref()
+                .is_some_and(|in_use| item.is_in_use(in_use));
             let cursor = app.selected_browser == Some((gi, ii));
             if used {
                 p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
@@ -1190,7 +1159,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 &p,
                 pos2(r.left() + 19.0, r.center().y),
                 Align2::LEFT_CENTER,
-                patch,
+                label,
                 f(11.0),
                 color,
                 0.0,
@@ -1202,19 +1171,81 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 app.selected_browser = Some((gi, ii));
                 // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
                 // 悬停时不动状态栏，否则会把「加载成功 / 失败」覆盖掉。
-                app.status_hint = format!("双击加载到轨道：{}", path.display());
+                app.status_hint = match item {
+                    BrowserItem::Internal => format!("双击切回「{label}」"),
+                    BrowserItem::Patch(path) => format!("双击加载到轨道：{}", path.display()),
+                };
             }
             if resp.double_clicked() {
-                load = Some(path.clone());
+                load = Some(item.clone());
             }
             y += 23.0;
         }
         y += 8.0;
     }
 
-    if let Some(path) = load {
-        app.load_patch(&path);
+    if app.library.is_empty() {
+        let hint = format!(
+            "没有找到 .sfz。\n{}\n把音色放进这些目录，或用 ARRANGER_LIBRARY 指向自己的音色库（`;` 分隔），再点右上角「重扫」。",
+            super::library_summary(&app.library)
+        );
+        wrapped(
+            &p,
+            Rect::from_min_max(pos2(nx + 5.0, y + 3.0), pos2(nx + nw - 5.0, rect.bottom())),
+            &hint,
+            f(10.0),
+            TEXT_FAINT,
+            16.5,
+        );
     }
+
+    match load {
+        Some(BrowserItem::Patch(path)) => app.load_patch(&path),
+        Some(BrowserItem::Internal) => app.load_internal(),
+        None => {}
+    }
+}
+
+/// 浏览器里的一项：磁盘上的 `.sfz`，或者内置合成器。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BrowserItem {
+    Internal,
+    Patch(PathBuf),
+}
+
+impl BrowserItem {
+    /// 这条轨道现在用的音源是不是这一项。
+    fn is_in_use(&self, instrument: &arranger_core::project::Instrument) -> bool {
+        match (self, instrument) {
+            (Self::Internal, arranger_core::project::Instrument::Internal) => true,
+            (Self::Patch(path), arranger_core::project::Instrument::Sfizz { sfz_path: in_use }) => {
+                path == in_use
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 浏览器列表：**第一组永远是内置音源**，后面才是磁盘上的 `.sfz`。
+///
+/// 内置音源不是磁盘资源，但它是工程的默认音源，没有这一项的话轨道换成 SFZ
+/// 之后就再也切不回来了（M3 出口「每个可见控件都有真实行为」的反面）。
+fn browser_rows(library: &crate::library::Library) -> Vec<(String, Vec<(String, BrowserItem)>)> {
+    let mut rows = vec![(
+        "内置".to_owned(),
+        vec![(super::data::BUILTIN_LABEL.to_owned(), BrowserItem::Internal)],
+    )];
+    rows.extend(library.groups.iter().map(|group| {
+        (
+            group.name.clone(),
+            group
+                .patches
+                .iter()
+                .map(|patch| (patch.name.clone(), BrowserItem::Patch(patch.path.clone())))
+                .collect(),
+        )
+    }));
+    rows
 }
 
 pub fn inspector(app: &mut App, ui: &mut Ui) {
@@ -2150,5 +2181,60 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
             0.0,
         );
         x += widths[i] + 14.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{Group, Library, Patch};
+
+    fn library_with_one_patch() -> Library {
+        Library {
+            roots: Vec::new(),
+            groups: vec![Group {
+                name: "headroom".to_owned(),
+                patches: vec![Patch {
+                    name: "Piano".to_owned(),
+                    path: PathBuf::from("vendor/pianos/headroom/Piano.sfz"),
+                }],
+            }],
+        }
+    }
+
+    /// 列表第一组必须是内置音源，否则轨道换成 SFZ 之后就切不回来。
+    #[test]
+    fn browser_rows_puts_internal_first() {
+        let rows = browser_rows(&library_with_one_patch());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "内置");
+        assert_eq!(rows[0].1.len(), 1);
+        assert_eq!(rows[0].1[0].0, crate::ui::data::BUILTIN_LABEL);
+        assert_eq!(rows[0].1[0].1, BrowserItem::Internal);
+        assert_eq!(rows[1].0, "headroom");
+        assert_eq!(
+            rows[1].1[0].1,
+            BrowserItem::Patch(PathBuf::from("vendor/pianos/headroom/Piano.sfz"))
+        );
+    }
+
+    #[test]
+    fn browser_rows_keeps_internal_when_library_is_empty() {
+        let rows = browser_rows(&Library::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1[0].1, BrowserItem::Internal);
+    }
+
+    #[test]
+    fn browser_item_matches_the_track_instrument() {
+        let internal = arranger_core::project::Instrument::Internal;
+        let sfz = arranger_core::project::Instrument::Sfizz {
+            sfz_path: PathBuf::from("a.sfz"),
+        };
+        assert!(BrowserItem::Internal.is_in_use(&internal));
+        assert!(!BrowserItem::Internal.is_in_use(&sfz));
+        assert!(BrowserItem::Patch(PathBuf::from("a.sfz")).is_in_use(&sfz));
+        assert!(!BrowserItem::Patch(PathBuf::from("b.sfz")).is_in_use(&sfz));
+        assert!(!BrowserItem::Patch(PathBuf::from("a.sfz")).is_in_use(&internal));
     }
 }

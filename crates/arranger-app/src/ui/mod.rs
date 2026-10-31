@@ -1615,6 +1615,19 @@ impl App {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let instrument = core::Instrument::Sfizz {
+            sfz_path: path.to_path_buf(),
+        };
+        self.install_instrument(instrument, &name);
+    }
+
+    /// 切回内置合成器。
+    pub fn load_internal(&mut self) {
+        self.install_instrument(core::Instrument::Internal, data::BUILTIN_LABEL);
+    }
+
+    /// 换音源 + 重建引擎 + 回报结果。浏览器双击的两种音源共用这一段。
+    fn install_instrument(&mut self, instrument: core::Instrument, name: &str) {
         let Some(index) = self.selected_track else {
             self.status_hint = format!("先选一条轨道，再双击「{name}」");
             return;
@@ -1623,9 +1636,6 @@ impl App {
             return;
         };
         let (track_id, track_name) = (track.id, track.name.clone());
-        let instrument = core::Instrument::Sfizz {
-            sfz_path: path.to_path_buf(),
-        };
         if !self.assign_instrument(index, instrument) {
             self.status_hint = format!("{track_name} 已经在用「{name}」");
             return;

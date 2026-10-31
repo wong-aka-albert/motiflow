@@ -61,6 +61,11 @@ pub fn instrument_label(instrument: &core::Instrument) -> String {
     }
 }
 
+/// 浏览器顶部「内置」那组的项目名，和检查器里的音色名保持一致。
+///
+/// 它不是磁盘资源，但确实是一个可选音源：没有它，轨道一旦换成 SFZ 就切不回来。
+pub const BUILTIN_LABEL: &str = "内置音源";
+
 pub fn pan_text(pan: f32) -> String {
     if pan.abs() < 0.005 {
         "C".to_owned()
