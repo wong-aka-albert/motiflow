@@ -328,6 +328,56 @@ mod tests {
         assert!(out.peak > 1e-4, "peak={}", out.peak);
     }
 
+    /// 临时诊断：同一段和弦用内置音源 / warm_pad / headroom 各渲染一遍，比峰值。
+    #[test]
+    #[ignore = "手动诊断电平"]
+    fn diagnose_track_levels() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cases = [
+            ("internal", None),
+            (
+                "warm_pad",
+                Some(base.join("assets/pads/warm_pad/warm_pad.sfz")),
+            ),
+            (
+                "headroom",
+                Some(base.join("vendor/pianos/headroom/Headroom Piano (NoFX).sfz")),
+            ),
+        ];
+        for (name, path) in cases {
+            let mut project = crate::ui::data::demo_project(None);
+            // 只留 Pad 轨（8 小节和弦），音量拉满、居中，排除混音因素。
+            project.tracks = vec![project.tracks[2].clone()];
+            project.tracks[0].volume = 1.0;
+            project.tracks[0].pan = 0.0;
+            project.tracks[0].gain = 1.0;
+            project.tracks[0].muted = false;
+            if let Some(path) = path {
+                project.tracks[0].instrument =
+                    arranger_core::project::Instrument::Sfizz { sfz_path: path };
+            }
+            let out = arranger_audio::Engine::render_offline(&project, 48_000, 4.0).expect("渲染");
+            println!(
+                "{name:>9}: peak={:.4} rms={:.5} source={:?}",
+                out.peak, out.rms, out.statuses[0].source
+            );
+        }
+
+        // 演示工程里 Pad 轨的原始设置（音量 0.52 + 采样库补偿），单独渲染看电平。
+        let pad = base.join("assets/pads/warm_pad/warm_pad.sfz");
+        let mut project = crate::ui::data::demo_project(Some(&pad));
+        project.tracks = vec![project.tracks[2].clone()];
+        let track = &project.tracks[0];
+        let out = arranger_audio::Engine::render_offline(&project, 48_000, 4.0).expect("渲染");
+        println!(
+            "demo Pad: peak={:.4} volume={} gain={:.2}（{}）",
+            out.peak,
+            track.volume,
+            track.gain,
+            crate::ui::data::gain_text(track.gain)
+        );
+    }
+
     /// M1 验收第 3 条：4 轨 SFZ 同时加载、播放不削顶。
     ///
     /// `vendor/pianos/` 不进 git（约 150MB），默认跳过；本地有音色库时手动跑：

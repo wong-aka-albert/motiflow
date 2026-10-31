@@ -75,6 +75,48 @@ pub fn volume_percent(volume: f32) -> u8 {
     (volume.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
+// ---------------------------------------------------------------- 增益（采样库补偿）
+
+/// 增益滑块的下限/上限（dB）。真实音色库的采样电平能差 20 dB 以上，
+/// 光靠 0..100% 的推子救不回来，所以单独给一条 ±24 dB 的补偿。
+pub const GAIN_MIN_DB: f32 = -24.0;
+pub const GAIN_MAX_DB: f32 = 24.0;
+
+/// 线性增益 → dB（1.0 = 0 dB）。坏值当 0 dB，避免把 `-inf` 画进界面。
+pub fn gain_db(gain: f32) -> f32 {
+    if !(gain.is_finite() && gain > 0.0) {
+        return 0.0;
+    }
+    20.0 * gain.log10()
+}
+
+/// dB → 线性增益，夹在 [`GAIN_MIN_DB`]..=[`GAIN_MAX_DB`]。
+pub fn db_to_gain(db: f32) -> f32 {
+    let db = if db.is_finite() { db } else { 0.0 };
+    10f32.powf(db.clamp(GAIN_MIN_DB, GAIN_MAX_DB) / 20.0)
+}
+
+/// 线性增益 → 0..1 的滑块位置。
+pub fn gain_fraction(gain: f32) -> f32 {
+    ((gain_db(gain) - GAIN_MIN_DB) / (GAIN_MAX_DB - GAIN_MIN_DB)).clamp(0.0, 1.0)
+}
+
+/// 0..1 的滑块位置 → 线性增益。
+pub fn gain_from_fraction(fraction: f32) -> f32 {
+    let fraction = if fraction.is_finite() { fraction } else { 0.5 };
+    db_to_gain(GAIN_MIN_DB + fraction.clamp(0.0, 1.0) * (GAIN_MAX_DB - GAIN_MIN_DB))
+}
+
+/// `+8.0 dB` / `0.0 dB` / `-3.5 dB`。
+pub fn gain_text(gain: f32) -> String {
+    let db = gain_db(gain);
+    if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
 pub fn next_track_id(project: &core::Project) -> core::TrackId {
     core::TrackId(
         project
@@ -213,6 +255,12 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
     let mut pad = core::Track::new(core::TrackId(3), "Pad", pad_instrument);
     pad.color = color_u32(PURPLE);
     pad.volume = 0.52;
+    // 真实 SFZ 的采样电平比内置合成器低一截（Headroom 钢琴在 demo 力度下差 19 dB，
+    // warm_pad 差 5 dB）。演示工程补 6 dB，否则 Pad 在四轨混音里几乎听不见；
+    // 用户自己的音色用检查器「增益」调，不在这里猜。
+    if matches!(pad.instrument, core::Instrument::Sfizz { .. }) {
+        pad.gain = db_to_gain(6.0);
+    }
     pad.clips = vec![clip(3, "Pad 1", 0, 8, pad_notes(), bar)];
 
     let mut lead = core::Track::new(core::TrackId(4), "Lead", core::Instrument::Internal);
@@ -318,6 +366,26 @@ mod tests {
             "New",
             core::Instrument::Internal,
         ));
+    }
+
+    #[test]
+    fn gain_helpers_roundtrip_and_clamp() {
+        assert!((gain_db(1.0)).abs() < 1e-6);
+        assert!((gain_db(10.0) - 20.0).abs() < 1e-4);
+        assert!((db_to_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((db_to_gain(6.0) - 1.9953).abs() < 1e-3);
+
+        // 0 dB 落在滑块正中，两端夹住。
+        assert!((gain_fraction(1.0) - 0.5).abs() < 1e-3);
+        assert!((gain_from_fraction(0.5) - 1.0).abs() < 1e-4);
+        assert!(db_to_gain(-100.0) >= db_to_gain(GAIN_MIN_DB) - 1e-6);
+        assert!(db_to_gain(100.0) <= db_to_gain(GAIN_MAX_DB) + 1e-6);
+        assert!(gain_fraction(1e-9) < 0.01);
+        assert!(gain_fraction(f32::NAN).is_finite());
+
+        assert_eq!(gain_text(1.0), "0.0 dB");
+        assert_eq!(gain_text(2.0), "+6.0 dB");
+        assert_eq!(gain_text(0.5), "-6.0 dB");
     }
 
     #[test]

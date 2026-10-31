@@ -1833,6 +1833,21 @@ impl App {
         );
     }
 
+    /// 改一轨的采样库增益补偿（线性，1.0 = 0 dB）。不走重建，实时生效。
+    pub fn set_track_gain(&mut self, index: usize, gain: f32) {
+        let gain = data::db_to_gain(data::gain_db(gain));
+        let Some(track) = self.project.tracks.get_mut(index) else {
+            return;
+        };
+        track.gain = gain;
+        self.sync_track_mix(index);
+        self.status_hint = format!(
+            "{} 增益：{}",
+            self.project.tracks[index].name,
+            data::gain_text(gain)
+        );
+    }
+
     /// 改一轨声像（-1 = 全左，0 = 居中，1 = 全右）。
     pub fn set_track_pan(&mut self, index: usize, pan: f32) {
         let pan = pan.clamp(-1.0, 1.0);

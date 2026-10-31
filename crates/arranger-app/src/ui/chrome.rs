@@ -1319,11 +1319,12 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let Some(track) = app.project.tracks.get(ti) else {
         return;
     };
-    let (name, color, instrument, volume, pan, armed) = (
+    let (name, color, instrument, volume, gain, pan, armed) = (
         track.name.clone(),
         track.color,
         super::data::instrument_label(&track.instrument),
         track.volume,
+        track.gain,
         track.pan,
         track.armed,
     );
@@ -1386,6 +1387,39 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         }
         let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_volume(ti, t);
+    }
+    y += 25.0;
+
+    // 增益：采样库电平补偿，±24 dB，0 dB 在正中。真实音色库比内置音源安静得多，
+    // 推子拉满 100% 也救不回来，所以单独给一条补偿（写 `Track::gain`）。
+    let gain_rect = mix_row_rect(body, y);
+    let gain_resp = ui.interact(
+        gain_rect,
+        ui.scope_id().with("ins_gain"),
+        Sense::click_and_drag(),
+    );
+    mix_row(
+        &p,
+        gain_rect,
+        "增益",
+        &super::data::gain_text(gain),
+        GREEN,
+        Some((0.5, super::data::gain_fraction(gain))),
+    );
+    if gain_resp.hovered() || gain_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if gain_resp.double_clicked() {
+        app.push_undo();
+        app.set_track_gain(ti, 1.0);
+    } else if (gain_resp.dragged() || gain_resp.clicked())
+        && let Some(ptr) = gain_resp.interact_pointer_pos()
+    {
+        if gain_resp.drag_started() || gain_resp.clicked() {
+            app.push_undo();
+        }
+        let t = ((ptr.x - gain_rect.left()) / gain_rect.width().max(1.0)).clamp(0.0, 1.0);
+        app.set_track_gain(ti, super::data::gain_from_fraction(t));
     }
     y += 25.0;
 

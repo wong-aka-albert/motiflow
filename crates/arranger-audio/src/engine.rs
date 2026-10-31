@@ -1571,6 +1571,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "手动诊断：headroom 到底是被 sfizz 的 CC 曲线压掉，还是采样本身就这么小"]
+    fn diagnose_sfizz_cc_level() {
+        use arranger_core::project::{Clip, ClipId, Note, Track};
+        use arranger_core::time::TimeSignature;
+        use std::path::PathBuf;
+
+        let sfz = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/pianos/headroom/Headroom Piano (NoFX).sfz");
+        if !sfz.exists() {
+            eprintln!("跳过：找不到 {}", sfz.display());
+            return;
+        }
+
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let mut track = Track::new(
+            TrackId(1),
+            "Piano",
+            Instrument::Sfizz {
+                sfz_path: sfz.clone(),
+            },
+        );
+        track.volume = 1.0;
+        track.pan = 0.0;
+        let mut clip = Clip::new(ClipId(1), "Clip", Tick::ZERO, Tick(3840));
+        clip.notes.push(Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 100,
+            length: Tick(1920),
+        });
+        track.clips.push(clip);
+        project.tracks.push(track);
+
+        let (mut tracks, _statuses) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let Source::Sfizz(synth) = &mut tracks[0].source else {
+            panic!("没建成 sfizz 音源");
+        };
+
+        let probe = |synth: &mut SfizzSynth, label: &str, cc: Option<(u8, u8)>, vel: u8| {
+            synth.all_sound_off();
+            if let Some((controller, value)) = cc {
+                synth.cc(0, controller, value);
+            }
+            synth.note_on(0, 60, vel);
+            let mut l = vec![0.0f32; 512];
+            let mut r = vec![0.0f32; 512];
+            let mut peak = 0.0f32;
+            for _ in 0..20 {
+                l.fill(0.0);
+                r.fill(0.0);
+                synth.render(&mut l, &mut r).expect("渲染");
+                for (a, b) in l.iter().zip(r.iter()) {
+                    peak = peak.max(a.abs()).max(b.abs());
+                }
+            }
+            println!("{label:<28} peak={peak:.4}");
+        };
+
+        probe(synth, "vel100 默认 CC", None, 100);
+        probe(synth, "vel100 CC7=127", Some((7, 127)), 100);
+        probe(synth, "vel100 CC7=127 CC11=127", Some((11, 127)), 100);
+        for vel in [40u8, 60, 72, 90, 106, 120, 127] {
+            probe(synth, &format!("vel{vel}"), None, vel);
+        }
+    }
+
+    #[test]
     fn sfizz_track_renders_through_block_scheduler() {
         use arranger_core::project::{Clip, ClipId, Note, Track};
         use arranger_core::time::TimeSignature;
