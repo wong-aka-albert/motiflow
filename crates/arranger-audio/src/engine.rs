@@ -155,6 +155,10 @@ struct Shared {
     /// 空向量表示这是离线渲染/测试，直接使用工程里的初始 audible。
     track_muted: Vec<AtomicBool>,
     track_solo: Vec<AtomicBool>,
+    /// 每轨运行时增益，已经按「音量 × 声像 × gain」展开成左右两路。
+    /// f32 以位模式存进原子量；空向量表示沿用构造时的增益。
+    track_gain_l: Vec<AtomicU32>,
+    track_gain_r: Vec<AtomicU32>,
     /// 当前监听轨（实时演奏落点），存 `TrackId + 1`，0 表示没有。
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
@@ -172,6 +176,18 @@ impl Shared {
         self.track_solo = tracks
             .iter()
             .map(|track| AtomicBool::new(track.solo))
+            .collect();
+        self.track_gain_l = tracks
+            .iter()
+            .map(|track| {
+                AtomicU32::new(track_gains(track.volume, track.gain, track.pan).0.to_bits())
+            })
+            .collect();
+        self.track_gain_r = tracks
+            .iter()
+            .map(|track| {
+                AtomicU32::new(track_gains(track.volume, track.gain, track.pan).1.to_bits())
+            })
             .collect();
     }
 }
@@ -249,16 +265,15 @@ impl TrackNode {
         pan: f32,
         audible: bool,
     ) -> Self {
-        let (gain_l, gain_r) = pan_gains(volume, pan);
-        let gain = gain.max(0.0);
+        let (gain_l, gain_r) = track_gains(volume, gain, pan);
         Self {
             id,
             timeline,
             source,
             scratch_l: vec![0.0; MAX_BLOCK],
             scratch_r: vec![0.0; MAX_BLOCK],
-            gain_l: gain_l * gain,
-            gain_r: gain_r * gain,
+            gain_l,
+            gain_r,
             audible,
         }
     }
@@ -431,10 +446,14 @@ impl Renderer {
         }
     }
 
-    /// 把 UI 线程写入的 mute/solo 原子量同步到轨道节点。
+    /// 把 UI 线程写入的 mute/solo/增益原子量同步到轨道节点。
     fn apply_track_state(&mut self) {
         let count = self.tracks.len();
-        if self.shared.track_muted.len() != count || self.shared.track_solo.len() != count {
+        if self.shared.track_muted.len() != count
+            || self.shared.track_solo.len() != count
+            || self.shared.track_gain_l.len() != count
+            || self.shared.track_gain_r.len() != count
+        {
             return;
         }
         let any_solo = self
@@ -446,6 +465,15 @@ impl Renderer {
             let muted = self.shared.track_muted[index].load(Ordering::Relaxed);
             let solo = self.shared.track_solo[index].load(Ordering::Relaxed);
             track.audible = !muted && (!any_solo || solo);
+            let l = f32::from_bits(self.shared.track_gain_l[index].load(Ordering::Relaxed));
+            let r = f32::from_bits(self.shared.track_gain_r[index].load(Ordering::Relaxed));
+            // 半个字写坏的浮点会让整条总线变成 NaN，宁可忽略这一次。
+            if l.is_finite() {
+                track.gain_l = l;
+            }
+            if r.is_finite() {
+                track.gain_r = r;
+            }
         }
     }
 
@@ -982,6 +1010,22 @@ impl Engine {
         }
     }
 
+    /// 运行时改一轨音量/声像。下一音频块生效，不重载音源。
+    ///
+    /// `gain` 是采样库的线性补偿（[`arranger_core::project::Track::gain`]），
+    /// 传 1.0 表示不补偿。
+    pub fn set_track_mix(&self, id: TrackId, volume: f32, gain: f32, pan: f32) {
+        if let Some(index) = self.statuses.iter().position(|status| status.id == id) {
+            let (l, r) = track_gains(volume, gain, pan);
+            if let Some(slot) = self.shared.track_gain_l.get(index) {
+                slot.store(l.to_bits(), Ordering::Release);
+            }
+            if let Some(slot) = self.shared.track_gain_r.get(index) {
+                slot.store(r.to_bits(), Ordering::Release);
+            }
+        }
+    }
+
     pub fn metronome(&self) -> bool {
         self.shared.metronome.load(Ordering::Relaxed)
     }
@@ -1204,6 +1248,13 @@ fn pan_gains(volume: f32, pan: f32) -> (f32, f32) {
     (l, r)
 }
 
+/// 一轨最终送进混音的左右增益：音量 × 声像，再乘采样库的线性补偿。
+fn track_gains(volume: f32, gain: f32, pan: f32) -> (f32, f32) {
+    let (l, r) = pan_gains(volume, pan);
+    let gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+    (l * gain, r * gain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,6 +1275,19 @@ mod tests {
         let (l, r) = pan_gains(1.0, 1.0);
         assert!(l < 1e-6);
         assert!((r - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn track_gains_apply_volume_and_compensation() {
+        let (l, r) = track_gains(1.0, 1.0, 0.0);
+        assert!((l - r).abs() < 1e-6);
+        let (half, _) = track_gains(0.5, 1.0, 0.0);
+        assert!((half / l - 0.5).abs() < 1e-6);
+        let (_, boosted) = track_gains(1.0, 2.0, 0.0);
+        assert!((boosted - r * 2.0).abs() < 1e-6);
+        // 非有限补偿值不能让节点增益变成 NaN。
+        let (l, _) = track_gains(1.0, f32::NAN, 0.0);
+        assert!(l.is_finite());
     }
 
     #[test]
@@ -1459,6 +1523,51 @@ mod tests {
         renderer.shared.track_solo[1].store(true, Ordering::Release);
         renderer.apply_track_state();
         assert!(renderer.tracks[0].audible && renderer.tracks[1].audible);
+    }
+
+    #[test]
+    fn shared_track_gain_follows_mix_atomics() {
+        let project = internal_project();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let mut shared = Shared::default();
+        shared.configure_tracks(&project.tracks);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::new(shared),
+            live: None,
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            frames_since_publish: 0,
+            level_acc: 0.0,
+        };
+
+        renderer.apply_track_state();
+        let base_l = renderer.tracks[0].gain_l;
+        assert!(base_l > 0.0);
+
+        renderer.shared.track_gain_l[0].store(0.0f32.to_bits(), Ordering::Release);
+        renderer.apply_track_state();
+        assert_eq!(renderer.tracks[0].gain_l, 0.0, "运行时音量没有生效");
+
+        // 半个字写坏成 NaN 时保持上一次的增益，别把总线污染成 NaN。
+        renderer.shared.track_gain_r[0].store(f32::NAN.to_bits(), Ordering::Release);
+        renderer.apply_track_state();
+        assert!(renderer.tracks[0].gain_r.is_finite());
+        assert!(renderer.tracks[0].gain_r > 0.0);
+
+        renderer.shared.track_gain_l[0].store((base_l * 0.5).to_bits(), Ordering::Release);
+        renderer.apply_track_state();
+        assert!((renderer.tracks[0].gain_l - base_l * 0.5).abs() < 1e-6);
     }
 
     #[test]

@@ -90,6 +90,52 @@ pub struct FileDialog {
     pub error: Option<String>,
 }
 
+/// 会丢弃当前未保存改动的操作。执行前先问「保存 / 放弃 / 取消」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+    NewProject,
+    Open(PathBuf),
+    Quit,
+}
+
+impl PendingAction {
+    /// 确认弹窗里的动作描述（工程名而不是整条路径，太长了放不下）。
+    pub fn label(&self) -> String {
+        match self {
+            Self::NewProject => "新建工程".to_owned(),
+            Self::Open(path) => {
+                let name = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("打开「{name}」")
+            }
+            Self::Quit => "退出 arranger".to_owned(),
+        }
+    }
+}
+
+/// 轨道头内联改名的状态。
+#[derive(Clone, Debug)]
+pub struct TrackRename {
+    pub track: usize,
+    pub text: String,
+    /// 轨道头在屏幕上的矩形，输入框直接盖在这里。
+    pub rect: egui::Rect,
+}
+
+/// 删除一条轨道后修正其它「轨道下标」引用。
+///
+/// `value` 指向被删轨道时落到同位置的下一条（没有就落到最后一条）；
+/// 指向其后的轨道时前移一格。轨道全删光时返回 `None`。
+pub fn shift_after_remove(index: usize, value: Option<usize>, len: usize) -> Option<usize> {
+    match value {
+        Some(value) if value == index => len.checked_sub(1).map(|last| value.min(last)),
+        Some(value) if value > index => Some(value - 1),
+        other => other,
+    }
+}
+
 pub struct App {
     pub project: core::Project,
     /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
@@ -102,6 +148,21 @@ pub struct App {
     pub saved_project: core::Project,
     pub file_dialog: Option<FileDialog>,
     pub file_menu_open: bool,
+    pub track_menu_open: bool,
+    /// 编排区每帧写入的轨道头矩形（屏幕坐标），内联改名用。
+    pub track_heads: Vec<egui::Rect>,
+    /// 最近打开/保存的工程，保存在配置目录里。
+    pub recent: Vec<PathBuf>,
+    /// 等待确认「未保存改动」的操作。
+    pub pending: Option<PendingAction>,
+    /// 「保存并继续」时暂存的动作，等另存为对话框确认后执行。
+    pub save_then: Option<PendingAction>,
+    /// 用户已经确认关窗，不再拦第二次。
+    pub allow_close: bool,
+    /// 确认后要主动发 `ViewportCommand::Close`（`perform_action` 里没有 ctx）。
+    pub close_now: bool,
+    /// 轨道头内联改名。
+    pub track_rename: Option<TrackRename>,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -240,6 +301,14 @@ impl App {
             saved_project,
             file_dialog: None,
             file_menu_open: false,
+            track_menu_open: false,
+            track_heads: Vec::new(),
+            recent: storage::load_recent(),
+            pending: None,
+            save_then: None,
+            allow_close: false,
+            close_now: false,
+            track_rename: None,
             bar_w: 88.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -396,10 +465,18 @@ impl App {
     }
 
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
+        // 确认弹窗/轨道改名打开时只响应 Esc，避免空格/Delete 等穿透到工程。
+        if self.pending.is_some() || self.track_rename.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pending = None;
+                self.track_rename = None;
+            }
+            return;
+        }
         // 文件对话框打开时只响应 Esc，避免空格/Delete 等穿透到工程。
         if self.file_dialog.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.file_dialog = None;
+                self.cancel_file_dialog();
             }
             return;
         }
@@ -483,6 +560,14 @@ impl App {
         if delete && !self.recording && !ctx.text_edit_focused() && !note_selected {
             let (track, clip) = self.editor_clip;
             self.delete_clip_at(track, clip);
+        }
+        // F2 改选中轨道的名字（轨道菜单里也挂了同一个入口）。
+        if !self.recording
+            && !ctx.text_edit_focused()
+            && ctx.input(|i| i.key_pressed(egui::Key::F2))
+            && let Some(track) = self.selected_track
+        {
+            self.begin_track_rename(track);
         }
         if copy && !self.recording {
             let (track, clip) = self.editor_clip;
@@ -602,6 +687,14 @@ impl App {
 
     fn handle_computer_keyboard(&mut self, ctx: &egui::Context) {
         if self.midi_popup {
+            return;
+        }
+        // 正在输入文字（工程路径、轨道名）时，字母键归输入框，不当琴键。
+        if ctx.text_edit_focused() {
+            let notes: Vec<u8> = self.pc_notes.drain().collect();
+            for key in notes {
+                self.note_off(key);
+            }
             return;
         }
         let (events, now) = ctx.input(|i| (i.events.clone(), i.time));
@@ -1168,22 +1261,20 @@ impl App {
         format!("arranger — {}{dirty}", self.project_name())
     }
 
+    /// 新建工程。有未保存改动时先弹确认。
     pub fn new_project(&mut self) {
-        if self.is_dirty() {
-            self.status_hint = "当前工程有未保存改动：先保存（Ctrl+S）再新建".to_owned();
-            return;
-        }
-        if self.recording {
-            self.stop_recording();
-        }
-        self.project = data::new_project();
-        self.replace_project(None);
-        self.status_hint = "新建工程（未保存）".to_owned();
+        self.request_action(PendingAction::NewProject);
     }
 
     pub fn open_dialog(&mut self) {
         let dir = storage::default_dir();
-        let path = storage::list(&dir).first().cloned().unwrap_or_default();
+        let path = self
+            .recent
+            .first()
+            .filter(|path| path.is_file())
+            .cloned()
+            .or_else(|| storage::list(&dir).first().cloned())
+            .unwrap_or_default();
         self.file_dialog = Some(FileDialog {
             mode: FileDialogMode::Open,
             path: path.display().to_string(),
@@ -1211,14 +1302,98 @@ impl App {
         }
     }
 
+    /// 会丢改动的操作先问一句；工程没改就直接做。
+    pub fn request_action(&mut self, action: PendingAction) {
+        if self.is_dirty() {
+            self.pending = Some(action);
+        } else {
+            self.perform_action(action);
+        }
+    }
+
+    /// 确认弹窗的「保存并继续」：有路径直接存，没路径就先弹另存为。
+    pub fn save_pending_and_continue(&mut self) {
+        let Some(action) = self.pending.take() else {
+            return;
+        };
+        match self.project_path.clone() {
+            Some(path) => {
+                if !self.save_project_to(&path) {
+                    // 保存失败：把确认弹窗放回去，让用户改路径或放弃。
+                    self.pending = Some(action);
+                } else {
+                    self.perform_action(action);
+                }
+            }
+            None => {
+                self.save_then = Some(action);
+                self.save_as_dialog();
+            }
+        }
+    }
+
+    /// 确认弹窗的「放弃修改」。
+    pub fn discard_pending(&mut self) {
+        if let Some(action) = self.pending.take() {
+            self.perform_action(action);
+        }
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.status_hint = "已取消".to_owned();
+    }
+
+    fn perform_action(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::NewProject => {
+                if self.recording {
+                    self.stop_recording();
+                }
+                self.project = data::new_project();
+                self.replace_project(None);
+                self.status_hint = "新建工程（未保存）".to_owned();
+            }
+            PendingAction::Open(path) => {
+                self.open_project(&path);
+            }
+            PendingAction::Quit => {
+                // 真正关窗在 `ui()` 里发 Close，这里只放行下一次 close_requested。
+                self.allow_close = true;
+                self.close_now = true;
+            }
+        }
+    }
+
+    /// 关窗前拦一次：有未保存改动就先弹确认，用户确认后才真正退出。
+    pub fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
+            return;
+        }
+        if !self.is_dirty() {
+            // 没改动就直接关，不必再弹一层。
+            self.allow_close = true;
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.pending != Some(PendingAction::Quit) {
+            self.pending = Some(PendingAction::Quit);
+        }
+    }
+
     pub fn save_project_to(&mut self, path: &std::path::Path) -> bool {
         match storage::save(&self.project, path) {
             Ok(()) => {
-                let path = storage::with_extension(path);
+                let path = storage::absolute(&storage::with_extension(path));
                 self.project_path = Some(path.clone());
                 self.saved_project = self.project.clone();
+                self.recent = storage::remember_recent(&path);
                 self.file_dialog = None;
                 self.status_hint = format!("已保存：{}", path.display());
+                // 「保存并继续」：保存成功后接着执行用户原本要做的操作。
+                if let Some(action) = self.save_then.take() {
+                    self.perform_action(action);
+                }
                 true
             }
             Err(err) => {
@@ -1231,22 +1406,17 @@ impl App {
         }
     }
 
+    /// 读取工程文件。调用方负责处理「当前有未保存改动」这件事。
     pub fn open_project(&mut self, path: &std::path::Path) -> bool {
-        if self.is_dirty() {
-            let message = "当前工程有未保存改动：先保存（Ctrl+S）再打开".to_owned();
-            self.status_hint = message.clone();
-            if let Some(dialog) = &mut self.file_dialog {
-                dialog.error = Some(message);
-            }
-            return false;
-        }
         match storage::load(path) {
             Ok(project) => {
                 if self.recording {
                     self.stop_recording();
                 }
                 self.project = project;
-                self.replace_project(Some(path.to_path_buf()));
+                let path = storage::absolute(path);
+                self.replace_project(Some(path.clone()));
+                self.recent = storage::remember_recent(&path);
                 self.file_dialog = None;
                 self.status_hint = format!("已打开：{}", path.display());
                 true
@@ -1261,7 +1431,18 @@ impl App {
         }
     }
 
+    /// 关掉文件对话框，同时放弃「保存并继续」留下的一次性动作。
+    pub fn cancel_file_dialog(&mut self) {
+        self.file_dialog = None;
+        self.save_then = None;
+        self.status_hint = "已取消".to_owned();
+    }
+
     pub fn confirm_file_dialog(&mut self) {
+        // 确认弹窗还开着时，文件对话框的 Enter 不能再触发一次打开。
+        if self.pending.is_some() {
+            return;
+        }
         let Some(dialog) = self.file_dialog.clone() else {
             return;
         };
@@ -1274,7 +1455,14 @@ impl App {
         }
         let path = PathBuf::from(raw);
         let ok = match dialog.mode {
-            FileDialogMode::Open => self.open_project(&path),
+            FileDialogMode::Open => {
+                if self.is_dirty() {
+                    // 先确认，再决定要不要真的换工程。
+                    self.request_action(PendingAction::Open(path));
+                    return;
+                }
+                self.open_project(&path)
+            }
             FileDialogMode::SaveAs => self.save_project_to(&path),
         };
         if !ok {
@@ -1296,6 +1484,8 @@ impl App {
         self.note_draw = None;
         self.clip_drag = None;
         self.clip_clipboard = None;
+        self.track_rename = None;
+        self.track_heads.clear();
         self.recording = false;
         self.recorded_events.clear();
         self.record_clip = None;
@@ -1409,6 +1599,178 @@ impl App {
         } else {
             format!("取消独奏：{name}")
         };
+    }
+
+    /// 开始内联改轨道名。输入框盖在轨道头上；轨道头还没画过时用默认位置。
+    pub fn begin_track_rename(&mut self, index: usize) {
+        let Some(name) = self
+            .project
+            .tracks
+            .get(index)
+            .map(|track| track.name.clone())
+        else {
+            return;
+        };
+        let rect = self
+            .track_heads
+            .get(index)
+            .copied()
+            .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            .unwrap_or_else(|| {
+                egui::Rect::from_min_size(egui::pos2(120.0, 120.0), egui::vec2(180.0, 28.0))
+            });
+        self.track_rename = Some(TrackRename {
+            track: index,
+            text: name.clone(),
+            rect,
+        });
+        self.status_hint = format!("重命名轨道：{name}");
+    }
+
+    /// 添加一条内置音源轨道并选中它。菜单和「添加轨道」按钮共用。
+    pub fn add_track(&mut self) {
+        self.push_undo();
+        let index = self.project.tracks.len();
+        let id = data::next_track_id(&self.project);
+        let mut track = core::Track::new(
+            id,
+            format!("轨道 {}", index + 1),
+            core::Instrument::Internal,
+        );
+        track.color = data::color_u32(theme::BLUE);
+        track.volume = 0.75;
+        self.project.tracks.push(track);
+        self.selected_track = Some(index);
+        self.editor_clip = (index, 0);
+        self.rebuild_audio();
+        self.status_hint = format!("已添加轨道 {}", index + 1);
+    }
+
+    /// 提交轨道改名。空名字/没改动视为取消。
+    pub fn commit_track_rename(&mut self) {
+        let Some(rename) = self.track_rename.take() else {
+            return;
+        };
+        let name = rename.text.trim().to_owned();
+        let Some(old) = self
+            .project
+            .tracks
+            .get(rename.track)
+            .map(|track| track.name.clone())
+        else {
+            return;
+        };
+        if name.is_empty() || name == old {
+            return;
+        }
+        self.push_undo();
+        self.project.tracks[rename.track].name = name.clone();
+        if let Some(audio) = &mut self.audio
+            && let Some(track) = audio.project.tracks.get_mut(rename.track)
+        {
+            track.name = name.clone();
+        }
+        self.status_hint = format!("轨道已改名：{name}");
+    }
+
+    /// 删除一轨。轨道下标散落在选中/编辑器/录音状态里，必须一起修。
+    pub fn delete_track(&mut self, index: usize) -> bool {
+        if index >= self.project.tracks.len() {
+            return false;
+        }
+        if self.recording {
+            self.stop_recording();
+        }
+        self.push_undo();
+        let removed = self.project.tracks.remove(index);
+        let len = self.project.tracks.len();
+        self.track_heads.truncate(len);
+        self.selected_track = shift_after_remove(index, self.selected_track, len);
+        let (editor_track, editor_clip) = self.editor_clip;
+        self.editor_clip = (
+            shift_after_remove(index, Some(editor_track), len).unwrap_or(0),
+            editor_clip,
+        );
+        if self.editor_clip.0 >= len {
+            self.editor_clip.0 = len.saturating_sub(1);
+        }
+        // 被删轨道正好是当前编辑的那条：片段下标可能越界，夹到新轨道里。
+        let clip_count = self
+            .project
+            .tracks
+            .get(self.editor_clip.0)
+            .map(|track| track.clips.len())
+            .unwrap_or(0);
+        if self.editor_clip.1 >= clip_count {
+            self.editor_clip.1 = clip_count.saturating_sub(1);
+        }
+        if self.editor_track().is_none() {
+            self.editor_clip.1 = 0;
+        }
+        self.editor_open = self
+            .project
+            .tracks
+            .iter()
+            .any(|track| !track.clips.is_empty());
+        self.armed_track = self.project.tracks.iter().position(|track| track.armed);
+        self.record_clip = None;
+        self.track_rename = None;
+        self.clip_drag = None;
+        self.note_drag = None;
+        self.note_draw = None;
+        self.selected_note = None;
+        self.rebuild_audio();
+        self.status_hint = format!("已删除轨道：{}（Ctrl+Z 可撤销）", removed.name);
+        true
+    }
+
+    /// 改一轨音量（0..=1）。直接写引擎的运行时增益，不重建音源。
+    pub fn set_track_volume(&mut self, index: usize, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        let Some(track) = self.project.tracks.get_mut(index) else {
+            return;
+        };
+        track.volume = volume;
+        self.sync_track_mix(index);
+        self.status_hint = format!(
+            "{} 音量：{}%",
+            self.project.tracks[index].name,
+            data::volume_percent(volume)
+        );
+    }
+
+    /// 改一轨声像（-1 = 全左，0 = 居中，1 = 全右）。
+    pub fn set_track_pan(&mut self, index: usize, pan: f32) {
+        let pan = pan.clamp(-1.0, 1.0);
+        let Some(track) = self.project.tracks.get_mut(index) else {
+            return;
+        };
+        track.pan = pan;
+        self.sync_track_mix(index);
+        self.status_hint = format!(
+            "{} 声像：{}",
+            self.project.tracks[index].name,
+            data::pan_text(pan)
+        );
+    }
+
+    /// 把工程里的音量/声像同步到音频线程和 `audio.project`。
+    fn sync_track_mix(&mut self, index: usize) {
+        let Some((id, volume, gain, pan)) = self
+            .project
+            .tracks
+            .get(index)
+            .map(|track| (track.id, track.volume, track.gain, track.pan))
+        else {
+            return;
+        };
+        if let Some(audio) = &mut self.audio {
+            if let Some(core_track) = audio.project.tracks.get_mut(index) {
+                core_track.volume = volume;
+                core_track.pan = pan;
+            }
+            audio.engine.set_track_mix(id, volume, gain, pan);
+        }
     }
 
     pub fn audio_status_text(&self) -> String {
@@ -1601,6 +1963,12 @@ fn paint_panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 impl eframe::App for App {
+    /// 关窗请求在 `logic` 里处理：窗口最小化/被遮挡时 `ui` 不会被调用，
+    /// 但关窗事件照样会来，不能在那里丢改动。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
@@ -1674,6 +2042,12 @@ impl eframe::App for App {
             });
 
         chrome::file_dialog(self, &ctx);
+        chrome::confirm_unsaved(self, &ctx);
+        chrome::track_rename_editor(self, &ctx);
+        if self.close_now {
+            self.close_now = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.window_resize(&ctx);
     }
 }
@@ -1766,5 +2140,26 @@ mod tests {
         assert_eq!(computer_key_offset(egui::Key::J), Some(11));
         assert_eq!(computer_key_offset(egui::Key::Semicolon), Some(16));
         assert_eq!(computer_key_offset(egui::Key::Z), None);
+    }
+
+    #[test]
+    fn removing_a_track_shifts_every_index() {
+        // 删中间一条：同位置的引用落到下一条，后面的引用前移。
+        assert_eq!(shift_after_remove(1, Some(0), 3), Some(0));
+        assert_eq!(shift_after_remove(1, Some(1), 3), Some(1));
+        assert_eq!(shift_after_remove(1, Some(2), 3), Some(1));
+        // 删最后一条：引用回退到新的最后一条。
+        assert_eq!(shift_after_remove(2, Some(2), 2), Some(1));
+        // 全删光：不再指向任何轨道。
+        assert_eq!(shift_after_remove(0, Some(0), 0), None);
+        assert_eq!(shift_after_remove(0, None, 2), None);
+    }
+
+    #[test]
+    fn pending_actions_describe_themselves() {
+        assert_eq!(PendingAction::NewProject.label(), "新建工程");
+        assert_eq!(PendingAction::Quit.label(), "退出 arranger");
+        let label = PendingAction::Open(PathBuf::from("projects/demo.arranger")).label();
+        assert_eq!(label, "打开「demo」");
     }
 }

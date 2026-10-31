@@ -33,6 +33,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let bar_ticks = data::bar_ticks(&app.project);
     let mut clip_rebuild = false;
     let mut delete_clip: Option<(usize, usize)> = None;
+    let mut rename_track: Option<usize> = None;
+    let mut delete_track: Option<usize> = None;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
@@ -597,6 +599,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
         // 轨道头
         let head = Rect::from_min_max(row.min, pos2(lane_left, row.bottom()));
+        if app.track_heads.len() <= ti {
+            app.track_heads.resize(ti + 1, Rect::NOTHING);
+        }
+        app.track_heads[ti] = head;
         let selected = app.selected_track == Some(ti);
         let resp = ui.interact(head, ui.scope_id().with(("thead", ti)), Sense::click());
         let bg = if selected {
@@ -624,6 +630,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);
             ui.ctx().request_repaint();
         }
+        // 右键：选中这条轨道并弹出菜单。重命名/删除都从菜单走，
+        // 和片段一样，右键本身不做破坏性操作。
+        if resp.secondary_clicked() {
+            app.selected_track = Some(ti);
+            ui.ctx().request_repaint();
+        }
+        resp.context_menu(|ui| {
+            if ui.button("重命名轨道").clicked() {
+                rename_track = Some(ti);
+                ui.close();
+            }
+            if ui.button("删除轨道").clicked() {
+                delete_track = Some(ti);
+                ui.close();
+            }
+        });
 
         let name_y = head.top() + 14.0;
         text(
@@ -729,22 +751,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         0.0,
     );
     if resp.clicked() {
-        app.push_undo();
-        let index = app.project.tracks.len();
-        let id = data::next_track_id(&app.project);
-        let mut track = core::Track::new(
-            id,
-            format!("轨道 {}", index + 1),
-            core::Instrument::Internal,
-        );
-        track.color = data::color_u32(BLUE);
-        track.volume = 0.75;
-        app.project.tracks.push(track);
-        app.selected_track = Some(index);
+        app.add_track();
         // 新轨在列表末尾；如果已经溢出，滚到底让它和添加按钮立即可见。
         app.scroll_y = (track_content_h + TRACK_H - track_area.height()).max(0.0);
-        app.rebuild_audio();
-        app.status_hint = format!("已添加轨道 {}", index + 1);
     }
     lane_p.rect_filled(
         Rect::from_min_max(pos2(lane_left, add.top()), pos2(lane_right, add.bottom())),
@@ -879,6 +888,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some((ti, ci)) = delete_clip {
         app.delete_clip_at(ti, ci);
+    }
+    if let Some(ti) = rename_track {
+        app.begin_track_rename(ti);
+    }
+    if let Some(ti) = delete_track {
+        app.delete_track(ti);
     }
     if clip_rebuild {
         app.rebuild_audio();
