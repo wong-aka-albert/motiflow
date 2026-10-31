@@ -83,6 +83,12 @@ pub struct App {
     pub editor_zoom_x: f32,
     pub editor_zoom_y: f32,
     pub editor_clip: (usize, usize),
+    /// 钢琴卷帘的水平/垂直视口偏移（水平单位像素，垂直单位半音）。
+    pub editor_scroll_x: f32,
+    pub editor_pitch_offset: i32,
+    pub piano_pan: Option<(egui::Pos2, f32, i32)>,
+    /// 编排区标尺/空白处拖动平移；点击则定位播放头。
+    pub arrange_pan: Option<(egui::Pos2, f32)>,
 
     pub selected_track: Option<usize>,
     pub selected_browser: Option<(usize, usize)>,
@@ -205,6 +211,10 @@ impl App {
             editor_zoom_x: 30.0,
             editor_zoom_y: 10.0,
             editor_clip: (2, 0),
+            editor_scroll_x: 0.0,
+            editor_pitch_offset: 0,
+            piano_pan: None,
+            arrange_pan: None,
             selected_track,
             selected_browser: None,
             playing: false,
@@ -770,6 +780,8 @@ impl App {
         self.record_clip = Some((index, clip_index));
         self.editor_clip = (index, clip_index);
         self.editor_open = true;
+        self.editor_scroll_x = 0.0;
+        self.editor_pitch_offset = 0;
         self.selected_note = None;
         self.selected_track = Some(index);
         self.recorded_events.clear();
