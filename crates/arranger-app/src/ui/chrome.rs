@@ -949,11 +949,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         _ => None,
     };
     // 列表要「画」也要「改 app」，先拷出绘制需要的最小数据。
-    let entries: Vec<(String, PathBuf)> = app
+    let entries: Vec<(String, PathBuf, f32)> = app
         .instruments
         .entries
         .iter()
-        .map(|entry| (entry.name.clone(), entry.path.clone()))
+        .map(|entry| (entry.name.clone(), entry.path.clone(), entry.gain_db))
         .collect();
 
     text(
@@ -994,17 +994,30 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 
     let mut load: Option<PathBuf> = None;
     let mut remove: Option<PathBuf> = None;
-    for (index, (name, path)) in entries.iter().enumerate() {
+    let mut regrade: Option<(PathBuf, f32)> = None;
+    for (index, (name, path, gain_db)) in entries.iter().enumerate() {
         let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
-        let resp = ui.interact(r, ui.scope_id().with(("bi", index)), Sense::click());
+        // 右侧两个热区：增益片（可拖）和最右的 ×（取消登记）。名字区才是点击区。
         let close = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
+        let chip = Rect::from_min_size(
+            pos2(close.left() - 6.0 - 46.0, r.center().y - 9.0),
+            Vec2::new(46.0, 18.0),
+        );
+        let name_rect = Rect::from_min_max(r.min, pos2(chip.left() - 4.0, r.max.y));
+        let resp = ui.interact(name_rect, ui.scope_id().with(("bi", index)), Sense::click());
+        let chip_resp = ui.interact(
+            chip,
+            ui.scope_id().with(("bgain", index)),
+            Sense::click_and_drag(),
+        );
         let close_resp = ui.interact(close, ui.scope_id().with(("birm", index)), Sense::click());
         let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
         let cursor = app.selected_browser == Some((0, index));
+        let hot = resp.hovered() || close_resp.hovered() || chip_resp.hovered();
         if used {
             p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
             p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
-        } else if cursor || resp.hovered() || close_resp.hovered() {
+        } else if cursor || hot {
             p.rect_filled(r, CornerRadius::same(4), HOVER);
         }
         // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
@@ -1013,7 +1026,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             REC
         } else if used {
             ACCENT
-        } else if resp.hovered() {
+        } else if hot {
             TEXT
         } else {
             TEXT_DIM
@@ -1026,8 +1039,38 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             f(11.0),
             color,
             0.0,
-            r.width() - 40.0,
+            name_rect.width() - 22.0,
         );
+
+        // 音源增益：属于音源本身，所以放在音源列表里，不放进轨道检查器。
+        if chip_resp.hovered() || chip_resp.dragged() {
+            p.rect_filled(chip, CornerRadius::same(3), BG0);
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        text(
+            &p,
+            chip.center(),
+            Align2::CENTER_CENTER,
+            super::data::gain_text(super::data::db_to_gain(*gain_db)),
+            f(9.5),
+            if gain_db.abs() < 0.05 {
+                TEXT_FAINT
+            } else {
+                GREEN
+            },
+            0.0,
+        );
+        // 拖动按增量改（0.25 dB/px）：单击不会把值一下甩到 +36，
+        // 双击回 0 dB。增益只写登记表一处。
+        if chip_resp.double_clicked() {
+            regrade = Some((path.clone(), 0.0));
+        } else if chip_resp.dragged() {
+            let delta = chip_resp.drag_delta().x * 0.25;
+            if delta.abs() > 0.0 {
+                regrade = Some((path.clone(), gain_db + delta));
+            }
+        }
+
         if close_resp.hovered() || resp.hovered() {
             ui.ctx().set_cursor_icon(if close_resp.hovered() {
                 CursorIcon::PointingHand
@@ -1063,6 +1106,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         y += 23.0;
     }
 
+    if let Some((path, db)) = regrade {
+        app.set_instrument_gain(&path, db);
+    }
     if let Some(path) = remove {
         app.remove_instrument(&path);
     }
@@ -1163,7 +1209,8 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         wrapped(
             &p,
             text_rect,
-            "点一条轨道头，这里显示音色、音量、声像。",
+            "点一条轨道头，这里显示音色、音量、声像。
+音源增益在左侧浏览器里调。",
             f(10.5),
             TEXT_FAINT,
             18.9,
@@ -1173,12 +1220,11 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let Some(track) = app.project.tracks.get(ti) else {
         return;
     };
-    let (name, color, instrument, volume, gain, pan, armed, loaded) = (
+    let (name, color, instrument, volume, pan, armed, loaded) = (
         track.name.clone(),
         track.color,
         super::data::instrument_label(&track.instrument),
         track.volume,
-        track.gain,
         track.pan,
         track.armed,
         track.instrument.is_loaded(),
@@ -1250,45 +1296,6 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         }
         let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_volume(ti, t);
-    }
-    y += 25.0;
-
-    // 音源增益：这是**音源**的属性（同一个 .sfz 不管挂哪条轨电平都一样），
-    // 改它会同步所有正在用这个音源的轨道。没有音源的轨道没有可调的对象。
-    let gain_rect = mix_row_rect(body, y);
-    if loaded {
-        let gain_resp = ui.interact(
-            gain_rect,
-            ui.scope_id().with("ins_gain"),
-            Sense::click_and_drag(),
-        );
-        mix_row(
-            &p,
-            gain_rect,
-            "音源增益",
-            &super::data::gain_text(gain),
-            GREEN,
-            Some((0.5, super::data::gain_fraction(gain))),
-        );
-        if gain_resp.hovered() || gain_resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        if gain_resp.double_clicked() {
-            app.push_undo();
-            app.set_instrument_gain(0.0);
-        } else if (gain_resp.dragged() || gain_resp.clicked())
-            && let Some(ptr) = gain_resp.interact_pointer_pos()
-        {
-            if gain_resp.drag_started() || gain_resp.clicked() {
-                app.push_undo();
-            }
-            let t = ((ptr.x - gain_rect.left()) / gain_rect.width().max(1.0)).clamp(0.0, 1.0);
-            let db = super::data::GAIN_MIN_DB
-                + t * (super::data::GAIN_MAX_DB - super::data::GAIN_MIN_DB);
-            app.set_instrument_gain(db);
-        }
-    } else {
-        mix_row(&p, gain_rect, "音源增益", "—", TEXT_FAINT, None);
     }
     y += 25.0;
 

@@ -10,7 +10,8 @@ pub mod record;
 pub mod timeline;
 
 pub use engine::{
-    Engine, EngineError, EngineOptions, OfflineRender, OutputDeviceInfo, SourceStatus, TrackStatus,
+    Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender, OutputDeviceInfo,
+    SourceStatus, TrackStatus,
 };
 pub use live::{LiveEvent, LiveEventKind, LiveSender};
 pub use record::RecordedEvent;

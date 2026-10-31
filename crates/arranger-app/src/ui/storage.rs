@@ -137,33 +137,14 @@ pub fn load(path: &Path) -> Result<Project, String> {
             "工程版本 {version} 比当前程序支持的 {VERSION} 新，请升级 arranger"
         ));
     }
-    let mut project_value = value
+    let project_value = value
         .get("project")
         .cloned()
         .ok_or_else(|| "工程文件缺少 project 字段".to_owned())?;
-    if version < 2 {
-        migrate_v1_instruments(&mut project_value);
-    }
     let project: Project =
         serde_json::from_value(project_value).map_err(|err| format!("工程数据不完整：{err}"))?;
     project.validate()?;
     Ok(project)
-}
-
-/// v1 的 `Instrument::Internal`（内置合成器）在 v2 被删了：老工程里的这类轨道
-/// 迁移成「未加载音源」——轨道和音符都保留，只是不再假装有个音色。
-fn migrate_v1_instruments(project: &mut serde_json::Value) {
-    let Some(tracks) = project.get_mut("tracks").and_then(|t| t.as_array_mut()) else {
-        return;
-    };
-    for track in tracks {
-        let Some(instrument) = track.get_mut("instrument") else {
-            continue;
-        };
-        if instrument.as_str() == Some("Internal") {
-            *instrument = serde_json::Value::String("Unloaded".to_owned());
-        }
-    }
 }
 
 /// 列出目录下可打开的工程文件，按文件名排序。
@@ -262,6 +243,14 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
 
 // ---------------------------------------------------------------- 已导入音源
 
+/// 增益按 0.1 dB 存：滑块本来就调不到比这更细，落盘时顺手抹掉浮点噪声
+/// （不然文件里会出现 `5.9999847` 这种）。
+fn round_tenth(db: f32) -> f32 {
+    let db = if db.is_finite() { db } else { 0.0 };
+    let clamped = db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB);
+    (clamped * 10.0).round() / 10.0
+}
+
 /// 已导入的音源登记表。
 ///
 /// 「导入」只**登记路径**，不复制采样：工程文件和登记表都只存路径，
@@ -282,8 +271,7 @@ pub struct Entry {
     pub path: PathBuf,
     /// 这个音源的校准增益（dB）。0 = 不补偿。
     ///
-    /// 挂到轨道时作为 `Track.gain` 的初始值写入工程；之后调它会把所有正在用
-    /// 这个音源的轨道一起改——一次校准，处处一致。
+    /// 只存在这一处：工程文件里没有增益字段，引擎建轨时按音源路径查表。
     pub gain_db: f32,
 }
 
@@ -308,21 +296,17 @@ impl Registry {
         for value in values {
             // 这里不校验文件存在：音色库可能放在没挂载的移动硬盘上，
             // 条目丢了比标红更烦人。
-            match value {
-                // 只有路径的老格式（还没引入音源增益时写的）。
-                serde_json::Value::String(path) => registry.push(PathBuf::from(path)),
-                serde_json::Value::Object(fields) => {
-                    let Some(path) = fields.get("path").and_then(|path| path.as_str()) else {
-                        continue;
-                    };
-                    let gain_db = fields
-                        .get("gain_db")
-                        .and_then(|gain| gain.as_f64())
-                        .unwrap_or(0.0) as f32;
-                    registry.push_with_gain(PathBuf::from(path), gain_db);
-                }
-                _ => {}
-            }
+            let Some(fields) = value.as_object() else {
+                continue;
+            };
+            let Some(path) = fields.get("path").and_then(|path| path.as_str()) else {
+                continue;
+            };
+            let gain_db = fields
+                .get("gain_db")
+                .and_then(|gain| gain.as_f64())
+                .unwrap_or(0.0) as f32;
+            registry.push_with_gain(PathBuf::from(path), gain_db);
         }
         registry
     }
@@ -367,7 +351,7 @@ impl Registry {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) else {
             return false;
         };
-        entry.gain_db = gain_db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB);
+        entry.gain_db = round_tenth(gain_db);
         true
     }
 
@@ -383,6 +367,23 @@ impl Registry {
     /// 某个音源的校准增益（线性）。没登记过按 0 dB 处理。
     pub fn gain_of(&self, path: &Path) -> f32 {
         super::data::db_to_gain(self.gain_db_of(path).unwrap_or(0.0))
+    }
+
+    /// 一条轨道应该用多大的增益（线性）：认它的音源路径，没挂音源按 1.0。
+    pub fn gain_of_track(&self, track: &arranger_core::project::Track) -> f32 {
+        match &track.instrument {
+            arranger_core::project::Instrument::Sfizz { sfz_path } => self.gain_of(sfz_path),
+            arranger_core::project::Instrument::Unloaded => 1.0,
+        }
+    }
+
+    /// 引擎用的增益表（路径 → 线性）。
+    pub fn engine_gains(&self) -> arranger_audio::InstrumentGains {
+        let mut gains = arranger_audio::InstrumentGains::new();
+        for entry in &self.entries {
+            gains.insert(entry.path.clone(), super::data::db_to_gain(entry.gain_db));
+        }
+        gains
     }
 
     /// 取消登记。工程里已经挂上的轨道不受影响。
@@ -434,7 +435,7 @@ impl Registry {
         self.entries.push(Entry {
             name,
             path,
-            gain_db: gain_db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB),
+            gain_db: round_tenth(gain_db),
         });
         self.entries.sort_by_key(|entry| entry.name.to_lowercase());
     }
@@ -674,22 +675,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 老格式（只有路径的字符串数组）要能读，增益按 0 dB。
-    #[test]
-    fn registry_reads_legacy_path_only_files() {
-        let dir = temp_dir("registry-legacy");
-        let file = dir.join("instruments.json");
-        let path = dir.join("Pad.sfz");
-        fs::write(&path, b"//").unwrap();
-        let text = serde_json::to_string(&vec![path.display().to_string()]).unwrap();
-        fs::write(&file, text).unwrap();
-
-        let registry = Registry::load_from(&file);
-        assert_eq!(registry.entries.len(), 1);
-        assert_eq!(registry.entries[0].gain_db, 0.0);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn registry_load_tolerates_broken_files() {
         let dir = temp_dir("registry-broken");
@@ -715,26 +700,6 @@ mod tests {
         assert_eq!(registry.entries[0].gain_db, 6.0, "自带音源带出厂校准");
         // 第二次种同样的东西不再变（不会把用户改过的校准冲掉）。
         assert!(!registry.seed(&[(real, 6.0)]));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// v1 工程里的 `Instrument::Internal` 迁移成「未加载音源」，其余字段不动。
-    #[test]
-    fn v1_project_migrates_internal_to_unloaded() {
-        let dir = temp_dir("migrate-v1");
-        let path = dir.join("old.arranger");
-        save(&sample_project(), &path).unwrap();
-
-        let text = fs::read_to_string(&path).unwrap();
-        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        value["version"] = serde_json::json!(1);
-        value["project"]["tracks"][0]["instrument"] = serde_json::json!("Internal");
-        fs::write(&path, value.to_string()).unwrap();
-
-        let loaded = load(&path).unwrap();
-        assert_eq!(loaded.tracks[0].instrument, core::Instrument::Unloaded);
-        assert_eq!(loaded.tracks[0].name, "Piano", "迁移只改 instrument");
-        assert_eq!(loaded.tracks[0].clips[0].notes.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

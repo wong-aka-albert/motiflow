@@ -110,18 +110,18 @@ pub struct TrackRename {
     pub rect: egui::Rect,
 }
 
-/// 把某音源的校准增益应用到所有正在用它（包括离线）的轨道，返回改动过的下标。
+/// 找出所有正在用某个音源的轨道下标。
 ///
-/// 抽成纯函数是为了能单测「一次校准，处处一致」这条规则。
-pub fn apply_instrument_gain(tracks: &mut [core::Track], path: &Path, gain: f32) -> Vec<usize> {
-    let mut changed = Vec::new();
-    for (index, track) in tracks.iter_mut().enumerate() {
-        if matches!(&track.instrument, core::Instrument::Sfizz { sfz_path } if sfz_path == path) {
-            track.gain = gain;
-            changed.push(index);
-        }
-    }
-    changed
+/// 增益只存登记表一处；这些轨道只是「需要重新下发增益」的对象。
+pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| {
+            matches!(&track.instrument, core::Instrument::Sfizz { sfz_path } if sfz_path == path)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// 删除一条轨道后修正其它「轨道下标」引用。
@@ -243,18 +243,13 @@ impl App {
         }
         let pad_sfz = crate::demo::default_pad_sfz_path();
         let sfz_available = pad_sfz.is_file();
-        let mut project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
-        // 演示工程是程序造的，音源校准要跟登记表对齐（打开磁盘上的工程时不这么做：
-        // 工程里存的 `gain` 才是最终值，换机器打开音量不该变）。
-        for track in &mut project.tracks {
-            if let core::Instrument::Sfizz { sfz_path } = &track.instrument {
-                track.gain = instruments.gain_of(sfz_path);
-            }
-        }
+        let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
         let saved_project = project.clone();
         let loop_on = project.is_looping();
         let audio_options = EngineOptions::default();
-        let (audio, audio_error) = match Engine::new(&project, audio_options.clone()) {
+        let start_gains = instruments.engine_gains();
+        let (audio, audio_error) = match Engine::new(&project, audio_options.clone(), &start_gains)
+        {
             Ok(engine) => (
                 Some(AudioState {
                     engine,
@@ -270,7 +265,12 @@ impl App {
             move || ctx.request_repaint()
         });
         let armed_track = project.tracks.iter().position(|track| track.armed);
-        let selected_track = Some(1);
+        // 默认选中带音源的那条轨（demo 里是 Pad）：一进来检查器就有东西可看、可弹。
+        let selected_track = project
+            .tracks
+            .iter()
+            .position(|track| track.instrument.is_loaded())
+            .or(Some(0));
         let monitor_track = audio
             .as_ref()
             .zip(selected_track)
@@ -1496,7 +1496,8 @@ impl App {
         let monitor = self
             .selected_track
             .and_then(|index| core_project.tracks.get(index).map(|track| track.id));
-        match Engine::new(&core_project, self.audio_options.clone()) {
+        let gains = self.instruments.engine_gains();
+        match Engine::new(&core_project, self.audio_options.clone(), &gains) {
             Ok(engine) => {
                 engine.set_loop_enabled(self.loop_on);
                 engine.set_metronome(self.metro_on);
@@ -1631,10 +1632,6 @@ impl App {
         if !self.assign_instrument(index, instrument) {
             self.status_hint = format!("{track_name} 已经在用「{name}」");
             return;
-        }
-        // 音源自带的校准增益：挂上时写进轨道，之后归工程所有（跨机器打开音量不变）。
-        if let core::Instrument::Sfizz { sfz_path } = &self.project.tracks[index].instrument {
-            self.project.tracks[index].gain = self.instruments.gain_of(sfz_path);
         }
         self.rebuild_audio();
         let source = self.audio.as_ref().and_then(|audio| {
@@ -1844,26 +1841,16 @@ impl App {
     /// 改**当前音源**的校准增益（dB）。
     ///
     /// 增益是音源的属性：同一个 `.sfz` 不管挂在哪条轨，天生的电平都一样，
-    /// 所以这里改登记表，并把所有正在用它（包括当前轨）的 `Track.gain` 一起同步。
-    /// 音轨之间的平衡由各自的推子负责，不在这里重复一次。
-    pub fn set_instrument_gain(&mut self, gain_db: f32) {
-        let Some(path) = self
-            .selected_track
-            .and_then(|index| self.project.tracks.get(index))
-            .and_then(|track| match &track.instrument {
-                core::Instrument::Sfizz { sfz_path } => Some(sfz_path.clone()),
-                core::Instrument::Unloaded => None,
-            })
-        else {
-            self.status_hint = "这条轨道没有音源：音源增益只对音源有效".to_owned();
-            return;
-        };
-        if !self.instruments.set_gain(&path, gain_db) {
-            self.status_hint = format!("{} 还没导入，先导入再调增益", path.display());
+    /// 所以这里只改登记表一处，然后按路径把新增益实时下发给正在用它的轨道；
+    /// 工程文件里**没有**增益字段，不存在"每条轨各存一份"。
+    pub fn set_instrument_gain(&mut self, path: &Path, gain_db: f32) {
+        if !self.instruments.set_gain(path, gain_db) {
+            self.status_hint = format!("{} 不在登记表里", path.display());
             return;
         }
-        let gain = self.instruments.gain_of(&path);
-        for index in apply_instrument_gain(&mut self.project.tracks, &path, gain) {
+        let gain = self.instruments.gain_of(path);
+        // 只重新下发受影响的那几条轨；工程里没有增益字段，不存在"每条轨存一份"。
+        for index in tracks_using(&self.project.tracks, path) {
             self.sync_track_mix(index);
         }
         if let Err(err) = self.instruments.save() {
@@ -1894,20 +1881,16 @@ impl App {
         );
     }
 
-    /// 把工程里的音量/增益/声像同步到音频线程和 `audio.project`。
+    /// 把音量/声像和**音源增益**同步到音频线程和 `audio.project`。
     fn sync_track_mix(&mut self, index: usize) {
-        let Some((id, volume, gain, pan)) = self
-            .project
-            .tracks
-            .get(index)
-            .map(|track| (track.id, track.volume, track.gain, track.pan))
-        else {
+        let Some(track) = self.project.tracks.get(index) else {
             return;
         };
+        let (id, volume, pan) = (track.id, track.volume, track.pan);
+        let gain = self.instruments.gain_of_track(track);
         if let Some(audio) = &mut self.audio {
             if let Some(core_track) = audio.project.tracks.get_mut(index) {
                 core_track.volume = volume;
-                core_track.gain = gain;
                 core_track.pan = pan;
             }
             audio.engine.set_track_mix(id, volume, gain, pan);
@@ -2196,13 +2179,13 @@ impl eframe::App for App {
 mod tests {
     use super::*;
 
-    /// 音源增益是音源维度的：改一次，所有用同一 `.sfz` 的轨道一起变；
+    /// 音源增益是音源维度的：只有用同一 `.sfz` 的轨道会被重新下发；
     /// 用别的音源、或者没挂音源的轨道不许被动到。
     #[test]
-    fn instrument_gain_touches_only_that_instrument() {
+    fn tracks_using_matches_only_that_instrument() {
         let sfz = Path::new("a/piano.sfz");
         let other = Path::new("a/pad.sfz");
-        let mut tracks = vec![
+        let tracks = vec![
             core::Track::new(
                 TrackId(1),
                 "P1",
@@ -2227,12 +2210,9 @@ mod tests {
             core::Track::new(TrackId(4), "Empty", core::Instrument::Unloaded),
         ];
 
-        let changed = apply_instrument_gain(&mut tracks, sfz, 2.0);
-        assert_eq!(changed, vec![0, 1]);
-        assert_eq!(tracks[0].gain, 2.0);
-        assert_eq!(tracks[1].gain, 2.0);
-        assert_eq!(tracks[2].gain, 1.0, "别的音源不能被带跑");
-        assert_eq!(tracks[3].gain, 1.0);
+        assert_eq!(tracks_using(&tracks, sfz), vec![0, 1]);
+        assert!(tracks_using(&tracks, other).eq(&[2]));
+        assert!(tracks_using(&tracks, Path::new("a/none.sfz")).is_empty());
     }
 
     fn event(at: i64, kind: LiveEventKind, key: u8) -> RecordedEvent {

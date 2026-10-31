@@ -99,8 +99,6 @@ pub struct Track {
     pub instrument: Instrument,
     /// 0.0..=1.0。推子位置。
     pub volume: f32,
-    /// 线性增益补偿，1.0 为不补偿。用于采样库本身偏小的情况。
-    pub gain: f32,
     /// -1.0（左）..=1.0（右）。
     pub pan: f32,
     pub muted: bool,
@@ -117,7 +115,6 @@ impl Track {
             color: 0x7aa2f7,
             instrument,
             volume: 0.8,
-            gain: 1.0,
             pan: 0.0,
             muted: false,
             solo: false,

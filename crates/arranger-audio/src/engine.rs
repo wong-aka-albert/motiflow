@@ -168,7 +168,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn configure_tracks(&mut self, tracks: &[arranger_core::project::Track]) {
+    fn configure_tracks(
+        &mut self,
+        tracks: &[arranger_core::project::Track],
+        gains: &InstrumentGains,
+    ) {
         self.track_muted = tracks
             .iter()
             .map(|track| AtomicBool::new(track.muted))
@@ -180,15 +184,56 @@ impl Shared {
         self.track_gain_l = tracks
             .iter()
             .map(|track| {
-                AtomicU32::new(track_gains(track.volume, track.gain, track.pan).0.to_bits())
+                AtomicU32::new(
+                    track_gains(track.volume, gains.for_track(track), track.pan)
+                        .0
+                        .to_bits(),
+                )
             })
             .collect();
         self.track_gain_r = tracks
             .iter()
             .map(|track| {
-                AtomicU32::new(track_gains(track.volume, track.gain, track.pan).1.to_bits())
+                AtomicU32::new(
+                    track_gains(track.volume, gains.for_track(track), track.pan)
+                        .1
+                        .to_bits(),
+                )
             })
             .collect();
+    }
+}
+
+/// 音源校准增益表：`.sfz` 路径 → 线性增益。
+///
+/// 增益是**音源**的属性，不存进工程（`Track` 里没有这个字段）：引擎每次建轨时按
+/// 路径查表。表由 UI 层从登记表 `instruments.json` 生成，音频层不认识 UI。
+#[derive(Clone, Debug, Default)]
+pub struct InstrumentGains {
+    map: std::collections::HashMap<std::path::PathBuf, f32>,
+}
+
+impl InstrumentGains {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一个音源的校准增益（线性，1.0 = 0 dB）。坏值忽略。
+    pub fn insert(&mut self, path: impl Into<std::path::PathBuf>, gain: f32) {
+        let gain = if gain.is_finite() && gain > 0.0 {
+            gain
+        } else {
+            1.0
+        };
+        self.map.insert(path.into(), gain);
+    }
+
+    /// 某条轨道的音源增益：认 `.sfz` 路径，没登记/没音源都按 1.0。
+    pub fn for_track(&self, track: &arranger_core::project::Track) -> f32 {
+        match &track.instrument {
+            Instrument::Sfizz { sfz_path } => self.map.get(sfz_path).copied().unwrap_or(1.0),
+            Instrument::Unloaded => 1.0,
+        }
     }
 }
 
@@ -681,6 +726,16 @@ impl Engine {
         sample_rate: u32,
         seconds: f32,
     ) -> Result<OfflineRender, EngineError> {
+        Self::render_offline_with_gains(project, sample_rate, seconds, &InstrumentGains::new())
+    }
+
+    /// 带音源校准的离线渲染。
+    pub fn render_offline_with_gains(
+        project: &Project,
+        sample_rate: u32,
+        seconds: f32,
+        gains: &InstrumentGains,
+    ) -> Result<OfflineRender, EngineError> {
         if project.length <= Tick::ZERO {
             return Err(EngineError::EmptyProject);
         }
@@ -702,7 +757,7 @@ impl Engine {
             ));
         }
 
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK);
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains);
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         shared
@@ -761,7 +816,11 @@ impl Engine {
     }
 
     /// 建流并启动输出。此时尚未播放，是静音运行的。
-    pub fn new(project: &Project, options: EngineOptions) -> Result<Self, EngineError> {
+    pub fn new(
+        project: &Project,
+        options: EngineOptions,
+        gains: &InstrumentGains,
+    ) -> Result<Self, EngineError> {
         if project.length <= Tick::ZERO {
             return Err(EngineError::EmptyProject);
         }
@@ -792,11 +851,11 @@ impl Engine {
         let sample_rate = config.sample_rate;
         let channels = config.channels;
 
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK);
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains);
         let (live_tx, live_rx) = crate::live::channel();
         let (record_tx, record_rx) = crate::record::channel();
         let mut shared = Shared::default();
-        shared.configure_tracks(&project.tracks);
+        shared.configure_tracks(&project.tracks, gains);
         let shared = Arc::new(shared);
         shared
             .loop_enabled
@@ -1122,6 +1181,7 @@ fn build_tracks(
     project: &Project,
     sample_rate: u32,
     max_block: usize,
+    gains: &InstrumentGains,
 ) -> (Vec<TrackNode>, Vec<TrackStatus>) {
     let sfizz_library = if project
         .tracks
@@ -1190,7 +1250,7 @@ fn build_tracks(
             timeline,
             source,
             track.volume,
-            track.gain,
+            gains.for_track(track),
             track.pan,
             audible,
         ));
@@ -1313,7 +1373,7 @@ mod tests {
         let Some(project) = sounding_project() else {
             return;
         };
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         let transport = Transport::new(
@@ -1363,7 +1423,7 @@ mod tests {
         let Some(project) = sounding_project() else {
             return;
         };
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         let transport = Transport::new(
@@ -1415,7 +1475,7 @@ mod tests {
             return;
         };
         project.tracks[0].clips.clear();
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let (live_tx, live_rx) = crate::live::channel();
         let (record_tx, record_rx) = crate::record::channel();
         let shared = Arc::new(Shared::default());
@@ -1475,9 +1535,9 @@ mod tests {
         second.name = "Pad".to_owned();
         project.tracks.push(second);
 
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let mut shared = Shared::default();
-        shared.configure_tracks(&project.tracks);
+        shared.configure_tracks(&project.tracks, &InstrumentGains::new());
         let transport = Transport::new(
             Tick::ZERO,
             project.loop_range,
@@ -1520,9 +1580,9 @@ mod tests {
     #[test]
     fn shared_track_gain_follows_mix_atomics() {
         let project = silent_project();
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let mut shared = Shared::default();
-        shared.configure_tracks(&project.tracks);
+        shared.configure_tracks(&project.tracks, &InstrumentGains::new());
         let transport = Transport::new(
             Tick::ZERO,
             project.loop_range,
@@ -1596,7 +1656,8 @@ mod tests {
         track.clips.push(clip);
         project.tracks.push(track);
 
-        let (mut tracks, _statuses) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (mut tracks, _statuses) =
+            build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let Source::Sfizz(synth) = &mut tracks[0].source else {
             panic!("没建成 sfizz 音源");
         };
@@ -1662,7 +1723,7 @@ mod tests {
         track.clips.push(clip);
         project.tracks.push(track);
 
-        let (tracks, statuses) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, statuses) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         match &statuses[0].source {
             SourceStatus::Sfizz { regions } => assert_eq!(*regions, 1),
             SourceStatus::Offline { error } => {
@@ -1709,7 +1770,7 @@ mod tests {
         use arranger_core::time::TimeSignature;
 
         let project = Project::new(120.0, TimeSignature::new(4, 4), 1);
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK);
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         shared.metronome.store(true, Ordering::Relaxed);
