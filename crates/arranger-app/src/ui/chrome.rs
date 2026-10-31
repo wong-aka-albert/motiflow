@@ -17,7 +17,7 @@ fn note_name(midi: u8) -> String {
     format!("{}{}", N[(midi % 12) as usize], midi as i32 / 12 - 1)
 }
 
-pub fn menubar(_app: &mut App, ui: &mut Ui) {
+pub fn menubar(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let p = ui.painter().clone();
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
@@ -54,11 +54,15 @@ pub fn menubar(_app: &mut App, ui: &mut Ui) {
 
     // 菜单
     let mut x = div_x + 4.0;
+    let mut file_rect = None;
     for (i, label) in ["文件", "编辑", "视图", "轨道", "播放"].iter().enumerate() {
         let tw = text_size(&p, label, f(12.0), 0.0).x;
         let r = Rect::from_min_size(pos2(x, cy - 11.0), Vec2::new(tw + 18.0, 22.0));
         let resp = ui.interact(r, ui.scope_id().with(("menu", i)), Sense::click());
-        if resp.hovered() {
+        let active = i == 0 && app.file_menu_open;
+        if active {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
+        } else if resp.hovered() {
             p.rect_filled(r, CornerRadius::same(4), HOVER);
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -68,11 +72,28 @@ pub fn menubar(_app: &mut App, ui: &mut Ui) {
             Align2::LEFT_CENTER,
             *label,
             f(12.0),
-            if resp.hovered() { TEXT } else { TEXT_DIM },
+            if active {
+                ACCENT
+            } else if resp.hovered() {
+                TEXT
+            } else {
+                TEXT_DIM
+            },
             0.0,
         );
+        if i == 0 {
+            file_rect = Some(r);
+            if resp.clicked() {
+                app.file_menu_open = !app.file_menu_open;
+            }
+        }
         block.push(r);
         x += tw + 18.0;
+    }
+    if let Some(anchor) = file_rect
+        && app.file_menu_open
+    {
+        file_menu(app, ui.ctx(), anchor);
     }
 
     // 窗口按钮：最小化 / 最大化 / 关闭
@@ -125,6 +146,317 @@ pub fn menubar(_app: &mut App, ui: &mut Ui) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
+    }
+}
+
+/// 文件菜单：新建 / 打开 / 保存 / 另存为。自绘弹层，跟随「文件」按钮。
+fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
+    const ITEMS: [(&str, &str); 4] = [
+        ("新建工程", "Ctrl+N"),
+        ("打开工程…", "Ctrl+O"),
+        ("保存", "Ctrl+S"),
+        ("另存为…", "Ctrl+Shift+S"),
+    ];
+    let row_h = 26.0;
+    let width = 218.0;
+    let pad = 5.0;
+    let height = pad * 2.0 + ITEMS.len() as f32 * row_h;
+    let rect = Rect::from_min_size(
+        pos2(anchor.left(), anchor.bottom() + 3.0),
+        Vec2::new(width, height),
+    );
+    let mut action = None;
+    egui::Area::new(egui::Id::new("file_menu_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect.expand(8.0));
+            let p = ui.painter();
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(7), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            for (i, (label, shortcut)) in ITEMS.iter().enumerate() {
+                let row = Rect::from_min_size(
+                    pos2(rect.left() + pad, rect.top() + pad + i as f32 * row_h),
+                    Vec2::new(rect.width() - pad * 2.0, row_h),
+                );
+                let resp = ui.interact(row, egui::Id::new(("file_menu_item", i)), Sense::click());
+                if resp.hovered() {
+                    p.rect_filled(row, CornerRadius::same(4), HOVER);
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                text(
+                    p,
+                    pos2(row.left() + 10.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    f(11.5),
+                    if resp.hovered() { TEXT } else { TEXT_DIM },
+                    0.0,
+                );
+                text(
+                    p,
+                    pos2(row.right() - 10.0, row.center().y),
+                    Align2::RIGHT_CENTER,
+                    shortcut,
+                    f(9.0),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                if resp.clicked() {
+                    action = Some(i);
+                }
+            }
+        });
+
+    let clicked_outside = ctx.input(|i| i.pointer.any_click())
+        && ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
+    if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.file_menu_open = false;
+    }
+    if let Some(index) = action {
+        app.file_menu_open = false;
+        match index {
+            0 => app.new_project(),
+            1 => app.open_dialog(),
+            2 => app.save_project(),
+            _ => app.save_as_dialog(),
+        }
+    }
+}
+
+fn dialog_button(
+    ui: &Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    primary: bool,
+) -> bool {
+    let resp = ui.interact(rect, egui::Id::new(id), Sense::click());
+    let fill = if primary {
+        if resp.hovered() {
+            ACCENT
+        } else {
+            alpha(ACCENT, 0.82)
+        }
+    } else if resp.hovered() {
+        HOVER
+    } else {
+        BG3
+    };
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    if !primary {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, BORDER_HI),
+            egui::StrokeKind::Inside,
+        );
+    }
+    text(
+        p,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        fsb(10.5),
+        if primary { BG0 } else { TEXT },
+        0.0,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// 工程打开/另存为对话框。路径用 egui TextEdit 叠层，其余自绘。
+pub fn file_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(mut dialog) = app.file_dialog.clone() else {
+        return;
+    };
+    let open = dialog.mode == super::FileDialogMode::Open;
+    let screen = ctx.content_rect();
+    let height = if open { 310.0 } else { 170.0 };
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(470.0, height));
+    let input_rect = Rect::from_min_size(
+        pos2(rect.left() + 16.0, rect.top() + 56.0),
+        Vec2::new(rect.width() - 32.0, 26.0),
+    );
+    let input_id = egui::Id::new("file_dialog_path");
+    let files = if open {
+        super::storage::list(&super::storage::default_dir())
+    } else {
+        Vec::new()
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+
+    egui::Area::new(egui::Id::new("file_dialog_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            // 全屏遮罩：挡住下面所有面板的点击。
+            let _overlay =
+                ui.interact(screen, egui::Id::new("file_dialog_overlay"), Sense::click());
+            let painter = ui.painter().clone();
+            let p = &painter;
+            p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(150));
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 6.0)),
+                CornerRadius::same(9),
+                rgba(0x000000, 0.65),
+                16.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(9), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(9),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                pos2(rect.left() + 16.0, rect.top() + 21.0),
+                Align2::LEFT_CENTER,
+                if open { "打开工程" } else { "另存为" },
+                fbd(11.0),
+                TEXT,
+                0.0,
+            );
+            text(
+                p,
+                pos2(rect.left() + 16.0, rect.top() + 43.0),
+                Align2::LEFT_CENTER,
+                "路径",
+                f(9.0),
+                TEXT_FAINT,
+                0.0,
+            );
+
+            if ui.memory(|m| m.focused()).is_none() {
+                ui.memory_mut(|m| m.request_focus(input_id));
+            }
+            let edit = ui.put(
+                input_rect,
+                egui::TextEdit::singleline(&mut dialog.path)
+                    .id(input_id)
+                    .font(egui::FontId::proportional(12.0)),
+            );
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirm = true;
+            }
+
+            if open {
+                let dir = super::storage::default_dir();
+                let mut y = rect.top() + 96.0;
+                text(
+                    p,
+                    pos2(rect.left() + 16.0, y),
+                    Align2::LEFT_CENTER,
+                    format!("{}（点击文件填入路径）", dir.display()),
+                    f(9.0),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                y += 17.0;
+                if files.is_empty() {
+                    text(
+                        p,
+                        pos2(rect.left() + 16.0, y + 9.0),
+                        Align2::LEFT_CENTER,
+                        "目录里还没有 .arranger 工程",
+                        f(10.0),
+                        TEXT_FAINT,
+                        0.0,
+                    );
+                }
+                for (index, file) in files.iter().take(5).enumerate() {
+                    let row = Rect::from_min_size(
+                        pos2(rect.left() + 12.0, y + index as f32 * 24.0),
+                        Vec2::new(rect.width() - 24.0, 24.0),
+                    );
+                    let resp = ui.interact(row, egui::Id::new(("file_row", index)), Sense::click());
+                    let selected = dialog.path == file.display().to_string();
+                    if selected {
+                        p.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.16));
+                    } else if resp.hovered() {
+                        p.rect_filled(row, CornerRadius::same(4), HOVER);
+                    }
+                    text_elided(
+                        p,
+                        pos2(row.left() + 8.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        file.display().to_string(),
+                        f(10.5),
+                        if selected { ACCENT } else { TEXT_DIM },
+                        0.0,
+                        row.width() - 16.0,
+                    );
+                    if resp.clicked() {
+                        dialog.path = file.display().to_string();
+                    }
+                }
+            }
+
+            if let Some(error) = &dialog.error {
+                text_elided(
+                    p,
+                    pos2(rect.left() + 16.0, rect.bottom() - 45.0),
+                    Align2::LEFT_CENTER,
+                    error,
+                    f(9.5),
+                    REC,
+                    0.0,
+                    rect.width() - 32.0,
+                );
+            }
+
+            let confirm_rect = Rect::from_min_size(
+                pos2(rect.right() - 16.0 - 92.0, rect.bottom() - 16.0 - 26.0),
+                Vec2::new(92.0, 26.0),
+            );
+            let cancel_rect = Rect::from_min_size(
+                pos2(confirm_rect.left() - 8.0 - 80.0, confirm_rect.top()),
+                Vec2::new(80.0, 26.0),
+            );
+            if dialog_button(ui, p, cancel_rect, "file_cancel", "取消", false) {
+                cancel = true;
+            }
+            if dialog_button(
+                ui,
+                p,
+                confirm_rect,
+                "file_confirm",
+                if open { "打开" } else { "保存" },
+                true,
+            ) {
+                confirm = true;
+            }
+        });
+
+    if cancel {
+        app.file_dialog = None;
+        app.status_hint = "已取消".to_owned();
+        return;
+    }
+    app.file_dialog = Some(dialog);
+    if confirm {
+        app.confirm_file_dialog();
     }
 }
 
@@ -190,17 +522,27 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     widgets::field(ui, r, "pos", "位置", &pos_text, FieldKind::Pos);
     x += 125.0 + 5.0;
 
-    let bpm = app.project.bpm.to_string();
+    let bpm = format!(
+        "{:.0}",
+        app.project.tempo.bpm_at(arranger_core::time::Tick::ZERO)
+    );
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(70.0, fh));
     widgets::field(ui, r, "bpm", "BPM", &bpm, FieldKind::Filled);
     x += 70.0 + 5.0;
 
+    let ts = app.project.meter.ts_at(arranger_core::time::Tick::ZERO);
+    let ts_text = format!("{}/{}", ts.numerator, ts.denominator);
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(76.0, fh));
-    widgets::field(ui, r, "ts", "拍号", app.project.ts, FieldKind::Filled);
+    widgets::field(ui, r, "ts", "拍号", &ts_text, FieldKind::Filled);
     x += 76.0 + 5.0;
 
+    let key = if app.project.key.is_empty() {
+        "—"
+    } else {
+        app.project.key.as_str()
+    };
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(82.0, fh));
-    widgets::field(ui, r, "key", "调性", app.project.key, FieldKind::Filled);
+    widgets::field(ui, r, "key", "调性", key, FieldKind::Filled);
     x += 82.0 + 5.0;
 
     p.line_segment(
@@ -496,8 +838,8 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let scope = app
         .selected_track
         .and_then(|i| app.project.tracks.get(i))
-        .map(|t| t.name)
-        .unwrap_or("未选中");
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "未选中".to_owned());
     let collapse = Rect::from_min_size(
         pos2(rect.right() - 11.0 - 18.0, rect.top() + 6.0),
         Vec2::splat(18.0),
@@ -559,13 +901,13 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     p.rect_filled(
         Rect::from_min_size(pos2(body.left() + 11.0, title_y - 4.0), Vec2::splat(8.0)),
         CornerRadius::same(2),
-        track.color,
+        super::data::color32(track.color),
     );
     text(
         &p,
         pos2(body.left() + 26.0, title_y),
         Align2::LEFT_CENTER,
-        track.name,
+        &track.name,
         fsb(11.5),
         TEXT,
         0.0,
@@ -581,9 +923,17 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let rows = [
-        ("音色", track.instr.to_string(), TEXT),
-        ("音量", format!("{}%", track.vol), ACCENT),
-        ("声像", track.pan.to_string(), TEXT),
+        (
+            "音色",
+            super::data::instrument_label(&track.instrument),
+            TEXT,
+        ),
+        (
+            "音量",
+            format!("{}%", super::data::volume_percent(track.volume)),
+            ACCENT,
+        ),
+        ("声像", super::data::pan_text(track.pan), TEXT),
         (
             "录音准备",
             if track.armed { "ON" } else { "OFF" }.to_owned(),
@@ -1192,7 +1542,17 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
     } else {
         "NO AUDIO"
     };
+    let project_text = format!(
+        "{}{}",
+        app.project_name(),
+        if app.is_dirty() { " *" } else { "" }
+    );
     let items = [
+        (
+            project_text.as_str(),
+            f(9.5),
+            if app.is_dirty() { ACCENT } else { TEXT_FAINT },
+        ),
         (midi_text.as_str(), f(9.5), TEXT_FAINT),
         (audio_text.as_str(), f(9.5), TEXT_FAINT),
         (voice_text.as_str(), f(9.5), TEXT_FAINT),

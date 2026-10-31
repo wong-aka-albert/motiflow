@@ -9,14 +9,17 @@ use crate::time::{MeterMap, TempoMap, Tick, TimeSignature};
 
 /// 轨道的稳定 ID。删除/重排轨道后，UI 的选择不能跟着 `Vec` 下标漂移。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrackId(pub u64);
 
 /// 片段的稳定 ID。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClipId(pub u64);
 
 /// 一轨使用什么音源。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Instrument {
     /// 内置复音合成器。用于节拍器、兜底和没有 SFZ 的快速验证。
     Internal,
@@ -35,6 +38,7 @@ impl Instrument {
 
 /// 片段内的音符。`at` 与 `length` 都相对片段起点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Note {
     pub at: Tick,
     pub key: u8,
@@ -51,6 +55,7 @@ impl Note {
 
 /// 一个 MIDI/音频片段。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Clip {
     pub id: ClipId,
     pub name: String,
@@ -77,6 +82,7 @@ impl Clip {
 
 /// 一条轨道。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Track {
     pub id: TrackId,
     pub name: String,
@@ -120,6 +126,7 @@ impl Track {
 
 /// 段落标记。只用于编排区，不参与调度。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Section {
     pub start: Tick,
     pub length: Tick,
@@ -128,6 +135,7 @@ pub struct Section {
 
 /// 和弦标记。只用于编排区，不参与调度。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Chord {
     pub at: Tick,
     pub length: Tick,
@@ -136,6 +144,7 @@ pub struct Chord {
 
 /// 一个完整工程。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Project {
     pub tempo: TempoMap,
     pub meter: MeterMap,
@@ -146,6 +155,9 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub sections: Vec<Section>,
     pub chords: Vec<Chord>,
+    /// 调性显示文本（如 `A 小调`）。MVP 只保存/显示，不参与计算。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub key: String,
 }
 
 impl Project {
@@ -160,7 +172,27 @@ impl Project {
             tracks: Vec::new(),
             sections: Vec::new(),
             chords: Vec::new(),
+            key: String::new(),
         }
+    }
+
+    /// 加载工程后的完整性检查。非法数据返回可读错误，而不是让 UI/音频线程 panic。
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.tempo.is_valid() {
+            return Err("速度表为空或未从 0 开始".to_owned());
+        }
+        if !self.meter.is_valid() {
+            return Err("拍号表为空或未从 0 开始".to_owned());
+        }
+        if self.length < Tick::ZERO {
+            return Err("工程长度不能为负".to_owned());
+        }
+        if let Some((start, end)) = self.loop_range
+            && end <= start
+        {
+            return Err("循环区间必须满足 end > start".to_owned());
+        }
+        Ok(())
     }
 
     /// 有效循环区间。没有设置循环时返回整个工程。

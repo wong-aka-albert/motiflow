@@ -1,5 +1,7 @@
 //! 编排区（标尺 / 段落 / 和弦 / 轨道 / 片段 / 播放头）和钢琴卷帘。
 
+use arranger_core::project as core;
+use arranger_core::time::Tick;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2,
 };
@@ -27,6 +29,8 @@ fn pitch_y(pitch: i32, inner: Rect) -> f32 {
 
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
+    let bars = data::project_bars(&app.project);
+    let bar_ticks = data::bar_ticks(&app.project);
     let mut clip_rebuild = false;
     let mut delete_clip: Option<(usize, usize)> = None;
     let p = ui.painter().with_clip_rect(rect);
@@ -47,7 +51,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.clip_drag = None;
     }
     // 工程末尾留几小节空白，默认 8 小节工程也能拖动时间轴查看。
-    let content_w = (app.project.bars as f32 + 4.0) * app.bar_w;
+    let content_w = (bars as f32 + 4.0) * app.bar_w;
     let max_scroll = (content_w - lane.width()).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
 
@@ -96,9 +100,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if lane_resp.clicked()
         && let Some(pointer) = lane_resp.interact_pointer_pos()
     {
-        let bars =
-            ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, app.project.bars as f32);
-        app.seek_bars(bars);
+        let seek = ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, bars as f32);
+        app.seek_bars(seek);
         ui.ctx().request_repaint();
     }
     let scroll = app.scroll_x;
@@ -111,7 +114,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // ---- 标尺 ----
     p.rect_filled(ruler, CornerRadius::ZERO, BG1);
     border_bottom(&p, ruler, BORDER);
-    for i in 0..=app.project.bars {
+    for i in 0..=bars {
         let x = lane_left + i as f32 * bar - scroll;
         if x < lane_left - 1.0 || x > lane_right {
             continue;
@@ -120,7 +123,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             [pos2(x, ruler.top()), pos2(x, ruler.bottom())],
             Stroke::new(1.0, BORDER),
         );
-        if i < app.project.bars {
+        if i < bars {
             let major = i % 2 == 0;
             text(
                 &lane_p,
@@ -194,7 +197,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         CornerRadius::ZERO,
         BG1,
     );
-    for i in 0..=app.project.bars {
+    for i in 0..=bars {
         let x = lane_left + i as f32 * bar - scroll;
         if x >= lane_left && x <= lane_right {
             lane_p.line_segment(
@@ -204,8 +207,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
     }
     for sec in &app.project.sections {
-        let x = lane_left + sec.start_bar as f32 * bar - scroll;
-        let w = sec.len_bars as f32 * bar;
+        let x = lane_left + data::tick_to_bars(&app.project, sec.start) * bar - scroll;
+        let w = data::tick_to_bars(&app.project, sec.length) * bar;
         if x + w < lane_left || x > lane_right {
             continue;
         }
@@ -226,7 +229,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             &lane_p,
             r.center(),
             Align2::CENTER_CENTER,
-            sec.name,
+            &sec.name,
             fsb(9.0),
             TEXT_DIM,
             0.3,
@@ -268,11 +271,24 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         CornerRadius::ZERO,
         rgba(0x4fc3d9, 0.04),
     );
-    for i in 0..app.project.bars {
-        let x = lane_left + i as f32 * bar - scroll;
+    let chords: Vec<(String, f32, f32)> = app
+        .project
+        .chords
+        .iter()
+        .map(|chord| {
+            (
+                chord.symbol.clone(),
+                data::tick_to_bars(&app.project, chord.at),
+                data::tick_to_bars(&app.project, chord.length),
+            )
+        })
+        .collect();
+    for (i, (symbol, chord_bar, chord_len)) in chords.iter().enumerate() {
+        let x = lane_left + chord_bar * bar - scroll;
+        let w = (*chord_len * bar).max(1.0);
         let r = Rect::from_min_max(
             pos2(x.max(lane_left), chord_row.top()),
-            pos2((x + bar).min(lane_right), chord_row.bottom()),
+            pos2((x + w).min(lane_right), chord_row.bottom()),
         );
         if r.width() <= 0.0 {
             continue;
@@ -283,7 +299,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
         if resp.clicked() {
-            app.seek_bars(i as f32);
+            app.seek_bars(*chord_bar);
             ui.ctx().request_repaint();
         }
         if x >= lane_left && x <= lane_right {
@@ -292,17 +308,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 Stroke::new(1.0, rgba(0x4fc3d9, 0.13)),
             );
         }
-        if let Some(chord) = app.project.chords.get(i) {
-            text(
-                &lane_p,
-                pos2(x + bar / 2.0, chord_row.center().y),
-                Align2::CENTER_CENTER,
-                *chord,
-                fbd(12.0),
-                CYAN,
-                0.3,
-            );
-        }
+        text(
+            &lane_p,
+            pos2(x + w / 2.0, chord_row.center().y),
+            Align2::CENTER_CENTER,
+            symbol,
+            fbd(12.0),
+            CYAN,
+            0.3,
+        );
     }
 
     // ---- 轨道 ----
@@ -332,7 +346,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CornerRadius::ZERO,
             BG2,
         );
-        let beats = app.project.bars * 4;
+        let beats = bars * 4;
         for b in 0..=beats {
             let x = lane_left + b as f32 * (bar / 4.0) - scroll;
             if x < lane_left || x > lane_right {
@@ -353,10 +367,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let (tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo, tarmed) = {
             let t = &app.project.tracks[ti];
             (
-                t.name,
-                t.instr,
-                t.color,
-                t.vol,
+                t.name.clone(),
+                data::instrument_label(&t.instrument),
+                data::color32(t.color),
+                data::volume_percent(t.volume),
                 t.clips.clone(),
                 t.muted,
                 t.solo,
@@ -366,8 +380,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let audible = !tmuted && (!any_solo || tsolo);
         let tcolor = if audible { tcolor } else { alpha(tcolor, 0.30) };
         for (ci, clip) in tclips.iter().enumerate() {
-            let x = lane_left + clip.start_bar as f32 * bar - scroll;
-            let w = clip.len_bars as f32 * bar;
+            let x = lane_left + data::tick_to_bars(&app.project, clip.start) * bar - scroll;
+            let w = (data::tick_to_bars(&app.project, clip.length) * bar).max(1.0);
             if x + w < lane_left || x > lane_right {
                 continue;
             }
@@ -460,8 +474,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     clip: ci,
                     mode,
                     start_pointer: ptr,
-                    start_bar: clip.start_bar,
-                    start_len: clip.len_bars,
+                    start_bar: (clip.start.0 / bar_ticks).max(0) as usize,
+                    start_len: (clip.length.0 / bar_ticks).max(1) as usize,
                     changed: false,
                 });
             }
@@ -472,30 +486,36 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && drag.clip == ci
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
-                let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i32;
-                let bars = app.project.bars;
+                let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
+                let total_bars = bars as i64;
                 if let Some(clip) = app
                     .project
                     .tracks
                     .get_mut(ti)
                     .and_then(|track| track.clips.get_mut(ci))
                 {
-                    let rebase;
+                    let current_start_bar = (clip.start.0 / bar_ticks).max(0);
+                    let current_len = (clip.length.0 / bar_ticks).max(1);
+                    let (new_start_bar, new_len, rebase);
                     match drag.mode {
                         super::NoteDragMode::Move => {
-                            let max_bar = bars.saturating_sub(clip.len_bars) as i32;
-                            let desired = drag.start_bar as i32 + delta;
-                            clip.start_bar = desired.clamp(0, max_bar) as usize;
-                            rebase = clip.start_bar as i32 != desired;
+                            let max_bar = (total_bars - current_len).max(0);
+                            let desired = drag.start_bar as i64 + delta;
+                            new_start_bar = desired.clamp(0, max_bar);
+                            new_len = current_len;
+                            rebase = new_start_bar != desired;
                         }
                         super::NoteDragMode::Resize => {
-                            let max_len = bars.saturating_sub(clip.start_bar).max(1) as i32;
-                            let desired = drag.start_len as i32 + delta;
-                            clip.len_bars = desired.clamp(1, max_len) as usize;
-                            rebase = clip.len_bars as i32 != desired;
+                            let max_len = (total_bars - current_start_bar).max(1);
+                            let desired = drag.start_len as i64 + delta;
+                            new_len = desired.clamp(1, max_len);
+                            new_start_bar = current_start_bar;
+                            rebase = new_len != desired;
                         }
                     }
-                    if (clip.start_bar != drag.start_bar || clip.len_bars != drag.start_len)
+                    clip.start = Tick(new_start_bar * bar_ticks);
+                    clip.length = Tick(new_len * bar_ticks);
+                    if (new_start_bar != drag.start_bar as i64 || new_len != drag.start_len as i64)
                         && let Some(current) = &mut app.clip_drag
                     {
                         current.changed = true;
@@ -503,8 +523,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     // 边界反拖立即可动，不积累不可见位移。
                     if rebase && let Some(current) = &mut app.clip_drag {
                         current.start_pointer = ptr;
-                        current.start_bar = clip.start_bar;
-                        current.start_len = clip.len_bars;
+                        current.start_bar = new_start_bar.max(0) as usize;
+                        current.start_len = new_len.max(1) as usize;
                     }
                 }
             }
@@ -545,7 +565,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 &lane_p,
                 pos2(r.left() + 5.0, r.top() + 4.0),
                 Align2::LEFT_CENTER,
-                if recording_clip { "● REC" } else { tname },
+                if recording_clip { "● REC" } else { &tname },
                 fsb(8.0),
                 clip_color,
                 0.0,
@@ -557,10 +577,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(r.right() - 4.0, r.bottom() - 3.0),
             );
             if inner.width() > 0.0 && inner.height() > 0.0 {
+                let clip_beats = data::ticks_to_beats(clip.length).max(0.01);
                 for n in &clip.notes {
-                    let nx = inner.left() + (n.beat / clip.beats().max(0.01)) * inner.width();
-                    let nw = (n.len / clip.beats().max(0.01) * inner.width()).max(1.0);
-                    let ny = pitch_y(n.pitch, inner);
+                    let nx =
+                        inner.left() + (data::ticks_to_beats(n.at) / clip_beats) * inner.width();
+                    let nw = (data::ticks_to_beats(n.length) / clip_beats * inner.width()).max(1.0);
+                    let ny = pitch_y(n.key as i32, inner);
                     if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
                         continue;
                     }
@@ -709,18 +731,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if resp.clicked() {
         app.push_undo();
         let index = app.project.tracks.len();
-        app.project.tracks.push(data::Track {
-            name: "New Track",
-            instr: "Internal",
-            color: BLUE,
-            vol: 75,
-            gain: 1.0,
-            pan: "C",
-            muted: false,
-            solo: false,
-            armed: false,
-            clips: Vec::new(),
-        });
+        let id = data::next_track_id(&app.project);
+        let mut track = core::Track::new(
+            id,
+            format!("轨道 {}", index + 1),
+            core::Instrument::Internal,
+        );
+        track.color = data::color_u32(BLUE);
+        track.volume = 0.75;
+        app.project.tracks.push(track);
         app.selected_track = Some(index);
         // 新轨在列表末尾；如果已经溢出，滚到底让它和添加按钮立即可见。
         app.scroll_y = (track_content_h + TRACK_H - track_area.height()).max(0.0);
@@ -910,7 +929,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     p.rect_filled(head, CornerRadius::ZERO, BG1);
     border_bottom(&p, head, BORDER);
 
-    let (track_name, track_color, clip_start, clip_len, clip_beats, notes) = {
+    let (track_name, track_color, clip_name, clip_start, clip_len, clip_beats, notes) = {
         let Some(track) = app.editor_track() else {
             return;
         };
@@ -918,11 +937,16 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             return;
         };
         (
-            track.name.to_owned(),
-            track.color,
-            clip.start_bar,
-            clip.len_bars,
-            clip.beats(),
+            track.name.clone(),
+            data::color32(track.color),
+            clip.name.clone(),
+            data::tick_to_bars(&app.project, clip.start)
+                .round()
+                .max(0.0) as usize,
+            data::tick_to_bars(&app.project, clip.length)
+                .round()
+                .max(1.0) as usize,
+            data::ticks_to_beats(clip.length),
             clip.notes.clone(),
         )
     };
@@ -939,7 +963,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let title = if recording_clip {
         "● 录音中"
     } else {
-        "未命名片段"
+        clip_name.as_str()
     };
     text(
         &p,
@@ -1010,7 +1034,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             TEXT_FAINT,
             0.0,
         );
-        let mut velocity = notes[index].vel as f32;
+        let mut velocity = notes[index].velocity as f32;
         let slider = Rect::from_min_max(
             pos2(velocity_left + 25.0, head.center().y - 1.5),
             pos2(velocity_right - 28.0, head.center().y + 1.5),
@@ -1020,7 +1044,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         if resp.drag_started() || resp.clicked() {
             app.push_undo();
         }
-        if value != notes[index].vel
+        if value != notes[index].velocity
             && let Some(note) = app
                 .project
                 .tracks
@@ -1028,7 +1052,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .and_then(|track| track.clips.get_mut(editor_ci))
                 .and_then(|clip| clip.notes.get_mut(index))
         {
-            note.vel = value;
+            note.velocity = value;
         }
         if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
             header_rebuild = true;
@@ -1114,8 +1138,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rows = (grid.height() / sem_h).ceil() as i32;
     let (mut lo, mut hi) = (127, 0);
     for n in &notes {
-        lo = lo.min(n.pitch);
-        hi = hi.max(n.pitch);
+        lo = lo.min(n.key as i32);
+        hi = hi.max(n.key as i32);
     }
     let auto_center = if notes.is_empty() { 48 } else { (lo + hi) / 2 };
     // 可视边界对应的偏移范围；把 offset 本身钳进去，不能只钳 bottom_pitch，
@@ -1163,7 +1187,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     {
         let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
             .clamp(0.0, clip_beats);
-        let bars = (clip_start as f32 + beat / 4.0).clamp(0.0, app.project.bars as f32);
+        let bars =
+            (clip_start as f32 + beat / 4.0).clamp(0.0, data::project_bars(&app.project) as f32);
         app.seek_bars(bars);
         ui.ctx().request_repaint();
     }
@@ -1352,18 +1377,20 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let zoom_y = sem_h;
     let note_hit = |ptr: egui::Pos2| {
         notes.iter().any(|note| {
-            let nx = grid.left() + note.beat * zoom_x - scroll_x;
-            let nw = (note.len * zoom_x).max(2.0);
-            let ny = grid.bottom() - ((note.pitch - bottom_pitch + 1) as f32 * zoom_y);
+            let nx = grid.left() + data::ticks_to_beats(note.at) * zoom_x - scroll_x;
+            let nw = (data::ticks_to_beats(note.length) * zoom_x).max(2.0);
+            let ny = grid.bottom() - ((note.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
             Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y)).contains(ptr)
         })
     };
 
     // 音符
     for (index, n) in notes.iter().enumerate() {
-        let x = grid.left() + n.beat * zoom_x - scroll_x;
-        let w = (n.len * zoom_x).max(2.0);
-        let y0 = grid.bottom() - ((n.pitch - bottom_pitch + 1) as f32 * zoom_y);
+        let note_beat = data::ticks_to_beats(n.at);
+        let note_len = data::ticks_to_beats(n.length);
+        let x = grid.left() + note_beat * zoom_x - scroll_x;
+        let w = (note_len * zoom_x).max(2.0);
+        let y0 = grid.bottom() - ((n.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
         let h = (zoom_y - 1.0).max(2.0);
         if y0 + h < grid.top() || y0 > grid.bottom() || x + w < grid.left() {
             continue;
@@ -1411,7 +1438,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         // 左键/右键都先选中；右键再弹出菜单，删除走菜单或 Delete。
         if resp.clicked() || resp.secondary_clicked() {
             app.selected_note = Some(index);
-            app.status_hint = format!("音符 {} · 第 {:.2} 拍 · 力度 {}", index + 1, n.beat, n.vel);
+            app.status_hint = format!(
+                "音符 {} · 第 {:.2} 拍 · 力度 {}",
+                index + 1,
+                note_beat,
+                n.velocity
+            );
         }
         resp.context_menu(|ui| {
             if ui.button("删除音符（Delete）").clicked() {
@@ -1435,9 +1467,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 note: index,
                 mode,
                 start_pointer: ptr,
-                start_beat: n.beat,
-                start_len: n.len,
-                start_pitch: n.pitch,
+                start_beat: note_beat,
+                start_len: note_len,
+                start_pitch: n.key as i32,
                 changed: false,
             });
         }
@@ -1455,30 +1487,37 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .and_then(|track| track.clips.get_mut(editor_ci))
                 .and_then(|clip| clip.notes.get_mut(index))
             {
+                let current_beat = data::ticks_to_beats(note.at);
+                let current_len = data::ticks_to_beats(note.length);
+                let (mut new_beat, mut new_len, mut new_pitch) =
+                    (current_beat, current_len, note.key as i32);
                 let mut rebase = None;
                 match drag.mode {
                     super::NoteDragMode::Move => {
                         let desired_beat = snap(drag.start_beat + delta_beats, step);
                         let desired_pitch = drag.start_pitch + delta_pitch;
-                        let max_beat = (clip_beats - note.len).max(0.0);
-                        note.beat = desired_beat.clamp(0.0, max_beat);
-                        note.pitch = desired_pitch.clamp(0, 127);
-                        if note.beat != desired_beat || note.pitch != desired_pitch {
-                            rebase = Some((note.beat, note.pitch, note.len));
+                        let max_beat = (clip_beats - current_len).max(0.0);
+                        new_beat = desired_beat.clamp(0.0, max_beat);
+                        new_pitch = desired_pitch.clamp(0, 127);
+                        if (new_beat - desired_beat).abs() > 1e-6 || new_pitch != desired_pitch {
+                            rebase = Some((new_beat, new_pitch, new_len));
                         }
                     }
                     super::NoteDragMode::Resize => {
                         let desired_len = snap(drag.start_len + delta_beats, step);
-                        let max_len = (clip_beats - note.beat).max(step);
-                        note.len = desired_len.clamp(step, max_len);
-                        if note.len != desired_len {
-                            rebase = Some((note.beat, note.pitch, note.len));
+                        let max_len = (clip_beats - current_beat).max(step);
+                        new_len = desired_len.clamp(step, max_len);
+                        if (new_len - desired_len).abs() > 1e-6 {
+                            rebase = Some((new_beat, new_pitch, new_len));
                         }
                     }
                 }
-                if ((note.beat - drag.start_beat).abs() > 1e-4
-                    || (note.len - drag.start_len).abs() > 1e-4
-                    || note.pitch != drag.start_pitch)
+                note.at = data::beats_to_ticks(new_beat);
+                note.length = data::beats_to_ticks(new_len).max(Tick(1));
+                note.key = new_pitch.clamp(0, 127) as u8;
+                if ((new_beat - drag.start_beat).abs() > 1e-4
+                    || (new_len - drag.start_len).abs() > 1e-4
+                    || new_pitch != drag.start_pitch)
                     && let Some(current) = &mut app.note_drag
                 {
                     current.changed = true;
@@ -1552,11 +1591,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .get_mut(editor_ti)
                 .and_then(|track| track.clips.get_mut(editor_ci))
             {
-                clip.notes.push(data::ClipNote {
-                    pitch,
-                    beat,
-                    len: step,
-                    vel: velocity,
+                clip.notes.push(core::Note {
+                    at: data::beats_to_ticks(beat),
+                    key: pitch.clamp(0, 127) as u8,
+                    velocity,
+                    length: data::beats_to_ticks(step).max(Tick(1)),
                 });
                 created = Some(clip.notes.len() - 1);
             }
@@ -1594,7 +1633,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             .and_then(|clip| clip.notes.get_mut(draw.note))
         {
             let max_len = (clip_beats - draw.start_beat).max(step);
-            note.len = (end - draw.start_beat).max(step).min(max_len);
+            let len = (end - draw.start_beat).max(step).min(max_len);
+            note.length = data::beats_to_ticks(len).max(Tick(1));
         }
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         ui.ctx().request_repaint();
@@ -1691,6 +1731,7 @@ fn pan_or_seek(
     bar: f32,
     max_scroll: f32,
 ) {
+    let bars = data::project_bars(&app.project) as f32;
     if resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         // 同样用增量拖动；滚到边界后反向立刻响应。
@@ -1707,9 +1748,8 @@ fn pan_or_seek(
         && let Some(pointer) = resp.interact_pointer_pos()
         && bar > 0.0
     {
-        let bars =
-            ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, app.project.bars as f32);
-        app.seek_bars(bars);
+        let seek = ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, bars);
+        app.seek_bars(seek);
         ui.ctx().request_repaint();
     }
 }

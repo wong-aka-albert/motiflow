@@ -9,7 +9,9 @@ name = "arranger"
 path = "src/main.rs"
 
 [dependencies]
-arranger-core.workspace = true
+arranger-core = { workspace = true, features = ["serde"] }
 arranger-audio.workspace = true
 eframe = "0.37.0"
 midir = "0.11.1"
+# 工程存盘：core 已提供 optional serde，app 侧用 JSON 落盘。
+serde_json = "1.0"

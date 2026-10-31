@@ -12,6 +12,7 @@ mod arrange;
 mod chrome;
 mod data;
 mod icons;
+mod storage;
 mod theme;
 mod widgets;
 
@@ -22,7 +23,7 @@ use std::time::Duration;
 use arranger_audio::{
     Engine, EngineOptions, LiveEventKind, LiveSender, RecordedEvent, SourceStatus,
 };
-use arranger_core::project::TrackId;
+use arranger_core::project::{self as core, TrackId};
 use arranger_core::time::{PPQ, Tick};
 use eframe::egui::{self, Frame, Ui};
 
@@ -75,11 +76,32 @@ pub struct ClipDrag {
     pub changed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDialogMode {
+    Open,
+    SaveAs,
+}
+
+/// 自绘的文件对话框状态。路径用 egui `TextEdit` 叠层输入。
+#[derive(Clone, Debug)]
+pub struct FileDialog {
+    pub mode: FileDialogMode,
+    pub path: String,
+    pub error: Option<String>,
+}
+
 pub struct App {
-    pub project: data::Project,
+    pub project: core::Project,
     /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
     pub audio: Option<AudioState>,
     pub audio_error: Option<String>,
+
+    /// 当前工程文件；`None` 表示还没保存过。
+    pub project_path: Option<PathBuf>,
+    /// 最近一次保存/打开时的工程快照，用来判断是否有未保存改动。
+    pub saved_project: core::Project,
+    pub file_dialog: Option<FileDialog>,
+    pub file_menu_open: bool,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -133,36 +155,34 @@ pub struct App {
     pub record_clip: Option<(usize, usize)>,
 
     /// 编辑与撤销。
-    pub undo_stack: Vec<data::Project>,
-    pub redo_stack: Vec<data::Project>,
+    pub undo_stack: Vec<core::Project>,
+    pub redo_stack: Vec<core::Project>,
     pub selected_note: Option<usize>,
     pub note_drag: Option<NoteDrag>,
     pub note_draw: Option<NoteDraw>,
     pub clip_drag: Option<ClipDrag>,
-    pub clip_clipboard: Option<data::Clip>,
+    pub clip_clipboard: Option<core::Clip>,
     pub snap_beats: f32,
 
     /// 重建音频引擎需要保留的配置/音色路径。
     pub audio_options: EngineOptions,
-    pad_sfz: PathBuf,
     monitor_track: Option<TrackId>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
-        let project = data::demo_project();
         let pad_sfz = crate::demo::default_pad_sfz_path();
         let sfz_available = pad_sfz.is_file();
-        let core_project =
-            data::to_core_project(&project, sfz_available.then_some(pad_sfz.clone()));
-        let loop_on = core_project.is_looping();
+        let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
+        let saved_project = project.clone();
+        let loop_on = project.is_looping();
         let audio_options = EngineOptions::default();
-        let (audio, audio_error) = match Engine::new(&core_project, audio_options.clone()) {
+        let (audio, audio_error) = match Engine::new(&project, audio_options.clone()) {
             Ok(engine) => (
                 Some(AudioState {
                     engine,
-                    project: core_project,
+                    project: project.clone(),
                 }),
                 None,
             ),
@@ -216,6 +236,10 @@ impl App {
             project,
             audio,
             audio_error,
+            project_path: None,
+            saved_project,
+            file_dialog: None,
+            file_menu_open: false,
             bar_w: 88.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -261,7 +285,6 @@ impl App {
             clip_clipboard: None,
             snap_beats: 0.25,
             audio_options,
-            pad_sfz,
             monitor_track,
         }
     }
@@ -373,6 +396,13 @@ impl App {
     }
 
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
+        // 文件对话框打开时只响应 Esc，避免空格/Delete 等穿透到工程。
+        if self.file_dialog.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.file_dialog = None;
+            }
+            return;
+        }
         let (copy, paste, duplicate, undo, redo, cancel, play, record, delete) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::C),
@@ -399,6 +429,28 @@ impl App {
                 }),
             )
         });
+        // 工程文件快捷键：保存 / 另存为 / 打开 / 新建。
+        let (save, save_as, open, new) = ctx.input(|i| {
+            (
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S),
+                i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S),
+                i.modifiers.command && i.key_pressed(egui::Key::O),
+                i.modifiers.command && i.key_pressed(egui::Key::N),
+            )
+        });
+        if !ctx.text_edit_focused() {
+            if save_as {
+                self.save_as_dialog();
+            } else if save {
+                self.save_project();
+            }
+            if open {
+                self.open_dialog();
+            }
+            if new {
+                self.new_project();
+            }
+        }
         if cancel {
             self.midi_popup = false;
             self.note_drag = None;
@@ -465,8 +517,10 @@ impl App {
             if self.project.tracks.is_empty() {
                 return;
             }
+            let bar_ticks = data::bar_ticks(&self.project);
+            let bars = data::project_bars(&self.project);
             let at_bar = if paste {
-                self.playhead.floor().max(0.0) as usize
+                self.playhead.floor().max(0.0) as i64
             } else {
                 self.editor_clip
                     .1
@@ -476,18 +530,23 @@ impl App {
                             .tracks
                             .get(track_index)
                             .and_then(|track| track.clips.get(next))
-                            .map(|clip| clip.start_bar)
+                            .map(|clip| clip.start.0 / bar_ticks)
                     })
                     .unwrap_or_else(|| {
                         self.project.tracks[track_index]
                             .clips
                             .get(self.editor_clip.1)
-                            .map(|clip| clip.start_bar + clip.len_bars)
+                            .map(|clip| (clip.start.0 + clip.length.0) / bar_ticks)
                             .unwrap_or(0)
                     })
             };
-            clip.start_bar = at_bar.min(self.project.bars.saturating_sub(1));
-            clip.len_bars = clip.len_bars.min(self.project.bars - clip.start_bar).max(1);
+            let start_bar = at_bar.clamp(0, bars.saturating_sub(1) as i64);
+            let max_len = (bars as i64 - start_bar).max(1);
+            let len_bars = (clip.length.0 / bar_ticks).max(1).min(max_len);
+            // 片段 ID 必须重新生成，复制/粘贴不能出现重复 ID。
+            clip.id = data::next_clip_id(&self.project);
+            clip.start = Tick(start_bar * bar_ticks);
+            clip.length = Tick(len_bars * bar_ticks);
             self.push_undo();
             self.project.tracks[track_index].clips.push(clip);
             let index = self.project.tracks[track_index].clips.len() - 1;
@@ -672,7 +731,13 @@ impl App {
     fn monitor_name(&self) -> String {
         self.selected_track
             .and_then(|index| self.project.tracks.get(index))
-            .map(|track| format!("{} · {}", track.name, track.instr))
+            .map(|track| {
+                format!(
+                    "{} · {}",
+                    track.name,
+                    data::instrument_label(&track.instrument)
+                )
+            })
             .unwrap_or_else(|| "未选择轨道".to_owned())
     }
 
@@ -708,12 +773,23 @@ impl App {
             ),
             None => (self.record_start, (4 * PPQ).max(1)),
         };
+        let Some(id) = self
+            .project
+            .tracks
+            .get(ti)
+            .and_then(|track| track.clips.get(ci))
+            .map(|clip| clip.id)
+        else {
+            self.record_clip = None;
+            return;
+        };
         let preview = recording_clip_from_events(
             &self.recorded_events,
             self.record_start,
             end_at,
             bar_ticks,
-            self.project.bars,
+            data::project_bars(&self.project),
+            id,
         );
         let Some(clip) = self
             .project
@@ -735,7 +811,9 @@ impl App {
                 .position(audio.engine.position())
                 .to_string();
         }
-        let p = self.playhead.clamp(0.0, self.project.bars as f32);
+        let p = self
+            .playhead
+            .clamp(0.0, data::project_bars(&self.project) as f32);
         let bar = p.floor() as i64 + 1;
         let beat_f = p.fract() * 4.0;
         let beat = beat_f.floor() as i64 + 1;
@@ -801,7 +879,7 @@ impl App {
             audio.engine.seek_unwrapped(audio.project.length);
         }
         self.playing = false;
-        self.playhead = self.project.bars as f32;
+        self.playhead = data::project_bars(&self.project) as f32;
     }
 
     pub fn toggle_loop(&mut self) {
@@ -836,7 +914,7 @@ impl App {
             track.armed = i == index && new_state;
         }
         self.armed_track = new_state.then_some(index);
-        let name = self.project.tracks[index].name;
+        let name = self.project.tracks[index].name.clone();
         self.status_hint = if new_state {
             format!("录音准备：{name}")
         } else {
@@ -883,10 +961,11 @@ impl App {
         // 但编排区和钢琴卷帘能立刻看到它，并随着音符输入实时变长。
         self.push_undo();
         let clip_start_tick = position.0.div_euclid(bar_ticks) * bar_ticks;
-        let start_bar = (clip_start_tick / bar_ticks).max(0) as usize;
-        let clip = data::Clip {
-            start_bar,
-            len_bars: 1,
+        let clip = core::Clip {
+            id: data::next_clip_id(&self.project),
+            name: "录音".to_owned(),
+            start: Tick(clip_start_tick),
+            length: Tick(bar_ticks),
             notes: Vec::new(),
         };
         let track = &mut self.project.tracks[index];
@@ -954,12 +1033,22 @@ impl App {
             .map(|audio| audio.project.meter.ts_at(self.record_start).ticks_per_bar())
             .unwrap_or(4 * PPQ)
             .max(1);
+        let clip_id = preview_clip
+            .and_then(|(ti, ci)| {
+                self.project
+                    .tracks
+                    .get(ti)
+                    .and_then(|track| track.clips.get(ci))
+            })
+            .map(|clip| clip.id)
+            .unwrap_or_else(|| data::next_clip_id(&self.project));
         let clip = recording_clip_from_events(
             &events,
             self.record_start,
             stop_at,
             bar_ticks,
-            self.project.bars,
+            data::project_bars(&self.project),
+            clip_id,
         );
         if clip.notes.is_empty() {
             if let Some((ti, ci)) = preview_clip
@@ -974,7 +1063,7 @@ impl App {
             self.status_hint = "录音停止：没有收到音符".to_owned();
             return;
         }
-        let len_bars = clip.len_bars;
+        let len_bars = (clip.length.0 / bar_ticks).max(1);
         let note_count = clip.notes.len();
 
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
@@ -1060,6 +1149,172 @@ impl App {
         self.rebuild_audio();
     }
 
+    // ---------------------------------------------------------------- 工程存盘
+
+    pub fn is_dirty(&self) -> bool {
+        self.project != self.saved_project
+    }
+
+    pub fn project_name(&self) -> String {
+        self.project_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名工程".to_owned())
+    }
+
+    pub fn window_title(&self) -> String {
+        let dirty = if self.is_dirty() { " *" } else { "" };
+        format!("arranger — {}{dirty}", self.project_name())
+    }
+
+    pub fn new_project(&mut self) {
+        if self.is_dirty() {
+            self.status_hint = "当前工程有未保存改动：先保存（Ctrl+S）再新建".to_owned();
+            return;
+        }
+        if self.recording {
+            self.stop_recording();
+        }
+        self.project = data::new_project();
+        self.replace_project(None);
+        self.status_hint = "新建工程（未保存）".to_owned();
+    }
+
+    pub fn open_dialog(&mut self) {
+        let dir = storage::default_dir();
+        let path = storage::list(&dir).first().cloned().unwrap_or_default();
+        self.file_dialog = Some(FileDialog {
+            mode: FileDialogMode::Open,
+            path: path.display().to_string(),
+            error: None,
+        });
+    }
+
+    pub fn save_as_dialog(&mut self) {
+        let path = self
+            .project_path
+            .clone()
+            .unwrap_or_else(|| storage::default_file(&storage::default_dir(), "未命名工程"));
+        self.file_dialog = Some(FileDialog {
+            mode: FileDialogMode::SaveAs,
+            path: path.display().to_string(),
+            error: None,
+        });
+    }
+
+    pub fn save_project(&mut self) {
+        if let Some(path) = self.project_path.clone() {
+            self.save_project_to(&path);
+        } else {
+            self.save_as_dialog();
+        }
+    }
+
+    pub fn save_project_to(&mut self, path: &std::path::Path) -> bool {
+        match storage::save(&self.project, path) {
+            Ok(()) => {
+                let path = storage::with_extension(path);
+                self.project_path = Some(path.clone());
+                self.saved_project = self.project.clone();
+                self.file_dialog = None;
+                self.status_hint = format!("已保存：{}", path.display());
+                true
+            }
+            Err(err) => {
+                self.status_hint = format!("保存失败：{err}");
+                if let Some(dialog) = &mut self.file_dialog {
+                    dialog.error = Some(err);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn open_project(&mut self, path: &std::path::Path) -> bool {
+        if self.is_dirty() {
+            let message = "当前工程有未保存改动：先保存（Ctrl+S）再打开".to_owned();
+            self.status_hint = message.clone();
+            if let Some(dialog) = &mut self.file_dialog {
+                dialog.error = Some(message);
+            }
+            return false;
+        }
+        match storage::load(path) {
+            Ok(project) => {
+                if self.recording {
+                    self.stop_recording();
+                }
+                self.project = project;
+                self.replace_project(Some(path.to_path_buf()));
+                self.file_dialog = None;
+                self.status_hint = format!("已打开：{}", path.display());
+                true
+            }
+            Err(err) => {
+                self.status_hint = format!("打开失败：{err}");
+                if let Some(dialog) = &mut self.file_dialog {
+                    dialog.error = Some(err);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn confirm_file_dialog(&mut self) {
+        let Some(dialog) = self.file_dialog.clone() else {
+            return;
+        };
+        let raw = dialog.path.trim();
+        if raw.is_empty() {
+            if let Some(current) = &mut self.file_dialog {
+                current.error = Some("路径不能为空".to_owned());
+            }
+            return;
+        }
+        let path = PathBuf::from(raw);
+        let ok = match dialog.mode {
+            FileDialogMode::Open => self.open_project(&path),
+            FileDialogMode::SaveAs => self.save_project_to(&path),
+        };
+        if !ok {
+            let message = self.status_hint.clone();
+            if let Some(current) = &mut self.file_dialog {
+                current.error = Some(message);
+            }
+        }
+    }
+
+    /// 替换工程并重置所有与旧工程绑定的选择/录音/撤销状态。
+    fn replace_project(&mut self, path: Option<PathBuf>) {
+        self.saved_project = self.project.clone();
+        self.project_path = path;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.selected_note = None;
+        self.note_drag = None;
+        self.note_draw = None;
+        self.clip_drag = None;
+        self.clip_clipboard = None;
+        self.recording = false;
+        self.recorded_events.clear();
+        self.record_clip = None;
+        self.playhead = 0.0;
+        self.selected_track = (!self.project.tracks.is_empty()).then_some(0);
+        self.armed_track = self.project.tracks.iter().position(|track| track.armed);
+        self.editor_clip = (0, 0);
+        self.editor_open = self
+            .project
+            .tracks
+            .iter()
+            .any(|track| !track.clips.is_empty());
+        self.loop_on = self.project.is_looping();
+        self.rebuild_audio();
+        if let Some(audio) = &self.audio {
+            audio.engine.seek(Tick::ZERO);
+        }
+    }
+
     /// 把 UI 工程重新装进音频引擎。结构性编辑后调用；拖动过程中不要调。
     pub fn rebuild_audio(&mut self) {
         if self.recording {
@@ -1079,10 +1334,7 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.stop();
         }
-        let core_project = data::to_core_project(
-            &self.project,
-            self.pad_sfz.is_file().then(|| self.pad_sfz.clone()),
-        );
+        let core_project = self.project.clone();
         let monitor = self
             .selected_track
             .and_then(|index| core_project.tracks.get(index).map(|track| track.id));
@@ -1120,7 +1372,7 @@ impl App {
             return;
         };
         track.muted = !track.muted;
-        let (name, muted) = (track.name, track.muted);
+        let (name, muted) = (track.name.clone(), track.muted);
 
         if let Some(audio) = &mut self.audio {
             if let Some(core_track) = audio.project.tracks.get_mut(index) {
@@ -1142,7 +1394,7 @@ impl App {
             return;
         };
         track.solo = !track.solo;
-        let (name, solo) = (track.name, track.solo);
+        let (name, solo) = (track.name.clone(), track.solo);
 
         if let Some(audio) = &mut self.audio {
             if let Some(core_track) = audio.project.tracks.get_mut(index) {
@@ -1170,12 +1422,12 @@ impl App {
         }
     }
 
-    pub fn editor_clip(&self) -> Option<&data::Clip> {
+    pub fn editor_clip(&self) -> Option<&core::Clip> {
         let (ti, ci) = self.editor_clip;
         self.project.tracks.get(ti)?.clips.get(ci)
     }
 
-    pub fn editor_track(&self) -> Option<&data::Track> {
+    pub fn editor_track(&self) -> Option<&core::Track> {
         self.project.tracks.get(self.editor_clip.0)
     }
 
@@ -1239,29 +1491,32 @@ fn recording_clip_from_events(
     end_at: Tick,
     bar_ticks: i64,
     project_bars: usize,
-) -> data::Clip {
+    id: core::ClipId,
+) -> core::Clip {
     let bar_ticks = bar_ticks.max(1);
-    let clip_start_tick = record_start.0.div_euclid(bar_ticks) * bar_ticks;
-    let start_bar =
-        ((clip_start_tick / bar_ticks).max(0) as usize).min(project_bars.saturating_sub(1));
+    let start_bar = ((record_start.0.div_euclid(bar_ticks)).max(0) as usize)
+        .min(project_bars.saturating_sub(1));
+    let clip_start = Tick(start_bar as i64 * bar_ticks);
     let notes = pair_recorded_notes(events, end_at);
-    let mut end_tick = end_at.0.max(clip_start_tick + bar_ticks);
+    let mut end_tick = end_at.0.max(clip_start.0 + bar_ticks);
     let mut clip_notes = Vec::with_capacity(notes.len());
     for note in &notes {
-        let at = (note.at.0 - clip_start_tick).max(0);
+        let at = (note.at.0 - clip_start.0).max(0);
         end_tick = end_tick.max(note.at.0 + note.length.0);
-        clip_notes.push(data::ClipNote {
-            pitch: note.key as i32,
-            beat: at as f32 / PPQ as f32,
-            len: (note.length.0.max(1) as f32 / PPQ as f32).max(1.0 / PPQ as f32),
-            vel: note.velocity,
+        clip_notes.push(core::Note {
+            at: Tick(at),
+            key: note.key,
+            velocity: note.velocity,
+            length: note.length.max(Tick(1)),
         });
     }
-    let bars = ((end_tick - clip_start_tick + bar_ticks - 1) / bar_ticks).max(1) as usize;
+    let bars = ((end_tick - clip_start.0 + bar_ticks - 1) / bar_ticks).max(1) as usize;
     let len_bars = bars.min(project_bars.saturating_sub(start_bar).max(1));
-    data::Clip {
-        start_bar,
-        len_bars,
+    core::Clip {
+        id,
+        name: format!("录音 {}", id.0),
+        start: clip_start,
+        length: Tick(len_bars as i64 * bar_ticks),
         notes: clip_notes,
     }
 }
@@ -1349,6 +1604,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
 
         // 1. 顶部：菜单栏、工具栏
         egui::Panel::top("menubar")
@@ -1417,6 +1673,7 @@ impl eframe::App for App {
                 paint_panel(ui, |ui| arrange::arrangement(self, ui))
             });
 
+        chrome::file_dialog(self, &ctx);
         self.window_resize(&ctx);
     }
 }
@@ -1473,13 +1730,14 @@ mod tests {
     fn recording_clip_is_visible_while_note_is_still_held() {
         // 录音预览：note 还没松开时，也要以当前播放头为结尾出现在 clip 里。
         let events = [event(120, LiveEventKind::NoteOn, 60)];
-        let clip = recording_clip_from_events(&events, Tick::ZERO, Tick(960), 3840, 8);
-        assert_eq!(clip.start_bar, 0);
-        assert_eq!(clip.len_bars, 1);
+        let clip =
+            recording_clip_from_events(&events, Tick::ZERO, Tick(960), 3840, 8, core::ClipId(1));
+        assert_eq!(clip.start, Tick::ZERO);
+        assert_eq!(clip.length, Tick(3840));
         assert_eq!(clip.notes.len(), 1);
-        assert_eq!(clip.notes[0].pitch, 60);
-        assert!((clip.notes[0].beat - 0.125).abs() < 1e-6);
-        assert!((clip.notes[0].len - 0.875).abs() < 1e-6);
+        assert_eq!(clip.notes[0].key, 60);
+        assert_eq!(clip.notes[0].at, Tick(120));
+        assert_eq!(clip.notes[0].length, Tick(840));
     }
 
     #[test]
@@ -1488,11 +1746,18 @@ mod tests {
             event(3840 + 240, LiveEventKind::NoteOn, 62),
             event(3840 + 480, LiveEventKind::NoteOff, 62),
         ];
-        let clip = recording_clip_from_events(&events, Tick(3840 + 100), Tick(7680), 3840, 8);
-        assert_eq!(clip.start_bar, 1);
-        assert_eq!(clip.len_bars, 1);
-        assert!((clip.notes[0].beat - 0.25).abs() < 1e-6);
-        assert!((clip.notes[0].len - 0.25).abs() < 1e-6);
+        let clip = recording_clip_from_events(
+            &events,
+            Tick(3840 + 100),
+            Tick(7680),
+            3840,
+            8,
+            core::ClipId(2),
+        );
+        assert_eq!(clip.start, Tick(3840));
+        assert_eq!(clip.length, Tick(3840));
+        assert_eq!(clip.notes[0].at, Tick(240));
+        assert_eq!(clip.notes[0].length, Tick(240));
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub const PPQ: i64 = 960;
 
 /// 绝对音乐位置，单位 tick。
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tick(pub i64);
 
 impl Tick {
@@ -49,6 +50,7 @@ impl std::ops::AddAssign for Tick {
 
 /// 拍号。`denominator` 表示「几分音符为一拍」，只接受 1/2/4/8/16/32。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimeSignature {
     pub numerator: u8,
     pub denominator: u8,
@@ -84,6 +86,7 @@ impl TimeSignature {
 
 /// 0-based 的小节 / 拍 / 拍内 tick，只用于显示和吸附。
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MusicalPosition {
     pub bar: i64,
     pub beat: i64,
@@ -101,6 +104,7 @@ impl std::fmt::Display for MusicalPosition {
 // ---------------------------------------------------------------- tempo map
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct TempoSeg {
     start: Tick,
     /// 该段起点对应的绝对秒数（前缀和缓存，避免每次换算都从头累加）。
@@ -110,6 +114,7 @@ struct TempoSeg {
 
 /// 速度变化表。至少含一段；第一段必须从 tick 0 开始。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TempoMap {
     segs: Vec<TempoSeg>,
 }
@@ -133,6 +138,17 @@ impl TempoMap {
         self.segs[0].bpm = bpm;
         self.segs[0].start = Tick::ZERO;
         self.segs[0].start_sec = 0.0;
+    }
+
+    /// 反序列化后检查表结构，避免空表/首段不在 0 导致下标 panic。
+    pub fn is_valid(&self) -> bool {
+        self.segs
+            .first()
+            .is_some_and(|seg| seg.start == Tick::ZERO && seg.bpm > 0.0)
+            && self
+                .segs
+                .windows(2)
+                .all(|pair| pair[1].start > pair[0].start)
     }
 
     fn seg_index_at(&self, t: Tick) -> usize {
@@ -205,6 +221,7 @@ impl TempoMap {
 // ---------------------------------------------------------------- meter map
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct MeterSeg {
     start: Tick,
     /// 该段起点的 0-based 小节号
@@ -214,6 +231,7 @@ struct MeterSeg {
 
 /// 拍号 / 小节划分表。小节号在小节线变化处是连续的。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeterMap {
     segs: Vec<MeterSeg>,
 }
@@ -233,6 +251,15 @@ impl MeterMap {
         self.segs
             .partition_point(|s| s.start <= t)
             .saturating_sub(1)
+    }
+
+    /// 反序列化后检查表结构；首段必须从 0 开始，段起点严格递增。
+    pub fn is_valid(&self) -> bool {
+        self.segs.first().is_some_and(|seg| seg.start == Tick::ZERO)
+            && self
+                .segs
+                .windows(2)
+                .all(|pair| pair[1].start > pair[0].start)
     }
 
     pub fn ts_at(&self, t: Tick) -> TimeSignature {

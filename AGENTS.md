@@ -21,13 +21,14 @@
 - portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
 - 主 UI 的播放/暂停/停止/回开头/跳结尾/循环/节拍器已接音频引擎；轨道头
   M/S 也接实时 mute/solo。UI 的 Pad 用 `assets/pads/warm_pad/` 的 SFZ，
-  headless demo 用 Headroom。UI 绘制仍用 `ui/data.rs` 的轻量结构，启动时通过
-  `to_core_project()` 转成 core 工程。
+  headless demo 用 Headroom。UI 工程直接用 `arranger_core::project::Project`，
+  不再维护第二套绘制结构。
 - M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `arranger-audio::live`
   无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
   基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
-- UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、轨道改名/删除、存盘、
-  菜单/设置、浏览器/检查器里的假数据未接。
+- 工程存盘已接：`.arranger` JSON、文件菜单、`Ctrl+N/O/S`；未保存关闭提示未做。
+- UI 仍不是完整产品：录音量化、卷帘框选/复制粘贴、轨道改名/删除、
+  未保存提示、编辑/视图/轨道菜单、设置、浏览器/检查器里的假数据未接。
 
 ## 1. 分层与硬约束
 

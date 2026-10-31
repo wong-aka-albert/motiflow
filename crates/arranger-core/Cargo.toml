@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 description = "编曲核心：时间模型、乐理、工程数据。零 IO、零音频依赖，必须能被单独测试。"
 
-# 硬约束：这个 crate 不引入任何第三方依赖。
+# 硬约束：这个 crate 默认不引入任何第三方依赖。
 # 乐理与时间逻辑将来一定要能脱离 UI / 音频单独验证。
+# 只有显式开启 `serde` feature 时才引入序列化依赖（工程存盘用）。
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }

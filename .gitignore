@@ -23,6 +23,8 @@ desktop.ini
 # 运行时产物
 *.log
 /exports/
+# 用户工程文件写在 projects/，不进仓库
+/projects/
 
 # 设计稿目录只保留 autodemo.html，临时截图不进仓库
 /design/*.png
