@@ -25,6 +25,20 @@ const MIN_THUMB: f32 = 24.0;
 /// 钢琴卷帘顶部的时间轴高度。
 const EDITOR_TIMELINE_H: f32 = 23.0;
 
+/// 滚轮每一点的缩放指数：`exp(滚轮量 * ZOOM_PER_POINT)`。
+///
+/// 指数而不是线性：同样的滚轮量在放大和缩小时的**比例**一致，
+/// 从最小缩到最大正好是一段固定的滚轮距离。
+const ZOOM_PER_POINT: f32 = 0.002;
+
+/// 编排区时间轴的缩放范围（每小节多少 pt）。工具栏那个滑杆也用这两个值。
+pub const MIN_BAR_W: f32 = 52.0;
+pub const MAX_BAR_W: f32 = 200.0;
+
+/// 钢琴卷帘横向的缩放范围（每拍多少 pt）。
+const MIN_EDITOR_ZOOM_X: f32 = 18.0;
+const MAX_EDITOR_ZOOM_X: f32 = 110.0;
+
 fn pitch_y(pitch: i32, inner: Rect) -> f32 {
     let t = ((pitch - LOW_PITCH) as f32 / (HIGH_PITCH - LOW_PITCH) as f32).clamp(0.0, 1.0);
     inner.bottom() - t * inner.height()
@@ -93,9 +107,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.clip_drag = None;
     }
     // 工程末尾留几小节空白，默认 8 小节工程也能拖动时间轴查看。
-    let content_w = (bars as f32 + 4.0) * app.bar_w;
-    let max_scroll = (content_w - lane.width()).max(0.0);
-    app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
+    // （内容宽度 / 滚动上限放到滚轮处理之后再算：缩放会改 `bar_w`。）
 
     // 标尺/段落/和弦固定，只有轨道区纵向滚动。
     let track_top = rect.top() + RULER_H + SECTION_H + CHORD_H;
@@ -106,25 +118,43 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
-    // 滚轮 = 缩放时间轴（以指针所在位置为锚点）；Shift+滚轮 = 纵向滚轨道。
-    // 三个手势彻底分开：滚轮缩放、中键平移、左键定位游标。
+    // 滚轮：时间轴上 = 缩放（锚在指针下）；Shift+滚轮 = 纵向滚轨道；
+    // 指针在左边的固定列（轨道表头）上 = 纵向滚轨道，那里没有时间轴可缩。
+    //
+    // 两个都要按 egui 的实际分流来读，否则就是「按了没反应」：
+    // - Shift 按下时 egui 把滚轮量从 `.y` 挪到 `.x`（`horizontal_scroll_modifier`），
+    //   只读 `.y` 的话 Shift+滚轮永远等于没滚 —— 纵向滚动直接死掉。
+    // - Ctrl+滚轮 / 触控板捏合的量不进 `smooth_scroll_delta`，而是 `zoom_delta()`，
+    //   不读它 Ctrl+滚轮就是空操作（DAW 里那是最顺手的缩放手势）。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     if let Some(hover) = hover_pos
         && rect.contains(hover)
     {
-        let (scroll, shift) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
-        if scroll.abs() > 0.01 {
-            if shift {
-                let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
-                if (next - app.scroll_y).abs() > 0.01 {
-                    app.scroll_y = next;
-                }
-            } else {
-                zoom_time_axis(app, hover.x, lane_left, lane_right, scroll);
+        let (wheel, shift, pinch) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
+        let scroll = wheel_scroll(wheel, shift);
+        // 只有指针压在时间轴本体上才缩放：表头列和底部滚动条上滚轮仍然是
+        // 纵向滚轨道（在那里缩放，指针底下根本没有「那一小节」可锚）。
+        let over_timeline =
+            hover.x >= lane_left && hover.x <= lane_right && hover.y < rect.bottom() - SCROLLBAR_H;
+        if !over_timeline || shift {
+            let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
+            if (next - app.scroll_y).abs() > 0.01 {
+                app.scroll_y = next;
+                ui.ctx().request_repaint();
             }
-            ui.ctx().request_repaint();
+        } else {
+            let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
+            if log_zoom.abs() > 1e-4 {
+                zoom_time_axis(app, hover.x, lane_left, log_zoom);
+                ui.ctx().request_repaint();
+            }
         }
     }
+    // 缩放改过 `bar_w`：内容宽度和滚动上限重算，后面的平移/滚动条都用这一份。
+    let content_w = (bars as f32 + 4.0) * app.bar_w;
+    let max_scroll = (content_w - lane.width()).max(0.0);
+    app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
     // 中键拖动 = 平移时间轴，在整个编排区上生效（不挑位置：标尺、网格、
     // 表头上都能拖）。左键不再兼任平移，免得「想定位却把时间轴拖走」。
     let middle_pan = hover_pos.is_some_and(|pos| rect.contains(pos))
@@ -1628,16 +1658,35 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    // 和编排区一致：滚轮缩放时间轴（锚在指针下）、中键拖动平移。
+    // 和编排区一致：滚轮 = 缩放（锚在指针下）、Shift+滚轮 = 上下翻音域、
+    // Ctrl+滚轮/捏合 = 缩放、中键拖动 = 横向平移。
+    // Shift 会把滚轮量挪到 `.x`、Ctrl 会把量挪进 `zoom_delta()` —— 见 `arrangement` 里的注释。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
     if over_editor && let Some(hover) = hover_pos {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll.abs() > 0.01 {
-            zoom_editor_x(app, hover.x, grid.left(), scroll);
-            ui.ctx().request_repaint();
+        let (wheel, shift, pinch) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
+        let scroll = wheel_scroll(wheel, shift);
+        if shift || hover.x < grid.left() {
+            // 纵向 = 音域：Shift+滚轮，或指针在左侧键列上（那儿本来就没有
+            // 横向内容可缩）。方向和拖键列一致：滚轮往上 = 看更高的音。
+            let next =
+                (app.editor_pitch_offset + scroll / sem_h.max(1.0)).clamp(min_offset, max_offset);
+            if (next - app.editor_pitch_offset).abs() > 0.01 {
+                app.editor_pitch_offset = next;
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
+            if log_zoom.abs() > 1e-4 {
+                zoom_editor_x(app, hover.x, grid.left(), log_zoom);
+                ui.ctx().request_repaint();
+            }
         }
     }
+    // 缩放改过 `editor_zoom_x`：滚动上限重算再夹。
+    let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
+    app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
     let middle_pan =
         over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
     if middle_pan {
@@ -2313,35 +2362,66 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     ui.ctx().request_repaint();
 }
 
-/// 卷帘滚轮缩放：指针下的那个时间点在缩放前后停在原地。
-fn zoom_editor_x(app: &mut App, pointer_x: f32, grid_left: f32, scroll: f32) {
-    let old = app.editor_zoom_x.max(1e-6);
-    let new = (old * (scroll * 0.002).exp()).clamp(18.0, 110.0);
-    if (new - old).abs() < 0.05 {
+/// 卷帘滚轮缩放：指针下的那一拍在缩放前后停在原地。
+fn zoom_editor_x(app: &mut App, pointer_x: f32, grid_left: f32, log_zoom: f32) {
+    let (width, scroll) = zoomed_view(
+        app.editor_zoom_x,
+        app.editor_scroll_x,
+        pointer_x - grid_left,
+        log_zoom,
+        MIN_EDITOR_ZOOM_X,
+        MAX_EDITOR_ZOOM_X,
+    );
+    if (width - app.editor_zoom_x).abs() < 0.05 {
         return;
     }
-    let anchor = (pointer_x - grid_left + app.editor_scroll_x) / old;
-    app.editor_zoom_x = new;
-    app.editor_scroll_x = (anchor * new - (pointer_x - grid_left)).max(0.0);
+    app.editor_zoom_x = width;
+    app.editor_scroll_x = scroll;
 }
 
-/// 滚轮缩放时间轴：指针下的那个小节在缩放前后停在原地。
+/// 滚轮量在 egui 里的分流：**Shift 按下时 egui 把滚轮量从 `.y` 挪到 `.x`**
+/// （`InputOptions::horizontal_scroll_modifier`）。只读 `.y` 的话
+/// Shift+滚轮永远等于没滚——这正是之前「纵向滚轨道」完全没反应的原因。
+fn wheel_scroll(wheel: Vec2, shift: bool) -> f32 {
+    if shift { wheel.x } else { wheel.y }
+}
+
+/// 缩放后的（列宽, 滚动量）：指针下的那个时间点在缩放前后停在同一像素。
 ///
-/// 不这样的话，滚一次轮内容就整个跑掉，得再拖回来——缩放和定位是两件事。
-fn zoom_time_axis(app: &mut App, pointer_x: f32, lane_left: f32, lane_right: f32, scroll: f32) {
-    let old = app.bar_w.max(1.0);
-    let new = (old * (scroll * 0.002).exp()).clamp(52.0, 200.0);
-    if (new - old).abs() < 0.05 {
+/// 纯函数：`scroll` 是从可视区左沿算起的滚动量，`pointer_dx` 是指针到左沿的距离，
+/// `log_zoom` 是**对数**缩放量（正的放大、负的缩小）。
+/// 缩放中心定在指针上，不然滚一次轮内容就整个跑掉、还得再拖回来。
+fn zoomed_view(
+    width: f32,
+    scroll: f32,
+    pointer_dx: f32,
+    log_zoom: f32,
+    min: f32,
+    max: f32,
+) -> (f32, f32) {
+    let old = width.max(1.0);
+    let new = (old * log_zoom.exp()).clamp(min, max);
+    // 锚点用「指针下的第几个单位」（可以是小数），缩放后把它放回同一像素。
+    let anchor = (pointer_dx + scroll) / old;
+    (new, (anchor * new - pointer_dx).max(0.0))
+}
+
+/// 滚轮缩放编排区时间轴。
+fn zoom_time_axis(app: &mut App, pointer_x: f32, lane_left: f32, log_zoom: f32) {
+    let (width, scroll) = zoomed_view(
+        app.bar_w,
+        app.scroll_x,
+        pointer_x - lane_left,
+        log_zoom,
+        MIN_BAR_W,
+        MAX_BAR_W,
+    );
+    // 已经顶到上下限：什么都不动（别把滚动位置挪走）。
+    if (width - app.bar_w).abs() < 0.05 {
         return;
     }
-    // 锚点用「指针下的第几小节」（可以是小数），缩放后把这个小节放回同一像素。
-    let anchor = (pointer_x - lane_left + app.scroll_x) / old;
-    app.bar_w = new;
-    let content_w = (data::project_bars(&app.project) as f32 + 4.0) * new;
-    let max_scroll = (content_w - (lane_right - lane_left)).max(0.0);
-    app.scroll_x = (anchor * new - (pointer_x - lane_left)).clamp(0.0, max_scroll);
-    app.section_rects.clear();
-    app.chord_rects.clear();
+    app.bar_w = width;
+    app.scroll_x = scroll;
 }
 
 /// 标尺/空白处：按下定位播放头，按住拖动 = **连续移动游标**。
@@ -2740,6 +2820,42 @@ mod tests {
         assert_eq!(hit_marker(&[], &[], &heads, pos2(167.0, 14.0)), None);
         // 表头外面（轨道池）什么都不是。
         assert_eq!(hit_marker(&[], &[], &heads, pos2(300.0, 14.0)), None);
+    }
+
+    /// 滚轮量的轴是 egui 按修饰键分流的：Shift 按下时它在 `.x` 里。
+    /// 只读 `.y` 就是「Shift+滚轮什么都不发生」——之前纵向滚动就是这么死的。
+    #[test]
+    fn shift_wheel_reads_the_horizontal_axis() {
+        // Shift+滚轮：egui 把 Y 挪进了 X。
+        assert_eq!(wheel_scroll(egui::vec2(40.0, 0.0), true), 40.0);
+        // 普通滚轮：Y 里。
+        assert_eq!(wheel_scroll(egui::vec2(0.0, -40.0), false), -40.0);
+    }
+
+    /// 滚轮缩放的锚点：指针下的那一小节缩放前后必须停在同一像素。
+    /// 顶到上下限时列宽不再长、滚动位置也不能被顺手挪走。
+    #[test]
+    fn wheel_zoom_keeps_the_time_under_the_pointer() {
+        for log_zoom in [0.08f32, -0.08, 0.5, -0.5] {
+            for scroll in [0.0f32, 120.0, 640.0, 2000.0] {
+                let (w0, pointer_dx) = (88.0f32, 300.0f32);
+                let (w1, s1) = zoomed_view(w0, scroll, pointer_dx, log_zoom, MIN_BAR_W, MAX_BAR_W);
+                let before = (pointer_dx + scroll) / w0;
+                let after = (pointer_dx + s1) / w1;
+                let clamped = w1 >= MAX_BAR_W - 1e-3 || w1 <= MIN_BAR_W + 1e-3;
+                if !clamped && s1 > 0.0 {
+                    assert!(
+                        (before - after).abs() < 1e-3,
+                        "log={log_zoom} scroll={scroll}: 锚点从第 {before} 小节滑到第 {after} 小节"
+                    );
+                }
+            }
+        }
+        // 已经顶到上限：列宽和滚动都原地不动。
+        assert_eq!(
+            zoomed_view(MAX_BAR_W, 500.0, 300.0, 0.5, MIN_BAR_W, MAX_BAR_W),
+            (MAX_BAR_W, 500.0)
+        );
     }
 
     /// 中键在两个主面板里是平移手势：划过滑杆（卷帘头的力度/缩放）不能改值。

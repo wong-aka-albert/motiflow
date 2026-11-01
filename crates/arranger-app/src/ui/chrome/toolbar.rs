@@ -203,7 +203,14 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         pos2(slider_right - slider_w, cy - 1.5),
         pos2(slider_right, cy + 1.5),
     );
-    widgets::slider(ui, slider, "zoom", &mut app.bar_w, 52.0, 200.0);
+    widgets::slider(
+        ui,
+        slider,
+        "zoom",
+        &mut app.bar_w,
+        crate::ui::arrange::MIN_BAR_W,
+        crate::ui::arrange::MAX_BAR_W,
+    );
     let icon_r = Rect::from_center_size(pos2(slider.left() - 6.0 - 5.5, cy), Vec2::splat(11.0));
     icons::draw(&p, Icon::Grid, icon_r, TEXT_FAINT);
 
