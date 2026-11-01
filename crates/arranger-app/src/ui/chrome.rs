@@ -60,7 +60,7 @@ pub fn menubar(app: &mut App, ui: &mut Ui) {
         let tw = text_size(&p, label, f(12.0), 0.0).x;
         let r = Rect::from_min_size(pos2(x, cy - 11.0), Vec2::new(tw + 18.0, 22.0));
         let resp = ui.interact(r, ui.scope_id().with(("menu", i)), Sense::click());
-        let active = (i == 0 && app.file_menu_open) || (i == 3 && app.track_menu_open);
+        let active = app.menu_open == Some(i);
         if active {
             p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
         } else if resp.hovered() {
@@ -83,31 +83,44 @@ pub fn menubar(app: &mut App, ui: &mut Ui) {
             0.0,
         );
         if resp.clicked() {
-            match i {
-                0 => {
-                    app.file_menu_open = !app.file_menu_open;
-                    app.track_menu_open = false;
-                }
-                3 => {
-                    app.track_menu_open = !app.track_menu_open;
-                    app.file_menu_open = false;
-                }
-                _ => {}
-            }
+            // 再点一次同一个菜单是收起；点别的菜单是换过去（不多画两层）。
+            app.menu_open = if app.menu_open == Some(i) {
+                None
+            } else {
+                Some(i)
+            };
         }
         menu_rects[i] = Some(r);
         block.push(r);
         x += tw + 18.0;
     }
-    if let Some(anchor) = menu_rects[0]
-        && app.file_menu_open
-    {
-        file_menu(app, ui.ctx(), anchor);
-    }
-    if let Some(anchor) = menu_rects[3]
-        && app.track_menu_open
-    {
-        track_menu(app, ui.ctx(), anchor);
+    match app.menu_open {
+        Some(MENU_FILE) => {
+            if let Some(anchor) = menu_rects[MENU_FILE] {
+                file_menu(app, ui.ctx(), anchor);
+            }
+        }
+        Some(MENU_EDIT) => {
+            if let Some(anchor) = menu_rects[MENU_EDIT] {
+                edit_menu(app, ui.ctx(), anchor);
+            }
+        }
+        Some(MENU_VIEW) => {
+            if let Some(anchor) = menu_rects[MENU_VIEW] {
+                view_menu(app, ui.ctx(), anchor);
+            }
+        }
+        Some(MENU_TRACK) => {
+            if let Some(anchor) = menu_rects[MENU_TRACK] {
+                track_menu(app, ui.ctx(), anchor);
+            }
+        }
+        Some(MENU_PLAY) => {
+            if let Some(anchor) = menu_rects[MENU_PLAY] {
+                play_menu(app, ui.ctx(), anchor);
+            }
+        }
+        _ => {}
     }
 
     // 窗口按钮：最小化 / 最大化 / 关闭
@@ -161,6 +174,275 @@ pub fn menubar(app: &mut App, ui: &mut Ui) {
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
     }
+}
+
+/// 顶栏菜单的下标，顺序和 `menubar` 里的标签一致。
+const MENU_FILE: usize = 0;
+const MENU_EDIT: usize = 1;
+const MENU_VIEW: usize = 2;
+const MENU_TRACK: usize = 3;
+const MENU_PLAY: usize = 4;
+
+/// 一行菜单项。
+struct MenuItem {
+    label: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+    /// `Some(bool)` = 可勾选项，表示当前是否勾上。
+    checked: Option<bool>,
+    /// 这一行之前画一条分隔线。
+    sep: bool,
+}
+
+impl MenuItem {
+    fn row(label: &'static str, shortcut: &'static str) -> Self {
+        Self {
+            label,
+            shortcut,
+            enabled: true,
+            checked: None,
+            sep: false,
+        }
+    }
+
+    fn tick(label: &'static str, on: bool) -> Self {
+        Self {
+            label,
+            shortcut: "",
+            enabled: true,
+            checked: Some(on),
+            sep: false,
+        }
+    }
+
+    /// 条件不满足时画成灰的：菜单项不能用就别假装能点。
+    fn enabled_if(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+
+    fn after_sep(mut self) -> Self {
+        self.sep = true;
+        self
+    }
+}
+
+/// 自绘菜单弹层：返回被点中的行号。
+///
+/// 「编辑 / 视图 / 播放」三个菜单共用它，顺便把「点外面或 Esc 收起」这条
+/// 只写一遍——之前每个菜单都复制一份，漏一处菜单就会关不掉。
+fn menu_popup(
+    app: &mut App,
+    ctx: &egui::Context,
+    anchor: Rect,
+    id: &'static str,
+    width: f32,
+    items: &[MenuItem],
+) -> Option<usize> {
+    const ROW_H: f32 = 26.0;
+    const PAD: f32 = 5.0;
+    const SEP_H: f32 = 7.0;
+
+    let height = PAD * 2.0
+        + items.len() as f32 * ROW_H
+        + items.iter().filter(|item| item.sep).count() as f32 * SEP_H;
+    let rect = Rect::from_min_size(
+        pos2(anchor.left(), anchor.bottom() + 3.0),
+        Vec2::new(width, height),
+    );
+    let mut clicked = None;
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect.expand(8.0));
+            let p = ui.painter();
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(7), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            let mut y = rect.top() + PAD;
+            for (i, item) in items.iter().enumerate() {
+                if item.sep {
+                    let sep_y = y + SEP_H * 0.5;
+                    p.line_segment(
+                        [
+                            pos2(rect.left() + 8.0, sep_y),
+                            pos2(rect.right() - 8.0, sep_y),
+                        ],
+                        Stroke::new(1.0, BORDER),
+                    );
+                    y += SEP_H;
+                }
+                let row = Rect::from_min_size(
+                    pos2(rect.left() + PAD, y),
+                    Vec2::new(rect.width() - PAD * 2.0, ROW_H),
+                );
+                let resp = ui.interact(row, egui::Id::new((id, "row", i)), Sense::click());
+                let hot = item.enabled && resp.hovered();
+                if hot {
+                    p.rect_filled(row, CornerRadius::same(4), HOVER);
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let text_x = if item.checked.is_some() {
+                    let dot = pos2(row.left() + 10.0, row.center().y);
+                    if item.checked == Some(true) {
+                        p.circle_filled(dot, 2.5, ACCENT);
+                    } else {
+                        p.circle_stroke(dot, 2.5, Stroke::new(1.0, BORDER_HI));
+                    }
+                    row.left() + 20.0
+                } else {
+                    row.left() + 10.0
+                };
+                let color = if !item.enabled {
+                    TEXT_FAINT
+                } else if hot {
+                    TEXT
+                } else {
+                    TEXT_DIM
+                };
+                text(
+                    p,
+                    pos2(text_x, row.center().y),
+                    Align2::LEFT_CENTER,
+                    item.label,
+                    f(11.5),
+                    color,
+                    0.0,
+                );
+                if !item.shortcut.is_empty() {
+                    text(
+                        p,
+                        pos2(row.right() - 10.0, row.center().y),
+                        Align2::RIGHT_CENTER,
+                        item.shortcut,
+                        f(9.0),
+                        TEXT_FAINT,
+                        0.0,
+                    );
+                }
+                if hot && resp.clicked() {
+                    clicked = Some(i);
+                }
+                y += ROW_H;
+            }
+        });
+
+    let clicked_outside = ctx.input(|i| i.pointer.any_click())
+        && ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
+    if clicked_outside || clicked.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.menu_open = None;
+    }
+    clicked
+}
+
+/// 编辑菜单：撤销/重做 + 片段剪贴板。走的是和快捷键同一套 `App` 方法。
+fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
+    let items = [
+        MenuItem::row("撤销", "Ctrl+Z").enabled_if(!app.undo_stack.is_empty()),
+        MenuItem::row("重做", "Ctrl+Y").enabled_if(!app.redo_stack.is_empty()),
+        MenuItem::row("复制片段", "Ctrl+C").after_sep(),
+        MenuItem::row("粘贴片段", "Ctrl+V").enabled_if(app.clip_clipboard.is_some()),
+        MenuItem::row("再制片段", "Ctrl+D"),
+        MenuItem::row("删除片段", "Delete"),
+    ];
+    let Some(index) = menu_popup(app, ctx, anchor, "edit_menu_area", 218.0, &items) else {
+        return;
+    };
+    match index {
+        0 => app.undo(),
+        1 => app.redo(),
+        2 => {
+            app.copy_clip();
+        }
+        3 => {
+            app.paste_clip();
+        }
+        4 => {
+            app.duplicate_clip();
+        }
+        _ => {
+            let (track, clip) = app.editor_clip;
+            app.delete_clip_at(track, clip);
+        }
+    }
+    ctx.request_repaint();
+}
+
+/// 视图菜单：三块面板的显隐 + 吸附档位 + 缩放。
+fn view_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
+    let snap_is = |value: f32| (app.snap_beats - value).abs() < 1e-3;
+    let items = [
+        MenuItem::tick("浏览器", app.sidebar_open),
+        MenuItem::tick("检查器", app.inspector_open),
+        MenuItem::tick("钢琴卷帘", app.editor_open),
+        MenuItem::tick("吸附 1/16", snap_is(0.25)).after_sep(),
+        MenuItem::tick("吸附 1/8", snap_is(0.5)),
+        MenuItem::tick("吸附 1/4", snap_is(1.0)),
+        MenuItem::row("放大", "").after_sep(),
+        MenuItem::row("缩小", ""),
+    ];
+    let Some(index) = menu_popup(app, ctx, anchor, "view_menu_area", 218.0, &items) else {
+        return;
+    };
+    match index {
+        0 => app.sidebar_open = !app.sidebar_open,
+        1 => app.inspector_open = !app.inspector_open,
+        2 => app.editor_open = !app.editor_open,
+        3 => app.snap_beats = 0.25,
+        4 => app.snap_beats = 0.5,
+        5 => app.snap_beats = 1.0,
+        6 => app.bar_w = (app.bar_w * 1.25).clamp(52.0, 200.0),
+        _ => app.bar_w = (app.bar_w / 1.25).clamp(52.0, 200.0),
+    }
+    ctx.request_repaint();
+}
+
+/// 播放菜单：走带控制。和工具栏按钮是同一批方法。
+fn play_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
+    let items = [
+        MenuItem::row(if app.playing { "暂停" } else { "播放" }, "空格"),
+        MenuItem::row("停止", ""),
+        MenuItem::row("回到开头", ""),
+        MenuItem::row("跳到结尾", ""),
+        MenuItem::tick("循环", app.loop_on).after_sep(),
+        MenuItem::tick("节拍器", app.metro_on),
+        MenuItem::row(
+            if app.recording {
+                "停止录音"
+            } else {
+                "录音"
+            },
+            "R",
+        )
+        .after_sep(),
+    ];
+    let Some(index) = menu_popup(app, ctx, anchor, "play_menu_area", 218.0, &items) else {
+        return;
+    };
+    match index {
+        0 => app.toggle_play(),
+        1 => app.stop(),
+        2 => app.seek_bars(0.0),
+        3 => app.seek_end(),
+        4 => app.toggle_loop(),
+        5 => app.toggle_metronome(),
+        _ => app.toggle_recording(),
+    }
+    ctx.request_repaint();
 }
 
 /// 文件菜单：新建 / 打开 / 保存 / 另存为 + 最近打开。自绘弹层，跟随「文件」按钮。
@@ -331,10 +613,10 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
     if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.file_menu_open = false;
+        app.menu_open = None;
     }
     if let Some(action) = action {
-        app.file_menu_open = false;
+        app.menu_open = None;
         match action {
             Action::New => app.new_project(),
             Action::Open => app.open_dialog(),
@@ -439,10 +721,10 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
     if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.track_menu_open = false;
+        app.menu_open = None;
     }
     if let Some(index) = action {
-        app.track_menu_open = false;
+        app.menu_open = None;
         match index {
             0 => app.add_track(),
             1 => {
@@ -893,7 +1175,161 @@ pub fn activity_bar(app: &mut App, ui: &mut Ui) {
         if resp.hovered() { TEXT } else { TEXT_DIM },
     );
     if resp.clicked() {
-        app.status_hint = "设置面板：UI 演示暂未实现".to_owned();
+        app.audio_popup = !app.audio_popup;
+    }
+    if app.audio_popup {
+        audio_popup(app, ui, gear);
+    }
+}
+
+/// 齿轮弹层：当前音频输出的真实状态 + 重启引擎。
+///
+/// 输出设备的选择还没做（下一批），但这里至少能看到「现在开的是哪个设备」。
+/// 之前的实现只写一句「设置面板：UI 演示暂未实现」，等于一个假按钮。
+fn audio_popup(app: &mut App, ui: &mut Ui, anchor: Rect) {
+    let device = app
+        .audio
+        .as_ref()
+        .map(|audio| audio.engine.device_name().to_owned())
+        .unwrap_or_else(|| "未打开".to_owned());
+    let sample_rate = app
+        .audio
+        .as_ref()
+        .map(|audio| format!("{} Hz", audio.engine.sample_rate()))
+        .unwrap_or_else(|| "—".to_owned());
+    let channels = app
+        .audio
+        .as_ref()
+        .map(|audio| format!("{}", audio.engine.channels()))
+        .unwrap_or_else(|| "—".to_owned());
+    let buffer = app
+        .audio_options
+        .buffer_size
+        .map(|frames| format!("{frames} 帧"))
+        .unwrap_or_else(|| "设备默认".to_owned());
+    let voices = app
+        .audio
+        .as_ref()
+        .map(|audio| format!("{}", audio.engine.active_voices()))
+        .unwrap_or_else(|| "0".to_owned());
+    let mut rows = vec![
+        ("设备", device),
+        ("采样率", sample_rate),
+        ("声道", channels),
+        ("缓冲", buffer),
+        ("声部", voices),
+    ];
+    if let Some(error) = &app.audio_error {
+        rows.push(("错误", error.clone()));
+    }
+
+    const PAD: f32 = 10.0;
+    const HEAD_H: f32 = 24.0;
+    const ROW_H: f32 = 20.0;
+    const BTN_H: f32 = 26.0;
+    let width = 316.0;
+    let height = PAD * 2.0 + HEAD_H + rows.len() as f32 * ROW_H + BTN_H + 8.0;
+    let rect = Rect::from_min_size(
+        pos2(anchor.right() + 8.0, (anchor.bottom() - height).max(8.0)),
+        Vec2::new(width, height),
+    );
+    let ctx = ui.ctx().clone();
+    let mut restart = false;
+    egui::Area::new(egui::Id::new("audio_popup_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(&ctx, |ui| {
+            ui.set_clip_rect(rect.expand(12.0));
+            let p = ui.painter();
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(7), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                pos2(rect.left() + PAD, rect.top() + PAD + 8.0),
+                Align2::LEFT_CENTER,
+                "音频输出",
+                fbd(9.5),
+                TEXT_FAINT,
+                0.8,
+            );
+            let mut y = rect.top() + PAD + HEAD_H;
+            for (label, value) in &rows {
+                text(
+                    p,
+                    pos2(rect.left() + PAD, y + ROW_H * 0.5),
+                    Align2::LEFT_CENTER,
+                    label,
+                    f(10.0),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                text_elided(
+                    p,
+                    pos2(rect.left() + PAD + 52.0, y + ROW_H * 0.5),
+                    Align2::LEFT_CENTER,
+                    value,
+                    f(10.5),
+                    if *label == "错误" { REC } else { TEXT_DIM },
+                    0.0,
+                    width - PAD * 2.0 - 52.0,
+                );
+                y += ROW_H;
+            }
+            let btn = Rect::from_min_size(
+                pos2(rect.left() + PAD, y + 4.0),
+                Vec2::new(rect.width() - PAD * 2.0, BTN_H),
+            );
+            let resp = ui.interact(btn, ui.scope_id().with("audio_restart"), Sense::click());
+            p.rect_stroke(
+                btn,
+                CornerRadius::same(5),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                p.rect_filled(btn, CornerRadius::same(5), HOVER);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text(
+                p,
+                btn.center(),
+                Align2::CENTER_CENTER,
+                "重启音频引擎",
+                f(10.5),
+                if resp.hovered() { TEXT } else { TEXT_DIM },
+                0.0,
+            );
+            if resp.clicked() {
+                restart = true;
+            }
+        });
+
+    let clicked_inside = ctx
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| rect.contains(pos) || anchor.contains(pos));
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    if restart {
+        app.audio_popup = false;
+        app.rebuild_audio();
+        app.status_hint = match &app.audio_error {
+            Some(err) => format!("音频重启失败：{err}"),
+            None => "音频引擎已重启".to_owned(),
+        };
+        ctx.request_repaint();
+    } else if (clicked && !clicked_inside) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.audio_popup = false;
     }
 }
 
@@ -1987,10 +2423,13 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         .as_ref()
         .map(|audio| format!("v={}", audio.engine.active_voices()))
         .unwrap_or_else(|| "v=0".to_owned());
-    let build = if app.audio.is_some() {
-        "M2 MIDI"
+    // 尾部状态：音频没起来 / 录音期间改了工程导致音频落后（真实状态，不写死版本号）。
+    let (tail_text, tail_color) = if app.audio.is_none() {
+        ("NO AUDIO", REC)
+    } else if app.audio_stale {
+        ("音频待同步", YELLOW)
     } else {
-        "NO AUDIO"
+        ("", TEXT_FAINT)
     };
     let project_text = format!(
         "{}{}",
@@ -2010,7 +2449,7 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         (audio_text.as_str(), f(9.5), TEXT_FAINT),
         ("", f(9.5), TEXT_FAINT),
         (pos_text.as_str(), f(9.5), TEXT_FAINT),
-        (build, fbd(9.5), ACCENT),
+        (tail_text, fbd(9.5), tail_color),
     ];
     let widths: Vec<f32> = items
         .iter()
@@ -2027,19 +2466,33 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
     let mut x = rect.right() - 11.0 - total;
     for (i, (s, font, color)) in items.iter().enumerate() {
         if i == meter_at {
-            let meter = Rect::from_center_size(pos2(x + meter_w * 0.5, cy), Vec2::new(meter_w, 9.0));
-            widgets::level_meter(&p, meter, app.meters.master_l, app.meters.master_r, GREEN);
+            let meter =
+                Rect::from_center_size(pos2(x + meter_w * 0.5, cy), Vec2::new(meter_w, 9.0));
+            widgets::level_meter(
+                &p,
+                meter,
+                app.meters.master_l,
+                app.meters.master_r,
+                GREEN,
+                app.meters.clip,
+            );
             let hit = ui.interact(
                 meter.expand2(Vec2::new(2.0, 4.0)),
                 ui.scope_id().with("master_meter"),
                 Sense::hover(),
             );
             let (pl, pr) = (app.meters.master_l, app.meters.master_r);
+            let over = if app.meters.clip {
+                "\n⚠ 过载：峰值超过 0 dBFS，输出被钳成方波（没有总音量可拉，先降低轨道音量）"
+            } else {
+                ""
+            };
             hit.on_hover_text(format!(
-                "主输出电平\nL {:.1} dB\nR {:.1} dB\n{}",
+                "主输出电平\nL {:.1} dB\nR {:.1} dB\n{}{}",
                 db_text(pl),
                 db_text(pr),
-                voice_text
+                voice_text,
+                over
             ));
         } else {
             text(

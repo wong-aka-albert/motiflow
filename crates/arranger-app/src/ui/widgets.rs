@@ -231,8 +231,18 @@ pub fn meter_color(peak: f32, base: Color32) -> Color32 {
     }
 }
 
-/// 横向电平条（主输出用）：一条底槽里画 L/R 两条，右边留一格峰值保持。
-pub fn level_meter(p: &egui::Painter, rect: Rect, peak_l: f32, peak_r: f32, base: Color32) {
+/// 横向电平条（主输出用）：一条底槽里画 L/R 两条，右端一格是过载灯。
+///
+/// `clip` 为 true 时右端整条变红：峰值已经超过 0 dBFS，设备端会把它钳成方波，
+/// 这个红灯是唯一能看见的提示（电平条本身在 0 dBFS 就到顶了，再高也画不出区别）。
+pub fn level_meter(
+    p: &egui::Painter,
+    rect: Rect,
+    peak_l: f32,
+    peak_r: f32,
+    base: Color32,
+    clip: bool,
+) {
     let h = ((rect.height() - 1.0) * 0.5).max(2.0);
     for (i, peak) in [peak_l, peak_r].into_iter().enumerate() {
         let row = Rect::from_min_size(
@@ -245,17 +255,28 @@ pub fn level_meter(p: &egui::Painter, rect: Rect, peak_l: f32, peak_r: f32, base
             let filled = Rect::from_min_size(row.min, Vec2::new(row.width() * f, row.height()));
             p.rect_filled(filled, CornerRadius::same(1), meter_color(peak, base));
         }
+        if clip {
+            let light = Rect::from_min_max(
+                pos2(row.right() - 3.0, row.top()),
+                pos2(row.right(), row.bottom()),
+            );
+            p.rect_filled(light, CornerRadius::same(1), REC);
+        }
     }
 }
 
-/// 竖向电平条（轨道头用）：从底往上长，刻度和颜色同横条。
-pub fn level_meter_vertical(p: &egui::Painter, rect: Rect, peak: f32, base: Color32) {
+/// 竖向电平条（轨道头用）：从底往上长，刻度和颜色同横条；削顶时顶端亮一格红。
+pub fn level_meter_vertical(p: &egui::Painter, rect: Rect, peak: f32, base: Color32, clip: bool) {
     p.rect_filled(rect, CornerRadius::same(1), BG0);
     let f = meter_fraction(peak);
     if f > 0.0 {
         let h = (rect.height() * f).max(1.0);
         let filled = Rect::from_min_max(pos2(rect.left(), rect.bottom() - h), rect.right_bottom());
         p.rect_filled(filled, CornerRadius::same(1), meter_color(peak, base));
+    }
+    if clip {
+        let light = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 2.0));
+        p.rect_filled(light, CornerRadius::same(1), REC);
     }
 }
 

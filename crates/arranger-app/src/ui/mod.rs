@@ -145,8 +145,8 @@ pub struct App {
     pub project_path: Option<PathBuf>,
     /// 最近一次保存/打开时的工程快照，用来判断是否有未保存改动。
     pub saved_project: core::Project,
-    pub file_menu_open: bool,
-    pub track_menu_open: bool,
+    /// 顶栏正打开着的那个菜单（下标同 `MENU_*`）；`None` = 全部收起。
+    pub menu_open: Option<usize>,
     /// 编排区每帧写入的轨道头矩形（屏幕坐标），内联改名用。
     pub track_heads: Vec<egui::Rect>,
     /// 最近打开/保存的工程，保存在配置目录里。
@@ -196,6 +196,10 @@ pub struct App {
     pub midi: MidiState,
     pub midi_popup: bool,
     pub midi_popup_pos: egui::Pos2,
+    /// 左下角齿轮打开的音频状态弹层。
+    pub audio_popup: bool,
+    /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
+    pub audio_stale: bool,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -243,12 +247,17 @@ pub struct Meters {
     pub master_l: f32,
     pub master_r: f32,
     pub tracks: Vec<TrackMeter>,
+    /// 主输出过载（峰值 > 0 dBFS，设备端会被钳成方波）。
+    pub clip: bool,
+    clip_until: f64,
     last: f64,
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct TrackMeter {
     pub level: f32,
+    pub clip: bool,
+    clip_until: f64,
 }
 
 /// 回落的指数时间常数（秒）：约 120ms 掉到 37%，看着是"跟手地掉下去"。
@@ -256,6 +265,9 @@ pub struct TrackMeter {
 /// 之前用的是"峰值保持 0.9s + 匀速回落"，结果峰值一旦单调下降，
 /// 条子先僵一秒再掉一格——看着像一秒才刷新一次，其实是弹道太钝。
 const METER_RELEASE: f32 = 0.12;
+
+/// 过载灯锁存的时长（秒）。瞬态削顶只有一帧，不锁存根本看不见。
+const CLIP_HOLD: f64 = 1.2;
 
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
@@ -270,6 +282,8 @@ impl Meters {
             .map(|audio| audio.engine.master_peaks())
             .unwrap_or((0.0, 0.0));
         let mut busy = false;
+        self.clip = step_clip(&mut self.clip_until, now, pl.max(pr));
+        busy |= self.clip;
         busy |= step_meter(&mut self.master_l, pl, dt);
         busy |= step_meter(&mut self.master_r, pr, dt);
         let count = audio.map(|audio| audio.project.tracks.len()).unwrap_or(0);
@@ -279,6 +293,8 @@ impl Meters {
             let peak = audio
                 .map(|audio| audio.engine.track_peak(index))
                 .unwrap_or(0.0);
+            meter.clip = step_clip(&mut meter.clip_until, now, peak);
+            busy |= meter.clip;
             busy |= step_meter(&mut meter.level, peak, dt);
         }
         busy
@@ -291,6 +307,22 @@ impl Meters {
             .map(|meter| meter.level)
             .unwrap_or(0.0)
     }
+
+    /// 这条轨刚才有没有削顶。
+    pub fn track_clipped(&self, index: usize) -> bool {
+        self.tracks.get(index).is_some_and(|meter| meter.clip)
+    }
+}
+
+/// 过载锁存：峰值超过 0 dBFS 就点亮，并保持 [`CLIP_HOLD`] 秒。
+///
+/// 削顶经常只有一两个样本，不锁存的话灯根本来不及看见。
+/// 返回灯现在是不是亮的。
+fn step_clip(until: &mut f64, now: f64, peak: f32) -> bool {
+    if peak.is_finite() && peak > 1.0 {
+        *until = now + CLIP_HOLD;
+    }
+    now < *until
 }
 
 /// 单条电平的弹道：起音立刻跟满（不漏瞬态），回落用指数。
@@ -401,8 +433,7 @@ impl App {
             audio_error,
             project_path: None,
             saved_project,
-            file_menu_open: false,
-            track_menu_open: false,
+            menu_open: None,
             track_heads: Vec::new(),
             recent: storage::load_recent(),
             pending: None,
@@ -435,6 +466,8 @@ impl App {
             midi,
             midi_popup: false,
             midi_popup_pos: egui::Pos2::ZERO,
+            audio_popup: false,
+            audio_stale: false,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -646,6 +679,7 @@ impl App {
         }
         if cancel {
             self.midi_popup = false;
+            self.audio_popup = false;
             self.note_drag = None;
             self.note_draw = None;
             self.clip_drag = None;
@@ -665,15 +699,8 @@ impl App {
         }
         // Delete 删除当前选中的片段；卷帘开着且有音符选中时交给卷帘处理，
         // 避免一次按键同时删掉音符和整个片段。
-        let note_selected = self.editor_open
-            && self.selected_note.is_some_and(|index| {
-                self.project
-                    .tracks
-                    .get(self.editor_clip.0)
-                    .and_then(|track| track.clips.get(self.editor_clip.1))
-                    .is_some_and(|clip| index < clip.notes.len())
-            });
-        if delete && !self.recording && !ctx.text_edit_focused() && !note_selected {
+        if delete && !self.recording && !ctx.text_edit_focused() && !self.note_selected_in_editor()
+        {
             let (track, clip) = self.editor_clip;
             self.delete_clip_at(track, clip);
         }
@@ -685,77 +712,116 @@ impl App {
         {
             self.begin_track_rename(track);
         }
-        if copy && !self.recording {
-            let (track, clip) = self.editor_clip;
-            if let Some(clip) = self
-                .project
-                .tracks
-                .get(track)
-                .and_then(|track| track.clips.get(clip))
-            {
-                self.clip_clipboard = Some(clip.clone());
-                self.status_hint = "已复制片段".to_owned();
-            }
+        if copy && !self.recording && !self.note_selected_in_editor() {
+            self.copy_clip();
         }
         if (paste || duplicate) && !self.recording {
-            let source = if paste {
-                self.clip_clipboard.clone()
+            if paste {
+                self.paste_clip();
             } else {
-                let (track, clip) = self.editor_clip;
+                self.duplicate_clip();
+            }
+        }
+    }
+
+    /// 卷帘开着、并且有音符选中时，Delete / Ctrl+C 归音符。
+    ///
+    /// 音符自己的复制/删除在卷帘里做；这里只是别让片段抢走键——
+    /// 用户看着选中的音符按 Ctrl+C，结果复制了整个片段，是最容易出的事故。
+    fn note_selected_in_editor(&self) -> bool {
+        self.editor_open
+            && self.selected_note.is_some_and(|index| {
                 self.project
                     .tracks
-                    .get(track)
-                    .and_then(|track| track.clips.get(clip))
-                    .cloned()
-            };
-            let Some(mut clip) = source else {
-                return;
-            };
-            let track_index = self
-                .editor_clip
-                .0
-                .min(self.project.tracks.len().saturating_sub(1));
-            if self.project.tracks.is_empty() {
-                return;
-            }
-            let bar_ticks = data::bar_ticks(&self.project);
-            let bars = data::project_bars(&self.project);
-            let at_bar = if paste {
-                self.playhead.floor().max(0.0) as i64
-            } else {
-                self.editor_clip
-                    .1
-                    .checked_add(1)
-                    .and_then(|next| {
-                        self.project
-                            .tracks
-                            .get(track_index)
-                            .and_then(|track| track.clips.get(next))
-                            .map(|clip| clip.start.0 / bar_ticks)
-                    })
-                    .unwrap_or_else(|| {
-                        self.project.tracks[track_index]
-                            .clips
-                            .get(self.editor_clip.1)
-                            .map(|clip| (clip.start.0 + clip.length.0) / bar_ticks)
-                            .unwrap_or(0)
-                    })
-            };
-            let start_bar = at_bar.clamp(0, bars.saturating_sub(1) as i64);
-            let max_len = (bars as i64 - start_bar).max(1);
-            let len_bars = (clip.length.0 / bar_ticks).max(1).min(max_len);
-            // 片段 ID 必须重新生成，复制/粘贴不能出现重复 ID。
-            clip.id = data::next_clip_id(&self.project);
-            clip.start = Tick(start_bar * bar_ticks);
-            clip.length = Tick(len_bars * bar_ticks);
-            self.push_undo();
-            self.project.tracks[track_index].clips.push(clip);
-            let index = self.project.tracks[track_index].clips.len() - 1;
-            self.editor_clip = (track_index, index);
-            self.selected_track = Some(track_index);
-            self.rebuild_audio();
-            self.status_hint = "已粘贴片段".to_owned();
+                    .get(self.editor_clip.0)
+                    .and_then(|track| track.clips.get(self.editor_clip.1))
+                    .is_some_and(|clip| index < clip.notes.len())
+            })
+    }
+
+    /// 复制当前编辑的片段。返回是否真的复制了。
+    pub fn copy_clip(&mut self) -> bool {
+        let (track_index, clip_index) = self.editor_clip;
+        let Some(original) = self
+            .project
+            .tracks
+            .get(track_index)
+            .and_then(|track| track.clips.get(clip_index))
+            .cloned()
+        else {
+            self.status_hint = "没有可复制的片段".to_owned();
+            return false;
+        };
+        self.clip_clipboard = Some(original);
+        self.status_hint = "已复制片段".to_owned();
+        true
+    }
+
+    /// 粘贴剪贴板里的片段：落在播放头所在小节。返回是否真的粘了。
+    pub fn paste_clip(&mut self) -> bool {
+        let Some(source) = self.clip_clipboard.clone() else {
+            self.status_hint = "剪贴板是空的".to_owned();
+            return false;
+        };
+        let at_bar = self.playhead.floor().max(0.0) as i64;
+        self.place_clip(source, at_bar, "已粘贴片段")
+    }
+
+    /// 再制当前片段：紧跟在它（或者它后面那个片段）之前。
+    pub fn duplicate_clip(&mut self) -> bool {
+        let (track_index, clip_index) = self.editor_clip;
+        let Some(source) = self
+            .project
+            .tracks
+            .get(track_index)
+            .and_then(|track| track.clips.get(clip_index))
+            .cloned()
+        else {
+            self.status_hint = "没有可再制的片段".to_owned();
+            return false;
+        };
+        let bar_ticks = data::bar_ticks(&self.project);
+        let at_bar = self
+            .project
+            .tracks
+            .get(track_index)
+            .and_then(|track| track.clips.get(clip_index + 1))
+            .map(|next| next.start.0 / bar_ticks)
+            .unwrap_or((source.start.0 + source.length.0) / bar_ticks);
+        self.place_clip(source, at_bar, "已再制片段")
+    }
+
+    /// 复制/粘贴/再制共用的落位逻辑。
+    fn place_clip(&mut self, mut clip: core::Clip, at_bar: i64, hint: &str) -> bool {
+        if self.recording {
+            self.status_hint = "录音中不能编辑片段".to_owned();
+            return false;
         }
+        if self.project.tracks.is_empty() {
+            self.status_hint = "没有轨道".to_owned();
+            return false;
+        }
+        let track_index = self
+            .editor_clip
+            .0
+            .min(self.project.tracks.len().saturating_sub(1));
+        let bar_ticks = data::bar_ticks(&self.project);
+        let bars = data::project_bars(&self.project);
+        let start_bar = at_bar.clamp(0, bars.saturating_sub(1) as i64);
+        let max_len = (bars as i64 - start_bar).max(1);
+        let len_bars = (clip.length.0 / bar_ticks).max(1).min(max_len);
+        // 片段 ID 必须重新生成，复制/粘贴不能出现重复 ID。
+        clip.id = data::next_clip_id(&self.project);
+        clip.start = Tick(start_bar * bar_ticks);
+        clip.length = Tick(len_bars * bar_ticks);
+        self.push_undo();
+        self.project.tracks[track_index].clips.push(clip);
+        let index = self.project.tracks[track_index].clips.len() - 1;
+        self.editor_clip = (track_index, index);
+        self.selected_track = Some(track_index);
+        self.rebuild_audio();
+        self.status_hint = hint.to_owned();
+        true
     }
 
     /// 删除片段并修正选中状态。右键菜单和 Delete 键共用。
@@ -1231,9 +1297,12 @@ impl App {
             .or(self.selected_track)
         else {
             self.status_hint = "录音停止：没有录音目标轨".to_owned();
+            // 录音期间被压住的改动要在这里补回音频，否则引擎永远停在旧快照。
+            self.rebuild_audio();
             return;
         };
         if index >= self.project.tracks.len() {
+            self.rebuild_audio();
             return;
         }
         let bar_ticks = self
@@ -1270,6 +1339,7 @@ impl App {
                 }
             }
             self.status_hint = "录音停止：没有收到音符".to_owned();
+            self.rebuild_audio();
             return;
         }
         let len_bars = (clip.length.0 / bar_ticks).max(1);
@@ -1576,8 +1646,12 @@ impl App {
         if self.recording {
             // 录音期间不能重建音频，否则会打断正在录的 transport；
             // 临时 clip 只是 UI 预览，本来就还没有进引擎。
+            // 但改动是真的落在工程里了，所以要让状态栏显示「音频待同步」——
+            // 否则用户删了片段却还能听见它，只能以为是 bug。
+            self.audio_stale = true;
             return;
         }
+        self.audio_stale = false;
         let was_playing = self
             .audio
             .as_ref()
@@ -2282,6 +2356,19 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 过载灯必须锁存：削顶常常只有一两个样本，不锁存根本看不见。
+    /// 反过来，峰值回到正常后要自己灭掉，不能一直亮着吓人。
+    #[test]
+    fn clip_light_latches_then_clears() {
+        let mut until = 0.0;
+        assert!(!step_clip(&mut until, 1.0, 0.9), "没超过 0 dBFS 不该亮");
+        assert!(step_clip(&mut until, 1.0, 1.02), "超过 0 dBFS 必须亮");
+        // 峰值早就掉回 0.2 了，灯还得亮着——这就是锁存的意义。
+        assert!(step_clip(&mut until, 1.5, 0.2));
+        assert!(step_clip(&mut until, 2.1, 0.0));
+        assert!(!step_clip(&mut until, 2.3, 0.0), "1.2 秒后必须灭");
+    }
 
     /// 电平表必须**彻底**归零：只要残留一个 1e-5 级的正数，
     /// tick 里就会一直 request_repaint_after，空闲 CPU 又烧回去了。

@@ -718,7 +718,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             pos2(head.right() - 6.0, head.top() + 6.0),
             pos2(head.right() - 3.0, head.bottom() - 6.0),
         );
-        widgets::level_meter_vertical(&p, meter, app.meters.track_level(ti), tcolor);
+        widgets::level_meter_vertical(
+            &p,
+            meter,
+            app.meters.track_level(ti),
+            tcolor,
+            app.meters.track_clipped(ti),
+        );
 
         // 音量条的点击区放大到 12px 高：2.5px 的条实在太细。
         let vol_hit = Rect::from_min_max(
