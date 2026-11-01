@@ -300,7 +300,7 @@ pub fn inline_editor(app: &mut App, ctx: &egui::Context) {
             // 在输入框外面按下 = 提交（点、拖都算）。不依赖 egui 的失焦回调：
             // 焦点在某些帧会被清理掉，靠失焦做提交条件会漏掉点击。
             let pressed_outside = !first_frame
-                && ui.input(|i| i.pointer.any_pressed())
+                && ui.input(|i| i.pointer.primary_pressed())
                 && ui
                     .input(|i| i.pointer.interact_pos())
                     .is_some_and(|pos| !rect.contains(pos));

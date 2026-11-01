@@ -469,7 +469,12 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         }
         // 只在这里触发按下；松开统一由 tick 的全局 primary_down 收尾。
         // 不按单个键的 hover 状态收尾，长按时指针轻微漂移也不会提前 Note Off。
-        if resp.is_pointer_button_down_on() && app.mouse_notes.insert(midi) {
+        // 只认左键：`is_pointer_button_down_on()` 不区分按键，中键按在琴键上
+        // 也会被当成「按住了一个音」。
+        if resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_down())
+            && app.mouse_notes.insert(midi)
+        {
             app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
         }
@@ -518,7 +523,12 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.is_pointer_button_down_on() && app.mouse_notes.insert(midi) {
+        // 只认左键：`is_pointer_button_down_on()` 不区分按键，中键按在琴键上
+        // 也会被当成「按住了一个音」。
+        if resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_down())
+            && app.mouse_notes.insert(midi)
+        {
             app.note_on(midi, app.note_velocity);
             app.pressed_key = Some((midi, now));
         }

@@ -312,7 +312,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             super::trace::trace(format!("section[{i}]: double_clicked（egui）"));
             rename_section = Some(i);
         }
-        if resp.drag_started()
+        if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
@@ -325,7 +325,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 start_bar: *sec_bar,
             });
         }
-        if resp.dragged()
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let Some(drag) = app.marker_drag.clone()
             && drag.marker == super::Marker::Section(i)
             && let Some(ptr) = resp.interact_pointer_pos()
@@ -506,7 +506,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CYAN,
             0.3,
         );
-        if resp.drag_started()
+        if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
@@ -518,7 +518,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 start_bar: *chord_bar,
             });
         }
-        if resp.dragged()
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let Some(drag) = app.marker_drag.clone()
             && drag.marker == super::Marker::Chord(i)
             && let Some(ptr) = resp.interact_pointer_pos()
@@ -686,7 +686,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 });
             }
             if !recording_clip
-                && resp.drag_started()
+                && resp.drag_started_by(egui::PointerButton::Primary)
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let mode = if ptr.x >= r.right() - 7.0 {
@@ -709,7 +709,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 });
             }
             if !recording_clip
-                && resp.dragged()
+                && resp.dragged_by(egui::PointerButton::Primary)
                 && let Some(drag) = app.clip_drag.clone()
                 && drag.track == ti
                 && drag.clip == ci
@@ -971,8 +971,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         if on_fader && resp.double_clicked() {
             app.push_undo();
             app.set_track_volume(ti, 1.0);
-        } else if on_fader && (resp.dragged() || resp.clicked()) {
-            if resp.drag_started() || resp.clicked() {
+        } else if on_fader && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) {
+            if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
                 app.push_undo();
             }
             let ptr = resp.interact_pointer_pos().unwrap_or(vol_bg.center());
@@ -1074,7 +1074,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             .max(MIN_THUMB)
             .min(vh);
         let travel = (vh - thumb_h).max(1.0);
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             let dy = ui.input(|i| i.pointer.delta().y);
             app.scroll_y = (app.scroll_y + dy * max_scroll_y / travel).clamp(0.0, max_scroll_y);
@@ -1083,7 +1083,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if resp.clicked()
-            && !resp.dragged()
+            && !resp.dragged_by(egui::PointerButton::Primary)
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             let t = ((ptr.y - track_area.top() - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
@@ -1096,7 +1096,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             Vec2::new(bar_rect.width() - 3.0, thumb_h),
         );
         full_p.rect_filled(bar_rect, CornerRadius::ZERO, BG1);
-        let hot = resp.hovered() || resp.dragged();
+        let hot = resp.hovered() || resp.dragged_by(egui::PointerButton::Primary);
         full_p.rect_filled(
             thumb,
             CornerRadius::same(4),
@@ -1120,7 +1120,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             .max(MIN_THUMB)
             .min(lane_w);
         let travel = (lane_w - thumb_w).max(1.0);
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             let dx = ui.input(|i| i.pointer.delta().x);
             app.scroll_x = (app.scroll_x + dx * max_scroll / travel).clamp(0.0, max_scroll);
@@ -1129,7 +1129,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if resp.clicked()
-            && !resp.dragged()
+            && !resp.dragged_by(egui::PointerButton::Primary)
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             let t = ((ptr.x - lane_left - thumb_w / 2.0) / travel).clamp(0.0, 1.0);
@@ -1142,7 +1142,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             Vec2::new(thumb_w, bar_rect.height() - 3.0),
         );
         full_p.rect_filled(bar_rect, CornerRadius::ZERO, BG1);
-        let hot = resp.hovered() || resp.dragged();
+        let hot = resp.hovered() || resp.dragged_by(egui::PointerButton::Primary);
         full_p.rect_filled(
             thumb,
             CornerRadius::same(4),
@@ -1178,7 +1178,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             .map(|marker| (marker, pos));
     }
     // 松开：位移够小才算一次点击；两下点击落在同一块上、间隔在窗口内才算双击。
-    if ui.input(|i| i.pointer.any_released())
+    if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         && let Some((marker, down_at)) = app.marker_press.take()
         && let Some(up_at) = pointer
         && (up_at - down_at).length() <= 6.0
@@ -1336,10 +1336,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 顶部拖动条
     let grip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 5.0));
     let resp = ui.interact(grip, ui.scope_id().with("ce_grip"), Sense::drag());
-    if resp.hovered() || resp.dragged() {
+    if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
-    if resp.dragged() {
+    if resp.dragged_by(egui::PointerButton::Primary) {
         let dy = ui.input(|i| i.pointer.delta().y);
         app.editor_h = (app.editor_h - dy).clamp(150.0, 620.0);
     }
@@ -1350,7 +1350,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     p.rect_filled(
         grip_line,
         CornerRadius::same(1),
-        if resp.hovered() || resp.dragged() {
+        if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) {
             ACCENT
         } else {
             BORDER_HI
@@ -1481,7 +1481,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
         let resp = widgets::slider(ui, slider, "ce_velocity", &mut velocity, 1.0, 127.0);
         let value = velocity.round().clamp(1.0, 127.0) as u8;
-        if resp.drag_started() || resp.clicked() {
+        if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
             app.push_undo();
         }
         if value != notes[index].velocity
@@ -1498,7 +1498,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
-        if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
+        if resp.drag_stopped() || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary)) {
             header_rebuild = true;
         }
         text(
@@ -1639,13 +1639,13 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         ui.scope_id().with("ce_timeline"),
         Sense::click_and_drag(),
     );
-    if timeline_resp.dragged() {
+    if timeline_resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     } else if timeline_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     // 左键按下定位、按住拖动连续移动游标；平移归中键（见下面那段）。
-    if (timeline_resp.clicked() || timeline_resp.dragged())
+    if (timeline_resp.clicked() || timeline_resp.dragged_by(egui::PointerButton::Primary))
         && let Some(ptr) = timeline_resp.interact_pointer_pos()
     {
         let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
@@ -1946,7 +1946,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 delete_selected = true;
             }
         });
-        if resp.drag_started() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             let Some(ptr) = resp.interact_pointer_pos() else {
                 continue;
             };
@@ -1980,7 +1980,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 changed: false,
             });
         }
-        if resp.dragged()
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let Some(drag) = app.note_drag.clone()
             && drag.note == index
             && let Some(ptr) = resp.interact_pointer_pos()
@@ -2014,7 +2014,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 
     // ---- 框选：Shift+空白拖动起框，松手时按矩形选中音符 ----
-    if grid_resp.drag_started()
+    if grid_resp.drag_started_by(egui::PointerButton::Primary)
         && shift_held
         && let Some(ptr) = grid_resp.interact_pointer_pos()
     {
@@ -2084,7 +2084,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 
     if !shift_held
-        && (grid_resp.drag_started() || grid_resp.clicked())
+        && (grid_resp.drag_started_by(egui::PointerButton::Primary) || grid_resp.clicked())
         && let Some(ptr) = grid_resp.interact_pointer_pos()
         && grid.contains(ptr)
     {
@@ -2119,7 +2119,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             if let Some(index) = created {
                 app.select_note(index);
                 app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
-                if grid_resp.drag_started() {
+                if grid_resp.drag_started_by(egui::PointerButton::Primary) {
                     app.note_draw = Some(super::NoteDraw {
                         track: editor_ti,
                         clip: editor_ci,
@@ -2203,12 +2203,12 @@ fn piano_pan_vertical(
     pitch_limits: (f32, f32),
     sem_h: f32,
 ) {
-    if resp.dragged() {
+    if resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if app.note_drag.is_some() || app.note_draw.is_some() || !resp.dragged() {
+    if app.note_drag.is_some() || app.note_draw.is_some() || !resp.dragged_by(egui::PointerButton::Primary) {
         return;
     }
 
@@ -2310,12 +2310,14 @@ fn zoom_time_axis(app: &mut App, pointer_x: f32, lane_left: f32, lane_right: f32
 /// 结果是「想定位却把整条时间轴拖走了」——两个手势不该挤在同一个按键上。
 fn pan_or_seek(app: &mut App, ui: &mut Ui, resp: &egui::Response, lane_left: f32, bar: f32) {
     let bars = data::project_bars(&app.project) as f32;
-    if resp.dragged() {
+    // 只认左键：`Response::dragged()` 不区分按键，中键平移时间轴时它也是 true，
+    // 拿它做定位判定就等于「中键拖时间轴，游标跟着跑」。
+    if resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if (resp.clicked() || resp.dragged())
+    if (resp.clicked() || resp.dragged_by(egui::PointerButton::Primary))
         && let Some(pointer) = resp.interact_pointer_pos()
         && bar > 0.0
     {
@@ -2512,16 +2514,16 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
         (&body_resp, super::LoopDragMode::Move),
     ] {
         let Some(ptr) = resp.interact_pointer_pos() else {
-            if resp.dragged() {
+            if resp.dragged_by(egui::PointerButton::Primary) {
                 ui.ctx().request_repaint();
             }
             continue;
         };
         let bar_at = |x: f32| (x - lane_left + scroll) / bar.max(1e-6);
-        if resp.hovered() || resp.dragged() {
+        if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        if resp.drag_started() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             app.push_undo();
             app.loop_drag = Some(super::LoopDrag {
                 mode,
@@ -2530,7 +2532,7 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
                 end,
             });
         }
-        if resp.dragged()
+        if resp.dragged_by(egui::PointerButton::Primary)
             && let Some(drag) = app.loop_drag
             && drag.mode == mode
         {
