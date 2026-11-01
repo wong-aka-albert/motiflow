@@ -262,6 +262,9 @@ pub struct App {
     pub clip_drag: Option<ClipDrag>,
     pub clip_clipboard: Option<core::Clip>,
     pub snap_beats: f32,
+    /// 录音停止/预览时把音符量化到吸附网格。播放菜单里的开关，默认关
+    /// （不改动用户实际弹出来的东西，想要对齐才自己打开）。
+    pub record_quantize: bool,
 
     /// 重建音频引擎需要保留的配置/音色路径。
     pub audio_options: EngineOptions,
@@ -547,6 +550,7 @@ impl App {
             clip_drag: None,
             clip_clipboard: None,
             snap_beats: 0.25,
+            record_quantize: false,
             audio_options,
             monitor_track,
             meters: Meters::default(),
@@ -1091,6 +1095,13 @@ impl App {
         }
     }
 
+    /// 录音量化的网格：开关关着返回 `None`（不做任何改动）。
+    /// 网格直接取吸附档位，避免出现「吸附 1/8、量化 1/16」这种两套设定。
+    fn record_quantize_grid(&self) -> Option<Tick> {
+        self.record_quantize
+            .then(|| data::beats_to_ticks(self.snap_beats))
+    }
+
     /// 录音中把已收到的事件实时写进临时 clip；只改 UI 工程，不重建音频，
     /// 所以不会打断正在录的播放。停止时才把它变成正式 clip。
     fn update_recording_clip(&mut self) {
@@ -1126,6 +1137,7 @@ impl App {
             bar_ticks,
             data::project_bars(&self.project),
             id,
+            self.record_quantize_grid(),
         );
         let Some(clip) = self
             .project
@@ -1388,6 +1400,7 @@ impl App {
             bar_ticks,
             data::project_bars(&self.project),
             clip_id,
+            self.record_quantize_grid(),
         );
         if clip.notes.is_empty() {
             if let Some((ti, ci)) = preview_clip
@@ -1434,7 +1447,14 @@ impl App {
         self.selected_note = None;
         self.note_draw = None;
         self.rebuild_audio();
-        self.status_hint = format!("录音完成：{note_count} 个音符 · {len_bars} 小节");
+        self.status_hint = format!(
+            "录音完成：{note_count} 个音符 · {len_bars} 小节{}",
+            if self.record_quantize {
+                format!(" · 已量化到 {} 拍", self.snap_beats)
+            } else {
+                String::new()
+            }
+        );
     }
 
     pub fn push_undo(&mut self) {
@@ -2378,6 +2398,7 @@ fn recording_clip_from_events(
     bar_ticks: i64,
     project_bars: usize,
     id: core::ClipId,
+    quantize: Option<Tick>,
 ) -> core::Clip {
     let bar_ticks = bar_ticks.max(1);
     let start_bar = ((record_start.0.div_euclid(bar_ticks)).max(0) as usize)
@@ -2395,6 +2416,18 @@ fn recording_clip_from_events(
             velocity: note.velocity,
             length: note.length.max(Tick(1)),
         });
+    }
+    // 量化在 clip 内坐标里做：clip 起点对齐小节线，所以网格也是小节对齐的。
+    // 量化后音符可能变长/变短，clip 长度要按量化后的终止位置重算一遍。
+    if let Some(grid) = quantize {
+        arranger_core::quantize::quantize_notes(&mut clip_notes, grid);
+        if let Some(last) = clip_notes
+            .iter()
+            .map(|note| note.at.0 + note.length.0)
+            .max()
+        {
+            end_tick = end_tick.max(clip_start.0 + last);
+        }
     }
     let bars = ((end_tick - clip_start.0 + bar_ticks - 1) / bar_ticks).max(1) as usize;
     let len_bars = bars.min(project_bars.saturating_sub(start_bar).max(1));
@@ -2726,11 +2759,66 @@ mod tests {
     }
 
     #[test]
+    fn recording_clip_keeps_raw_timestamps_when_quantize_is_off() {
+        let events = [
+            event(100, LiveEventKind::NoteOn, 60),
+            event(500, LiveEventKind::NoteOff, 60),
+        ];
+        let clip = recording_clip_from_events(
+            &events,
+            Tick(0),
+            Tick(1_920),
+            3_840,
+            4,
+            core::ClipId(1),
+            None,
+        );
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].at, Tick(100));
+        assert_eq!(clip.notes[0].length, Tick(400));
+        assert_eq!(clip.length, Tick(3_840));
+    }
+
+    #[test]
+    fn recording_clip_snaps_notes_onto_the_quantize_grid() {
+        let events = [
+            event(100, LiveEventKind::NoteOn, 60),
+            event(500, LiveEventKind::NoteOff, 60),
+            event(1_000, LiveEventKind::NoteOn, 64),
+            event(1_300, LiveEventKind::NoteOff, 64),
+        ];
+        let clip = recording_clip_from_events(
+            &events,
+            Tick(0),
+            Tick(1_920),
+            3_840,
+            4,
+            core::ClipId(1),
+            Some(Tick(240)),
+        );
+        // 100 → 0，终点 500 → 480（长度 480）；1000 → 960，终点 1300 → 1200（长度 240）。
+        assert_eq!(
+            clip.notes
+                .iter()
+                .map(|note| (note.at.0, note.length.0))
+                .collect::<Vec<_>>(),
+            vec![(0, 480), (960, 240)]
+        );
+    }
+
+    #[test]
     fn recording_clip_is_visible_while_note_is_still_held() {
         // 录音预览：note 还没松开时，也要以当前播放头为结尾出现在 clip 里。
         let events = [event(120, LiveEventKind::NoteOn, 60)];
-        let clip =
-            recording_clip_from_events(&events, Tick::ZERO, Tick(960), 3840, 8, core::ClipId(1));
+        let clip = recording_clip_from_events(
+            &events,
+            Tick::ZERO,
+            Tick(960),
+            3840,
+            8,
+            core::ClipId(1),
+            None,
+        );
         assert_eq!(clip.start, Tick::ZERO);
         assert_eq!(clip.length, Tick(3840));
         assert_eq!(clip.notes.len(), 1);
@@ -2752,6 +2840,7 @@ mod tests {
             3840,
             8,
             core::ClipId(2),
+            None,
         );
         assert_eq!(clip.start, Tick(3840));
         assert_eq!(clip.length, Tick(3840));

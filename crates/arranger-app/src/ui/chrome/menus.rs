@@ -412,6 +412,7 @@ fn play_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         MenuItem::row("跳到结尾", ""),
         MenuItem::tick("循环", app.loop_on).after_sep(),
         MenuItem::tick("节拍器", app.metro_on),
+        MenuItem::tick("录音后量化（吸附网格）", app.record_quantize),
         MenuItem::row(
             if app.recording {
                 "停止录音"
@@ -432,6 +433,14 @@ fn play_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         3 => app.seek_end(),
         4 => app.toggle_loop(),
         5 => app.toggle_metronome(),
+        6 => {
+            app.record_quantize = !app.record_quantize;
+            app.status_hint = if app.record_quantize {
+                format!("录音后量化：开（{} 拍网格）", app.snap_beats)
+            } else {
+                "录音后量化：关".to_owned()
+            };
+        }
         _ => app.toggle_recording(),
     }
     ctx.request_repaint();
