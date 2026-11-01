@@ -244,7 +244,7 @@ enum Instrument {
 剩余：
 
 - [ ] 未保存关闭提示 / 放弃确认、最近工程列表；
-- [ ] 实机声卡听音确认（显示器开启后复测）；
+- [x] 实机声卡听音确认（默认设备出声，4 轨 warm_pad 同时播放不爆音）；
 - [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM）。
 
 **出口**：`cargo run -p arranger-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
