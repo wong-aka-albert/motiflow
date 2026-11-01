@@ -1,7 +1,7 @@
 //! 编排区（标尺 / 段落 / 和弦 / 轨道 / 片段 / 播放头）和钢琴卷帘。
 
 use arranger_core::project as core;
-use arranger_core::time::Tick;
+use arranger_core::time::{PPQ, Tick};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2,
 };
@@ -419,7 +419,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     app.editor_pitch_offset = 0.0;
                 }
                 app.editor_clip = (ti, ci);
-                app.selected_note = None;
+                app.clear_note_selection();
                 app.note_draw = None;
                 app.status_hint = format!(
                     "选中片段：{} · {} · 双击打开，Delete 删除，Ctrl+C/V 复制粘贴",
@@ -447,7 +447,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     app.editor_pitch_offset = 0.0;
                 }
                 app.editor_clip = (ti, ci);
-                app.selected_note = None;
+                app.clear_note_selection();
                 app.note_draw = None;
                 ui.ctx().request_repaint();
             }
@@ -1081,7 +1081,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         (velocity_left - 8.0 - meta_x).max(20.0),
     );
 
-    if let Some(index) = app.selected_note.filter(|index| *index < notes.len()) {
+    let selected_notes = app.selected_note_indices();
+    if let Some(index) = selected_notes
+        .first()
+        .copied()
+        .filter(|index| *index < notes.len())
+    {
         text(
             &p,
             pos2(velocity_left, head.center().y),
@@ -1102,14 +1107,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             app.push_undo();
         }
         if value != notes[index].velocity
-            && let Some(note) = app
+            && let Some(clip) = app
                 .project
                 .tracks
                 .get_mut(editor_ti)
                 .and_then(|track| track.clips.get_mut(editor_ci))
-                .and_then(|clip| clip.notes.get_mut(index))
         {
-            note.velocity = value;
+            // 多选时一起改：选中一批音符调力度，是画鼓和改和弦时最常做的动作。
+            for index in &selected_notes {
+                if let Some(note) = clip.notes.get_mut(*index) {
+                    note.velocity = value;
+                }
+            }
         }
         if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
             header_rebuild = true;
@@ -1422,9 +1431,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     if draw_invalid {
         app.note_draw = None;
     }
-    if app.selected_note.is_some_and(|index| index >= notes.len()) {
-        app.selected_note = None;
+    if app.selected_notes.iter().any(|index| *index >= notes.len()) {
+        app.selected_notes.retain(|index| *index < notes.len());
     }
+    if let Some(marquee) = &app.note_marquee
+        && (marquee.track != editor_ti || marquee.clip != editor_ci)
+    {
+        app.note_marquee = None;
+    }
+
+    // 框选必须带修饰键：空白处单击/拖动仍然是画笔（README 里就是这么写的），
+    // Shift 让出「框」这个手势，不用为了框选去切工具模式。
+    let (shift_held, cmd_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
 
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut rebuild = false;
@@ -1432,13 +1450,20 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let step = app.snap_beats.max(0.0625);
     let zoom_x = app.editor_zoom_x;
     let zoom_y = sem_h;
-    let note_hit = |ptr: egui::Pos2| {
-        notes.iter().any(|note| {
-            let nx = grid.left() + data::ticks_to_beats(note.at) * zoom_x - scroll_x;
-            let nw = (data::ticks_to_beats(note.length) * zoom_x).max(2.0);
-            let ny = grid.bottom() - ((note.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
-            Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y)).contains(ptr)
-        })
+    let note_rect = |note: &core::Note| {
+        let nx = grid.left() + data::ticks_to_beats(note.at) * zoom_x - scroll_x;
+        let nw = (data::ticks_to_beats(note.length) * zoom_x).max(2.0);
+        let ny = grid.bottom() - ((note.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
+        Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y))
+    };
+    let note_hit = |ptr: egui::Pos2| notes.iter().any(|note| note_rect(note).contains(ptr));
+    // 拖动开始时记下原值：整组移动是把**同一个** delta 加到各自的快照上，
+    // 而不是每帧在当前值上累加（那样会越拖越快）。
+    let snapshot = |index: usize| super::NoteSnapshot {
+        index,
+        at_ticks: notes[index].at.0,
+        key: notes[index].key as i32,
+        length_ticks: notes[index].length.0,
     };
 
     // 音符
@@ -1461,7 +1486,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             ui.scope_id().with(("note", editor_ti, editor_ci, index)),
             Sense::click_and_drag(),
         );
-        let selected = app.selected_note == Some(index);
+        let selected = app.note_is_selected(index);
         let hot = pointer.is_some_and(|q| r.contains(q));
         let color = if hot {
             track_color.gamma_multiply(1.22)
@@ -1493,14 +1518,31 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         }
 
         // 左键/右键都先选中；右键再弹出菜单，删除走菜单或 Delete。
+        // Ctrl+左键 = 切换加选；已经选中的音符再点一下**不会**把整组打散，
+        // 否则框选完想整体拖动，一按就只剩一只了。
+        if resp.secondary_clicked() {
+            if !app.note_is_selected(index) {
+                app.select_note(index);
+            }
+        } else if resp.clicked() {
+            if ui.input(|i| i.modifiers.command) {
+                app.toggle_note_selection(index);
+            } else if !app.note_is_selected(index) {
+                app.select_note(index);
+            }
+        }
         if resp.clicked() || resp.secondary_clicked() {
-            app.selected_note = Some(index);
-            app.status_hint = format!(
-                "音符 {} · 第 {:.2} 拍 · 力度 {}",
-                index + 1,
-                note_beat,
-                n.velocity
-            );
+            let count = app.selected_note_indices().len();
+            app.status_hint = if count > 1 {
+                format!("已选中 {count} 个音符 · 拖一只整组一起动")
+            } else {
+                format!(
+                    "音符 {} · 第 {:.2} 拍 · 力度 {}",
+                    index + 1,
+                    note_beat,
+                    n.velocity
+                )
+            };
         }
         resp.context_menu(|ui| {
             if ui.button("删除音符（Delete）").clicked() {
@@ -1516,17 +1558,28 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             } else {
                 super::NoteDragMode::Move
             };
+            let group: Vec<super::NoteSnapshot> = if mode == super::NoteDragMode::Resize {
+                // 改长只作用于抓住的那一只：一组音符一起改长没有意义。
+                app.select_note(index);
+                vec![snapshot(index)]
+            } else if app.note_is_selected(index) && app.selected_note_indices().len() > 1 {
+                // 拖的是已选中的一批 → 整组一起动。
+                app.selected_note_indices()
+                    .into_iter()
+                    .map(snapshot)
+                    .collect()
+            } else {
+                app.select_note(index);
+                vec![snapshot(index)]
+            };
             app.push_undo();
-            app.selected_note = Some(index);
             app.note_drag = Some(super::NoteDrag {
                 track: editor_ti,
                 clip: editor_ci,
                 note: index,
                 mode,
                 start_pointer: ptr,
-                start_beat: note_beat,
-                start_len: note_len,
-                start_pitch: n.key as i32,
+                group,
                 changed: false,
             });
         }
@@ -1537,57 +1590,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         {
             let delta_beats = ((ptr.x - drag.start_pointer.x) / zoom_x / step).round() * step;
             let delta_pitch = (-(ptr.y - drag.start_pointer.y) / zoom_y).round() as i32;
-            if let Some(note) = app
-                .project
-                .tracks
-                .get_mut(editor_ti)
-                .and_then(|track| track.clips.get_mut(editor_ci))
-                .and_then(|clip| clip.notes.get_mut(index))
+            if drag_notes(app, &drag, delta_beats, delta_pitch, step, clip_beats)
+                && let Some(current) = &mut app.note_drag
             {
-                let current_beat = data::ticks_to_beats(note.at);
-                let current_len = data::ticks_to_beats(note.length);
-                let (mut new_beat, mut new_len, mut new_pitch) =
-                    (current_beat, current_len, note.key as i32);
-                let mut rebase = None;
-                match drag.mode {
-                    super::NoteDragMode::Move => {
-                        let desired_beat = snap(drag.start_beat + delta_beats, step);
-                        let desired_pitch = drag.start_pitch + delta_pitch;
-                        let max_beat = (clip_beats - current_len).max(0.0);
-                        new_beat = desired_beat.clamp(0.0, max_beat);
-                        new_pitch = desired_pitch.clamp(0, 127);
-                        if (new_beat - desired_beat).abs() > 1e-6 || new_pitch != desired_pitch {
-                            rebase = Some((new_beat, new_pitch, new_len));
-                        }
-                    }
-                    super::NoteDragMode::Resize => {
-                        let desired_len = snap(drag.start_len + delta_beats, step);
-                        let max_len = (clip_beats - current_beat).max(step);
-                        new_len = desired_len.clamp(step, max_len);
-                        if (new_len - desired_len).abs() > 1e-6 {
-                            rebase = Some((new_beat, new_pitch, new_len));
-                        }
-                    }
-                }
-                note.at = data::beats_to_ticks(new_beat);
-                note.length = data::beats_to_ticks(new_len).max(Tick(1));
-                note.key = new_pitch.clamp(0, 127) as u8;
-                if ((new_beat - drag.start_beat).abs() > 1e-4
-                    || (new_len - drag.start_len).abs() > 1e-4
-                    || new_pitch != drag.start_pitch)
-                    && let Some(current) = &mut app.note_drag
-                {
-                    current.changed = true;
-                }
-                // 到边界后把拖动原点挪到当前值/指针，避免积累不可见位移。
-                if let Some((beat, pitch, len)) = rebase
-                    && let Some(current) = &mut app.note_drag
-                {
-                    current.start_pointer = ptr;
-                    current.start_beat = beat;
-                    current.start_pitch = pitch;
-                    current.start_len = len;
-                }
+                current.changed = true;
             }
         }
         if resp.drag_stopped()
@@ -1610,6 +1616,62 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         rebuild |= drag.changed;
     }
 
+    // ---- 框选：Shift+空白拖动起框，松手时按矩形选中音符 ----
+    if grid_resp.drag_started()
+        && shift_held
+        && let Some(ptr) = grid_resp.interact_pointer_pos()
+    {
+        let anchor = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|pos| grid.contains(*pos))
+            .unwrap_or(ptr);
+        if !note_hit(anchor) {
+            app.note_marquee = Some(super::NoteMarquee {
+                track: editor_ti,
+                clip: editor_ci,
+                start: anchor,
+                current: ptr,
+                // Ctrl+Shift+拖 = 在原有选中上并集。
+                additive: cmd_held,
+            });
+        }
+    }
+    if let Some(marquee) = &mut app.note_marquee {
+        if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+            marquee.current = ptr;
+        }
+        let box_rect = Rect::from_two_pos(marquee.start, marquee.current);
+        grid_p.rect_filled(box_rect, CornerRadius::same(2), rgba(0x4c9aff, 0.14));
+        grid_p.rect_stroke(
+            box_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        ui.ctx().request_repaint();
+    }
+    if !ui.input(|i| i.pointer.primary_down())
+        && let Some(marquee) = app.note_marquee.take()
+    {
+        let box_rect = Rect::from_two_pos(marquee.start, marquee.current);
+        let hit: Vec<usize> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note_rect(note).intersects(box_rect))
+            .map(|(index, _)| index)
+            .collect();
+        if marquee.additive {
+            for index in hit {
+                app.selected_notes.insert(index);
+            }
+        } else {
+            app.selected_notes = hit.into_iter().collect();
+        }
+        app.status_hint = format!("框选：{} 个音符", app.selected_note_indices().len());
+        ui.ctx().request_repaint();
+    }
+
     // 主网格：空白处单击/拖动画音符。平移只在顶部时间轴和左侧键列上。
     if grid_resp.hovered()
         && let Some(ptr) = pointer
@@ -1624,7 +1686,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         rebuild = true;
     }
 
-    if (grid_resp.drag_started() || grid_resp.clicked())
+    if !shift_held
+        && (grid_resp.drag_started() || grid_resp.clicked())
         && let Some(ptr) = grid_resp.interact_pointer_pos()
         && grid.contains(ptr)
     {
@@ -1657,7 +1720,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 created = Some(clip.notes.len() - 1);
             }
             if let Some(index) = created {
-                app.selected_note = Some(index);
+                app.select_note(index);
                 app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
                 if grid_resp.drag_started() {
                     app.note_draw = Some(super::NoteDraw {
@@ -1703,28 +1766,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     {
         delete_selected = true;
     }
-    if delete_selected && let Some(index) = app.selected_note {
-        let exists = app
-            .project
-            .tracks
-            .get(editor_ti)
-            .and_then(|track| track.clips.get(editor_ci))
-            .is_some_and(|clip| index < clip.notes.len());
-        if exists {
-            app.push_undo();
-            if let Some(clip) = app
-                .project
-                .tracks
-                .get_mut(editor_ti)
-                .and_then(|track| track.clips.get_mut(editor_ci))
-            {
-                clip.notes.remove(index);
-            }
-            app.selected_note = None;
-            app.note_drag = None;
-            app.status_hint = "已删除音符".to_owned();
-            rebuild = true;
-        }
+    if delete_selected && app.delete_selected_notes() > 0 {
+        // 音频重建统一放到帧末：这里正处在画帧中间。
+        rebuild = true;
     }
 
     if rebuild || header_rebuild {
@@ -1826,9 +1870,118 @@ fn note_name(pitch: i32) -> String {
     )
 }
 
+/// 整组左右能走的位移范围：最左那只不能出左边，最右那只的尾巴不能出右边。
+///
+/// 逐只钳制会把和弦「压扁」——边上一只贴到 0 就停住、里面那几只继续走，
+/// 所以必须先算整组能走多远，再把同一个位移夹进去。
+fn group_delta_ticks(group: &[super::NoteSnapshot], delta_ticks: i64, clip_ticks: i64) -> i64 {
+    let min_at = group.iter().map(|item| item.at_ticks).min().unwrap_or(0);
+    let max_end = group
+        .iter()
+        .map(|item| item.at_ticks + item.length_ticks.max(1))
+        .max()
+        .unwrap_or(0);
+    delta_ticks.clamp(-min_at, (clip_ticks - max_end).max(-min_at))
+}
+
+/// 整组的音高位移范围：最高/最低那只都不出 0..=127。
+fn group_delta_pitch(group: &[super::NoteSnapshot], delta_pitch: i32) -> i32 {
+    let min_key = group.iter().map(|item| item.key).min().unwrap_or(0);
+    let max_key = group.iter().map(|item| item.key).max().unwrap_or(127);
+    delta_pitch.clamp(-min_key, 127 - max_key)
+}
+
+/// 把一次拖动位移应用到整组音符上，返回「这次拖动是否真的改变了什么」。
+///
+/// - 位移先按整组能走的范围收紧再下发。逐只钳制会把一组音符「压扁」：
+///   边上一只贴到 0 就停住、里面那几只继续走，和弦就散了。
+/// - 每帧都是「快照 + delta」重算，不在当前值上累加——否则拖动会越拖越快。
+fn drag_notes(
+    app: &mut App,
+    drag: &super::NoteDrag,
+    delta_beats: f32,
+    delta_pitch: i32,
+    step: f32,
+    clip_beats: f32,
+) -> bool {
+    let group = drag.group.as_slice();
+    if group.is_empty() {
+        return false;
+    }
+    let clip_ticks = (clip_beats as f64 * PPQ as f64).round() as i64;
+    let Some(clip) = app
+        .project
+        .tracks
+        .get_mut(drag.track)
+        .and_then(|track| track.clips.get_mut(drag.clip))
+    else {
+        return false;
+    };
+    match drag.mode {
+        super::NoteDragMode::Move => {
+            let delta_ticks =
+                group_delta_ticks(group, (delta_beats as f64 * PPQ as f64).round() as i64, clip_ticks);
+            let pitch = group_delta_pitch(group, delta_pitch);
+            for item in group {
+                if let Some(note) = clip.notes.get_mut(item.index) {
+                    note.at = Tick(item.at_ticks + delta_ticks);
+                    note.key = (item.key + pitch).clamp(0, 127) as u8;
+                }
+            }
+            delta_ticks != 0 || pitch != 0
+        }
+        super::NoteDragMode::Resize => {
+            // 改长只作用于抓住的那一只，其余选中的音符不动。
+            let Some(item) = group.first() else {
+                return false;
+            };
+            let start_beat = data::ticks_to_beats(Tick(item.at_ticks));
+            let desired = snap(data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats, step);
+            let max_len = (clip_beats - start_beat).max(step);
+            let length = data::beats_to_ticks(desired.clamp(step, max_len)).max(Tick(1));
+            if let Some(note) = clip.notes.get_mut(item.index) {
+                note.length = length;
+            }
+            length.0 != item.length_ticks
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(index: usize, at_ticks: i64, key: i32, length_ticks: i64) -> super::super::NoteSnapshot {
+        super::super::NoteSnapshot {
+            index,
+            at_ticks,
+            key,
+            length_ticks,
+        }
+    }
+
+    /// 整组位移要在「最左不出头、最右不越尾」处一起停住——
+    /// 这正是逐只钳制会把和弦压扁的地方。
+    #[test]
+    fn group_delta_keeps_the_whole_chord_inside_the_clip() {
+        let group = [item(0, 0, 60, 240), item(1, 480, 64, 240)];
+        // 片段 960 tick：最右那只尾巴在 720，往右最多还能走 240。
+        assert_eq!(group_delta_ticks(&group, 5_000, 960), 240);
+        // 最左那只已经在 0，往左一步都不能走。
+        assert_eq!(group_delta_ticks(&group, -300, 960), 0);
+        // 区间内的位移原样通行。
+        assert_eq!(group_delta_ticks(&group, 120, 960), 120);
+    }
+
+    #[test]
+    fn group_delta_pitch_stops_at_midi_range_as_a_whole() {
+        let group = [item(0, 0, 60, 240), item(1, 480, 72, 240)];
+        assert_eq!(group_delta_pitch(&group, 7), 7);
+        // 上面那只到 127 为止：72 + 55 = 127。
+        assert_eq!(group_delta_pitch(&group, 200), 55);
+        // 下面那只到 0 为止：60 - 60 = 0。
+        assert_eq!(group_delta_pitch(&group, -200), -60);
+    }
 
     /// 轨道头是"一个控件 + 按位置分派"：推子上的点击要能被认成推子操作，
     /// 名称行的点击不能。这里用无头 egui 真正跑一遍点击，验证这个前提。

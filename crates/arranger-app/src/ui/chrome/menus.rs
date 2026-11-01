@@ -350,6 +350,11 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         MenuItem::row("粘贴片段", "Ctrl+V").enabled_if(app.clip_clipboard.is_some()),
         MenuItem::row("再制片段", "Ctrl+D"),
         MenuItem::row("删除片段", "Delete"),
+        // 音符剪贴板和片段剪贴板是两回事：卷帘里有选中音符时 Ctrl+C/V 走这两个。
+        MenuItem::row("复制音符", "Ctrl+C")
+            .after_sep()
+            .enabled_if(!app.selected_note_indices().is_empty()),
+        MenuItem::row("粘贴音符", "Ctrl+V").enabled_if(!app.note_clipboard.is_empty()),
     ];
     let Some(index) = menu_popup(app, ctx, anchor, "edit_menu_area", 218.0, &items) else {
         return;
@@ -366,9 +371,15 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         4 => {
             app.duplicate_clip();
         }
-        _ => {
+        5 => {
             let (track, clip) = app.editor_clip;
             app.delete_clip_at(track, clip);
+        }
+        6 => {
+            app.copy_notes();
+        }
+        _ => {
+            app.paste_notes();
         }
     }
     ctx.request_repaint();

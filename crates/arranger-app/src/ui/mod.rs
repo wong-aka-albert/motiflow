@@ -16,7 +16,7 @@ pub(crate) mod storage;
 mod theme;
 mod widgets;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,10 +43,30 @@ pub struct NoteDrag {
     pub note: usize,
     pub mode: NoteDragMode,
     pub start_pointer: egui::Pos2,
-    pub start_beat: f32,
-    pub start_len: f32,
-    pub start_pitch: i32,
+    /// 拖动开始时被拖音符的原值。多选整体拖动时，每只都按自己的原值
+    /// 加**同一个**位移；只存主音符的话，重复累积会越拖越快。
+    pub group: Vec<NoteSnapshot>,
     pub changed: bool,
+}
+
+/// 拖动开始时某只音符的原值（tick 是片段内坐标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteSnapshot {
+    pub index: usize,
+    pub at_ticks: i64,
+    pub key: i32,
+    pub length_ticks: i64,
+}
+
+/// 卷帘里正在拉的框选矩形。选中不是工程状态，所以不压 undo。
+#[derive(Clone, Debug)]
+pub struct NoteMarquee {
+    pub track: usize,
+    pub clip: usize,
+    pub start: egui::Pos2,
+    pub current: egui::Pos2,
+    /// Ctrl 加选：并到原有选中上，而不是替换。
+    pub additive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,11 +276,17 @@ pub struct App {
     /// 编辑与撤销。
     pub undo_stack: Vec<core::Project>,
     pub redo_stack: Vec<core::Project>,
-    pub selected_note: Option<usize>,
+    /// 卷帘里选中的音符（片段内下标，升序）。多选是常态：画鼓、改和弦力度、
+    /// 整段挪动都要一次动一批，所以从一开始就用集合而不是 `Option<usize>`。
+    pub selected_notes: BTreeSet<usize>,
     pub note_drag: Option<NoteDrag>,
     pub note_draw: Option<NoteDraw>,
+    pub note_marquee: Option<NoteMarquee>,
     pub clip_drag: Option<ClipDrag>,
     pub clip_clipboard: Option<core::Clip>,
+    /// 音符剪贴板。和 `clip_clipboard` 互斥：同一时刻只有一个剪贴板，
+    /// 否则 Ctrl+V 该粘谁全靠猜。
+    pub note_clipboard: Vec<core::Note>,
     pub snap_beats: f32,
     /// 录音停止/预览时把音符量化到吸附网格。播放菜单里的开关，默认关
     /// （不改动用户实际弹出来的东西，想要对齐才自己打开）。
@@ -544,11 +570,13 @@ impl App {
             record_clip: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            selected_note: None,
+            selected_notes: BTreeSet::new(),
             note_drag: None,
             note_draw: None,
+            note_marquee: None,
             clip_drag: None,
             clip_clipboard: None,
+            note_clipboard: Vec::new(),
             snap_beats: 0.25,
             record_quantize: false,
             audio_options,
@@ -747,8 +775,9 @@ impl App {
             self.time_sig_popup = None;
             self.note_drag = None;
             self.note_draw = None;
+            self.note_marquee = None;
             self.clip_drag = None;
-            self.selected_note = None;
+            self.clear_note_selection();
         }
         if play {
             self.toggle_play();
@@ -777,16 +806,70 @@ impl App {
         {
             self.begin_track_rename(track);
         }
-        if copy && !self.recording && !self.note_selected_in_editor() {
-            self.copy_clip();
-        }
-        if (paste || duplicate) && !self.recording {
-            if paste {
-                self.paste_clip();
+        // Ctrl+C / Ctrl+V：卷帘里有选中音符时归音符，否则归片段。
+        // 两个剪贴板互斥（复制时清掉另一个），所以粘贴只看哪个有货。
+        if copy && !self.recording && !ctx.text_edit_focused() {
+            if self.note_selected_in_editor() {
+                self.copy_notes();
             } else {
-                self.duplicate_clip();
+                self.copy_clip();
             }
         }
+        if paste && !self.recording && !ctx.text_edit_focused() {
+            if self.note_clipboard.is_empty() {
+                self.paste_clip();
+            } else {
+                self.paste_notes();
+            }
+        }
+        if duplicate && !self.recording && !ctx.text_edit_focused() {
+            self.duplicate_clip();
+        }
+    }
+
+    // ------------------------------------------------------- 音符选择 / 剪贴板
+
+    /// 当前编辑片段里的音符数（没有片段时为 0）。
+    fn editor_note_count(&self) -> usize {
+        self.project
+            .tracks
+            .get(self.editor_clip.0)
+            .and_then(|track| track.clips.get(self.editor_clip.1))
+            .map_or(0, |clip| clip.notes.len())
+    }
+
+    /// 当前片段里仍然存在的选中音符下标（升序，越界的丢掉）。
+    ///
+    /// 下标是「片段内位置」，删/粘之后会整体平移，所以每次用之前都按当前
+    /// 音符数过一遍，不假设集合里的值还有效。
+    pub fn selected_note_indices(&self) -> Vec<usize> {
+        let count = self.editor_note_count();
+        self.selected_notes
+            .iter()
+            .copied()
+            .filter(|index| *index < count)
+            .collect()
+    }
+
+    pub fn clear_note_selection(&mut self) {
+        self.selected_notes.clear();
+    }
+
+    /// 单选一只：清掉其它，只留它。
+    pub fn select_note(&mut self, index: usize) {
+        self.selected_notes.clear();
+        self.selected_notes.insert(index);
+    }
+
+    /// Ctrl+点击音符：有就取消、没有就加进来。
+    pub fn toggle_note_selection(&mut self, index: usize) {
+        if !self.selected_notes.remove(&index) {
+            self.selected_notes.insert(index);
+        }
+    }
+
+    pub fn note_is_selected(&self, index: usize) -> bool {
+        self.selected_notes.contains(&index)
     }
 
     /// 卷帘开着、并且有音符选中时，Delete / Ctrl+C 归音符。
@@ -794,14 +877,136 @@ impl App {
     /// 音符自己的复制/删除在卷帘里做；这里只是别让片段抢走键——
     /// 用户看着选中的音符按 Ctrl+C，结果复制了整个片段，是最容易出的事故。
     fn note_selected_in_editor(&self) -> bool {
-        self.editor_open
-            && self.selected_note.is_some_and(|index| {
-                self.project
-                    .tracks
-                    .get(self.editor_clip.0)
-                    .and_then(|track| track.clips.get(self.editor_clip.1))
-                    .is_some_and(|clip| index < clip.notes.len())
+        self.editor_open && !self.selected_note_indices().is_empty()
+    }
+
+    /// 复制选中的音符。返回是否真的复制了。
+    ///
+    /// 复制音符会把片段剪贴板清空：两个剪贴板同时有内容时，Ctrl+V 粘哪个
+    /// 只能靠猜，不如让「最后一次复制」说了算。
+    pub fn copy_notes(&mut self) -> bool {
+        let (track_index, clip_index) = self.editor_clip;
+        let indices = self.selected_note_indices();
+        if indices.is_empty() {
+            self.status_hint = "没有选中音符".to_owned();
+            return false;
+        }
+        let Some(clip) = self
+            .project
+            .tracks
+            .get(track_index)
+            .and_then(|track| track.clips.get(clip_index))
+        else {
+            self.status_hint = "没有可复制的音符".to_owned();
+            return false;
+        };
+        let notes: Vec<core::Note> = indices
+            .iter()
+            .filter_map(|index| clip.notes.get(*index).cloned())
+            .collect();
+        if notes.is_empty() {
+            self.status_hint = "没有选中音符".to_owned();
+            return false;
+        }
+        self.status_hint = format!("已复制 {} 个音符", notes.len());
+        self.note_clipboard = notes;
+        self.clip_clipboard = None;
+        true
+    }
+
+    /// 把剪贴板里的音符粘到播放头位置（保持它们之间的相对间距）。
+    ///
+    /// 落点对齐到吸附网格，和画音符是同一套规矩；超出片段右边界的位置钳在
+    /// 最后一 tick，宁可挤在边上也不生成看不见的音符。
+    pub fn paste_notes(&mut self) -> bool {
+        if self.recording {
+            self.status_hint = "录音中不能编辑音符".to_owned();
+            return false;
+        }
+        if self.note_clipboard.is_empty() {
+            self.status_hint = "剪贴板是空的".to_owned();
+            return false;
+        }
+        let (track_index, clip_index) = self.editor_clip;
+        let bar_ticks = data::bar_ticks(&self.project);
+        let playhead_ticks = (self.playhead * bar_ticks as f32).round() as i64;
+        let Some(clip) = self
+            .project
+            .tracks
+            .get(track_index)
+            .and_then(|track| track.clips.get(clip_index))
+        else {
+            self.status_hint = "没有可粘贴到的片段".to_owned();
+            return false;
+        };
+        let clip_len = clip.length.0.max(1);
+        let clip_start = clip.start.0;
+        let grid = data::beats_to_ticks(self.snap_beats);
+        let anchor = arranger_core::quantize::quantize_tick(
+            Tick((playhead_ticks - clip_start).max(0)),
+            grid,
+        )
+        .0;
+        let base = self
+            .note_clipboard
+            .iter()
+            .map(|note| note.at.0)
+            .min()
+            .unwrap_or(0);
+        let pasted: Vec<core::Note> = self
+            .note_clipboard
+            .iter()
+            .map(|note| {
+                let mut copy = *note;
+                copy.at = Tick((anchor + (note.at.0 - base)).clamp(0, (clip_len - 1).max(0)));
+                copy
             })
+            .collect();
+
+        self.push_undo();
+        let count = pasted.len();
+        let mut first_new = 0;
+        if let Some(clip) = self
+            .project
+            .tracks
+            .get_mut(track_index)
+            .and_then(|track| track.clips.get_mut(clip_index))
+        {
+            first_new = clip.notes.len();
+            clip.notes.extend(pasted);
+        }
+        self.selected_notes = (first_new..first_new + count).collect();
+        self.rebuild_audio();
+        self.status_hint = format!("已粘贴 {count} 个音符");
+        true
+    }
+
+    /// 删除选中的音符，返回删掉几个。
+    ///
+    /// 不在这里重建音频：卷帘调它的时候正处在画帧中间，重建统一放到帧末。
+    pub fn delete_selected_notes(&mut self) -> usize {
+        let indices = self.selected_note_indices();
+        if indices.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        if let Some(clip) = self
+            .project
+            .tracks
+            .get_mut(self.editor_clip.0)
+            .and_then(|track| track.clips.get_mut(self.editor_clip.1))
+        {
+            for index in indices.iter().rev() {
+                if *index < clip.notes.len() {
+                    clip.notes.remove(*index);
+                }
+            }
+        }
+        self.clear_note_selection();
+        self.note_drag = None;
+        self.note_draw = None;
+        self.status_hint = format!("已删除 {} 个音符（Ctrl+Z 可撤销）", indices.len());
+        indices.len()
     }
 
     /// 复制当前编辑的片段。返回是否真的复制了。
@@ -818,6 +1023,8 @@ impl App {
             return false;
         };
         self.clip_clipboard = Some(original);
+        // 和音符剪贴板互斥：最后一次复制说了算。
+        self.note_clipboard.clear();
         self.status_hint = "已复制片段".to_owned();
         true
     }
@@ -918,7 +1125,7 @@ impl App {
                 // 删的是当前编辑的片段：让后面的片段顶上，没有就落到最后一个。
                 let remaining = self.project.tracks[track].clips.len();
                 self.editor_clip = (track, clip.min(remaining.saturating_sub(1)));
-                self.selected_note = None;
+                self.clear_note_selection();
                 self.note_drag = None;
                 self.note_draw = None;
             } else if editor_clip > clip {
@@ -1324,7 +1531,7 @@ impl App {
         self.editor_open = true;
         self.editor_scroll_x = 0.0;
         self.editor_pitch_offset = 0.0;
-        self.selected_note = None;
+        self.clear_note_selection();
         self.note_draw = None;
         self.selected_track = Some(index);
         self.recorded_events.clear();
@@ -1444,7 +1651,7 @@ impl App {
         self.selected_track = Some(ti);
         self.editor_clip = (ti, ci);
         self.editor_open = true;
-        self.selected_note = None;
+        self.clear_note_selection();
         self.note_draw = None;
         self.rebuild_audio();
         self.status_hint = format!(
@@ -1488,7 +1695,7 @@ impl App {
     }
 
     fn after_project_change(&mut self) {
-        self.selected_note = None;
+        self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
         let (track, clip) = self.editor_clip;
@@ -1696,7 +1903,7 @@ impl App {
         self.project_path = path;
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.selected_note = None;
+        self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
         self.clip_drag = None;
@@ -2072,7 +2279,7 @@ impl App {
         self.clip_drag = None;
         self.note_drag = None;
         self.note_draw = None;
-        self.selected_note = None;
+        self.clear_note_selection();
         self.rebuild_audio();
         self.status_hint = format!("已删除轨道：{}（Ctrl+Z 可撤销）", removed.name);
         true
