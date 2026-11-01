@@ -387,6 +387,9 @@ const METER_RELEASE: f32 = 0.12;
 /// 过载灯锁存的时长（秒）。瞬态削顶只有一帧，不锁存根本看不见。
 const CLIP_HOLD: f64 = 1.2;
 
+/// 上一次记进轨迹日志的声部数（只在变化时写，避免刷满日志）。
+static LAST_TRACED_VOICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
     fn update(&mut self, audio: Option<&AudioState>, now: f64) -> bool {
@@ -658,6 +661,12 @@ impl App {
             let tick = audio.engine.position();
             let bar_ticks = audio.project.meter.ts_at(tick).ticks_per_bar().max(1) as f32;
             self.playhead = tick.0 as f32 / bar_ticks;
+            // 验收用：声部数只在变化时记一行，用来判断「没声音」到底是引擎没发声，
+            // 还是引擎在发声而耳朵听不到（设备/路由问题）。
+            let voices = audio.engine.active_voices();
+            if voices != LAST_TRACED_VOICES.swap(voices, std::sync::atomic::Ordering::Relaxed) {
+                trace::trace(format!("voices={voices}"));
+            }
             if self.playing {
                 ctx.request_repaint();
             }
@@ -1448,6 +1457,10 @@ impl App {
             return;
         }
         let Some(audio) = &self.audio else {
+            trace::trace(format!(
+                "play: 被拒 · audio=None · error={:?}",
+                self.audio_error
+            ));
             if let Some(err) = &self.audio_error {
                 self.status_hint = format!("无法播放：{err}");
             }
@@ -1575,6 +1588,7 @@ impl App {
     pub fn start_recording(&mut self) {
         let Some(index) = self.armed_track.or(self.selected_track) else {
             self.status_hint = "录音前先选中一条轨道".to_owned();
+            trace::trace("record: start 被拒（没有选中轨）");
             return;
         };
         if index >= self.project.tracks.len() {
@@ -1582,11 +1596,13 @@ impl App {
         }
         let (track_id, position, bar_ticks) = {
             let Some(audio) = &self.audio else {
-                self.status_hint = self
+                let reason = self
                     .audio_error
                     .clone()
                     .map(|err| format!("无法录音：{err}"))
                     .unwrap_or_else(|| "无法录音：音频未就绪".to_owned());
+                trace::trace(format!("record: start 被拒（{reason}）"));
+                self.status_hint = reason;
                 return;
             };
             let position = audio.engine.position();
@@ -1696,6 +1712,12 @@ impl App {
             clip_id,
             self.record_quantize_grid(),
         );
+        trace::trace(format!(
+            "record: stop · events={} · notes={} · preview={preview_clip:?} · start={:?} · stop_at={stop_at:?}",
+            events.len(),
+            clip.notes.len(),
+            self.record_start
+        ));
         if clip.notes.is_empty() {
             if let Some((ti, ci)) = preview_clip
                 && let Some(track) = self.project.tracks.get_mut(ti)
@@ -1913,7 +1935,17 @@ impl App {
                 }
                 self.project = data::new_project();
                 self.replace_project(None);
-                self.status_hint = "新建工程（未保存）".to_owned();
+                // rebuild 失败时 status_hint 里是「音频重建失败：…」，别用这句把它盖掉——
+                // 盖掉的后果是用户看到一切正常、却怎么按都没声音。
+                if self.audio.is_some() {
+                    self.status_hint = "新建工程（未保存）".to_owned();
+                }
+                trace::trace(format!(
+                    "new_project: tracks={} audio={} hint={}",
+                    self.project.tracks.len(),
+                    self.audio.is_some(),
+                    self.status_hint
+                ));
             }
             PendingAction::Open(path) => {
                 self.open_project(&path);
@@ -2061,6 +2093,10 @@ impl App {
                 self.live = Some(engine.live_sender());
                 self.midi.set_sender(self.live.clone());
                 self.monitor_track = monitor;
+                trace::trace(format!(
+                    "rebuild: OK · monitor={monitor:?} · {:?}",
+                    engine.track_statuses()
+                ));
                 self.audio = Some(AudioState {
                     engine,
                     project: core_project,
@@ -2068,6 +2104,7 @@ impl App {
                 self.audio_error = None;
             }
             Err(err) => {
+                trace::trace(format!("rebuild: ERR · {err}"));
                 self.audio = None;
                 self.live = None;
                 self.midi.set_sender(None);
@@ -2194,12 +2231,14 @@ impl App {
                 .find(|status| status.id == track_id)
                 .map(|status| status.source.clone())
         });
+        trace::trace(format!(
+            "instrument: {name} → #{index} {track_name} · source={source:?}"
+        ));
         self.status_hint = match source {
             Some(SourceStatus::Sfizz { regions }) => {
                 format!("「{name}」→ {track_name}（{regions} regions）")
             }
-            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),
-            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
+            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
             _ => match &self.audio_error {
                 Some(err) => format!("「{name}」已写入工程，但音频没起来：{err}"),
                 None => format!("「{name}」→ {track_name}"),
