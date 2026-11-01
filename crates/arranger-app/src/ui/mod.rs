@@ -162,6 +162,9 @@ pub struct InlineEdit {
     /// 编排区/轨道头本身都是可点击控件，点完焦点可能停在别处，
     /// 输入就全跑到全局快捷键上了（实测按 Delete 会删片段）。
     pub focused: bool,
+    /// 打开时刻（egui 秒）。刚弹出的一小段时间内不响应「点外面/失焦」，
+    /// 否则双击的余波会把它当场提交掉——实机就是「输入框闪一下就没了」。
+    pub opened_at: f64,
 }
 
 /// 编排区里可横向拖动的标记。段落和和弦共用一套拖动逻辑。
@@ -324,6 +327,8 @@ pub struct App {
     pub time_sig_text: String,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
+    /// 本帧的 egui 时间（秒）。内联输入框用它算「打开多久了」。
+    pub now: f64,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -648,6 +653,7 @@ impl App {
             time_sig_popup: None,
             time_sig_text: String::new(),
             audio_stale: false,
+            now: 0.0,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -680,6 +686,7 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        self.now = ctx.input(|i| i.time);
         // 播放头归音频线程所有；UI 只读原子量，绝不再用 stable_dt 推进。
         if let Some(audio) = &self.audio {
             self.playing = audio.engine.is_playing();
@@ -2340,6 +2347,7 @@ impl App {
             text: name.clone(),
             rect: raw,
             focused: false,
+            opened_at: self.now,
         });
         self.status_hint = format!("重命名轨道：{name}");
     }
@@ -2370,6 +2378,7 @@ impl App {
             text: name.clone(),
             rect: self.inline_rect(raw, 96.0),
             focused: false,
+            opened_at: self.now,
         });
         self.status_hint = format!("重命名段落：{name}");
     }
@@ -2403,6 +2412,7 @@ impl App {
             text: symbol.clone(),
             rect: self.inline_rect(raw, 96.0),
             focused: false,
+            opened_at: self.now,
         });
         self.status_hint = format!("编辑和弦：{symbol}");
     }
