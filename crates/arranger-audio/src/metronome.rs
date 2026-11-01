@@ -39,6 +39,15 @@ impl Metronome {
         metronome
     }
 
+    /// 换拍号：改「一拍多少 tick」和「一小节几拍」，然后从 `at` 重新对齐拍点。
+    ///
+    /// 只改字段、不分配内存，可以在音频线程的块边界直接调用。
+    pub fn set_signature(&mut self, ts: TimeSignature, at: Tick) {
+        self.ticks_per_beat = ts.ticks_per_beat().max(1) as f64;
+        self.beats_per_bar = ts.numerator.max(1) as i64;
+        self.reset(at);
+    }
+
     /// 定位后同步到下一个拍点，避免跨段时漏拍/补拍。
     pub fn reset(&mut self, at: Tick) {
         self.click_left = 0;
@@ -120,6 +129,27 @@ mod tests {
         metronome.render(0.0, 512, 0.04, true, &mut left, &mut right);
         assert!(left.iter().any(|sample| sample.abs() > 0.01));
         assert!(right.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn signature_change_moves_the_beat_grid() {
+        let mut left = vec![0.0f32; 64];
+        let mut right = vec![0.0f32; 64];
+        // 4/4 的下一拍在 960；从 479 起渲染这一段不会有 click。
+        let mut four = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
+        four.render(479.0, 64, 0.04, true, &mut left, &mut right);
+        assert!(left.iter().all(|sample| *sample == 0.0));
+
+        // 换成 6/8：一拍 480 tick，同一段正好跨过拍点。
+        left.fill(0.0);
+        right.fill(0.0);
+        let mut six = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
+        six.set_signature(TimeSignature::new(6, 8), Tick::ZERO);
+        six.render(479.0, 64, 0.04, true, &mut left, &mut right);
+        assert!(
+            left.iter().any(|sample| sample.abs() > 0.01),
+            "6/8 的 480 tick 拍点没有 click"
+        );
     }
 
     #[test]

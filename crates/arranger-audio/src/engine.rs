@@ -17,11 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use arranger_core::project::{Instrument, Project, TrackId};
 use arranger_core::schedule::{EventKind, flatten_track};
-use arranger_core::time::Tick;
+use arranger_core::time::{Tick, TimeSignature};
 use arranger_sfizz::{SfizzLibrary, SfizzSynth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 
+use crate::limiter::Limiter;
 use crate::live::{LiveEventKind, LiveReceiver, LiveSender};
 use crate::metronome::Metronome;
 use crate::record::{RecordReceiver, RecordSender, RecordedEvent};
@@ -29,8 +30,11 @@ use crate::timeline::{Segment, TrackTimeline, Transport};
 
 /// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
 const MAX_BLOCK: usize = 512;
-/// 混音总线保留的余量，避免几轨叠加直接数字削顶。
-const MASTER_GAIN: f32 = 0.8;
+/// 主输出增益的默认值（线性，0.8 ≈ -1.9 dB）。
+///
+/// 这不是「安全余量」的魔法数：它只是主推子的初始位置，用户可以在设置/状态栏里改，
+/// 削顶由限幅器和过载灯负责。
+pub const DEFAULT_MASTER_GAIN: f32 = 0.8;
 /// 原子量发布间隔（frame）。UI 每帧读取，不需要每个采样都写。
 const PUBLISH_EVERY: u64 = 512;
 
@@ -132,7 +136,6 @@ impl std::error::Error for EngineError {
 }
 
 /// 音频线程与 UI 线程之间唯一的共享面。
-#[derive(Default)]
 struct Shared {
     playing: AtomicBool,
     /// 播放头，单位 tick × 1000。原子只能存整数，避免浮点原子。
@@ -174,6 +177,56 @@ struct Shared {
     record_track: AtomicU64,
     /// 暂停时要求音频线程立即 all_sound_off，连释放尾巴也不要继续。
     silence_pending: AtomicBool,
+    /// 主输出增益（线性），f32 以位模式存进原子量。
+    master_gain: AtomicU32,
+    /// 主总线限幅开关。
+    limiter_on: AtomicBool,
+    /// 自上次发布以来限幅器最多压了多少 dB（≤ 0，0 = 没压）。
+    limiter_gr_db: AtomicU32,
+    /// 播放中改速度：bpm × 1000，外加一个「有新值」标记。
+    tempo_milli: AtomicU64,
+    tempo_pending: AtomicBool,
+    /// 播放中改拍号：分子/分母，外加待应用标记。
+    meter_num: AtomicU32,
+    meter_den: AtomicU32,
+    meter_pending: AtomicBool,
+}
+
+impl Default for Shared {
+    /// 手写而不是 derive：主输出增益的默认值不是 0（0 会静音），
+    /// `AtomicU32::new(0.0.to_bits())` 恰恰是 0。
+    fn default() -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            pos_milli: AtomicU64::new(0),
+            seek_milli: AtomicU64::new(0),
+            seek_pending: AtomicBool::new(false),
+            seek_wrap: AtomicBool::new(false),
+            level_micros: AtomicU64::new(0),
+            master_peak_l: AtomicU32::new(0),
+            master_peak_r: AtomicU32::new(0),
+            track_peak: Vec::new(),
+            voices: AtomicU32::new(0),
+            metronome: AtomicBool::new(false),
+            loop_enabled: AtomicBool::new(false),
+            loop_pending: AtomicBool::new(false),
+            track_muted: Vec::new(),
+            track_solo: Vec::new(),
+            track_gain_l: Vec::new(),
+            track_gain_r: Vec::new(),
+            monitor_track: AtomicU64::new(0),
+            record_track: AtomicU64::new(0),
+            silence_pending: AtomicBool::new(false),
+            master_gain: AtomicU32::new(DEFAULT_MASTER_GAIN.to_bits()),
+            limiter_on: AtomicBool::new(false),
+            limiter_gr_db: AtomicU32::new(0.0f32.to_bits()),
+            tempo_milli: AtomicU64::new(0),
+            tempo_pending: AtomicBool::new(false),
+            meter_num: AtomicU32::new(4),
+            meter_den: AtomicU32::new(4),
+            meter_pending: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Shared {
@@ -451,6 +504,10 @@ struct Renderer {
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     metronome: Metronome,
+    /// 主总线限幅器。关掉时限幅路径整个跳过。
+    limiter: Limiter,
+    /// 自上次 publish 以来的最大增益衰减（dB，≤ 0）。
+    limiter_gr_db: f32,
     frames_since_publish: u64,
     level_acc: f32,
     /// 自上次 publish 以来的主输出峰值。
@@ -469,6 +526,7 @@ impl Renderer {
             }
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
+            self.limiter.reset();
             for track in &mut self.tracks {
                 track.reset(at);
                 track.all_sound_off();
@@ -482,6 +540,23 @@ impl Renderer {
             for track in &mut self.tracks {
                 track.reset(at);
                 track.all_sound_off();
+            }
+        }
+        // 播放中改速度/拍号：只改前进速率和节拍器网格，不动播放头、不重载音源。
+        if self.shared.tempo_pending.swap(false, Ordering::AcqRel) {
+            let bpm = self.shared.tempo_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+            if bpm > 0.0 {
+                self.transport.set_tempo(bpm);
+            }
+        }
+        if self.shared.meter_pending.swap(false, Ordering::AcqRel) {
+            let ts = TimeSignature::new(
+                self.shared.meter_num.load(Ordering::Relaxed) as u8,
+                self.shared.meter_den.load(Ordering::Relaxed) as u8,
+            );
+            if ts.is_valid() {
+                let at = Tick(self.transport.tick_f64().round() as i64);
+                self.metronome.set_signature(ts, at);
             }
         }
     }
@@ -670,14 +745,31 @@ impl Renderer {
             }
         }
 
+        // 主输出：增益 → 限幅 → 电平统计。
+        //
+        // 统计放在限幅之后，表上看到的就是真正送进设备的信号：限幅开着时
+        // 过载灯不会亮，因为它本来就不可能过 0 dBFS；限幅关着时不在这里夹，
+        // 让过载灯和设备的削顶都还能看见——偷偷夹掉等于替用户"解决"问题。
+        let master = f32::from_bits(self.shared.master_gain.load(Ordering::Relaxed));
+        let master = if master.is_finite() { master } else { 0.0 };
+        let limiter_on = self.shared.limiter_on.load(Ordering::Relaxed);
         for i in 0..frames {
-            let l = self.mix_l[i] * MASTER_GAIN;
-            let r = self.mix_r[i] * MASTER_GAIN;
+            let mut l = self.mix_l[i] * master;
+            let mut r = self.mix_r[i] * master;
+            if limiter_on {
+                (l, r) = self.limiter.process(l, r);
+            }
             self.mix_l[i] = l;
             self.mix_r[i] = r;
             self.level_acc += (l.abs() + r.abs()) * 0.5;
             self.peak_l = self.peak_l.max(l.abs());
             self.peak_r = self.peak_r.max(r.abs());
+        }
+        if limiter_on {
+            // 取每个块的最低压得量，跨块再取 min，直到下一次 publish。
+            self.limiter_gr_db = self
+                .limiter_gr_db
+                .min(self.limiter.take_gain_reduction_db());
         }
 
         self.frames_since_publish += frames as u64;
@@ -704,6 +796,10 @@ impl Renderer {
         self.shared
             .master_peak_r
             .store(self.peak_r.to_bits(), Ordering::Relaxed);
+        self.shared
+            .limiter_gr_db
+            .store(self.limiter_gr_db.to_bits(), Ordering::Relaxed);
+        self.limiter_gr_db = 0.0;
         for (index, track) in self.tracks.iter_mut().enumerate() {
             if let Some(slot) = self.shared.track_peak.get(index) {
                 slot.store(track.peak.to_bits(), Ordering::Relaxed);
@@ -819,6 +915,8 @@ impl Engine {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
+            limiter: Limiter::new(sample_rate),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -919,6 +1017,8 @@ impl Engine {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
+            limiter: Limiter::new(sample_rate),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1098,6 +1198,60 @@ impl Engine {
                 slot.store(r.to_bits(), Ordering::Release);
             }
         }
+    }
+
+    /// 主输出增益（线性）。0 = 静音，1.0 = 0 dB。
+    ///
+    /// 超过 1.0 是合法的（推子可以到 +6 dB），削顶由限幅器兜底。
+    pub fn set_master_gain(&self, gain: f32) {
+        if gain.is_finite() {
+            self.shared
+                .master_gain
+                .store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn master_gain(&self) -> f32 {
+        f32::from_bits(self.shared.master_gain.load(Ordering::Relaxed))
+    }
+
+    /// 开关主总线限幅。下一音频块生效。
+    pub fn set_limiter(&self, on: bool) {
+        self.shared.limiter_on.store(on, Ordering::Release);
+    }
+
+    pub fn limiter(&self) -> bool {
+        self.shared.limiter_on.load(Ordering::Relaxed)
+    }
+
+    /// 上一次发布周期（~10ms）里限幅器最多压了多少 dB（≤ 0，0 = 没压）。
+    pub fn limiter_gain_reduction_db(&self) -> f32 {
+        f32::from_bits(self.shared.limiter_gr_db.load(Ordering::Relaxed))
+    }
+
+    /// 播放中改速度：下一音频块起按新 BPM 前进，播放头位置不变、不重载音源。
+    pub fn set_tempo(&self, bpm: f64) {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
+        self.shared
+            .tempo_milli
+            .store((bpm * 1000.0).round() as u64, Ordering::Relaxed);
+        self.shared.tempo_pending.store(true, Ordering::Release);
+    }
+
+    /// 播放中改拍号：节拍器从当前位置按新拍号重新对齐拍点。
+    pub fn set_time_signature(&self, ts: TimeSignature) {
+        if !ts.is_valid() {
+            return;
+        }
+        self.shared
+            .meter_num
+            .store(ts.numerator as u32, Ordering::Relaxed);
+        self.shared
+            .meter_den
+            .store(ts.denominator as u32, Ordering::Relaxed);
+        self.shared.meter_pending.store(true, Ordering::Release);
     }
 
     pub fn metronome(&self) -> bool {
@@ -1454,6 +1608,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1506,6 +1662,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1526,6 +1684,106 @@ mod tests {
             .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
         assert!(peak_after < 1e-6, "暂停后仍有残留，peak={peak_after}");
         assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
+    }
+
+    /// 用节拍器的 click 当信号源：不依赖 sfizz/采样库，无设备也能跑。
+    fn click_renderer(project: &Project) -> (Arc<Shared>, Renderer) {
+        let (tracks, _) = build_tracks(project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let shared = Arc::new(Shared::default());
+        shared.playing.store(true, Ordering::Relaxed);
+        shared.metronome.store(true, Ordering::Relaxed);
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let renderer = Renderer {
+            transport,
+            tracks,
+            shared: Arc::clone(&shared),
+            live: None,
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
+            frames_since_publish: 0,
+            level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+        };
+        (shared, renderer)
+    }
+
+    fn chunk_peak(renderer: &Renderer) -> f32 {
+        renderer.mix_l[..MAX_BLOCK]
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn master_gain_scales_output() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let (_, mut plain) = click_renderer(&project);
+        plain.render_chunk(MAX_BLOCK);
+        let base = chunk_peak(&plain);
+        assert!(base > 0.01, "节拍器没有出声，base={base}");
+
+        let (shared, mut quieter) = click_renderer(&project);
+        shared
+            .master_gain
+            .store(0.4f32.to_bits(), Ordering::Relaxed);
+        quieter.render_chunk(MAX_BLOCK);
+        let ratio = chunk_peak(&quieter) / base;
+        assert!((ratio - 0.5).abs() < 1e-3, "主增益没生效：ratio={ratio}");
+    }
+
+    #[test]
+    fn limiter_is_transparent_below_threshold() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let (_, mut plain) = click_renderer(&project);
+        plain.render_chunk(MAX_BLOCK);
+        let base = chunk_peak(&plain);
+
+        let (shared, mut limited) = click_renderer(&project);
+        shared.limiter_on.store(true, Ordering::Relaxed);
+        limited.render_chunk(MAX_BLOCK);
+        assert!(
+            (chunk_peak(&limited) - base).abs() < 1e-6,
+            "没到阈值的信号被限幅器改了"
+        );
+        assert_eq!(
+            f32::from_bits(shared.limiter_gr_db.load(Ordering::Relaxed)),
+            0.0,
+            "没压却报了增益衰减"
+        );
+    }
+
+    #[test]
+    fn renderer_applies_tempo_change_at_block_boundary() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        let (shared, mut renderer) = click_renderer(&project);
+        renderer.render_chunk(MAX_BLOCK);
+        let first = shared.pos_milli.load(Ordering::Relaxed) as i64;
+
+        shared.tempo_milli.store(240_000, Ordering::Relaxed);
+        shared.tempo_pending.store(true, Ordering::Relaxed);
+        renderer.render_chunk(MAX_BLOCK);
+        let second = shared.pos_milli.load(Ordering::Relaxed) as i64;
+
+        // 120 BPM → 每块 20.48 tick；240 BPM → 每块 40.96 tick。
+        assert!(
+            (first - 20_480).abs() <= 1,
+            "第一块播放头不对：{first} milli-tick"
+        );
+        assert!(
+            (second - first - 40_960).abs() <= 2,
+            "改速度后一块走了 {} milli-tick",
+            second - first
+        );
     }
 
     #[test]
@@ -1568,6 +1826,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1622,6 +1882,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1669,6 +1931,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1823,6 +2087,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,
@@ -1864,6 +2130,8 @@ mod tests {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
             frames_since_publish: 0,
             level_acc: 0.0,
             peak_l: 0.0,

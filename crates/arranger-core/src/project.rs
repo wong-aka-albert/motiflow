@@ -147,6 +147,64 @@ pub struct Chord {
     pub symbol: String,
 }
 
+/// 十二个半音的显示名（用升号；工程里不区分等音，`Db` 统一写 `C#`）。
+pub const KEY_ROOTS: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// 工程调性：12 个根音 × 大调/小调。
+///
+/// **不参与调度/音频**：它是编排区的注释，也是以后「卷帘只显示音阶内音符 /
+/// 按调推荐和弦」的锚点。工程文件里仍然只存一段显示文本（`Project::key`），
+/// 这样旧工程不用迁移；[`Key::parse`] 负责把文本读回结构化值。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// 0 = C, 1 = C#, … 11 = B。
+    pub root: u8,
+    /// true = 小调，false = 大调。
+    pub minor: bool,
+}
+
+impl Key {
+    /// 根音越界返回 `None`（不做取模，避免手改工程后静默变成另一个调）。
+    pub fn new(root: u8, minor: bool) -> Option<Self> {
+        (root < 12).then_some(Self { root, minor })
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{} {}",
+            KEY_ROOTS[(self.root as usize).min(11)],
+            if self.minor { "小调" } else { "大调" }
+        )
+    }
+
+    /// 解析工程里存的显示文本（`"A 小调"`）。空串/未设置/无法识别都返回 `None`。
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let (root, mode) = text.split_once(char::is_whitespace)?;
+        let root = KEY_ROOTS
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(root.trim()))?
+            as u8;
+        let minor = match mode.trim() {
+            "小调" => true,
+            "大调" => false,
+            _ => return None,
+        };
+        Self::new(root, minor)
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
 /// 一个完整工程。
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -235,6 +293,34 @@ mod tests {
         assert_eq!(project.length, Tick(4 * 3840));
         assert_eq!(project.loop_bounds(), (Tick::ZERO, project.length));
         assert!(project.is_looping());
+    }
+
+    #[test]
+    fn key_roundtrips_and_rejects_junk() {
+        for root in 0..12u8 {
+            for minor in [false, true] {
+                let key = Key::new(root, minor).expect("合法根音");
+                assert_eq!(
+                    Key::parse(&key.label()),
+                    Some(key),
+                    "{} 往返丢了",
+                    key.label()
+                );
+            }
+        }
+        assert_eq!(Key::parse("A 小调"), Key::new(9, true));
+        assert_eq!(
+            Key::parse("  a 大调 "),
+            Key::new(9, false),
+            "根音大小写不敏感"
+        );
+        assert_eq!(Key::parse("C# 小调"), Key::new(1, true));
+
+        // 未设置、乱写、越界都当「没有调性」，不猜、不默认成 C。
+        for text in ["", "  ", "A", "H 小调", "A 中调", "13", "小调"] {
+            assert_eq!(Key::parse(text), None, "{text:?} 不该被解析成调性");
+        }
+        assert_eq!(Key::new(12, false), None);
     }
 
     #[test]

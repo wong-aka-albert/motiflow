@@ -82,6 +82,48 @@ impl TimeSignature {
     pub const fn ticks_per_bar(&self) -> i64 {
         self.numerator as i64 * self.ticks_per_beat()
     }
+
+    /// 拍号是否落在可渲染的范围里：分子 1..=32，分母只接受 1/2/4/8/16/32。
+    ///
+    /// 分母必须能整除 `4 * PPQ`，否则 [`Self::ticks_per_beat`] 会算出 0 tick，
+    /// 调度和节拍器都会除以零。
+    pub const fn is_valid(&self) -> bool {
+        self.numerator >= 1
+            && self.numerator <= 32
+            && matches!(self.denominator, 1 | 2 | 4 | 8 | 16 | 32)
+    }
+
+    /// 解析顶栏输入的 `"6/8"`。非法输入返回 `None`，调用方保留原值并提示。
+    ///
+    /// 只认一个斜杠两侧的十进制整数，不做 Unicode 分数/空格的猜测：
+    /// 输入框里写错的唯一结果就是不生效，不会被悄悄改成别的拍号。
+    pub fn parse(text: &str) -> Option<Self> {
+        let (num, den) = text.trim().split_once('/')?;
+        let numerator: u8 = num.trim().parse().ok()?;
+        let denominator: u8 = den.trim().parse().ok()?;
+        let ts = Self::new(numerator, denominator);
+        ts.is_valid().then_some(ts)
+    }
+}
+
+impl std::fmt::Display for TimeSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.numerator, self.denominator)
+    }
+}
+
+/// 顶栏能输入的速度范围。
+///
+/// 下限挡住 0/负数（`TempoMap` 会 assert），上限挡住手滑多打一位：
+/// 12000 BPM 的 `ticks_per_sample` 会让播放头一帧飞出几百小节。
+pub const BPM_MIN: f64 = 20.0;
+pub const BPM_MAX: f64 = 400.0;
+
+/// 解析顶栏输入的 BPM。数字合法但超出范围时**夹到范围内**，不是拒绝——
+/// 用户打 `12` 的本意几乎总是 `120`，夹比报错更接近意图。
+pub fn parse_bpm(text: &str) -> Option<f64> {
+    let bpm: f64 = text.trim().parse().ok()?;
+    bpm.is_finite().then(|| bpm.clamp(BPM_MIN, BPM_MAX))
 }
 
 /// 0-based 的小节 / 拍 / 拍内 tick，只用于显示和吸附。
@@ -366,6 +408,39 @@ mod tests {
                 tick: 120
             }
         );
+    }
+
+    #[test]
+    fn time_signature_parsing_accepts_real_meters() {
+        assert_eq!(TimeSignature::parse("6/8"), Some(TimeSignature::new(6, 8)));
+        assert_eq!(
+            TimeSignature::parse(" 7 / 16 "),
+            Some(TimeSignature::new(7, 16))
+        );
+        assert_eq!(TimeSignature::parse("3/1"), Some(TimeSignature::new(3, 1)));
+        assert_eq!(TimeSignature::new(4, 4).to_string(), "4/4");
+    }
+
+    #[test]
+    fn time_signature_parsing_rejects_junk() {
+        // 分母 3 会让 ticks_per_beat 变成 1280 的整除不了的值 → 必须拒绝。
+        for text in [
+            "4/3", "0/4", "33/4", "4/64", "abc", "4/", "/4", "", "4 / / 4",
+        ] {
+            assert_eq!(TimeSignature::parse(text), None, "{text:?} 不该被接受");
+        }
+    }
+
+    #[test]
+    fn bpm_parsing_clamps_and_rejects_junk() {
+        assert_eq!(parse_bpm("128"), Some(128.0));
+        assert_eq!(parse_bpm(" 99.5 "), Some(99.5));
+        // 手滑打少一位：夹到下限而不是拒绝。
+        assert_eq!(parse_bpm("12"), Some(BPM_MIN));
+        assert_eq!(parse_bpm("12000"), Some(BPM_MAX));
+        assert_eq!(parse_bpm("nan"), None);
+        assert_eq!(parse_bpm("inf"), None);
+        assert_eq!(parse_bpm("fast"), None);
     }
 
     #[test]

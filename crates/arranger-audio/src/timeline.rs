@@ -36,6 +36,8 @@ pub struct Transport {
     /// 当前是否启用循环。关闭后播放到 `project_end`。
     looping: bool,
     ticks_per_sample: f64,
+    /// 建 transport 时的采样率。播放中改速度要按它重算 `ticks_per_sample`。
+    sample_rate: u32,
 }
 
 impl Transport {
@@ -60,9 +62,19 @@ impl Transport {
             has_loop,
             looping: has_loop,
             ticks_per_sample: bpm.max(1.0) / 60.0 * PPQ as f64 / sample_rate.max(1) as f64,
+            sample_rate: sample_rate.max(1),
         };
         transport.seek(start);
         transport
+    }
+
+    /// 播放中改速度。播放头位置不动，只改前进速率：
+    /// 下一段起按新的 BPM 走（音频线程在块边界调用）。
+    pub fn set_tempo(&mut self, bpm: f64) {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
+        self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
     }
 
     pub fn tick_f64(&self) -> f64 {
@@ -268,6 +280,40 @@ mod tests {
             total += s.frames;
         }
         assert!(wraps >= 1, "一整小节至少应回绕一次");
+    }
+
+    #[test]
+    fn tempo_change_rescales_advance_without_moving_playhead() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(3840),
+            120.0,
+            48_000,
+        );
+        // 120 BPM @48k：每采样 0.04 tick。
+        let before = t.ticks_per_sample();
+        let s = segment(&mut t, 1000);
+        let after_first = t.tick_f64();
+        assert!((after_first - 40.0).abs() < 1e-9);
+
+        // 翻倍：同一段帧数应该走两倍 tick，且播放头不被重置成 0。
+        t.set_tempo(240.0);
+        assert!((t.ticks_per_sample() - before * 2.0).abs() < 1e-12);
+        assert!((t.tick_f64() - after_first).abs() < 1e-9);
+        let s2 = segment(&mut t, 1000);
+        assert_eq!(s.frames, s2.frames);
+        assert!((t.tick_f64() - after_first - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tempo_change_rejects_junk() {
+        let mut t = Transport::new(Tick(0), None, Tick(3840), 120.0, 48_000);
+        let before = t.ticks_per_sample();
+        t.set_tempo(f64::NAN);
+        t.set_tempo(0.0);
+        t.set_tempo(-60.0);
+        assert_eq!(t.ticks_per_sample(), before);
     }
 
     #[test]
