@@ -203,6 +203,11 @@ pub fn mini(
 
 /// 峰值 → 0..1 的显示位置。用 dB 刻度：-48 dB 在底、0 dB 在顶，
 /// 线性映射会让安静的东西全挤在底部看不出来。
+///
+/// [`METER_FLOOR`] 就是这条标尺的底：低于它等于看不见，UI 侧可以放心归零，
+/// 电平表才有机会彻底停下来、不再请求重绘。
+pub const METER_FLOOR: f32 = 0.004;
+
 pub fn meter_fraction(peak: f32) -> f32 {
     if !peak.is_finite() || peak <= 0.0 {
         return 0.0;

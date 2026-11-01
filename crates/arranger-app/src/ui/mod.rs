@@ -242,9 +242,6 @@ pub struct App {
 pub struct Meters {
     pub master_l: f32,
     pub master_r: f32,
-    pub master_hold_l: f32,
-    pub master_hold_r: f32,
-    pub master_hold_at: f64,
     pub tracks: Vec<TrackMeter>,
     last: f64,
 }
@@ -252,14 +249,13 @@ pub struct Meters {
 #[derive(Clone, Copy, Default)]
 pub struct TrackMeter {
     pub level: f32,
-    pub hold: f32,
-    pub hold_at: f64,
 }
 
-/// 峰值保持多久（秒）之后开始回落。
-const METER_HOLD: f64 = 0.9;
-/// 回落速度，满刻度/秒。
-const METER_FALL: f32 = 2.6;
+/// 回落的指数时间常数（秒）：约 120ms 掉到 37%，看着是"跟手地掉下去"。
+///
+/// 之前用的是"峰值保持 0.9s + 匀速回落"，结果峰值一旦单调下降，
+/// 条子先僵一秒再掉一格——看着像一秒才刷新一次，其实是弹道太钝。
+const METER_RELEASE: f32 = 0.12;
 
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
@@ -274,22 +270,8 @@ impl Meters {
             .map(|audio| audio.engine.master_peaks())
             .unwrap_or((0.0, 0.0));
         let mut busy = false;
-        busy |= step_meter(
-            &mut self.master_l,
-            &mut self.master_hold_l,
-            &mut self.master_hold_at,
-            pl,
-            now,
-            dt,
-        );
-        busy |= step_meter(
-            &mut self.master_r,
-            &mut self.master_hold_r,
-            &mut self.master_hold_at,
-            pr,
-            now,
-            dt,
-        );
+        busy |= step_meter(&mut self.master_l, pl, dt);
+        busy |= step_meter(&mut self.master_r, pr, dt);
         let count = audio.map(|audio| audio.project.tracks.len()).unwrap_or(0);
         self.tracks.resize(count, TrackMeter::default());
         self.tracks.truncate(count);
@@ -297,42 +279,34 @@ impl Meters {
             let peak = audio
                 .map(|audio| audio.engine.track_peak(index))
                 .unwrap_or(0.0);
-            busy |= step_meter(&mut meter.level, &mut meter.hold, &mut meter.hold_at, peak, now, dt);
+            busy |= step_meter(&mut meter.level, peak, dt);
         }
         busy
     }
 
-    /// 轨道头的显示值：取"瞬时"和"峰值保持"里大的那个，
-    /// 保证短促的瞬态也能被眼睛抓到。
+    /// 轨道头的显示值。
     pub fn track_level(&self, index: usize) -> f32 {
         self.tracks
             .get(index)
-            .map(|meter| meter.level.max(meter.hold))
+            .map(|meter| meter.level)
             .unwrap_or(0.0)
     }
 }
 
-/// 单条电平的弹道：立刻起、慢慢落、峰值保持一段时间。
-fn step_meter(level: &mut f32, hold: &mut f32, hold_at: &mut f64, peak: f32, now: f64, dt: f32) -> bool {
+/// 单条电平的弹道：起音立刻跟满（不漏瞬态），回落用指数。
+fn step_meter(level: &mut f32, peak: f32, dt: f32) -> bool {
+    let peak = if peak.is_finite() { peak } else { 0.0 };
     if peak >= *level {
         *level = peak;
-    } else {
-        *level = (*level - METER_FALL * dt).max(peak);
+    } else if dt > 0.0 {
+        *level += (peak - *level) * (1.0 - (-dt / METER_RELEASE).exp());
     }
-    if peak >= *hold {
-        *hold = peak;
-        *hold_at = now;
-    } else if now - *hold_at > METER_HOLD {
-        *hold = (*hold - METER_FALL * dt).max(peak);
-    }
-    // 归零要彻底归零，否则 request_repaint_after 会一直排下去。
-    if *level < 1e-4 {
+    // 低于显示下限（-48 dB ≈ 0.004）直接归零：条子已经看不见了，
+    // 再挂着一个正数只会让 request_repaint_after 无限排下去。
+    if *level < widgets::METER_FLOOR {
         *level = 0.0;
     }
-    if *hold < 1e-4 {
-        *hold = 0.0;
-    }
-    *level > 0.0 || *hold > 0.0
+    *level > 0.0
 }
 
 impl App {
@@ -500,7 +474,7 @@ impl App {
             }
         }
 
-        // 电平表：音频线程只给峰值，这里推进保持/回落。归零后就不再排帧，
+        // 电平表：音频线程只给峰值，这里推进起音/回落。归零后就不再排帧，
         // 空闲时仍然一帧不画。
         let now = ctx.input(|i| i.time);
         if self.meters.update(self.audio.as_ref(), now) {
@@ -2313,31 +2287,34 @@ mod tests {
     /// tick 里就会一直 request_repaint_after，空闲 CPU 又烧回去了。
     #[test]
     fn meter_decays_to_exact_zero() {
-        let (mut level, mut hold, mut at) = (0.5, 0.5, 0.0);
-        let mut now = 0.0;
+        let mut level = 0.5;
         let mut busy = true;
         for _ in 0..80 {
-            now += 0.05;
-            busy = step_meter(&mut level, &mut hold, &mut at, 0.0, now, 0.05);
+            busy = step_meter(&mut level, 0.0, 0.05);
         }
         assert!(!busy, "静音 4 秒后还要求继续重绘");
         assert_eq!(level, 0.0);
-        assert_eq!(hold, 0.0);
     }
 
-    /// 起音立刻跟满（不许漏瞬态），峰值在保持窗口内不回落。
+    /// 起音立刻跟满（不许漏瞬态）；回落要**每帧都在动**，
+    /// 不能像之前的"峰值保持 0.9s"那样先僵住再掉一格。
     #[test]
-    fn meter_rises_instantly_and_holds_peak() {
-        let (mut level, mut hold, mut at) = (0.0, 0.0, 0.0);
-        assert!(step_meter(&mut level, &mut hold, &mut at, 0.4, 1.0, 0.016));
+    fn meter_rises_instantly_and_falls_every_frame() {
+        let mut level = 0.0;
+        assert!(step_meter(&mut level, 0.4, 0.016));
         assert_eq!(level, 0.4);
-        assert_eq!(hold, 0.4);
-        // 峰值消失，但还在 0.9s 的保持窗口里。
-        step_meter(&mut level, &mut hold, &mut at, 0.0, 1.5, 0.016);
-        assert_eq!(hold, 0.4);
-        // 过了窗口才开始掉。
-        step_meter(&mut level, &mut hold, &mut at, 0.0, 2.2, 0.016);
-        assert!(hold < 0.4);
+
+        let mut prev = level;
+        let mut steps = 0;
+        while level > 0.0 && steps < 100 {
+            step_meter(&mut level, 0.0, 0.016);
+            assert!(level < prev, "回落时每一帧都必须有变化");
+            prev = level;
+            steps += 1;
+        }
+        // 120ms 时间常数 + -48dB 的显示下限，大约 35 帧（≈0.55s）掉干净。
+        assert!(steps < 45, "回落太慢：{steps} 帧");
+        assert_eq!(level, 0.0);
     }
 
     /// dB 刻度：-48 dB 在底、0 dB 在顶，超过 0 dB 也不再往上顶。
