@@ -2,6 +2,8 @@
 
 use eframe::egui::{Align2, Color32, CornerRadius, Rect, Stroke, Ui, Vec2};
 
+use arranger_core::project::Key;
+
 use crate::ui::App;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
@@ -69,27 +71,52 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     widgets::field(ui, r, "pos", "位置", &pos_text, FieldKind::Pos);
     x += 125.0 + 5.0;
 
+    // BPM：连续量，点一下就地输入。
     let bpm = format!(
-        "{:.0}",
+        "{:.1}",
         app.project.tempo.bpm_at(arranger_core::time::Tick::ZERO)
-    );
+    )
+    .trim_end_matches(".0")
+    .to_owned();
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(70.0, fh));
-    widgets::field(ui, r, "bpm", "BPM", &bpm, FieldKind::Filled);
+    if widgets::field(ui, r, "bpm", "BPM", &bpm, FieldKind::Filled).clicked() {
+        app.menu_open = None;
+        app.key_popup = None;
+        app.time_sig_popup = None;
+        app.value_edit = Some(crate::ui::ValueEdit {
+            text: bpm.clone(),
+            rect: r,
+            focused: false,
+        });
+    }
     x += 70.0 + 5.0;
 
-    let ts = app.project.meter.ts_at(arranger_core::time::Tick::ZERO);
-    let ts_text = format!("{}/{}", ts.numerator, ts.denominator);
+    // 拍号：分子（1–32）+ 分母（1/2/4/8/16/32）两个有限维度，走弹层。
+    let ts_text = app
+        .project
+        .meter
+        .ts_at(arranger_core::time::Tick::ZERO)
+        .to_string();
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(76.0, fh));
-    widgets::field(ui, r, "ts", "拍号", &ts_text, FieldKind::Filled);
+    if widgets::field(ui, r, "ts", "拍号", &ts_text, FieldKind::Filled).clicked() {
+        app.open_time_signature_popup(r);
+    }
     x += 76.0 + 5.0;
 
-    let key = if app.project.key.is_empty() {
-        "—"
-    } else {
-        app.project.key.as_str()
-    };
+    // 调性是有限选项（12 根音 × 大小调），所以是下拉不是输入框。
+    let key = Key::parse(&app.project.key);
+    let key_text = key.map(|key| key.label()).unwrap_or_else(|| "—".to_owned());
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(82.0, fh));
-    widgets::field(ui, r, "key", "调性", key, FieldKind::Filled);
+    if widgets::field(ui, r, "key", "调性", &key_text, FieldKind::Filled).clicked() {
+        app.menu_open = None;
+        app.value_edit = None;
+        app.time_sig_popup = None;
+        app.key_popup = if app.key_popup.is_some() {
+            None
+        } else {
+            Some(r)
+        };
+    }
     x += 82.0 + 5.0;
 
     p.line_segment(

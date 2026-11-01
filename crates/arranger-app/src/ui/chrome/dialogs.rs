@@ -1,11 +1,76 @@
-//! 弹窗：未保存改动确认、轨道头内联改名。
+//! 弹窗：未保存改动确认、轨道头内联改名、顶栏数值编辑。
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2,
 };
 
+use arranger_core::project::{KEY_ROOTS, Key};
+use arranger_core::time::{Tick, TimeSignature};
+
 use crate::ui::App;
 use crate::ui::theme::*;
+
+/// 顶栏 BPM 的内联编辑器。
+///
+/// 外框还是自绘的：egui `TextEdit` 只负责文字、光标、IME 和剪贴板这一层，
+/// 叠在原字段上，看着还是原字段。Enter/失焦提交，Esc 取消。
+pub fn value_editor(app: &mut App, ctx: &egui::Context) {
+    let Some(edit) = app.value_edit.clone() else {
+        return;
+    };
+    let id = egui::Id::new("value_edit_text");
+    let rect = edit.rect;
+    let mut text = edit.text.clone();
+    let first_frame = !edit.focused;
+    let mut commit = false;
+    let mut cancel = false;
+
+    egui::Area::new(egui::Id::new("value_edit_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect.expand(60.0));
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(6), BG0);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            if first_frame || ui.memory(|m| m.focused()).is_none() {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            let inner = rect.shrink2(Vec2::new(6.0, 3.0));
+            let out = ui.put(
+                inner,
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .background_color(BG0)
+                    .font(egui::FontId::proportional(11.5))
+                    .text_color(TEXT),
+            );
+            if out.lost_focus() {
+                commit = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+        });
+
+    if let Some(current) = &mut app.value_edit {
+        current.text = text;
+        current.focused = true;
+    }
+    if cancel {
+        app.value_edit = None;
+        app.status_hint = "BPM：已取消".to_owned();
+    } else if commit {
+        app.commit_bpm_edit();
+    }
+}
 
 fn dialog_button(
     ui: &Ui,
@@ -200,5 +265,324 @@ pub fn track_rename_editor(app: &mut App, ctx: &egui::Context) {
     }
     if commit {
         app.commit_track_rename();
+    }
+}
+
+/// 调性下拉：12 个根音 × 大调/小调，外加「清除」。
+///
+/// 调性不参与音频调度，但它是编排区注释和以后「卷帘只显示音阶内音符」的锚点，
+/// 所以选项必须是有限集合：让人手打，「A小调 / a 小调 / Am」会存出三种拼法。
+pub fn key_menu(app: &mut App, ctx: &egui::Context) {
+    let Some(anchor) = app.key_popup else {
+        return;
+    };
+    const PAD: f32 = 10.0;
+    const LABEL_W: f32 = 26.0;
+    const CELL_W: f32 = 33.0;
+    const CELL_H: f32 = 26.0;
+    const HEAD_H: f32 = 24.0;
+    let width = PAD * 2.0 + LABEL_W + CELL_W * KEY_ROOTS.len() as f32;
+    let height = PAD * 2.0 + HEAD_H + CELL_H * 2.0 + 4.0;
+    let screen = ctx.content_rect();
+    let below = anchor.bottom() + 4.0;
+    let top = if below + height > screen.bottom() - 6.0 {
+        (anchor.top() - 4.0 - height).max(screen.top() + 6.0)
+    } else {
+        below
+    };
+    let rect = Rect::from_min_size(pos2(anchor.left(), top), Vec2::new(width, height));
+    let current = Key::parse(&app.project.key);
+    let mut picked: Option<Option<Key>> = None;
+
+    egui::Area::new(egui::Id::new("key_menu_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect.expand(10.0));
+            let p = ui.painter();
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(7), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                pos2(rect.left() + PAD, rect.top() + PAD + 8.0),
+                Align2::LEFT_CENTER,
+                "调性",
+                fbd(9.5),
+                TEXT_FAINT,
+                0.8,
+            );
+            if current.is_some() {
+                let clear = Rect::from_min_size(
+                    pos2(rect.right() - PAD - 46.0, rect.top() + PAD + 0.5),
+                    Vec2::new(46.0, 17.0),
+                );
+                let resp = ui.interact(clear, ui.scope_id().with("key_clear"), Sense::click());
+                if resp.hovered() {
+                    p.rect_filled(clear, CornerRadius::same(4), HOVER);
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                text(
+                    p,
+                    clear.center(),
+                    Align2::CENTER_CENTER,
+                    "清除",
+                    f(9.5),
+                    if resp.hovered() { TEXT } else { TEXT_FAINT },
+                    0.0,
+                );
+                if resp.clicked() {
+                    picked = Some(None);
+                }
+            }
+            for (row, minor) in [false, true].into_iter().enumerate() {
+                let y = rect.top() + PAD + HEAD_H + row as f32 * CELL_H;
+                text(
+                    p,
+                    pos2(rect.left() + PAD, y + CELL_H * 0.5),
+                    Align2::LEFT_CENTER,
+                    if minor { "小调" } else { "大调" },
+                    f(9.0),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                for (root, name) in KEY_ROOTS.iter().enumerate() {
+                    let cell = Rect::from_min_size(
+                        pos2(rect.left() + PAD + LABEL_W + root as f32 * CELL_W, y + 2.0),
+                        Vec2::new(CELL_W, CELL_H - 4.0),
+                    );
+                    let resp = ui.interact(
+                        cell,
+                        ui.scope_id().with(("key_cell", root, minor)),
+                        Sense::click(),
+                    );
+                    let active = current == Key::new(root as u8, minor);
+                    if active {
+                        p.rect_filled(cell, CornerRadius::same(4), alpha(ACCENT, 0.18));
+                        p.rect_stroke(
+                            cell,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, alpha(ACCENT, 0.7)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        p.rect_filled(cell, CornerRadius::same(4), HOVER);
+                    }
+                    let color = if active {
+                        ACCENT
+                    } else if resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_DIM
+                    };
+                    text(
+                        p,
+                        cell.center(),
+                        Align2::CENTER_CENTER,
+                        *name,
+                        f(10.0),
+                        color,
+                        0.0,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        picked = Some(Key::new(root as u8, minor));
+                    }
+                }
+            }
+        });
+
+    let clicked_inside = ctx
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| rect.contains(pos) || anchor.contains(pos));
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    if let Some(choice) = picked {
+        app.set_key_value(choice);
+        app.key_popup = None;
+    } else if (clicked && !clicked_inside) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.key_popup = None;
+    }
+}
+
+/// 拍号弹层：分子输入（1–32）+ 分母六选一。
+///
+/// 为什么不给整份下拉：合法拍号有 32 × 6 = 192 种，全列出来没法用。
+/// 为什么不给一整行自由文本：分母只有 1/2/4/8/16/32 六种，让人手打
+/// `6/3` 这种再报错，不如直接把分母做成六个按钮。
+pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
+    let Some(anchor) = app.time_sig_popup else {
+        return;
+    };
+    const PAD: f32 = 12.0;
+    const HEAD_H: f32 = 24.0;
+    const BOX_H: f32 = 26.0;
+    const CHIP_W: f32 = 32.0;
+    const GAP: f32 = 4.0;
+    const WIDTH: f32 = 300.0;
+    let height = PAD * 2.0 + HEAD_H + BOX_H;
+    let screen = ctx.content_rect();
+    let below = anchor.bottom() + 4.0;
+    let top = if below + height > screen.bottom() - 6.0 {
+        (anchor.top() - 4.0 - height).max(screen.top() + 6.0)
+    } else {
+        below
+    };
+    let rect = Rect::from_min_size(pos2(anchor.left(), top), Vec2::new(WIDTH, height));
+
+    let ts = app.project.meter.ts_at(Tick::ZERO);
+    let id = egui::Id::new("time_sig_num");
+    let mut draft = app.time_sig_text.clone();
+    let mut num_commit = false;
+    let mut chip: Option<u8> = None;
+
+    egui::Area::new(egui::Id::new("time_sig_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(rect.expand(10.0));
+            let p = ui.painter().clone();
+            glow(
+                &p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(0x000000, 0.55),
+                12.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(7), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                &p,
+                pos2(rect.left() + PAD, rect.top() + PAD + 8.0),
+                Align2::LEFT_CENTER,
+                "拍号",
+                fbd(9.5),
+                TEXT_FAINT,
+                0.8,
+            );
+
+            let y = rect.top() + PAD + HEAD_H;
+            let mut x = rect.left() + PAD;
+            let box_rect = Rect::from_min_size(pos2(x, y), Vec2::new(44.0, BOX_H));
+            p.rect_filled(box_rect, CornerRadius::same(4), BG0);
+            p.rect_stroke(
+                box_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, alpha(ACCENT, 0.6)),
+                egui::StrokeKind::Inside,
+            );
+            // 弹层一打开就把键盘焦点抓到分子上：从编排区点过来时焦点还在别处，
+            // 不抢的话输入会跑到快捷键上（Delete 会删片段）。
+            ui.memory_mut(|m| m.request_focus(id));
+            let out = ui.put(
+                box_rect.shrink2(Vec2::new(8.0, 3.0)),
+                egui::TextEdit::singleline(&mut draft)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .background_color(BG0)
+                    .char_limit(2)
+                    .font(egui::FontId::proportional(11.5))
+                    .text_color(TEXT),
+            );
+            // 只吃数字：粘贴进来 "6/8" 会被过滤成 "68"，这里再截到两位。
+            draft.retain(|c| c.is_ascii_digit());
+            if draft.len() > 2 {
+                draft.truncate(2);
+            }
+            if out.lost_focus() {
+                num_commit = true;
+            }
+            x = box_rect.right() + 8.0;
+            text(
+                &p,
+                pos2(x, y + BOX_H * 0.5),
+                Align2::LEFT_CENTER,
+                "/",
+                f(12.0),
+                TEXT_DIM,
+                0.0,
+            );
+            x += 12.0;
+            for choice in [1u8, 2, 4, 8, 16, 32] {
+                let chip_rect = Rect::from_min_size(pos2(x, y), Vec2::new(CHIP_W, BOX_H));
+                let resp = ui.interact(
+                    chip_rect,
+                    ui.scope_id().with(("ts_den", choice)),
+                    Sense::click(),
+                );
+                let active = ts.denominator == choice;
+                if active {
+                    p.rect_filled(chip_rect, CornerRadius::same(4), alpha(ACCENT, 0.18));
+                    p.rect_stroke(
+                        chip_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, alpha(ACCENT, 0.7)),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if resp.hovered() {
+                    p.rect_filled(chip_rect, CornerRadius::same(4), HOVER);
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                text(
+                    &p,
+                    chip_rect.center(),
+                    Align2::CENTER_CENTER,
+                    choice.to_string(),
+                    f(10.0),
+                    if active { ACCENT } else { TEXT_DIM },
+                    0.0,
+                );
+                if resp.clicked() {
+                    chip = Some(choice);
+                }
+                x += CHIP_W + GAP;
+            }
+        });
+
+    app.time_sig_text = draft;
+
+    // 分母点了就立刻生效；只改分子则等 Enter/失焦。
+    let numerator = app
+        .time_sig_text
+        .trim()
+        .parse::<u8>()
+        .unwrap_or(ts.numerator)
+        .clamp(1, 32);
+    if let Some(denominator) = chip {
+        let next = TimeSignature::new(numerator, denominator);
+        app.set_time_signature(next);
+        app.time_sig_text = next.numerator.to_string();
+    } else if num_commit {
+        let next = TimeSignature::new(numerator, ts.denominator);
+        app.set_time_signature(next);
+        app.time_sig_text = next.numerator.to_string();
+    }
+
+    let clicked_inside = ctx
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| rect.contains(pos) || anchor.contains(pos));
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    if (clicked && !clicked_inside) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.time_sig_popup = None;
     }
 }

@@ -24,7 +24,7 @@ use arranger_audio::{
     Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,
 };
 use arranger_core::project::{self as core, TrackId};
-use arranger_core::time::{PPQ, Tick};
+use arranger_core::time::{BPM_MAX, BPM_MIN, MeterMap, PPQ, Tick, TimeSignature, parse_bpm};
 use eframe::egui::{self, Frame, Ui};
 
 use crate::midi::{LiveRelay, MidiState};
@@ -108,6 +108,22 @@ pub struct TrackRename {
     pub text: String,
     /// 轨道头在屏幕上的矩形，输入框直接盖在这里。
     pub rect: egui::Rect,
+}
+
+/// 顶栏 BPM 的内联编辑器状态。
+///
+/// 只有 BPM 用「就地输入」：它是个连续量，没法给全。拍号是「分子 × 分母」
+/// 两个有限维度（见 [`crate::ui::chrome::time_signature_menu`]），调性是
+/// 12 根音 × 大小调，两者都做成弹层选择，不让人手打格式。
+#[derive(Clone, Debug)]
+pub struct ValueEdit {
+    pub text: String,
+    /// 字段在屏幕上的矩形：输入框直接盖在原位。
+    pub rect: egui::Rect,
+    /// 第一帧无条件抢一次焦点。只有「当前没人有焦点」才抢是不够的：
+    /// 从编排区/卷帘点过来时，焦点还留在那边，输入就全跑到快捷键上了
+    /// （实测按 Delete 会删片段）。
+    pub focused: bool,
 }
 
 /// 找出所有正在用某个音源的轨道下标。
@@ -204,6 +220,13 @@ pub struct App {
     pub out_devices: Vec<OutputDeviceInfo>,
     /// 设置面板里设备列表的滚动偏移（设备多到放不下时用滚轮）。
     pub settings_scroll: f32,
+    /// 顶栏 BPM 的内联编辑器。
+    pub value_edit: Option<ValueEdit>,
+    /// 调性下拉的锚点矩形（`None` = 没打开）。
+    pub key_popup: Option<egui::Rect>,
+    /// 拍号弹层的锚点矩形；`time_sig_text` 是分子输入框的草稿。
+    pub time_sig_popup: Option<egui::Rect>,
+    pub time_sig_text: String,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
@@ -498,6 +521,10 @@ impl App {
             settings,
             out_devices,
             settings_scroll: 0.0,
+            value_edit: None,
+            key_popup: None,
+            time_sig_popup: None,
+            time_sig_text: String::new(),
             audio_stale: false,
             window_title_sent: None,
             live,
@@ -711,6 +738,9 @@ impl App {
         if cancel {
             self.midi_popup = false;
             self.settings_open = false;
+            self.value_edit = None;
+            self.key_popup = None;
+            self.time_sig_popup = None;
             self.note_drag = None;
             self.note_draw = None;
             self.clip_drag = None;
@@ -2201,6 +2231,83 @@ impl App {
         };
     }
 
+    // ---------------------------------------------------------------- 顶栏数值
+
+    /// 改速度。工程只改第一段（MVP 没有速度轨），播放中的引擎下一块生效。
+    pub fn set_tempo(&mut self, bpm: f64) {
+        if !bpm.is_finite() {
+            return;
+        }
+        let bpm = bpm.clamp(BPM_MIN, BPM_MAX);
+        if (self.project.tempo.bpm_at(Tick::ZERO) - bpm).abs() < 1e-9 {
+            return;
+        }
+        self.push_undo();
+        self.project.tempo.set_constant(bpm);
+        if let Some(audio) = &mut self.audio {
+            audio.project.tempo.set_constant(bpm);
+            audio.engine.set_tempo(bpm);
+        }
+        self.status_hint = format!("速度：{bpm:.1} BPM");
+    }
+
+    /// 改拍号。编排区的行高/吸附都从 `project.meter` 推导，改完立刻生效。
+    pub fn set_time_signature(&mut self, ts: TimeSignature) {
+        if !ts.is_valid() || self.project.meter.ts_at(Tick::ZERO) == ts {
+            return;
+        }
+        self.push_undo();
+        self.project.meter = MeterMap::constant(ts);
+        if let Some(audio) = &mut self.audio {
+            audio.project.meter = MeterMap::constant(ts);
+            audio.engine.set_time_signature(ts);
+        }
+        self.status_hint = format!("拍号：{ts}");
+    }
+
+    /// 改调性（下拉选的完整值）。工程里存的是显示文本，结构化值见
+    /// [`arranger_core::project::Key`]；`None` = 清除。
+    pub fn set_key_value(&mut self, key: Option<core::Key>) {
+        let text = key.map(|key| key.label()).unwrap_or_default();
+        if text == self.project.key {
+            return;
+        }
+        self.push_undo();
+        self.project.key = text.clone();
+        self.status_hint = if text.is_empty() {
+            "调性：未设置".to_owned()
+        } else {
+            format!("调性：{text}")
+        };
+    }
+
+    /// BPM 输入框提交。解析失败保留原值并提示，不往工程里写坏数据。
+    pub fn commit_bpm_edit(&mut self) {
+        let Some(edit) = self.value_edit.take() else {
+            return;
+        };
+        match parse_bpm(&edit.text) {
+            Some(bpm) => self.set_tempo(bpm),
+            None => {
+                self.status_hint = format!("BPM 输入无效：{}（20–400，可带小数）", edit.text.trim())
+            }
+        }
+    }
+
+    /// 打开拍号弹层（分子输入 + 分母六选一）。
+    pub fn open_time_signature_popup(&mut self, anchor: egui::Rect) {
+        if self.time_sig_popup.is_some() {
+            self.time_sig_popup = None;
+            return;
+        }
+        self.menu_open = None;
+        self.value_edit = None;
+        self.key_popup = None;
+        let ts = self.project.meter.ts_at(Tick::ZERO);
+        self.time_sig_text = ts.numerator.to_string();
+        self.time_sig_popup = Some(anchor);
+    }
+
     pub fn editor_clip(&self) -> Option<&core::Clip> {
         let (ti, ci) = self.editor_clip;
         self.project.tracks.get(ti)?.clips.get(ci)
@@ -2466,6 +2573,9 @@ impl eframe::App for App {
 
         chrome::confirm_unsaved(self, &ctx);
         chrome::track_rename_editor(self, &ctx);
+        chrome::value_editor(self, &ctx);
+        chrome::key_menu(self, &ctx);
+        chrome::time_signature_menu(self, &ctx);
         if self.close_now {
             self.close_now = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
