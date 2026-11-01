@@ -218,17 +218,37 @@ pub fn confirm_unsaved(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// 轨道头内联改名：输入框直接盖在轨道头上，Enter/失焦提交，Esc 取消。
-pub fn track_rename_editor(app: &mut App, ctx: &egui::Context) {
-    let Some(rename) = app.track_rename.clone() else {
+/// 就地文本编辑：输入框盖在原位置，Enter/点外面提交，Esc 取消。
+///
+/// 段落名、和弦符号、轨道名共用这一份。焦点要**主动抢**：
+///
+/// - 打开的第一帧无条件抢一次：只检查「当前没人有焦点」会漏掉「从编排区
+///   点过来」的情况——那时焦点还挂在画布控件上，输入会全落到全局快捷键
+///   （实测按 Delete 会删片段）。
+/// - 之后只要发现没人有焦点就再抢一次。叠层里的控件偶尔会碰上一帧被 egui
+///   的焦点清理（帧末发现该 id 没在 used_ids 里就丢掉焦点）扫掉，只抢一次
+///   会出现「输入框看得见、打字却没反应」。
+///
+/// 提交/取消三条路都显式判断（Enter / 点外面 / Esc），不把结果押在失焦回调上。
+pub fn inline_editor(app: &mut App, ctx: &egui::Context) {
+    let Some(edit) = app.inline_edit.clone() else {
         return;
     };
-    let id = egui::Id::new("track_rename_edit");
-    let rect = rename.rect;
-    let mut text = rename.text.clone();
+    let id = egui::Id::new("inline_edit_text");
+    let rect = edit.rect;
+    let mut text = edit.text.clone();
+    let first_frame = !edit.focused;
     let mut commit = false;
+    let mut cancel = false;
+    let focused_before = ctx.memory(|m| m.focused());
+    if first_frame {
+        crate::ui::trace::trace(format!(
+            "inline: open target={:?} rect={rect:?} focused_before={focused_before:?}",
+            edit.target
+        ));
+    }
 
-    egui::Area::new(egui::Id::new("track_rename_area"))
+    egui::Area::new(egui::Id::new("inline_edit_area"))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
@@ -241,11 +261,24 @@ pub fn track_rename_editor(app: &mut App, ctx: &egui::Context) {
                 Stroke::new(1.0, ACCENT),
                 egui::StrokeKind::Inside,
             );
-            if ui.memory(|m| m.focused()).is_none() {
+            if first_frame || ui.memory(|m| m.focused()).is_none() {
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            let inner = rect.shrink2(Vec2::new(6.0, 4.0));
-            let edit = ui.put(
+            if first_frame {
+                // 打开就把原名字全选：改名几乎总是「整段换掉」，
+                // 光标停在末尾、让人再按一次 Ctrl+A 是多余的一步。
+                let mut state =
+                    egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(text.chars().count()),
+                    )));
+                state.store(ui.ctx(), id);
+            }
+            let inner = rect.shrink2(Vec2::new(6.0, 2.0));
+            let out = ui.put(
                 inner,
                 egui::TextEdit::singleline(&mut text)
                     .id(id)
@@ -255,16 +288,59 @@ pub fn track_rename_editor(app: &mut App, ctx: &egui::Context) {
                     .font(egui::FontId::proportional(11.5))
                     .text_color(TEXT),
             );
-            if edit.lost_focus() {
+            if out.lost_focus() {
                 commit = true;
+                crate::ui::trace::trace("inline: lost_focus → 提交");
+            }
+            // 在输入框外面按下 = 提交（点、拖都算）。不依赖 egui 的失焦回调：
+            // 焦点在某些帧会被清理掉，靠失焦做提交条件会漏掉点击。
+            let pressed_outside = !first_frame
+                && ui.input(|i| i.pointer.any_pressed())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !rect.contains(pos));
+            if pressed_outside {
+                commit = true;
+                crate::ui::trace::trace("inline: 点到外面 → 提交");
+            }
+            // Enter 显式兜一次：TextEdit 单行框本来就该在回车时失焦，
+            // 但失焦路径依赖上游实现，这里直接把回车当提交，行为不随版本漂。
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                commit = true;
+                crate::ui::trace::trace("inline: enter → 提交");
+            }
+            // Esc 也会让 TextEdit 失焦；先记下来，提交/取消二选一时以取消为准。
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+                crate::ui::trace::trace("inline: escape → 取消");
+            }
+            // 焦点丢了还收到按键/文字 = 输入会漏到全局快捷键（删片段就是这么来的）。
+            // 只在真的收到输入时记一行，避免每一帧刷屏。
+            if !first_frame
+                && !out.has_focus()
+                && !commit
+                && !cancel
+                && ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. }))
+                })
+            {
+                crate::ui::trace::trace(format!(
+                    "inline: 收到输入但没有焦点（会漏到快捷键）focused={:?}",
+                    ui.memory(|m| m.focused())
+                ));
             }
         });
 
-    if let Some(current) = &mut app.track_rename {
+    if let Some(current) = &mut app.inline_edit {
         current.text = text;
+        current.focused = true;
     }
-    if commit {
-        app.commit_track_rename();
+    if cancel {
+        app.cancel_inline_edit();
+    } else if commit {
+        app.commit_inline_edit();
     }
 }
 

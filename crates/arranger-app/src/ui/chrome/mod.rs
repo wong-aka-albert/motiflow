@@ -12,9 +12,7 @@ mod settings;
 mod statusbar;
 mod toolbar;
 
-pub use dialogs::{
-    confirm_unsaved, key_menu, time_signature_menu, track_rename_editor, value_editor,
-};
+pub use dialogs::{confirm_unsaved, inline_editor, key_menu, time_signature_menu, value_editor};
 pub use keyboard::keyboard;
 pub use menus::menubar;
 pub use panels::{activity_bar, inspector, sidebar};

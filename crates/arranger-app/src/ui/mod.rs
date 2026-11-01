@@ -14,6 +14,7 @@ pub(crate) mod data;
 mod icons;
 pub(crate) mod storage;
 mod theme;
+mod trace;
 mod widgets;
 
 use std::collections::{BTreeSet, HashSet};
@@ -141,13 +142,43 @@ impl PendingAction {
     }
 }
 
-/// 轨道头内联改名的状态。
+/// 就地文本编辑的目标：段落名、和弦符号、轨道名都走同一套叠层输入框，
+/// 以后再加新的重命名时不用再写一遍焦点/提交逻辑。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InlineTarget {
+    Track(usize),
+    Section(usize),
+    Chord(usize),
+}
+
+/// 盖在原位上的内联输入框状态。
 #[derive(Clone, Debug)]
-pub struct TrackRename {
-    pub track: usize,
+pub struct InlineEdit {
+    pub target: InlineTarget,
     pub text: String,
-    /// 轨道头在屏幕上的矩形，输入框直接盖在这里。
+    /// 被盖住那块区域在屏幕上的矩形，输入框直接盖在这里。
     pub rect: egui::Rect,
+    /// 第一帧无条件抢一次焦点。只检查「当前没人有焦点」是不够的：
+    /// 编排区/轨道头本身都是可点击控件，点完焦点可能停在别处，
+    /// 输入就全跑到全局快捷键上了（实测按 Delete 会删片段）。
+    pub focused: bool,
+}
+
+/// 编排区里可横向拖动的标记。段落和和弦共用一套拖动逻辑。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Marker {
+    Section(usize),
+    Chord(usize),
+}
+
+/// 段落/和弦的横向拖动状态（按小节吸附）。
+#[derive(Clone, Debug)]
+pub struct MarkerDrag {
+    pub marker: Marker,
+    /// 按下时指针的 x（屏幕坐标）。
+    pub start_pointer_x: f32,
+    /// 按下时标记所在的小节。
+    pub start_bar: i64,
 }
 
 /// 顶栏 BPM 的内联编辑器状态。
@@ -205,6 +236,12 @@ pub struct App {
     pub menu_open: Option<usize>,
     /// 编排区每帧写入的轨道头矩形（屏幕坐标），内联改名用。
     pub track_heads: Vec<egui::Rect>,
+    /// 编排区每帧写入的段落块/和弦块矩形（屏幕坐标），就地编辑用。
+    pub section_rects: Vec<egui::Rect>,
+    pub chord_rects: Vec<egui::Rect>,
+    /// 编排区里「时间轴那一块」的屏幕矩形（不含左侧轨道表头）。
+    /// 内联输入框靠它夹回可视范围，历史版本里输入框跑到窗口外就是这么来的。
+    pub arrange_lane: Option<egui::Rect>,
     /// 最近打开/保存的工程，保存在配置目录里。
     pub recent: Vec<PathBuf>,
     /// 等待确认「未保存改动」的操作。
@@ -215,8 +252,10 @@ pub struct App {
     pub allow_close: bool,
     /// 确认后要主动发 `ViewportCommand::Close`（`perform_action` 里没有 ctx）。
     pub close_now: bool,
-    /// 轨道头内联改名。
-    pub track_rename: Option<TrackRename>,
+    /// 盖在原位上的内联输入框（轨道名/段落名/和弦符号）。
+    pub inline_edit: Option<InlineEdit>,
+    /// 段落/和弦的横向拖动。
+    pub marker_drag: Option<MarkerDrag>,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -423,6 +462,7 @@ fn step_meter(level: &mut f32, peak: f32, dt: f32) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        trace::trace("app: start（ARRANGER_UI_TRACE 已生效）");
         let mut instruments = storage::Registry::load();
         // 首次启动把随程序自带的 pad 登记进来；以后自带的音源都加到这个列表。
         // +6 dB 是它的出厂校准（warm_pad 比内置音源低 4~5 dB，实测过）。
@@ -536,12 +576,16 @@ impl App {
             saved_project,
             menu_open: None,
             track_heads: Vec::new(),
+            section_rects: Vec::new(),
+            chord_rects: Vec::new(),
+            arrange_lane: None,
             recent: storage::load_recent(),
             pending: None,
             save_then: None,
             allow_close: false,
             close_now: false,
-            track_rename: None,
+            inline_edit: None,
+            marker_drag: None,
             bar_w: 88.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -733,11 +777,11 @@ impl App {
     }
 
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
-        // 确认弹窗/轨道改名打开时只响应 Esc，避免空格/Delete 等穿透到工程。
-        if self.pending.is_some() || self.track_rename.is_some() {
+        // 确认弹窗/内联输入打开时只响应 Esc，避免空格/Delete 等穿透到工程。
+        if self.pending.is_some() || self.inline_edit.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pending = None;
-                self.track_rename = None;
+                self.cancel_inline_edit();
             }
             return;
         }
@@ -1951,8 +1995,11 @@ impl App {
         self.note_draw = None;
         self.clip_drag = None;
         self.clip_clipboard = None;
-        self.track_rename = None;
+        self.inline_edit = None;
+        self.marker_drag = None;
         self.track_heads.clear();
+        self.section_rects.clear();
+        self.chord_rects.clear();
         self.recording = false;
         self.recorded_events.clear();
         self.record_clip = None;
@@ -2214,7 +2261,7 @@ impl App {
         else {
             return;
         };
-        let rect = self
+        let raw = self
             .track_heads
             .get(index)
             .copied()
@@ -2222,12 +2269,163 @@ impl App {
             .unwrap_or_else(|| {
                 egui::Rect::from_min_size(egui::pos2(120.0, 120.0), egui::vec2(180.0, 28.0))
             });
-        self.track_rename = Some(TrackRename {
-            track: index,
+        self.inline_edit = Some(InlineEdit {
+            target: InlineTarget::Track(index),
             text: name.clone(),
-            rect,
+            rect: raw,
+            focused: false,
         });
         self.status_hint = format!("重命名轨道：{name}");
+    }
+
+    /// 开始就地改段落名。输入框盖在段落块上。
+    pub fn begin_section_rename(&mut self, index: usize) {
+        let Some(section) = self.project.sections.get(index) else {
+            return;
+        };
+        let name = section.name.clone();
+        let raw = self
+            .section_rects
+            .get(index)
+            .copied()
+            .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            .unwrap_or_else(|| self.default_marker_rect());
+        self.inline_edit = Some(InlineEdit {
+            target: InlineTarget::Section(index),
+            text: name.clone(),
+            rect: self.inline_rect(raw, 96.0),
+            focused: false,
+        });
+        self.status_hint = format!("重命名段落：{name}");
+    }
+
+    /// 开始就地改和弦符号。输入框盖在和弦块上。
+    pub fn begin_chord_edit(&mut self, index: usize) {
+        let Some(chord) = self.project.chords.get(index) else {
+            return;
+        };
+        let symbol = chord.symbol.clone();
+        let raw = self
+            .chord_rects
+            .get(index)
+            .copied()
+            .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            .unwrap_or_else(|| self.default_marker_rect());
+        self.inline_edit = Some(InlineEdit {
+            target: InlineTarget::Chord(index),
+            text: symbol.clone(),
+            rect: self.inline_rect(raw, 96.0),
+            focused: false,
+        });
+        self.status_hint = format!("编辑和弦：{symbol}");
+    }
+
+    /// 编排区还没画过时的兜底矩形（正常情况用不到）。
+    fn default_marker_rect(&self) -> egui::Rect {
+        let min = self
+            .arrange_lane
+            .map_or_else(|| egui::pos2(120.0, 120.0), |lane| lane.left_top());
+        egui::Rect::from_min_size(min, egui::vec2(120.0, 20.0))
+    }
+
+    /// 把输入框摆进编排区：至少 `min_w` 宽、高度固定 20，且不越出左右边界。
+    ///
+    /// 段落块可能被横向滚动切掉一半，直接把块矩形当输入框位置会让输入框
+    /// 跑到窗口外面去——这里统一夹回来。
+    fn inline_rect(&self, raw: egui::Rect, min_w: f32) -> egui::Rect {
+        let Some(lane) = self.arrange_lane else {
+            return egui::Rect::from_min_size(raw.min, egui::vec2(min_w.max(raw.width()), 20.0));
+        };
+        let max_w = (lane.width() - 6.0).max(min_w);
+        let width = raw.width().clamp(min_w, max_w);
+        let left_min = lane.left() + 3.0;
+        let left_max = (lane.right() - 3.0 - width).max(left_min);
+        let x = raw.left().clamp(left_min, left_max);
+        egui::Rect::from_min_size(
+            egui::pos2(x, raw.center().y - 10.0),
+            egui::vec2(width, 20.0),
+        )
+    }
+
+    /// 取消就地编辑（Esc）。不改工程。
+    pub fn cancel_inline_edit(&mut self) {
+        if let Some(edit) = self.inline_edit.take() {
+            trace::trace(format!(
+                "inline: cancel target={:?} text={:?}",
+                edit.target, edit.text
+            ));
+            self.status_hint = "已取消编辑".to_owned();
+        }
+    }
+
+    /// 提交就地编辑。空文本 / 没改动视为取消。
+    pub fn commit_inline_edit(&mut self) {
+        let Some(edit) = self.inline_edit.take() else {
+            return;
+        };
+        let text = edit.text.trim().to_owned();
+        trace::trace(format!(
+            "inline: commit target={:?} text={text:?}",
+            edit.target
+        ));
+        if text.is_empty() {
+            return;
+        }
+        match edit.target {
+            InlineTarget::Track(index) => {
+                let Some(old) = self
+                    .project
+                    .tracks
+                    .get(index)
+                    .map(|track| track.name.clone())
+                else {
+                    return;
+                };
+                if text == old {
+                    return;
+                }
+                self.push_undo();
+                self.project.tracks[index].name = text.clone();
+                if let Some(audio) = &mut self.audio
+                    && let Some(track) = audio.project.tracks.get_mut(index)
+                {
+                    track.name = text.clone();
+                }
+                self.status_hint = format!("轨道已改名：{text}");
+            }
+            InlineTarget::Section(index) => {
+                let Some(old) = self
+                    .project
+                    .sections
+                    .get(index)
+                    .map(|section| section.name.clone())
+                else {
+                    return;
+                };
+                if text == old {
+                    return;
+                }
+                self.push_undo();
+                self.project.sections[index].name = text.clone();
+                self.status_hint = format!("段落已改名：{text}");
+            }
+            InlineTarget::Chord(index) => {
+                let Some(old) = self
+                    .project
+                    .chords
+                    .get(index)
+                    .map(|chord| chord.symbol.clone())
+                else {
+                    return;
+                };
+                if text == old {
+                    return;
+                }
+                self.push_undo();
+                self.project.chords[index].symbol = text.clone();
+                self.status_hint = format!("和弦已改为：{text}");
+            }
+        }
     }
 
     /// 添加一条内置音源轨道并选中它。菜单和「添加轨道」按钮共用。
@@ -2248,33 +2446,6 @@ impl App {
         self.editor_clip = (index, 0);
         self.rebuild_audio();
         self.status_hint = format!("已添加轨道 {}", index + 1);
-    }
-
-    /// 提交轨道改名。空名字/没改动视为取消。
-    pub fn commit_track_rename(&mut self) {
-        let Some(rename) = self.track_rename.take() else {
-            return;
-        };
-        let name = rename.text.trim().to_owned();
-        let Some(old) = self
-            .project
-            .tracks
-            .get(rename.track)
-            .map(|track| track.name.clone())
-        else {
-            return;
-        };
-        if name.is_empty() || name == old {
-            return;
-        }
-        self.push_undo();
-        self.project.tracks[rename.track].name = name.clone();
-        if let Some(audio) = &mut self.audio
-            && let Some(track) = audio.project.tracks.get_mut(rename.track)
-        {
-            track.name = name.clone();
-        }
-        self.status_hint = format!("轨道已改名：{name}");
     }
 
     /// 删除一轨。轨道下标散落在选中/编辑器/录音状态里，必须一起修。
@@ -2318,7 +2489,8 @@ impl App {
             .any(|track| !track.clips.is_empty());
         self.armed_track = self.project.tracks.iter().position(|track| track.armed);
         self.record_clip = None;
-        self.track_rename = None;
+        self.inline_edit = None;
+        self.marker_drag = None;
         self.clip_drag = None;
         self.note_drag = None;
         self.note_draw = None;
@@ -2855,7 +3027,7 @@ impl eframe::App for App {
             });
 
         chrome::confirm_unsaved(self, &ctx);
-        chrome::track_rename_editor(self, &ctx);
+        chrome::inline_editor(self, &ctx);
         chrome::value_editor(self, &ctx);
         chrome::key_menu(self, &ctx);
         chrome::time_signature_menu(self, &ctx);

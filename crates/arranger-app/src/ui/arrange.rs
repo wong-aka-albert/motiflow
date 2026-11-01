@@ -38,13 +38,19 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut rename_track: Option<usize> = None;
     let mut delete_track: Option<usize> = None;
+    let mut rename_section: Option<usize> = None;
+    let mut delete_section: Option<usize> = None;
+    let mut edit_chord: Option<usize> = None;
+    let mut delete_chord: Option<usize> = None;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
     let lane_left = rect.left() + HEADER_W;
     // 右侧留出纵向滚动条，轨道内容不要画到滚动条下面。
     let lane_right = (rect.right() - SCROLLBAR_W).max(lane_left);
-    let lane = Rect::from_min_max(pos2(lane_left, rect.top()), rect.right_bottom());
+    let lane = Rect::from_min_max(pos2(lane_left, rect.top()), pos2(lane_right, rect.bottom()));
+    // 就地输入框靠它夹回可视范围（段落块可能被横向滚动切掉一半）。
+    app.arrange_lane = Some(lane);
     if let Some(drag) = &app.clip_drag
         && app
             .project
@@ -226,34 +232,116 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             );
         }
     }
-    for sec in &app.project.sections {
-        let x = lane_left + data::tick_to_bars(&app.project, sec.start) * bar - scroll;
-        let w = data::tick_to_bars(&app.project, sec.length) * bar;
-        if x + w < lane_left || x > lane_right {
+    // 段落块的屏幕矩形每帧都算：就地改名要知道输入框盖在哪一段上，
+    // 哪怕这一段已经被横向滚出视口（改名时再夹回可见区域）。
+    let section_rects: Vec<Rect> = app
+        .project
+        .sections
+        .iter()
+        .map(|sec| {
+            let x = lane_left + data::tick_to_bars(&app.project, sec.start) * bar - scroll;
+            let w = data::tick_to_bars(&app.project, sec.length) * bar;
+            Rect::from_min_max(
+                pos2(x, section_row.top() + 3.0),
+                pos2(x + w, section_row.bottom() - 3.0),
+            )
+        })
+        .collect();
+    let sections: Vec<(String, i64)> = app
+        .project
+        .sections
+        .iter()
+        .map(|sec| {
+            (
+                sec.name.clone(),
+                (data::tick_to_bars(&app.project, sec.start)).round() as i64,
+            )
+        })
+        .collect();
+    app.section_rects = section_rects.clone();
+    for (i, (name, sec_bar)) in sections.iter().enumerate() {
+        let block = section_rects[i];
+        if block.right() < lane_left || block.left() > lane_right {
             continue;
         }
-        let r = Rect::from_min_max(
-            pos2(x, section_row.top() + 3.0),
-            pos2(x + w, section_row.bottom() - 3.0),
-        );
         // 横向滚动后段落块会有一部分落在表头左侧；必须用 lane painter，
         // 否则填充/描边会盖到固定的轨道表头上。
+        let r = block.intersect(lane).intersect(section_row); // 只盖段落行本身
+        if r.width() <= 1.0 {
+            continue;
+        }
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(("section", i)),
+            Sense::click_and_drag(),
+        );
         lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
+        if resp.hovered() {
+            lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.05));
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
         lane_p.rect_stroke(
             r,
             CornerRadius::same(3),
-            Stroke::new(1.0, BORDER_HI),
+            Stroke::new(1.0, if resp.hovered() { ACCENT } else { BORDER_HI }),
             egui::StrokeKind::Inside,
         );
         text(
             &lane_p,
             r.center(),
             Align2::CENTER_CENTER,
-            &sec.name,
+            name,
             fsb(9.0),
-            TEXT_DIM,
+            if resp.hovered() { TEXT } else { TEXT_DIM },
             0.3,
         );
+
+        // 双击就地改名；右键菜单重命名/删除；拖动按小节移动。
+        if resp.double_clicked() {
+            super::trace::trace(format!("section[{i}]: double_clicked"));
+            rename_section = Some(i);
+        }
+        if resp.drag_started()
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
+            app.push_undo();
+            app.marker_drag = Some(super::MarkerDrag {
+                marker: super::Marker::Section(i),
+                start_pointer_x: ptr.x,
+                start_bar: *sec_bar,
+            });
+        }
+        if resp.dragged()
+            && let Some(drag) = app.marker_drag.clone()
+            && drag.marker == super::Marker::Section(i)
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            drag_marker(app, ui, &drag, ptr.x, bar);
+        }
+        if resp.drag_stopped()
+            && app
+                .marker_drag
+                .as_ref()
+                .is_some_and(|d| d.marker == super::Marker::Section(i))
+        {
+            app.marker_drag = None;
+            ui.ctx().request_repaint();
+        }
+        resp.context_menu(|ui| {
+            let rename = ui.button("重命名段落");
+            let delete = ui.button("删除段落");
+            if rename.clicked() {
+                super::trace::trace(format!("section[{i}]: menu → 重命名"));
+                rename_section = Some(i);
+                ui.close();
+            }
+            if delete.clicked() {
+                super::trace::trace(format!("section[{i}]: menu → 删除"));
+                delete_section = Some(i);
+                ui.close();
+            }
+        });
     }
 
     // ---- 和弦 ----
@@ -291,36 +379,51 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         CornerRadius::ZERO,
         rgba(0x4fc3d9, 0.04),
     );
-    let chords: Vec<(String, f32, f32)> = app
+    let chord_rects: Vec<Rect> = app
+        .project
+        .chords
+        .iter()
+        .map(|chord| {
+            let x = lane_left + data::tick_to_bars(&app.project, chord.at) * bar - scroll;
+            let w = (data::tick_to_bars(&app.project, chord.length) * bar).max(1.0);
+            Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + w, chord_row.bottom()))
+        })
+        .collect();
+    let chords: Vec<(String, i64)> = app
         .project
         .chords
         .iter()
         .map(|chord| {
             (
                 chord.symbol.clone(),
-                data::tick_to_bars(&app.project, chord.at),
-                data::tick_to_bars(&app.project, chord.length),
+                (data::tick_to_bars(&app.project, chord.at)).round() as i64,
             )
         })
         .collect();
-    for (i, (symbol, chord_bar, chord_len)) in chords.iter().enumerate() {
-        let x = lane_left + chord_bar * bar - scroll;
-        let w = (*chord_len * bar).max(1.0);
-        let r = Rect::from_min_max(
-            pos2(x.max(lane_left), chord_row.top()),
-            pos2((x + w).min(lane_right), chord_row.bottom()),
-        );
+    app.chord_rects = chord_rects.clone();
+    for (i, (symbol, chord_bar)) in chords.iter().enumerate() {
+        let block = chord_rects[i];
+        let x = block.left();
+        let w = block.width();
+        if block.right() < lane_left || block.left() > lane_right {
+            continue;
+        }
+        let r = block.intersect(lane).intersect(chord_row);
         if r.width() <= 0.0 {
             continue;
         }
-        let resp = ui.interact(r, ui.scope_id().with(("chord", i)), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(("chord", i)), Sense::click_and_drag());
         if resp.hovered() {
             lane_p.rect_filled(r, CornerRadius::ZERO, rgba(0x4fc3d9, 0.09));
-            ui.ctx().set_cursor_icon(CursorIcon::Text);
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if resp.clicked() {
-            app.seek_bars(*chord_bar);
+            app.seek_bars(*chord_bar as f32);
             ui.ctx().request_repaint();
+        }
+        if resp.double_clicked() {
+            super::trace::trace(format!("chord[{i}]: double_clicked"));
+            edit_chord = Some(i);
         }
         if x >= lane_left && x <= lane_right {
             lane_p.line_segment(
@@ -337,6 +440,85 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CYAN,
             0.3,
         );
+        if resp.drag_started()
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
+            app.push_undo();
+            app.marker_drag = Some(super::MarkerDrag {
+                marker: super::Marker::Chord(i),
+                start_pointer_x: ptr.x,
+                start_bar: *chord_bar,
+            });
+        }
+        if resp.dragged()
+            && let Some(drag) = app.marker_drag.clone()
+            && drag.marker == super::Marker::Chord(i)
+            && let Some(ptr) = resp.interact_pointer_pos()
+        {
+            drag_marker(app, ui, &drag, ptr.x, bar);
+        }
+        if resp.drag_stopped()
+            && app
+                .marker_drag
+                .as_ref()
+                .is_some_and(|d| d.marker == super::Marker::Chord(i))
+        {
+            app.marker_drag = None;
+            ui.ctx().request_repaint();
+        }
+        resp.context_menu(|ui| {
+            let edit = ui.button("编辑和弦");
+            let delete = ui.button("删除和弦");
+            if edit.clicked() {
+                edit_chord = Some(i);
+                ui.close();
+            }
+            if delete.clicked() {
+                delete_chord = Some(i);
+                ui.close();
+            }
+        });
+    }
+
+    // 段落/和弦的编辑动作统一在画完这一行之后执行：循环里还借着工程数据。
+    if let Some(index) = rename_section {
+        app.begin_section_rename(index);
+        ui.ctx().request_repaint();
+    }
+    if let Some(index) = delete_section {
+        let name = app
+            .project
+            .sections
+            .get(index)
+            .map(|sec| sec.name.clone())
+            .unwrap_or_default();
+        app.push_undo();
+        if app.project.remove_section(index) {
+            app.inline_edit = None;
+            app.marker_drag = None;
+            app.status_hint = format!("已删除段落：{name}（Ctrl+Z 可撤销）");
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some(index) = edit_chord {
+        app.begin_chord_edit(index);
+        ui.ctx().request_repaint();
+    }
+    if let Some(index) = delete_chord {
+        let symbol = app
+            .project
+            .chords
+            .get(index)
+            .map(|chord| chord.symbol.clone())
+            .unwrap_or_default();
+        app.push_undo();
+        if app.project.remove_chord(index) {
+            app.inline_edit = None;
+            app.marker_drag = None;
+            app.status_hint = format!("已删除和弦：{symbol}（Ctrl+Z 可撤销）");
+            ui.ctx().request_repaint();
+        }
     }
 
     // ---- 轨道 ----
@@ -1841,6 +2023,57 @@ fn piano_pan_vertical(
     ui.ctx().request_repaint();
 }
 
+/// 拖动段落/和弦：按小节吸附，位置夹进合法区间后写回工程。
+///
+/// 只挑**合法的小节线**：核心层钳的是 tick，落在「前一个段落 + 1 tick」
+/// 上数据没越界、音乐上却是坏位置。
+fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: f32, bar: f32) {
+    let (index, is_section) = match drag.marker {
+        super::Marker::Section(index) => (index, true),
+        super::Marker::Chord(index) => (index, false),
+    };
+    let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+    let delta_bars = ((pointer_x - drag.start_pointer_x) / bar.max(1.0)).round() as i64;
+    let want = drag.start_bar + delta_bars;
+    let (lower, upper) = if is_section {
+        app.project.section_start_bounds(index)
+    } else {
+        app.project.chord_start_bounds(index)
+    };
+    let first_bar =
+        lower.div_euclid(ticks_per_bar) + i64::from(lower.rem_euclid(ticks_per_bar) != 0);
+    let last_bar = upper.div_euclid(ticks_per_bar);
+    if first_bar > last_bar {
+        return;
+    }
+    let target_bar = want.clamp(first_bar, last_bar);
+    let moved = if is_section {
+        app.project
+            .move_section(index, Tick(target_bar * ticks_per_bar))
+    } else {
+        app.project
+            .move_chord(index, Tick(target_bar * ticks_per_bar))
+    };
+    if !moved {
+        return;
+    }
+    super::trace::trace(format!(
+        "drag: {}[{index}] → 第 {} 小节",
+        if is_section { "section" } else { "chord" },
+        target_bar + 1
+    ));
+    let label = if is_section {
+        app.project.sections.get(index).map(|s| s.name.clone())
+    } else {
+        app.project.chords.get(index).map(|c| c.symbol.clone())
+    }
+    .unwrap_or_default();
+    let kind = if is_section { "段落" } else { "和弦" };
+    app.status_hint = format!("{kind}「{label}」→ 第 {} 小节", target_bar + 1);
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    ui.ctx().request_repaint();
+}
+
 /// 标尺/空白处：单击定位播放头，水平拖动平移时间轴。
 fn pan_or_seek(
     app: &mut App,
@@ -1937,8 +2170,11 @@ fn drag_notes(
     };
     match drag.mode {
         super::NoteDragMode::Move => {
-            let delta_ticks =
-                group_delta_ticks(group, (delta_beats as f64 * PPQ as f64).round() as i64, clip_ticks);
+            let delta_ticks = group_delta_ticks(
+                group,
+                (delta_beats as f64 * PPQ as f64).round() as i64,
+                clip_ticks,
+            );
             let pitch = group_delta_pitch(group, delta_pitch);
             for item in group {
                 if let Some(note) = clip.notes.get_mut(item.index) {
@@ -1954,7 +2190,10 @@ fn drag_notes(
                 return false;
             };
             let start_beat = data::ticks_to_beats(Tick(item.at_ticks));
-            let desired = snap(data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats, step);
+            let desired = snap(
+                data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats,
+                step,
+            );
             let max_len = (clip_beats - start_beat).max(step);
             let length = data::beats_to_ticks(desired.clamp(step, max_len)).max(Tick(1));
             if let Some(note) = clip.notes.get_mut(item.index) {
@@ -2081,7 +2320,12 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
 mod tests {
     use super::*;
 
-    fn item(index: usize, at_ticks: i64, key: i32, length_ticks: i64) -> super::super::NoteSnapshot {
+    fn item(
+        index: usize,
+        at_ticks: i64,
+        key: i32,
+        length_ticks: i64,
+    ) -> super::super::NoteSnapshot {
         super::super::NoteSnapshot {
             index,
             at_ticks,
