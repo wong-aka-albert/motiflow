@@ -359,7 +359,8 @@ mod tests {
     }
 
     #[test]
-    fn seek_wraps_into_loop_range() {        let mut t = Transport::new(
+    fn seek_wraps_into_loop_range() {
+        let mut t = Transport::new(
             Tick(0),
             Some((Tick(3840), Tick(7680))),
             Tick(7680),

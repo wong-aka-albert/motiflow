@@ -30,6 +30,34 @@ fn pitch_y(pitch: i32, inner: Rect) -> f32 {
     inner.bottom() - t * inner.height()
 }
 
+/// 轨道头推子的那根细条（2.5 px 高）。
+fn fader_rect(head: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(head.left() + 11.0, head.top() + 38.0),
+        pos2(head.right() - 12.0, head.top() + 40.5),
+    )
+}
+
+/// 推子的命中带：条本身只有 2.5 px，实机上根本点不住，上下各放宽到 12 px。
+fn fader_hit(head: Rect) -> Rect {
+    let bar = fader_rect(head);
+    Rect::from_min_max(
+        pos2(bar.left(), bar.center().y - 6.0),
+        pos2(bar.right(), bar.center().y + 6.0),
+    )
+}
+
+/// 轨道头上「双击改名」认的那一块：名字行（含下面那行音色）。
+///
+/// 推子和右上角三个 M/S/R 小按钮都在这块之外——它们各有自己的点击含义
+/// （推子双击 = 复位 0 dB），不能让一次双击同时触发改名。
+fn track_name_band(head: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(head.left() + 6.0, head.top() + 2.0),
+        pos2(head.right() - 60.0, head.top() + 30.0),
+    )
+}
+
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let bars = data::project_bars(&app.project);
@@ -80,7 +108,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
     // 滚轮 = 缩放时间轴（以指针所在位置为锚点）；Shift+滚轮 = 纵向滚轨道。
     // 三个手势彻底分开：滚轮缩放、中键平移、左键定位游标。
-    if let Some(hover) = ui.input(|i| i.pointer.hover_pos())
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    if let Some(hover) = hover_pos
         && rect.contains(hover)
     {
         let (scroll, shift) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
@@ -96,11 +125,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
     }
-    // 中键拖动 = 平移时间轴。左键不再兼任平移，免得「想定位却把时间轴拖走」。
-    if ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle))
-        && let Some(hover) = ui.input(|i| i.pointer.hover_pos())
-        && rect.contains(hover)
-    {
+    // 中键拖动 = 平移时间轴，在整个编排区上生效（不挑位置：标尺、网格、
+    // 表头上都能拖）。左键不再兼任平移，免得「想定位却把时间轴拖走」。
+    let middle_pan = hover_pos.is_some_and(|pos| rect.contains(pos))
+        && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+    if middle_pan {
         let dx = ui.input(|i| i.pointer.delta().x);
         if dx.abs() > 0.01 {
             let next = (app.scroll_x - dx).clamp(0.0, max_scroll);
@@ -108,13 +137,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.scroll_x = next;
             }
         }
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         ui.ctx().request_repaint();
     }
 
     let bar = app.bar_w;
-    // 轨道空白处只做「单击定位」。拖动留给后续框选/画音符，
-    // 平移只发生在标尺和两条滚动条上。
+    // 轨道空白处只做「单击定位」；横向平移归中键、纵向归 Shift+滚轮/滚动条。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
     let lane_resp = ui.interact(lane_hit, ui.scope_id().with("arrange_lane"), Sense::click());
     if lane_resp.clicked()
@@ -169,8 +196,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         0.5,
     );
 
-    // 标尺：上半部单击定位播放头、水平拖动平移时间轴；
-    // 下沿 `LOOP_STRIP_H` 让给循环括号，避免两个手势抢同一块像素。
+    // 标尺：上半部单击定位播放头、按住拖动连续移动游标（不平移，
+    // 平移归中键）；下沿 `LOOP_STRIP_H` 让给循环括号，避免两个手势抢同一块像素。
     let ruler_hit = Rect::from_min_max(
         pos2(lane_left, ruler.top()),
         pos2(lane_right, ruler.bottom() - LOOP_STRIP_H),
@@ -332,7 +359,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         {
             drag_marker(app, ui, &drag, ptr.x, bar);
         }
-        if resp.drag_stopped()
+        if resp.drag_stopped_by(egui::PointerButton::Primary)
             && app
                 .marker_drag
                 .as_ref()
@@ -474,10 +501,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         lane_p.rect_stroke(
             r,
             CornerRadius::same(3),
-            Stroke::new(
-                1.0,
-                rgba(0x4fc3d9, if resp.hovered() { 0.8 } else { 0.35 }),
-            ),
+            Stroke::new(1.0, rgba(0x4fc3d9, if resp.hovered() { 0.8 } else { 0.35 })),
             egui::StrokeKind::Inside,
         );
         if resp.hovered() {
@@ -525,7 +549,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         {
             drag_marker(app, ui, &drag, ptr.x, bar);
         }
-        if resp.drag_stopped()
+        if resp.drag_stopped_by(egui::PointerButton::Primary)
             && app
                 .marker_drag
                 .as_ref()
@@ -758,7 +782,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 }
             }
             if !recording_clip
-                && resp.drag_stopped()
+                && resp.drag_stopped_by(egui::PointerButton::Primary)
                 && let Some(drag) = app.clip_drag.take()
             {
                 clip_rebuild |= drag.changed;
@@ -926,10 +950,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
 
-        let vol_bg = Rect::from_min_max(
-            pos2(head.left() + 11.0, head.top() + 38.0),
-            pos2(head.right() - 12.0, head.top() + 40.5),
-        );
+        let vol_bg = fader_rect(head);
         p.rect_filled(vol_bg, CornerRadius::same(2), BG0);
         let vol = Rect::from_min_max(
             vol_bg.min,
@@ -953,25 +974,28 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.meters.track_clipped(ti),
         );
 
-        // 音量条的点击区放大到 12px 高：2.5px 的条实在太细。
-        let vol_hit = Rect::from_min_max(
-            pos2(vol_bg.left(), vol_bg.center().y - 6.0),
-            pos2(vol_bg.right(), vol_bg.center().y + 6.0),
-        );
-        let on_fader = resp
-            .interact_pointer_pos()
+        // 悬停看当前指针、操作看**按下位置**：拖动时指针离开这条 12px 窄带
+        // 是常态，拿当前位置判定会让推子在拖动中途「松手」——手一歪就不再跟手，
+        // 回到带内又跳一下。
+        let vol_hit = fader_hit(head);
+        let hovering_fader = resp.hover_pos().is_some_and(|ptr| vol_hit.contains(ptr));
+        let pressed_on_fader = ui
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| resp.interact_pointer_pos())
             .is_some_and(|ptr| vol_hit.contains(ptr));
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(if on_fader {
+            ui.ctx().set_cursor_icon(if hovering_fader {
                 CursorIcon::ResizeHorizontal
             } else {
                 CursorIcon::PointingHand
             });
         }
-        if on_fader && resp.double_clicked() {
+        if pressed_on_fader && resp.double_clicked() {
             app.push_undo();
             app.set_track_volume(ti, 1.0);
-        } else if on_fader && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) {
+        } else if pressed_on_fader
+            && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
+        {
             if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
                 app.push_undo();
             }
@@ -1166,8 +1190,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let scroll_x = app.scroll_x;
     let bar_w = bar.max(1.0);
     let in_lane = |pos: egui::Pos2| pos.x >= lane_left && pos.x <= lane_right;
-    let bar_at =
-        |pos: egui::Pos2| ((pos.x - lane_left + scroll_x) / bar_w).floor().max(0.0) as i64;
+    let bar_at = |pos: egui::Pos2| ((pos.x - lane_left + scroll_x) / bar_w).floor().max(0.0) as i64;
     // 按下：只记录命中了哪一块，**不做任何事**。动作一律等松开——
     // 否则改名的输入框会在「按下」这一帧被造出来，随后同一帧的
     // 「点外面就提交 / 失焦就提交」立刻把它关掉（实机：框闪一下就没了）。
@@ -1249,7 +1272,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let at = Tick(bar_index * ticks_per_bar);
         if at.0 < 0 || at.0 >= app.project.length.0 {
             app.status_hint = "新建段落：播放头不在工程范围内".to_owned();
-        } else if app.project.sections.iter().any(|section| section.start == at) {
+        } else if app
+            .project
+            .sections
+            .iter()
+            .any(|section| section.start == at)
+        {
             app.status_hint = format!("第 {} 小节已经有段落了", bar_index + 1);
         } else {
             let name = format!("段落 {}", app.project.sections.len() + 1);
@@ -1275,11 +1303,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if let Some(bar_index) = add_chord_at {
         let ticks_per_bar = data::bar_ticks(&app.project).max(1);
         let at = Tick(bar_index * ticks_per_bar);
-        let overlaps = app
-            .project
-            .chords
-            .iter()
-            .any(|chord| at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + ticks_per_bar);
+        let overlaps =
+            app.project.chords.iter().any(|chord| {
+                at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + ticks_per_bar
+            });
         if at.0 < 0 || at.0 + ticks_per_bar > app.project.length.0 {
             app.status_hint = "新建和弦：这一小节放不下（工程末尾）".to_owned();
         } else if overlaps {
@@ -1317,6 +1344,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if clip_rebuild {
         app.rebuild_audio();
+    }
+    // 中键平移时指针常常压在某个控件上，控件自己的 Grab / ResizeHorizontal
+    // 会盖掉 Grabbing（egui 里后写的人赢）。收尾再写一次，保证「正在平移」看得见。
+    if middle_pan {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
 }
 
@@ -1498,7 +1530,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
-        if resp.drag_stopped() || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary)) {
+        if resp.drag_stopped_by(egui::PointerButton::Primary)
+            || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary))
+        {
             header_rebuild = true;
         }
         text(
@@ -1594,25 +1628,23 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    // 和编排区一致：滚轮缩放时间轴、中键拖动平移。
-    let over_editor = ui
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|pos| body.contains(pos));
-    if over_editor
-        && let Some(hover) = ui.input(|i| i.pointer.hover_pos())
-    {
+    // 和编排区一致：滚轮缩放时间轴（锚在指针下）、中键拖动平移。
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
+    if over_editor && let Some(hover) = hover_pos {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.01 {
             zoom_editor_x(app, hover.x, grid.left(), scroll);
             ui.ctx().request_repaint();
         }
     }
-    if over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+    let middle_pan =
+        over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+    if middle_pan {
         let dx = ui.input(|i| i.pointer.delta().x);
         if dx.abs() > 0.01 {
             app.editor_scroll_x = (app.editor_scroll_x - dx).clamp(0.0, max_scroll_x);
         }
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         ui.ctx().request_repaint();
     }
     let grid_p = p.with_clip_rect(grid);
@@ -1993,7 +2025,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 current.changed = true;
             }
         }
-        if resp.drag_stopped()
+        if resp.drag_stopped_by(egui::PointerButton::Primary)
             && let Some(drag) = app.note_drag.take()
         {
             rebuild |= drag.changed;
@@ -2181,6 +2213,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             Stroke::new(1.5, ACCENT),
         );
     }
+
+    // 同编排区：中键平移期间把游标钉成 Grabbing，别被琴键/音符的 Grab 盖掉。
+    if middle_pan {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
 }
 
 /// 视口中心对应的偏移边界。把偏移限制在“可视音域还能动”的范围内，
@@ -2208,7 +2245,10 @@ fn piano_pan_vertical(
     } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if app.note_drag.is_some() || app.note_draw.is_some() || !resp.dragged_by(egui::PointerButton::Primary) {
+    if app.note_drag.is_some()
+        || app.note_draw.is_some()
+        || !resp.dragged_by(egui::PointerButton::Primary)
+    {
         return;
     }
 
@@ -2330,6 +2370,7 @@ fn pan_or_seek(app: &mut App, ui: &mut Ui, resp: &egui::Response, lane_left: f32
 /// 指针位置命中了哪个可改名的块：段落、和弦或轨道头。
 ///
 /// 三者的矩形互不重叠（段落行 / 和弦行 / 左侧表头），按顺序查一次即可。
+/// 轨道头只认名字那一带（`track_name_band`），推子和 M/S/R 不算。
 /// 用矩形自己判定、不用 `Response::clicked()`：这些都是可拖动控件，
 /// 指针抖一两个像素 click 就不算数了。
 fn hit_marker(
@@ -2346,7 +2387,7 @@ fn hit_marker(
     }
     tracks
         .iter()
-        .position(|rect| rect.contains(pos))
+        .position(|rect| track_name_band(*rect).contains(pos))
         .map(super::Marker::Track)
 }
 
@@ -2679,5 +2720,80 @@ mod tests {
                 assert!(bottom <= (108 - rows).max(21));
             }
         }
+    }
+
+    /// 轨道头既是「选中/调音量」又是「双击改名」的入口，双击判定只认名字那一带：
+    /// 推子上双击 = 复位 0 dB，绝不能顺带弹出改名框；M/S/R 三个按钮更不行。
+    #[test]
+    fn track_rename_double_click_skips_fader_and_toggles() {
+        use super::super::Marker;
+        let head = Rect::from_min_max(pos2(0.0, 0.0), pos2(184.0, 46.0));
+        let heads = [head];
+        assert_eq!(
+            hit_marker(&[], &[], &heads, pos2(90.0, 14.0)),
+            Some(Marker::Track(0))
+        );
+        // 推子（含放大到 12 px 的命中带）：不算改名目标。
+        assert!(fader_hit(head).contains(pos2(90.0, 39.0)));
+        assert_eq!(hit_marker(&[], &[], &heads, pos2(90.0, 39.0)), None);
+        // 右上角的 S 按钮：也不算。
+        assert_eq!(hit_marker(&[], &[], &heads, pos2(167.0, 14.0)), None);
+        // 表头外面（轨道池）什么都不是。
+        assert_eq!(hit_marker(&[], &[], &heads, pos2(300.0, 14.0)), None);
+    }
+
+    /// 中键在两个主面板里是平移手势：划过滑杆（卷帘头的力度/缩放）不能改值。
+    #[test]
+    fn slider_ignores_middle_button_drag() {
+        let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(200.0, 104.0));
+        let drag_with = |button: egui::PointerButton| -> f32 {
+            let ctx = egui::Context::default();
+            let mut value = 10.0f32;
+            let (p0, p1) = (pos2(110.0, 102.0), pos2(180.0, 102.0));
+            for frame in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(400.0, 300.0),
+                    )),
+                    time: Some(frame as f64 * 0.1),
+                    events: match frame {
+                        0 => vec![egui::Event::PointerMoved(p0)],
+                        1 => vec![egui::Event::PointerButton {
+                            pos: p0,
+                            button,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        }],
+                        2 => vec![egui::Event::PointerMoved(p1)],
+                        _ => vec![egui::Event::PointerButton {
+                            pos: p1,
+                            button,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        }],
+                    },
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    widgets::slider(ui, rect, "test_slider", &mut value, 0.0, 100.0);
+                });
+                out.textures_delta.clear();
+            }
+            value
+        };
+
+        // 左键拖到 80% 处：值跟着走到 80。
+        let primary = drag_with(egui::PointerButton::Primary);
+        assert!(
+            (primary - 80.0).abs() < 0.5,
+            "左键拖动应当改值，实得 {primary}"
+        );
+        // 中键同样划一遍：一个像素都不该动。
+        let middle = drag_with(egui::PointerButton::Middle);
+        assert!(
+            (middle - 10.0).abs() < 1e-3,
+            "中键拖动不该改值，实得 {middle}"
+        );
     }
 }

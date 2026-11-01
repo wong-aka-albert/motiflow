@@ -1,7 +1,7 @@
 //! 自绘小控件。egui 原生控件的外观和这套设计差太远，所以按钮、字段、滑杆都自己画。
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Rect, Response, Sense, Stroke, Ui, Vec2,
+    self, Color32, CornerRadius, CursorIcon, PointerButton, Rect, Response, Sense, Stroke, Ui, Vec2,
 };
 
 use super::icons::{self, Icon};
@@ -134,7 +134,9 @@ pub fn slider(
     );
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag());
 
-    if (resp.dragged() || resp.clicked())
+    // 只认左键：`dragged()` 不区分按键，两个主面板里中键拖动是平移手势，
+    // 用它判定会让「中键划过滑杆」顺手把值改掉。
+    if (resp.dragged_by(PointerButton::Primary) || resp.clicked())
         && let Some(ptr) = resp.interact_pointer_pos()
     {
         let t = ((ptr.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -147,7 +149,7 @@ pub fn slider(
     p.rect_filled(track, CornerRadius::same(2), BORDER_HI);
     let t = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
     let cx = rect.left() + rect.width() * t;
-    let hot = resp.hovered() || resp.dragged();
+    let hot = resp.hovered() || resp.dragged_by(PointerButton::Primary);
     p.circle_filled(pos2(cx, cy), 5.0, if hot { TEXT } else { TEXT_DIM });
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

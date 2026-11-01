@@ -409,7 +409,12 @@ impl Project {
     ///
     /// 和弦是「这一小节是什么和弦」的注释，叠在一起会画成谁都读不出来的字，
     /// 所以超出工程范围、或与已有和弦重叠时返回 `None`，由调用方给提示。
-    pub fn add_chord(&mut self, at: Tick, length: Tick, symbol: impl Into<String>) -> Option<usize> {
+    pub fn add_chord(
+        &mut self,
+        at: Tick,
+        length: Tick,
+        symbol: impl Into<String>,
+    ) -> Option<usize> {
         let total = self.length.0.max(1);
         let length = Tick(length.0.max(1));
         if at.0 < 0 || at.0 + length.0 > total {
@@ -668,9 +673,17 @@ mod tests {
         );
 
         // 压在前一个和弦上：拒绝（两块叠着只会画出读不出来的字）。
-        assert!(project.add_chord(Tick(bar / 2), Tick(bar), "重叠").is_none());
+        assert!(
+            project
+                .add_chord(Tick(bar / 2), Tick(bar), "重叠")
+                .is_none()
+        );
         // 超出工程结尾：拒绝。
-        assert!(project.add_chord(Tick(3 * bar), Tick(2 * bar), "越界").is_none());
+        assert!(
+            project
+                .add_chord(Tick(3 * bar), Tick(2 * bar), "越界")
+                .is_none()
+        );
         // 补进空档：允许，而且列表按起点重新排好。
         assert_eq!(project.add_chord(Tick(bar), Tick(bar), "Cmaj7"), Some(1));
         let symbols: Vec<&str> = project.chords.iter().map(|c| c.symbol.as_str()).collect();

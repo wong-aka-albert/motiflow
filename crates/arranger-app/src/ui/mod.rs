@@ -404,7 +404,8 @@ const METER_RELEASE: f32 = 0.12;
 const CLIP_HOLD: f64 = 1.2;
 
 /// 上一次记进轨迹日志的声部数（只在变化时写，避免刷满日志）。
-static LAST_TRACED_VOICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static LAST_TRACED_VOICES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// 段落/和弦上判定「双击」的时间窗口（秒）。
 ///
@@ -2265,7 +2266,8 @@ impl App {
             Some(SourceStatus::Sfizz { regions }) => {
                 format!("「{name}」→ {track_name}（{regions} regions）")
             }
-            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
+            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),
+            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
             _ => match &self.audio_error {
                 Some(err) => format!("「{name}」已写入工程，但音频没起来：{err}"),
                 None => format!("「{name}」→ {track_name}"),
@@ -2428,7 +2430,9 @@ impl App {
         const NARROWEST: f32 = 40.0;
         let left_edge = lane.left() + 3.0;
         let right_edge = lane.right() - 3.0;
-        let left = raw.left().clamp(left_edge, (right_edge - NARROWEST).max(left_edge));
+        let left = raw
+            .left()
+            .clamp(left_edge, (right_edge - NARROWEST).max(left_edge));
         // 上限 260：改个名字不需要跟整块一样宽，块很长时框跟着拉长只会更难读。
         let width = raw
             .width()
@@ -3174,7 +3178,10 @@ mod tests {
             !is_marker_double_click(Some((section, 1.0)), Marker::Chord(0), 1.1),
             "落在不同标记上不算双击"
         );
-        assert!(!is_marker_double_click(None, section, 1.0), "第一次单击没有历史");
+        assert!(
+            !is_marker_double_click(None, section, 1.0),
+            "第一次单击没有历史"
+        );
     }
 
     /// 过载灯必须锁存：削顶常常只有一两个样本，不锁存根本看不见。
