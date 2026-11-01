@@ -112,6 +112,29 @@ impl Transport {
         }
     }
 
+    /// 换循环区间（`None` = 没有循环）。
+    ///
+    /// 播放头在区间外时必须折回起点：不折的话会一直播到工程结尾才回绕，
+    /// 用户看到的是「循环开关亮着但没循环」。区间非法（终点 ≤ 起点）等于取消循环。
+    pub fn set_loop_range(&mut self, range: Option<(Tick, Tick)>) {
+        match range {
+            Some((start, end)) if end.0 > start.0 => {
+                self.loop_start = start.0.max(0) as f64;
+                self.loop_end = end.0.max(0) as f64;
+                self.has_loop = true;
+                if self.looping && (self.tick < self.loop_start || self.tick >= self.loop_end) {
+                    self.tick = self.loop_start;
+                }
+            }
+            _ => {
+                self.has_loop = false;
+                self.looping = false;
+                self.loop_start = 0.0;
+                self.loop_end = self.project_end;
+            }
+        }
+    }
+
     fn end_tick(&self) -> f64 {
         if self.looping {
             self.loop_end
@@ -336,8 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn seek_wraps_into_loop_range() {
-        let mut t = Transport::new(
+    fn seek_wraps_into_loop_range() {        let mut t = Transport::new(
             Tick(0),
             Some((Tick(3840), Tick(7680))),
             Tick(7680),
@@ -348,6 +370,46 @@ mod tests {
         assert!((t.tick_f64() - 3840.0).abs() < 1e-6);
         t.seek(Tick(8000));
         assert!((t.tick_f64() - 4160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn changing_the_loop_range_folds_the_playhead_into_it() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        t.seek(Tick(1000));
+        // 新区间不含当前播放头：必须折回区间起点，否则「循环亮着却不循环」。
+        t.set_loop_range(Some((Tick(3840), Tick(7680))));
+        assert!((t.loop_start() - 3840.0).abs() < 1e-6);
+        assert!((t.loop_end() - 7680.0).abs() < 1e-6);
+        assert!((t.tick_f64() - 3840.0).abs() < 1e-6);
+        // 播放头已经在区间里就原地不动。
+        t.seek(Tick(4000));
+        t.set_loop_range(Some((Tick(3840), Tick(7680))));
+        assert!((t.tick_f64() - 4000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_loop_range_clears_looping() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        assert!(t.is_looping());
+        // 终点不大于起点 = 没有循环区间。
+        t.set_loop_range(Some((Tick(3840), Tick(3840))));
+        assert!(!t.is_looping());
+        assert!((t.loop_end() - 7680.0).abs() < 1e-6, "退回工程终点");
+        // 之后即使再打开循环也不会生效（没有区间）。
+        t.set_looping(true);
+        assert!(!t.is_looping());
     }
 
     #[test]

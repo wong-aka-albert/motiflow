@@ -84,6 +84,26 @@ pub struct NoteDraw {
     pub start_beat: f32,
 }
 
+/// 正在拖的循环括号：整体平移、改左端、改右端。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopDragMode {
+    Move,
+    Start,
+    End,
+}
+
+/// 标尺上的循环括号拖动状态。
+///
+/// 记的是按下时的小节位置而不是每帧增量：按小节吸附的增量拖动会累积漂移，
+/// 而「锚点 + 取整位移」每帧都从同一个基准算，松手就是想要的位置。
+#[derive(Clone, Copy, Debug)]
+pub struct LoopDrag {
+    pub mode: LoopDragMode,
+    pub anchor_bar: f32,
+    pub start: Tick,
+    pub end: Tick,
+}
+
 /// 编排区正在拖的片段。片段仍以整小节表示，MVP 先做整小节移动/改长。
 #[derive(Clone, Debug)]
 pub struct ClipDrag {
@@ -283,6 +303,7 @@ pub struct App {
     pub note_draw: Option<NoteDraw>,
     pub note_marquee: Option<NoteMarquee>,
     pub clip_drag: Option<ClipDrag>,
+    pub loop_drag: Option<LoopDrag>,
     pub clip_clipboard: Option<core::Clip>,
     /// 音符剪贴板。和 `clip_clipboard` 互斥：同一时刻只有一个剪贴板，
     /// 否则 Ctrl+V 该粘谁全靠猜。
@@ -575,6 +596,7 @@ impl App {
             note_draw: None,
             note_marquee: None,
             clip_drag: None,
+            loop_drag: None,
             clip_clipboard: None,
             note_clipboard: Vec::new(),
             snap_beats: 0.25,
@@ -1442,6 +1464,27 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.set_loop_enabled(self.loop_on);
         }
+    }
+
+    /// 改循环区间。`start`/`end` 已经由调用方吸附到小节，这里只做合法性兜底。
+    ///
+    /// 不重建引擎：`Engine::set_loop_range` 写原子量、音频线程在块边界生效，
+    /// 所以拖循环括号时每帧调用也不会卡。撤销由调用方在拖动开始时压一次快照。
+    pub fn set_loop_range(&mut self, start: Tick, end: Tick) {
+        let bar_ticks = data::bar_ticks(&self.project);
+        let start = Tick(start.0.max(0) / bar_ticks * bar_ticks);
+        let end = Tick((end.0.max(start.0 + bar_ticks)) / bar_ticks * bar_ticks);
+        let end = end.min(Tick(self.project.length.0.max(bar_ticks)));
+        if end.0 <= start.0 || self.project.loop_range == Some((start, end)) {
+            return;
+        }
+        self.project.loop_range = Some((start, end));
+        if let Some(audio) = &mut self.audio {
+            audio.project.loop_range = Some((start, end));
+            audio.engine.set_loop_range(Some((start, end)));
+        }
+        let (a, b) = (start.0 / bar_ticks + 1, end.0 / bar_ticks);
+        self.status_hint = format!("循环区间：第 {a}–{b} 小节");
     }
 
     pub fn toggle_metronome(&mut self) {

@@ -163,6 +163,13 @@ struct Shared {
     /// 循环开关，以及等待音频线程应用的一次变更。
     loop_enabled: AtomicBool,
     loop_pending: AtomicBool,
+    /// 循环区间，单位 tick × 1000；`loop_start == loop_end` 表示没有循环。
+    ///
+    /// 两个值分开存，靠 `loop_range_pending` 的 Release/Acquire 保证成对可见：
+    /// 音频线程看到 pending 时，两次 store 一定已经完成，不会读到「新起点 + 旧终点」。
+    loop_start_milli: AtomicU64,
+    loop_end_milli: AtomicU64,
+    loop_range_pending: AtomicBool,
     /// 每轨的运行时 mute/solo 开关，顺序与 `Project::tracks` 一致。
     /// 空向量表示这是离线渲染/测试，直接使用工程里的初始 audible。
     track_muted: Vec<AtomicBool>,
@@ -210,6 +217,9 @@ impl Default for Shared {
             metronome: AtomicBool::new(false),
             loop_enabled: AtomicBool::new(false),
             loop_pending: AtomicBool::new(false),
+            loop_start_milli: AtomicU64::new(0),
+            loop_end_milli: AtomicU64::new(0),
+            loop_range_pending: AtomicBool::new(false),
             track_muted: Vec::new(),
             track_solo: Vec::new(),
             track_gain_l: Vec::new(),
@@ -541,6 +551,20 @@ impl Renderer {
                 track.reset(at);
                 track.all_sound_off();
             }
+        }
+        // 播放中改循环区间：同样只动 transport，不重建引擎、不重载音源。
+        // pending 的 Acquire 保证下面两个读数成对可见。
+        if self.shared.loop_range_pending.swap(false, Ordering::AcqRel) {
+            let start = self.shared.loop_start_milli.load(Ordering::Relaxed) as i64 / 1000;
+            let end = self.shared.loop_end_milli.load(Ordering::Relaxed) as i64 / 1000;
+            self.transport.set_loop_range(if end > start {
+                Some((Tick(start), Tick(end)))
+            } else {
+                None
+            });
+            // 播放头可能被折回新区间，节拍器要跟着对齐。
+            let at = self.transport.tick_f64();
+            self.metronome.reset(Tick(at.round() as i64));
         }
         // 播放中改速度/拍号：只改前进速率和节拍器网格，不动播放头、不重载音源。
         if self.shared.tempo_pending.swap(false, Ordering::AcqRel) {
@@ -1268,6 +1292,27 @@ impl Engine {
         self.shared.loop_enabled.load(Ordering::Relaxed)
     }
 
+    /// 改循环区间（`None` = 整首不循环）。块边界生效，不重建引擎。
+    ///
+    /// 拖动标尺上的循环括号会每帧调一次，所以这里只能写原子量；
+    /// 两次 store 都在 `loop_range_pending` 的 Release 之前，音频线程
+    /// 用 Acquire 读这个标记，不会读到「新起点 + 旧终点」的半成品。
+    pub fn set_loop_range(&self, range: Option<(Tick, Tick)>) {
+        let (start, end) = match range {
+            Some((start, end)) if end.0 > start.0 => (start.0.max(0), end.0.max(0)),
+            _ => (0, 0),
+        };
+        self.shared
+            .loop_start_milli
+            .store(start as u64 * 1000, Ordering::Relaxed);
+        self.shared
+            .loop_end_milli
+            .store(end as u64 * 1000, Ordering::Relaxed);
+        self.shared
+            .loop_range_pending
+            .store(true, Ordering::Release);
+    }
+
     /// 当前播放头。UI 每帧读一次即可。
     pub fn position(&self) -> Tick {
         Tick(self.shared.pos_milli.load(Ordering::Relaxed) as i64 / 1000)
@@ -1760,6 +1805,43 @@ mod tests {
             0.0,
             "没压却报了增益衰减"
         );
+    }
+
+    #[test]
+    fn loop_range_change_takes_effect_without_rebuild() {
+        // 4 小节工程，先整首循环。
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        project.loop_range = Some((Tick::ZERO, project.length));
+        let (shared, mut renderer) = click_renderer(&project);
+        shared.loop_enabled.store(true, Ordering::Relaxed);
+        shared.loop_pending.store(true, Ordering::Relaxed);
+        renderer.render_chunk(MAX_BLOCK);
+
+        // 缩到第 2 小节（3840..7680）单小节循环，模拟拖标尺上的循环括号。
+        let (start, end) = (3_840i64, 7_680i64);
+        shared
+            .loop_start_milli
+            .store(start as u64 * 1000, Ordering::Relaxed);
+        shared
+            .loop_end_milli
+            .store(end as u64 * 1000, Ordering::Relaxed);
+        shared.loop_range_pending.store(true, Ordering::Release);
+
+        let mut wrapped = false;
+        let mut previous = start;
+        for _ in 0..3_000 {
+            renderer.render_chunk(MAX_BLOCK);
+            let pos = shared.pos_milli.load(Ordering::Relaxed) as i64 / 1000;
+            assert!(
+                (start..=end + 40).contains(&pos),
+                "播放头跑出新区间：{pos}（期望 {start}..{end}）"
+            );
+            if pos < previous {
+                wrapped = true;
+            }
+            previous = pos;
+        }
+        assert!(wrapped, "改完循环区间后没有回绕");
     }
 
     #[test]

@@ -15,6 +15,9 @@ use super::widgets;
 const LOW_PITCH: i32 = 36;
 const HIGH_PITCH: i32 = 84;
 
+/// 标尺下沿留给循环括号的高度（剩下的部分才是定位/平移）。
+const LOOP_STRIP_H: f32 = 8.0;
+
 /// 编排区/卷帘的滚动条厚度。
 const SCROLLBAR_W: f32 = 9.0;
 const SCROLLBAR_H: f32 = 9.0;
@@ -151,10 +154,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         0.5,
     );
 
-    // 标尺：单击定位播放头，水平拖动平移时间轴。
+    // 标尺：上半部单击定位播放头、水平拖动平移时间轴；
+    // 下沿 `LOOP_STRIP_H` 让给循环括号，避免两个手势抢同一块像素。
     let ruler_hit = Rect::from_min_max(
         pos2(lane_left, ruler.top()),
-        pos2(lane_right, ruler.bottom()),
+        pos2(lane_right, ruler.bottom() - LOOP_STRIP_H),
     );
     let ruler_resp = ui.interact(
         ruler_hit,
@@ -162,6 +166,20 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         Sense::click_and_drag(),
     );
     pan_or_seek(app, ui, &ruler_resp, lane_left, bar, max_scroll);
+
+    // ---- 循环括号 ----
+    loop_brace(
+        app,
+        ui,
+        &RulerView {
+            lane_p: &lane_p,
+            left: lane_left,
+            right: lane_right,
+            bar,
+            scroll,
+            ruler,
+        },
+    );
 
     // ---- 段落 ----
     let section_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), SECTION_H));
@@ -1944,6 +1962,118 @@ fn drag_notes(
             }
             length.0 != item.length_ticks
         }
+    }
+}
+
+/// 标尺下沿的循环括号：两端把手改区间，中间拖动整体平移。
+///
+/// 括号只在工程有 `loop_range` 时出现。拖动不重建引擎
+/// （`App::set_loop_range` 只写原子量），所以每帧都能更新，手感和推子一样跟手。
+/// 标尺的几何与画笔。参数一多就没人记得住顺序，打包成一个只读结构。
+struct RulerView<'a> {
+    lane_p: &'a egui::Painter,
+    left: f32,
+    right: f32,
+    bar: f32,
+    scroll: f32,
+    ruler: Rect,
+}
+
+fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
+    let RulerView {
+        lane_p,
+        left: lane_left,
+        right: lane_right,
+        bar,
+        scroll,
+        ruler,
+    } = *view;
+    let Some((start, end)) = app.project.loop_range else {
+        app.loop_drag = None;
+        return;
+    };
+    let strip = Rect::from_min_max(
+        pos2(lane_left, ruler.bottom() - LOOP_STRIP_H),
+        pos2(lane_right, ruler.bottom()),
+    );
+    let x0 = lane_left + data::tick_to_bars(&app.project, start) * bar - scroll;
+    let x1 = lane_left + data::tick_to_bars(&app.project, end) * bar - scroll;
+    let brace = Rect::from_min_max(
+        pos2(x0.max(lane_left), strip.top()),
+        pos2(x1.min(lane_right), strip.bottom()),
+    );
+
+    // 底条常驻，区间块跟着循环开关亮/暗：关掉循环时位置仍然看得见。
+    lane_p.rect_filled(strip, CornerRadius::ZERO, rgba(0x000000, 0.25));
+    let alpha = if app.loop_on { 0.55 } else { 0.22 };
+    lane_p.rect_filled(brace, CornerRadius::same(2), rgba(0xf08a3e, alpha));
+
+    // 命中区：先注册整块，再注册两端把手 —— 后注册的在上层，
+    // 否则把手永远被整块的拖动吃掉。
+    let handle_w = (brace.width() / 3.0).clamp(3.0, 7.0);
+    let body_resp = ui.interact(brace, ui.scope_id().with("loop_body"), Sense::drag());
+    let left_resp = ui.interact(
+        Rect::from_min_max(brace.min, pos2(brace.left() + handle_w, brace.bottom())),
+        ui.scope_id().with("loop_start"),
+        Sense::drag(),
+    );
+    let right_resp = ui.interact(
+        Rect::from_min_max(pos2(brace.right() - handle_w, brace.top()), brace.max),
+        ui.scope_id().with("loop_end"),
+        Sense::drag(),
+    );
+
+    let bar_ticks = data::bar_ticks(&app.project);
+    let bars_total = data::project_bars(&app.project) as i64;
+    for (resp, mode) in [
+        (&left_resp, super::LoopDragMode::Start),
+        (&right_resp, super::LoopDragMode::End),
+        (&body_resp, super::LoopDragMode::Move),
+    ] {
+        let Some(ptr) = resp.interact_pointer_pos() else {
+            if resp.dragged() {
+                ui.ctx().request_repaint();
+            }
+            continue;
+        };
+        let bar_at = |x: f32| (x - lane_left + scroll) / bar.max(1e-6);
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        if resp.drag_started() {
+            app.push_undo();
+            app.loop_drag = Some(super::LoopDrag {
+                mode,
+                anchor_bar: bar_at(ptr.x),
+                start,
+                end,
+            });
+        }
+        if resp.dragged()
+            && let Some(drag) = app.loop_drag
+            && drag.mode == mode
+        {
+            // 位移永远相对「按下时的小节位置」取整，不在每帧结果上累加。
+            let delta = (bar_at(ptr.x) - drag.anchor_bar).round() as i64 * bar_ticks;
+            match mode {
+                super::LoopDragMode::Start => {
+                    app.set_loop_range(Tick((drag.start.0 + delta).max(0)), drag.end);
+                }
+                super::LoopDragMode::End => {
+                    app.set_loop_range(drag.start, Tick(drag.end.0 + delta));
+                }
+                super::LoopDragMode::Move => {
+                    let len = drag.end.0 - drag.start.0;
+                    let max_start = (bars_total * bar_ticks - len).max(0);
+                    let new_start = (drag.start.0 + delta).clamp(0, max_start);
+                    app.set_loop_range(Tick(new_start), Tick(new_start + len));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        app.loop_drag = None;
     }
 }
 
