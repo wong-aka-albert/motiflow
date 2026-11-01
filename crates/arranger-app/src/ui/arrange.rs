@@ -572,6 +572,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         match marker {
             super::Marker::Section(index) => rename_section = Some(index),
             super::Marker::Chord(index) => edit_chord = Some(index),
+            // 轨道头自己处理（它在另一个循环里，命中的 rect 也不在这里）。
+            super::Marker::Track(_) => {}
         }
     }
     // 右键：点在空白小节上就在那里新建；点在已有的块上仍走块的右键菜单。
@@ -996,6 +998,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CornerRadius::ZERO,
             tcolor,
         );
+        // 双击轨道头 = 改名。同样不用 `Response::double_clicked()`：
+        // 轨道头是 `Sense::click_and_drag()`，指针一抖 click 就不算数。
+        if resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && super::note_marker_click(app, super::Marker::Track(ti), ui.input(|i| i.time))
+        {
+            super::trace::trace(format!("track[{ti}]: 双击 → 改名"));
+            rename_track = Some(ti);
+        }
         // 右键：选中这条轨道并弹出菜单。重命名/删除都从菜单走，
         // 和片段一样，右键本身不做破坏性操作。
         if resp.secondary_clicked() {
@@ -2199,6 +2210,8 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     let (index, is_section) = match drag.marker {
         super::Marker::Section(index) => (index, true),
         super::Marker::Chord(index) => (index, false),
+        // 轨道头不参与横向拖动。
+        super::Marker::Track(_) => return,
     };
     let ticks_per_bar = data::bar_ticks(&app.project).max(1);
     let delta_bars = ((pointer_x - drag.start_pointer_x) / bar.max(1.0)).round() as i64;

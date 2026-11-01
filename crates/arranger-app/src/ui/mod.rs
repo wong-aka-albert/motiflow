@@ -165,10 +165,14 @@ pub struct InlineEdit {
 }
 
 /// 编排区里可横向拖动的标记。段落和和弦共用一套拖动逻辑。
+///
+/// `Track` 只是复用「双击判定」的那套状态（`marker_click` / `marker_press`），
+/// 不参与横向拖动。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Marker {
     Section(usize),
     Chord(usize),
+    Track(usize),
 }
 
 /// 段落/和弦的横向拖动状态（按小节吸附）。
@@ -2351,12 +2355,15 @@ impl App {
             return;
         };
         let name = section.name.clone();
-        let raw = self
-            .section_rects
-            .get(index)
-            .copied()
-            .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
-            .or(fallback)
+        // 调用方给了位置就用它：新建段落时 `section_rects` 还是上一帧的，
+        // 里面同一个下标是**别的**段落——查它会把输入框甩到相邻段落上。
+        let raw = fallback
+            .or_else(|| {
+                self.section_rects
+                    .get(index)
+                    .copied()
+                    .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            })
             .unwrap_or_else(|| self.default_marker_rect());
         self.inline_edit = Some(InlineEdit {
             target: InlineTarget::Section(index),
@@ -2382,12 +2389,14 @@ impl App {
             return;
         };
         let symbol = chord.symbol.clone();
-        let raw = self
-            .chord_rects
-            .get(index)
-            .copied()
-            .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
-            .or(fallback)
+        // 同 `begin_section_rename_at`：新建时 `chord_rects` 里的同下标是别的和弦。
+        let raw = fallback
+            .or_else(|| {
+                self.chord_rects
+                    .get(index)
+                    .copied()
+                    .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            })
             .unwrap_or_else(|| self.default_marker_rect());
         self.inline_edit = Some(InlineEdit {
             target: InlineTarget::Chord(index),
