@@ -155,23 +155,26 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let content_w = (bars as f32 + 4.0) * app.bar_w;
     let max_scroll = (content_w - lane.width()).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
-    // 中键拖动 = 平移时间轴，在整个编排区上生效（不挑位置：标尺、网格、
-    // 表头上都能拖）。左键不再兼任平移，免得「想定位却把时间轴拖走」。
+    // 中键拖动 = 平移视图，横竖都拖（相当于同时拽住两条滚动条）。整个编排区
+    // 都生效，不挑位置：标尺、段落/和弦行、轨道池、表头上都能拖。
+    // 方向按「抓住画布」算：往右拖看到左边的内容，往下拖看到上边的轨道。
     let middle_pan = hover_pos.is_some_and(|pos| rect.contains(pos))
         && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
     if middle_pan {
-        let dx = ui.input(|i| i.pointer.delta().x);
-        if dx.abs() > 0.01 {
-            let next = (app.scroll_x - dx).clamp(0.0, max_scroll);
-            if (next - app.scroll_x).abs() > 0.01 {
-                app.scroll_x = next;
-            }
+        let delta = ui.input(|i| i.pointer.delta());
+        let next_x = (app.scroll_x - delta.x).clamp(0.0, max_scroll);
+        if (next_x - app.scroll_x).abs() > 0.01 {
+            app.scroll_x = next_x;
+        }
+        let next_y = (app.scroll_y - delta.y).clamp(0.0, max_scroll_y);
+        if (next_y - app.scroll_y).abs() > 0.01 {
+            app.scroll_y = next_y;
         }
         ui.ctx().request_repaint();
     }
 
     let bar = app.bar_w;
-    // 轨道空白处只做「单击定位」；横向平移归中键、纵向归 Shift+滚轮/滚动条。
+    // 轨道空白处只做「单击定位」；平移两个方向都归中键。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
     let lane_resp = ui.interact(lane_hit, ui.scope_id().with("arrange_lane"), Sense::click());
     if lane_resp.clicked()
@@ -1659,7 +1662,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
     // 和编排区一致：滚轮 = 缩放（锚在指针下）、Shift+滚轮 = 上下翻音域、
-    // Ctrl+滚轮/捏合 = 缩放、中键拖动 = 横向平移。
+    // Ctrl+滚轮/捏合 = 缩放、中键拖动 = 横向平移 + 纵向翻音域。
     // Shift 会把滚轮量挪到 `.x`、Ctrl 会把量挪进 `zoom_delta()` —— 见 `arrangement` 里的注释。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
@@ -1690,9 +1693,17 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let middle_pan =
         over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
     if middle_pan {
-        let dx = ui.input(|i| i.pointer.delta().x);
-        if dx.abs() > 0.01 {
-            app.editor_scroll_x = (app.editor_scroll_x - dx).clamp(0.0, max_scroll_x);
+        // 中键拖动：横向平移时间轴、纵向翻音域（劲手同拖两条「滚动条」）。
+        // 方向按「抓住画布」算：往右拖看到左边的内容，往下拖看到上边的音。
+        let delta = ui.input(|i| i.pointer.delta());
+        let next_x = (app.editor_scroll_x - delta.x).clamp(0.0, max_scroll_x);
+        if (next_x - app.editor_scroll_x).abs() > 0.01 {
+            app.editor_scroll_x = next_x;
+        }
+        let next_pitch =
+            (app.editor_pitch_offset + delta.y / sem_h.max(1.0)).clamp(min_offset, max_offset);
+        if (next_pitch - app.editor_pitch_offset).abs() > 0.01 {
+            app.editor_pitch_offset = next_pitch;
         }
         ui.ctx().request_repaint();
     }
