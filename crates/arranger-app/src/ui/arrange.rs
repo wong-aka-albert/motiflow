@@ -78,32 +78,38 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
-    // 滚轮：默认纵向滚轨道，Shift / 横向滚动切时间轴。
-    if ui
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|q| rect.contains(q))
+    // 滚轮 = 缩放时间轴（以指针所在位置为锚点）；Shift+滚轮 = 纵向滚轨道。
+    // 三个手势彻底分开：滚轮缩放、中键平移、左键定位游标。
+    if let Some(hover) = ui.input(|i| i.pointer.hover_pos())
+        && rect.contains(hover)
     {
-        let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
-        let wheel_x = if delta.x.abs() > 0.01 {
-            delta.x
-        } else if shift {
-            delta.y
-        } else {
-            0.0
-        };
-        if wheel_x.abs() > 0.01 {
-            let next = (app.scroll_x - wheel_x).clamp(0.0, max_scroll);
+        let (scroll, shift) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
+        if scroll.abs() > 0.01 {
+            if shift {
+                let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
+                if (next - app.scroll_y).abs() > 0.01 {
+                    app.scroll_y = next;
+                }
+            } else {
+                zoom_time_axis(app, hover.x, lane_left, lane_right, scroll);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    // 中键拖动 = 平移时间轴。左键不再兼任平移，免得「想定位却把时间轴拖走」。
+    if ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle))
+        && let Some(hover) = ui.input(|i| i.pointer.hover_pos())
+        && rect.contains(hover)
+    {
+        let dx = ui.input(|i| i.pointer.delta().x);
+        if dx.abs() > 0.01 {
+            let next = (app.scroll_x - dx).clamp(0.0, max_scroll);
             if (next - app.scroll_x).abs() > 0.01 {
                 app.scroll_x = next;
-                ui.ctx().request_repaint();
-            }
-        } else if delta.y.abs() > 0.01 {
-            let next = (app.scroll_y - delta.y).clamp(0.0, max_scroll_y);
-            if (next - app.scroll_y).abs() > 0.01 {
-                app.scroll_y = next;
-                ui.ctx().request_repaint();
             }
         }
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
     }
 
     let bar = app.bar_w;
@@ -174,7 +180,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         ui.scope_id().with("arrange_ruler"),
         Sense::click_and_drag(),
     );
-    pan_or_seek(app, ui, &ruler_resp, lane_left, bar, max_scroll);
+    pan_or_seek(app, ui, &ruler_resp, lane_left, bar);
 
     // ---- 循环括号 ----
     loop_brace(
@@ -1588,6 +1594,27 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
+    // 和编排区一致：滚轮缩放时间轴、中键拖动平移。
+    let over_editor = ui
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| body.contains(pos));
+    if over_editor
+        && let Some(hover) = ui.input(|i| i.pointer.hover_pos())
+    {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.01 {
+            zoom_editor_x(app, hover.x, grid.left(), scroll);
+            ui.ctx().request_repaint();
+        }
+    }
+    if over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+        let dx = ui.input(|i| i.pointer.delta().x);
+        if dx.abs() > 0.01 {
+            app.editor_scroll_x = (app.editor_scroll_x - dx).clamp(0.0, max_scroll_x);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+    }
     let grid_p = p.with_clip_rect(grid);
     let keys_p = p.with_clip_rect(keys);
     let timeline_p = p.with_clip_rect(timeline);
@@ -1613,14 +1640,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         Sense::click_and_drag(),
     );
     if timeline_resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        let dx = ui.input(|i| i.pointer.delta().x);
-        app.editor_scroll_x = (app.editor_scroll_x - dx).clamp(0.0, max_scroll_x);
-        ui.ctx().request_repaint();
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     } else if timeline_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if timeline_resp.clicked()
+    // 左键按下定位、按住拖动连续移动游标；平移归中键（见下面那段）。
+    if (timeline_resp.clicked() || timeline_resp.dragged())
         && let Some(ptr) = timeline_resp.interact_pointer_pos()
     {
         let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
@@ -2248,29 +2273,49 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     ui.ctx().request_repaint();
 }
 
-/// 标尺/空白处：单击定位播放头，水平拖动平移时间轴。
-fn pan_or_seek(
-    app: &mut App,
-    ui: &mut Ui,
-    resp: &egui::Response,
-    lane_left: f32,
-    bar: f32,
-    max_scroll: f32,
-) {
+/// 卷帘滚轮缩放：指针下的那个时间点在缩放前后停在原地。
+fn zoom_editor_x(app: &mut App, pointer_x: f32, grid_left: f32, scroll: f32) {
+    let old = app.editor_zoom_x.max(1e-6);
+    let new = (old * (scroll * 0.002).exp()).clamp(18.0, 110.0);
+    if (new - old).abs() < 0.05 {
+        return;
+    }
+    let anchor = (pointer_x - grid_left + app.editor_scroll_x) / old;
+    app.editor_zoom_x = new;
+    app.editor_scroll_x = (anchor * new - (pointer_x - grid_left)).max(0.0);
+}
+
+/// 滚轮缩放时间轴：指针下的那个小节在缩放前后停在原地。
+///
+/// 不这样的话，滚一次轮内容就整个跑掉，得再拖回来——缩放和定位是两件事。
+fn zoom_time_axis(app: &mut App, pointer_x: f32, lane_left: f32, lane_right: f32, scroll: f32) {
+    let old = app.bar_w.max(1.0);
+    let new = (old * (scroll * 0.002).exp()).clamp(52.0, 200.0);
+    if (new - old).abs() < 0.05 {
+        return;
+    }
+    // 锚点用「指针下的第几小节」（可以是小数），缩放后把这个小节放回同一像素。
+    let anchor = (pointer_x - lane_left + app.scroll_x) / old;
+    app.bar_w = new;
+    let content_w = (data::project_bars(&app.project) as f32 + 4.0) * new;
+    let max_scroll = (content_w - (lane_right - lane_left)).max(0.0);
+    app.scroll_x = (anchor * new - (pointer_x - lane_left)).clamp(0.0, max_scroll);
+    app.section_rects.clear();
+    app.chord_rects.clear();
+}
+
+/// 标尺/空白处：按下定位播放头，按住拖动 = **连续移动游标**。
+///
+/// 平移时间轴归中键（见 `arrange()` 开头）。左键拖动以前是平移，
+/// 结果是「想定位却把整条时间轴拖走了」——两个手势不该挤在同一个按键上。
+fn pan_or_seek(app: &mut App, ui: &mut Ui, resp: &egui::Response, lane_left: f32, bar: f32) {
     let bars = data::project_bars(&app.project) as f32;
     if resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        // 同样用增量拖动；滚到边界后反向立刻响应。
-        let dx = ui.input(|i| i.pointer.delta().x);
-        let next = (app.scroll_x - dx).clamp(0.0, max_scroll);
-        if (next - app.scroll_x).abs() > 0.01 {
-            app.scroll_x = next;
-            ui.ctx().request_repaint();
-        }
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     } else if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if resp.clicked()
+    if (resp.clicked() || resp.dragged())
         && let Some(pointer) = resp.interact_pointer_pos()
         && bar > 0.0
     {
