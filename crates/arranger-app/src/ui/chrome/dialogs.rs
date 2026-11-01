@@ -238,10 +238,6 @@ pub fn inline_editor(app: &mut App, ctx: &egui::Context) {
     let rect = edit.rect;
     let mut text = edit.text.clone();
     let first_frame = !edit.focused;
-    // 刚弹出的一小段时间里不认「点外面 = 提交」和「失焦 = 提交」：
-    // 双击的第二下会在输入框出现后的一两帧内还被当成一次点击/一次焦点变动，
-    // 于是框闪一下就没了（实机：双击轨道头，改名框出现瞬间又关掉）。
-    let settled = app.now - edit.opened_at > 0.35;
     let mut commit = false;
     let mut cancel = false;
     let focused_before = ctx.memory(|m| m.focused());
@@ -295,13 +291,13 @@ pub fn inline_editor(app: &mut App, ctx: &egui::Context) {
             // 失焦只在「焦点跑到别的控件上」时才算提交 —— 焦点被清空成 None
             // 不算（那种帧下面会重新抢回来），否则输入框刚出现就被自己关掉。
             let focus_elsewhere = ui.memory(|m| m.focused()).is_some_and(|f| f != id);
-            if out.lost_focus() && settled && focus_elsewhere {
+            if out.lost_focus() && focus_elsewhere {
                 commit = true;
                 crate::ui::trace::trace("inline: lost_focus → 提交");
             }
             // 在输入框外面按下 = 提交（点、拖都算）。不依赖 egui 的失焦回调：
             // 焦点在某些帧会被清理掉，靠失焦做提交条件会漏掉点击。
-            let pressed_outside = settled
+            let pressed_outside = !first_frame
                 && ui.input(|i| i.pointer.any_pressed())
                 && ui
                     .input(|i| i.pointer.interact_pos())
