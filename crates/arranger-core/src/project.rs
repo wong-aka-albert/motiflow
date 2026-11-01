@@ -290,6 +290,98 @@ impl Project {
         }
     }
 
+    /// 段落起点可以落到的区间（含两端）：夹在前后段落之间，且留在工程里。
+    ///
+    /// UI 按小节吸附时先问这个区间，再挑合法的小节线；不允许落到 0 tick 那种
+    /// 「前一个段落 + 1 tick」的位置——那不是音乐上的位置，只是数据没越界。
+    pub fn section_start_bounds(&self, index: usize) -> (i64, i64) {
+        let total = self.length.0.max(1);
+        let lower = index
+            .checked_sub(1)
+            .and_then(|prev| self.sections.get(prev))
+            .map_or(0, |prev| prev.start.0 + 1);
+        let upper = self
+            .sections
+            .get(index + 1)
+            .map_or(total - 1, |next| next.start.0 - 1)
+            .min(total - 1);
+        (lower, upper.max(lower))
+    }
+
+    /// 移动一个段落标记。起点越界时钳进 [`Self::section_start_bounds`]。
+    ///
+    /// 返回是否真的移动了。移动后立刻重排：移动会改变前后两段的长度。
+    pub fn move_section(&mut self, index: usize, start: Tick) -> bool {
+        if index >= self.sections.len() {
+            return false;
+        }
+        let (lower, upper) = self.section_start_bounds(index);
+        let target = start.0.clamp(lower, upper);
+        if target == self.sections[index].start.0 {
+            return false;
+        }
+        self.sections[index].start = Tick(target);
+        self.retime_sections();
+        true
+    }
+
+    /// 删除一个段落标记。剩下的段落自动重新划分长度。
+    pub fn remove_section(&mut self, index: usize) -> bool {
+        if index >= self.sections.len() {
+            return false;
+        }
+        self.sections.remove(index);
+        self.retime_sections();
+        true
+    }
+
+    /// 和弦起点可以落到的区间：整段和弦留在工程内，且不压到前后和弦。
+    ///
+    /// 和弦是「这一小节是什么和弦」的注释，两块叠在一起只会画出
+    /// 「FmGj7」这种谁都读不出来的字。所以移动时的规矩和段落一样：
+    /// 夹在邻居之间。
+    pub fn chord_start_bounds(&self, index: usize) -> (i64, i64) {
+        let total = self.length.0.max(1);
+        let length = self
+            .chords
+            .get(index)
+            .map_or(1, |chord| chord.length.0.max(1));
+        let lower = index
+            .checked_sub(1)
+            .and_then(|prev| self.chords.get(prev))
+            .map_or(0, |prev| prev.at.0 + prev.length.0);
+        let upper = self
+            .chords
+            .get(index + 1)
+            .map_or(total - length, |next| next.at.0 - length)
+            .min(total - length)
+            .max(lower);
+        (lower.max(0), upper)
+    }
+
+    /// 移动一个和弦标记，长度不变。返回是否真的移动了。
+    pub fn move_chord(&mut self, index: usize, at: Tick) -> bool {
+        if index >= self.chords.len() {
+            return false;
+        }
+        let (lower, upper) = self.chord_start_bounds(index);
+        let target = at.0.clamp(lower, upper);
+        if target == self.chords[index].at.0 {
+            return false;
+        }
+        self.chords[index].at = Tick(target);
+        true
+    }
+
+    /// 删除一个和弦标记。
+    pub fn remove_chord(&mut self, index: usize) -> bool {
+        if index >= self.chords.len() {
+            return false;
+        }
+        self.chords.remove(index);
+        true
+    }
+
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|track| track.solo)
     }
@@ -333,7 +425,11 @@ mod tests {
         let names: Vec<&str> = project.sections.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["前奏", "副歌"], "排序后保留先出现的同名起点");
         assert_eq!(project.sections[0].start, Tick(bar));
-        assert_eq!(project.sections[0].length, Tick(2 * bar), "延伸到下一个段落");
+        assert_eq!(
+            project.sections[0].length,
+            Tick(2 * bar),
+            "延伸到下一个段落"
+        );
         assert_eq!(
             project.sections[1].length,
             Tick(5 * bar),
@@ -352,6 +448,133 @@ mod tests {
         project.retime_sections();
         assert!(project.sections[0].start < project.length);
         assert!(project.sections[0].length >= Tick(1));
+    }
+
+    #[test]
+    fn moving_a_section_stays_between_its_neighbours() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        let section = |n: i64, name: &str| Section {
+            start: Tick(n * bar),
+            length: Tick(1),
+            name: name.to_owned(),
+        };
+        project.sections = vec![section(0, "前奏"), section(2, "主歌"), section(4, "副歌")];
+        project.retime_sections();
+
+        // 正常移动：前一段变长、后一段变短。
+        assert!(project.move_section(1, Tick(3 * bar)));
+        assert_eq!(project.sections[1].start, Tick(3 * bar));
+        assert_eq!(project.sections[0].length, Tick(3 * bar));
+        assert_eq!(project.sections[1].length, Tick(bar));
+
+        // 拖过前一个段落：钳在它后面（核心层兜底，UI 会先按小节挑位置）。
+        assert!(project.move_section(1, Tick::ZERO));
+        assert_eq!(project.sections[1].start, Tick(1));
+
+        // 拖过最后一个段落：仍然留在工程里，且不越过「副歌」。
+        assert!(project.move_section(1, Tick(99 * bar)));
+        assert_eq!(project.sections[1].start, Tick(4 * bar - 1));
+
+        // 目标位置没变：不动，也不产生多余的撤销步。
+        assert!(!project.move_section(1, project.sections[1].start));
+        // 下标越界：什么都不做。
+        assert!(!project.move_section(9, Tick(bar)));
+    }
+
+    #[test]
+    fn moving_a_chord_keeps_the_whole_chord_inside_the_project() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        let bar = 4 * crate::time::PPQ;
+        project.chords = vec![Chord {
+            at: Tick::ZERO,
+            length: Tick(bar),
+            symbol: "Am7".to_owned(),
+        }];
+
+        assert!(project.move_chord(0, Tick(99 * bar)));
+        assert_eq!(
+            project.chords[0].at,
+            Tick(project.length.0 - bar),
+            "整段和弦必须还在工程内"
+        );
+        assert_eq!(project.chords[0].length, Tick(bar), "移动不改长度");
+        assert!(project.move_chord(0, Tick(-5)), "负位置钳回 0");
+        assert_eq!(project.chords[0].at, Tick::ZERO);
+        assert!(!project.move_chord(0, Tick(0)), "没变化不产生撤销步");
+        assert!(!project.move_chord(3, Tick(bar)), "下标越界什么都不做");
+    }
+
+    #[test]
+    fn removing_a_marker_retimes_the_rest() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        project.sections = vec![
+            Section {
+                start: Tick::ZERO,
+                length: Tick(1),
+                name: "前奏".to_owned(),
+            },
+            Section {
+                start: Tick(2 * bar),
+                length: Tick(1),
+                name: "主歌".to_owned(),
+            },
+        ];
+        project.retime_sections();
+        assert!(project.remove_section(1));
+        assert_eq!(project.sections.len(), 1);
+        assert_eq!(
+            project.sections[0].length, project.length,
+            "最后一个延伸到结尾"
+        );
+
+        project.chords = vec![
+            Chord {
+                at: Tick::ZERO,
+                length: Tick(bar),
+                symbol: "Am7".to_owned(),
+            },
+            Chord {
+                at: Tick(bar),
+                length: Tick(bar),
+                symbol: "Fmaj7".to_owned(),
+            },
+        ];
+        assert!(project.remove_chord(0));
+        assert_eq!(project.chords.len(), 1);
+        assert_eq!(project.chords[0].symbol, "Fmaj7");
+        assert!(project.remove_chord(0));
+        assert!(project.chords.is_empty());
+        assert!(!project.remove_chord(0), "空列表里删不出东西");
+    }
+
+    #[test]
+    fn moving_a_chord_does_not_overlap_its_neighbours() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        let bar = 4 * crate::time::PPQ;
+        let chord = |at: i64, symbol: &str| Chord {
+            at: Tick(at),
+            length: Tick(bar),
+            symbol: symbol.to_owned(),
+        };
+        project.chords = vec![
+            chord(0, "Am7"),
+            chord(3 * bar, "Fmaj7"),
+            chord(5 * bar, "Cmaj7"),
+        ];
+
+        // 往前拖：停在前一个和弦结束处，不能压上去。
+        assert!(project.move_chord(1, Tick::ZERO));
+        assert_eq!(project.chords[1].at, Tick(bar));
+        // 往后拖：停在「后一个和弦开始 - 自己的长度」或工程结尾，取更近的那个。
+        assert!(project.move_chord(1, Tick(99 * bar)));
+        assert_eq!(
+            project.chords[1].at,
+            Tick(3 * bar),
+            "工程只有 4 小节，和弦必须整个留在里面"
+        );
+        assert_eq!(project.chords[1].length, Tick(bar), "移动不改长度");
     }
 
     #[test]
