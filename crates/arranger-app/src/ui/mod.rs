@@ -256,6 +256,12 @@ pub struct App {
     pub inline_edit: Option<InlineEdit>,
     /// 段落/和弦的横向拖动。
     pub marker_drag: Option<MarkerDrag>,
+    /// 上一次单击落在哪个段落/和弦上（标记 + 时刻）。
+    ///
+    /// egui 自己的双击窗口是 0.3 s，比 Windows 默认双击速度还快一截；
+    /// 慢一点的双击会被拆成两次单击，表现就是「双击改名没反应」（实机报过）。
+    /// 所以自己记一次点击，窗口放宽到 [`MARKER_DOUBLE_CLICK_WINDOW`]。
+    pub marker_click: Option<(Marker, f64)>,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -389,6 +395,13 @@ const CLIP_HOLD: f64 = 1.2;
 
 /// 上一次记进轨迹日志的声部数（只在变化时写，避免刷满日志）。
 static LAST_TRACED_VOICES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// 段落/和弦上判定「双击」的时间窗口（秒）。
+///
+/// egui 的 `MAX_DOUBLE_CLICK_DELAY` 是 0.3 s，比 Windows 默认的双击速度
+/// （500 ms 上下）还快；细一点的双击会被拆成两次单击，用户看到的就是
+/// 「双击改名没反应，右键改名好使」。这里放宽到 0.6 s。
+pub const MARKER_DOUBLE_CLICK_WINDOW: f64 = 0.6;
 
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
@@ -589,6 +602,7 @@ impl App {
             close_now: false,
             inline_edit: None,
             marker_drag: None,
+            marker_click: None,
             bar_w: 88.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -2029,6 +2043,7 @@ impl App {
         self.clip_clipboard = None;
         self.inline_edit = None;
         self.marker_drag = None;
+        self.marker_click = None;
         self.track_heads.clear();
         self.section_rects.clear();
         self.chord_rects.clear();
@@ -2944,6 +2959,26 @@ fn pair_recorded_notes(events: &[RecordedEvent], stop_at: Tick) -> Vec<RecordedN
     notes
 }
 
+/// 段落/和弦的「双击」判定：同一个标记、两次单击间隔不超过
+/// [`MARKER_DOUBLE_CLICK_WINDOW`]。
+///
+/// 返回 `true` 时顺手把记录清掉，别让第三次单击又算一次双击。
+/// 拖动开始时调用方要把记录清掉（见 `arrange.rs`），否则「拖完马上点一下」
+/// 会被误判成双击。
+pub fn note_marker_click(app: &mut App, marker: Marker, now: f64) -> bool {
+    let double = is_marker_double_click(app.marker_click, marker, now);
+    app.marker_click = if double { None } else { Some((marker, now)) };
+    double
+}
+
+/// 两次单击是否算「同一个标记上的双击」。纯判定，方便单测。
+fn is_marker_double_click(last: Option<(Marker, f64)>, marker: Marker, now: f64) -> bool {
+    matches!(
+        last,
+        Some((prev, at)) if prev == marker && (now - at) <= MARKER_DOUBLE_CLICK_WINDOW
+    )
+}
+
 fn note_name(midi: u8) -> String {
     const N: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -3081,6 +3116,27 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 双击窗口要能容忍 Windows 默认的双击速度（500 ms 上下）。
+    /// 这里锁的是「0.45 s 的两次单击算双击、0.7 s 不算」，防止以后
+    /// 有人把窗口改回 egui 的 0.3 s —— 那正是实机「双击改名没反应」的原因。
+    #[test]
+    fn marker_double_click_allows_slow_double_clicks() {
+        let section = Marker::Section(0);
+        assert!(
+            is_marker_double_click(Some((section, 1.0)), section, 1.45),
+            "0.45 s 的两次单击必须算双击"
+        );
+        assert!(
+            !is_marker_double_click(Some((section, 1.0)), section, 1.7),
+            "0.7 s 已经很明确是两次独立单击"
+        );
+        assert!(
+            !is_marker_double_click(Some((section, 1.0)), Marker::Chord(0), 1.1),
+            "落在不同标记上不算双击"
+        );
+        assert!(!is_marker_double_click(None, section, 1.0), "第一次单击没有历史");
+    }
 
     /// 过载灯必须锁存：削顶常常只有一两个样本，不锁存根本看不见。
     /// 反过来，峰值回到正常后要自己灭掉，不能一直亮着吓人。

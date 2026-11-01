@@ -42,6 +42,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let mut delete_section: Option<usize> = None;
     let mut edit_chord: Option<usize> = None;
     let mut delete_chord: Option<usize> = None;
+    // 「新建段落/和弦」先记下要插在哪一小节，等这一行画完再改工程数据。
+    let mut add_section_at: Option<i64> = None;
+    let mut add_chord_at: Option<i64> = None;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
@@ -297,14 +300,24 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         );
 
         // 双击就地改名；右键菜单重命名/删除；拖动按小节移动。
-        if resp.double_clicked() {
-            super::trace::trace(format!("section[{i}]: double_clicked"));
+        //
+        // 双击用自己算的 0.6 s 窗口：egui 的 `MAX_DOUBLE_CLICK_DELAY` 只有
+        // 0.3 s，比 Windows 默认双击速度还快，慢一点的两次单击根本不算双击。
+        let now = ui.input(|i| i.time);
+        if resp.clicked() && super::note_marker_click(app, super::Marker::Section(i), now) {
+            super::trace::trace(format!("section[{i}]: 双击 → 改名"));
+            rename_section = Some(i);
+        }
+        if resp.double_clicked() && rename_section != Some(i) {
+            super::trace::trace(format!("section[{i}]: double_clicked（egui）"));
             rename_section = Some(i);
         }
         if resp.drag_started()
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
+            // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
+            app.marker_click = None;
             app.push_undo();
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Section(i),
@@ -330,10 +343,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
         resp.context_menu(|ui| {
             let rename = ui.button("重命名段落");
+            let add = ui.button("在播放头处新建段落");
             let delete = ui.button("删除段落");
             if rename.clicked() {
                 super::trace::trace(format!("section[{i}]: menu → 重命名"));
                 rename_section = Some(i);
+                ui.close();
+            }
+            if add.clicked() {
+                // 段落是连续的（长度等于到下一段的距离），没有「空白处」可点，
+                // 所以拿播放头当插入点：先定位，再新建，语义和 DAW 里打标记一样。
+                add_section_at = Some(app.playhead.round().max(0.0) as i64);
                 ui.close();
             }
             if delete.clicked() {
@@ -379,6 +399,39 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         CornerRadius::ZERO,
         rgba(0x4fc3d9, 0.04),
     );
+    // 和弦行空白：单击定位、双击新建、右键也有入口。
+    //
+    // 必须先注册这一层、再注册各和弦块 —— egui 里后注册的在上层，
+    // 这样点在和弦上时和弦块优先，不会顺手又插一个。
+    let chord_lane = Rect::from_min_max(
+        pos2(lane_left, chord_row.top()),
+        pos2(lane_right, chord_row.bottom()),
+    );
+    let chord_bg = ui.interact(chord_lane, ui.scope_id().with("chord-row"), Sense::click());
+    let bg_bar = chord_bg.interact_pointer_pos().map(|ptr| {
+        ((ptr.x - lane_left + app.scroll_x) / bar.max(1.0))
+            .floor()
+            .max(0.0) as i64
+    });
+    if chord_bg.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+    if chord_bg.clicked()
+        && let Some(bar_index) = bg_bar
+    {
+        app.seek_bars(bar_index as f32);
+        ui.ctx().request_repaint();
+    }
+    if chord_bg.double_clicked() {
+        add_chord_at = bg_bar;
+    }
+    chord_bg.context_menu(|ui| {
+        if ui.button("在此添加和弦").clicked() {
+            add_chord_at = bg_bar;
+            ui.close();
+        }
+    });
+
     let chord_rects: Vec<Rect> = app
         .project
         .chords
@@ -421,8 +474,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.seek_bars(*chord_bar as f32);
             ui.ctx().request_repaint();
         }
-        if resp.double_clicked() {
-            super::trace::trace(format!("chord[{i}]: double_clicked"));
+        if resp.double_clicked() && edit_chord != Some(i) {
+            super::trace::trace(format!("chord[{i}]: double_clicked（egui）"));
+            edit_chord = Some(i);
+        }
+        let now = ui.input(|i| i.time);
+        if resp.clicked() && super::note_marker_click(app, super::Marker::Chord(i), now) {
+            super::trace::trace(format!("chord[{i}]: 双击 → 改符号"));
             edit_chord = Some(i);
         }
         if x >= lane_left && x <= lane_right {
@@ -444,6 +502,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             && let Some(ptr) = resp.interact_pointer_pos()
         {
             super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
+            app.marker_click = None;
             app.push_undo();
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Chord(i),
@@ -517,6 +576,55 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.inline_edit = None;
             app.marker_drag = None;
             app.status_hint = format!("已删除和弦：{symbol}（Ctrl+Z 可撤销）");
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some(bar_index) = add_section_at {
+        let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+        let at = Tick(bar_index * ticks_per_bar);
+        if at.0 < 0 || at.0 >= app.project.length.0 {
+            app.status_hint = "新建段落：播放头不在工程范围内".to_owned();
+        } else if app.project.sections.iter().any(|section| section.start == at) {
+            app.status_hint = format!("第 {} 小节已经有段落了", bar_index + 1);
+        } else {
+            let name = format!("段落 {}", app.project.sections.len() + 1);
+            app.push_undo();
+            match app.project.add_section(at, name) {
+                Some(index) => {
+                    super::trace::trace(format!("section: 新建于第 {} 小节", bar_index + 1));
+                    app.begin_section_rename(index);
+                    app.status_hint = format!("新建段落 → 第 {} 小节", bar_index + 1);
+                }
+                None => app.status_hint = "新建段落失败：位置不能用".to_owned(),
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some(bar_index) = add_chord_at {
+        let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+        let at = Tick(bar_index * ticks_per_bar);
+        let overlaps = app
+            .project
+            .chords
+            .iter()
+            .any(|chord| at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + ticks_per_bar);
+        if at.0 < 0 || at.0 + ticks_per_bar > app.project.length.0 {
+            app.status_hint = "新建和弦：这一小节放不下（工程末尾）".to_owned();
+        } else if overlaps {
+            app.status_hint = format!("第 {} 小节已经有和弦了", bar_index + 1);
+        } else {
+            app.push_undo();
+            // 先放一个占位符号：空字符串的块在编排区上完全看不见，
+            // 用户会以为「点了没反应」。输入框打开时原文是全选的，直接打就替换掉了。
+            match app.project.add_chord(at, Tick(ticks_per_bar), "?") {
+                Some(index) => {
+                    super::trace::trace(format!("chord: 新建于第 {} 小节", bar_index + 1));
+                    app.begin_chord_edit(index);
+                    app.status_hint =
+                        format!("新建和弦 → 第 {} 小节（输入符号后 Enter）", bar_index + 1);
+                }
+                None => app.status_hint = "新建和弦失败：位置不能用".to_owned(),
+            }
             ui.ctx().request_repaint();
         }
     }

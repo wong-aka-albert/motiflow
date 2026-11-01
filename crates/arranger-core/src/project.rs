@@ -382,6 +382,55 @@ impl Project {
         true
     }
 
+    /// 在 `at` 处新建一个段落标记，返回它在 `sections` 里的下标。
+    ///
+    /// 段落长度不是独立状态（见 [`Self::retime_sections`]），所以「新建段落」
+    /// 等价于「在这一点切一刀」：新段落延伸到下一个标记，前一段自动缩短。
+    /// 起点越界、或这一点已经有段落时返回 `None`——重复起点本来就会被
+    /// `retime_sections` 去重，静默插一个反而让人以为操作成功。
+    pub fn add_section(&mut self, at: Tick, name: impl Into<String>) -> Option<usize> {
+        let total = self.length.0.max(1);
+        if at.0 < 0 || at.0 >= total {
+            return None;
+        }
+        if self.sections.iter().any(|section| section.start == at) {
+            return None;
+        }
+        self.sections.push(Section {
+            start: at,
+            length: Tick(1),
+            name: name.into(),
+        });
+        self.retime_sections();
+        self.sections.iter().position(|section| section.start == at)
+    }
+
+    /// 在 `at` 处新建一个和弦标记（长度 `length`），返回它在 `chords` 里的下标。
+    ///
+    /// 和弦是「这一小节是什么和弦」的注释，叠在一起会画成谁都读不出来的字，
+    /// 所以超出工程范围、或与已有和弦重叠时返回 `None`，由调用方给提示。
+    pub fn add_chord(&mut self, at: Tick, length: Tick, symbol: impl Into<String>) -> Option<usize> {
+        let total = self.length.0.max(1);
+        let length = Tick(length.0.max(1));
+        if at.0 < 0 || at.0 + length.0 > total {
+            return None;
+        }
+        let overlaps = self
+            .chords
+            .iter()
+            .any(|chord| at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + length.0);
+        if overlaps {
+            return None;
+        }
+        self.chords.push(Chord {
+            at,
+            length,
+            symbol: symbol.into(),
+        });
+        self.chords.sort_by_key(|chord| chord.at.0);
+        self.chords.iter().position(|chord| chord.at == at)
+    }
+
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|track| track.solo)
     }
@@ -575,6 +624,57 @@ mod tests {
             "工程只有 4 小节，和弦必须整个留在里面"
         );
         assert_eq!(project.chords[1].length, Tick(bar), "移动不改长度");
+    }
+
+    #[test]
+    fn adding_a_section_splits_the_one_before_it() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        project.sections = vec![Section {
+            start: Tick::ZERO,
+            length: Tick(1),
+            name: "前奏".to_owned(),
+        }];
+        project.retime_sections();
+        assert_eq!(project.sections[0].length, project.length);
+
+        let index = project.add_section(Tick(4 * bar), "副歌").expect("应插入");
+        assert_eq!(index, 1);
+        assert_eq!(
+            project.sections[0].length,
+            Tick(4 * bar),
+            "前一段自动缩短到切点"
+        );
+        assert_eq!(
+            project.sections[1].length,
+            Tick(4 * bar),
+            "新段落到工程结尾"
+        );
+
+        // 同一位置再插一次：拒绝。否则 retime 会静默去重，调用方以为成功了。
+        assert!(project.add_section(Tick(4 * bar), "重复").is_none());
+        assert!(project.add_section(project.length, "结尾外").is_none());
+        assert!(project.add_section(Tick(-1), "负数").is_none());
+    }
+
+    #[test]
+    fn adding_a_chord_refuses_to_overlap() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        let bar = 4 * crate::time::PPQ;
+        assert_eq!(project.add_chord(Tick::ZERO, Tick(bar), "Am7"), Some(0));
+        assert_eq!(
+            project.add_chord(Tick(2 * bar), Tick(bar), "Fmaj7"),
+            Some(1)
+        );
+
+        // 压在前一个和弦上：拒绝（两块叠着只会画出读不出来的字）。
+        assert!(project.add_chord(Tick(bar / 2), Tick(bar), "重叠").is_none());
+        // 超出工程结尾：拒绝。
+        assert!(project.add_chord(Tick(3 * bar), Tick(2 * bar), "越界").is_none());
+        // 补进空档：允许，而且列表按起点重新排好。
+        assert_eq!(project.add_chord(Tick(bar), Tick(bar), "Cmaj7"), Some(1));
+        let symbols: Vec<&str> = project.chords.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["Am7", "Cmaj7", "Fmaj7"]);
     }
 
     #[test]
