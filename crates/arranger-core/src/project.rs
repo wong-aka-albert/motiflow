@@ -270,6 +270,26 @@ impl Project {
         self.loop_range.is_some_and(|(start, end)| end > start)
     }
 
+    /// 段落的规矩：按起点排序、起点不许重复、长度一律算到下一个段落。
+    ///
+    /// 故意不让长度独立存在：两块重叠或中间留缝的段落在编排区看着就是坏数据，
+    /// 而「段落 = 定位标记 + 名字、区域延伸到下一个标记」本来就是 DAW 的常规做法。
+    /// 最后一个段落延伸到工程结尾。
+    pub fn retime_sections(&mut self) {
+        self.sections.sort_by_key(|section| section.start.0);
+        self.sections.dedup_by_key(|section| section.start.0);
+        let total = self.length.0.max(1);
+        for index in 0..self.sections.len() {
+            let start = self.sections[index].start.0.clamp(0, total - 1);
+            self.sections[index].start = Tick(start);
+            let end = self
+                .sections
+                .get(index + 1)
+                .map_or(total, |next| next.start.0);
+            self.sections[index].length = Tick((end - start).max(1));
+        }
+    }
+
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|track| track.solo)
     }
@@ -286,6 +306,53 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_extend_to_the_next_marker() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        // 故意乱序、带一个重复起点：排序 + 去重是 retime 的活。
+        project.sections = vec![
+            Section {
+                start: Tick(3 * bar),
+                length: Tick(1),
+                name: "副歌".to_owned(),
+            },
+            Section {
+                start: Tick(bar),
+                length: Tick(1),
+                name: "前奏".to_owned(),
+            },
+            Section {
+                start: Tick(bar),
+                length: Tick(1),
+                name: "重复".to_owned(),
+            },
+        ];
+        project.retime_sections();
+        let names: Vec<&str> = project.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["前奏", "副歌"], "排序后保留先出现的同名起点");
+        assert_eq!(project.sections[0].start, Tick(bar));
+        assert_eq!(project.sections[0].length, Tick(2 * bar), "延伸到下一个段落");
+        assert_eq!(
+            project.sections[1].length,
+            Tick(5 * bar),
+            "最后一个延伸到工程结尾"
+        );
+    }
+
+    #[test]
+    fn section_start_is_clamped_inside_the_project() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        project.sections = vec![Section {
+            start: Tick(99 * 4 * crate::time::PPQ),
+            length: Tick(1),
+            name: "越界".to_owned(),
+        }];
+        project.retime_sections();
+        assert!(project.sections[0].start < project.length);
+        assert!(project.sections[0].length >= Tick(1));
+    }
 
     #[test]
     fn empty_project_has_valid_loop() {
