@@ -2415,21 +2415,27 @@ impl App {
         egui::Rect::from_min_size(min, egui::vec2(120.0, 20.0))
     }
 
-    /// 把输入框摆进编排区：至少 `min_w` 宽、高度固定 20，且不越出左右边界。
+    /// 把输入框摆进编排区：高度固定 20、**左边界对齐目标块**。
     ///
-    /// 段落块可能被横向滚动切掉一半，直接把块矩形当输入框位置会让输入框
-    /// 跑到窗口外面去——这里统一夹回来。
+    /// 宽度至少 `min_w`（太窄没法打字），多了就向右延伸；只有右边真的会
+    /// 越出编排区时才**截短宽度**。之前是「先定宽度、再把整体左移塞进可视区」，
+    /// 块靠近右边界时输入框会跟目标块错开——实机看着就是「和声的编辑框没对齐」。
     fn inline_rect(&self, raw: egui::Rect, min_w: f32) -> egui::Rect {
         let Some(lane) = self.arrange_lane else {
             return egui::Rect::from_min_size(raw.min, egui::vec2(min_w.max(raw.width()), 20.0));
         };
-        let max_w = (lane.width() - 6.0).max(min_w);
-        let width = raw.width().clamp(min_w, max_w);
-        let left_min = lane.left() + 3.0;
-        let left_max = (lane.right() - 3.0 - width).max(left_min);
-        let x = raw.left().clamp(left_min, left_max);
+        // 40 px 是「还能看清自己在打什么」的下限，比它再窄不如让框伸到可视区外。
+        const NARROWEST: f32 = 40.0;
+        let left_edge = lane.left() + 3.0;
+        let right_edge = lane.right() - 3.0;
+        let left = raw.left().clamp(left_edge, (right_edge - NARROWEST).max(left_edge));
+        // 上限 260：改个名字不需要跟整块一样宽，块很长时框跟着拉长只会更难读。
+        let width = raw
+            .width()
+            .clamp(min_w, 260.0)
+            .min((right_edge - left).max(NARROWEST));
         egui::Rect::from_min_size(
-            egui::pos2(x, raw.center().y - 10.0),
+            egui::pos2(left, raw.center().y - 10.0),
             egui::vec2(width, 20.0),
         )
     }

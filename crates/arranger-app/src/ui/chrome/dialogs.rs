@@ -286,7 +286,9 @@ pub fn inline_editor(app: &mut App, ctx: &egui::Context) {
                     .margin(egui::Margin::ZERO)
                     .background_color(BG0)
                     .font(egui::FontId::proportional(11.5))
-                    .text_color(TEXT),
+                    .text_color(TEXT)
+                    // 块上的名字是居中的，输入时文字也跟着居中，眼睛不用横跳。
+                    .horizontal_align(egui::Align::Center),
             );
             // 失焦只在「焦点跑到别的控件上」时才算提交 —— 焦点被清空成 None
             // 不算（那种帧下面会重新抢回来），否则输入框刚出现就被自己关掉。
