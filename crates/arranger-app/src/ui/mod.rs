@@ -262,6 +262,12 @@ pub struct App {
     /// 慢一点的双击会被拆成两次单击，表现就是「双击改名没反应」（实机报过）。
     /// 所以自己记一次点击，窗口放宽到 [`MARKER_DOUBLE_CLICK_WINDOW`]。
     pub marker_click: Option<(Marker, f64)>,
+    /// 指针按下的位置（命中的是哪个段落/和弦、屏幕坐标、时刻）。
+    ///
+    /// 段落/和弦都是可拖动控件，指针抖一两个像素 `Response::clicked()` 就不
+    /// 触发 —— 实机「双击改名没反应」的根子在这里，不在双击时间窗口。
+    /// 所以自己看指针：按下记一次，松开时位移够小才算一下点击。
+    pub marker_press: Option<(Marker, egui::Pos2, f64)>,
 
     pub bar_w: f32,
     pub scroll_x: f32,
@@ -603,6 +609,7 @@ impl App {
             inline_edit: None,
             marker_drag: None,
             marker_click: None,
+            marker_press: None,
             bar_w: 88.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -2044,6 +2051,7 @@ impl App {
         self.inline_edit = None;
         self.marker_drag = None;
         self.marker_click = None;
+        self.marker_press = None;
         self.track_heads.clear();
         self.section_rects.clear();
         self.chord_rects.clear();
@@ -2334,6 +2342,11 @@ impl App {
 
     /// 开始就地改段落名。输入框盖在段落块上。
     pub fn begin_section_rename(&mut self, index: usize) {
+        self.begin_section_rename_at(index, None);
+    }
+
+    /// 同上，但允许调用方直接指定矩形（新建段落时块还没画过）。
+    pub fn begin_section_rename_at(&mut self, index: usize, fallback: Option<egui::Rect>) {
         let Some(section) = self.project.sections.get(index) else {
             return;
         };
@@ -2343,6 +2356,7 @@ impl App {
             .get(index)
             .copied()
             .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            .or(fallback)
             .unwrap_or_else(|| self.default_marker_rect());
         self.inline_edit = Some(InlineEdit {
             target: InlineTarget::Section(index),
@@ -2355,6 +2369,15 @@ impl App {
 
     /// 开始就地改和弦符号。输入框盖在和弦块上。
     pub fn begin_chord_edit(&mut self, index: usize) {
+        self.begin_chord_edit_at(index, None);
+    }
+
+    /// 同上，但允许调用方直接指定矩形。
+    ///
+    /// 新建和弦时 `chord_rects` 还是上一帧的（新块这一帧才进工程），查不到
+    /// 就会落到 `default_marker_rect()`，输入框出现在编排区左上角 —— 看着就是
+    /// 「刚加的和弦，名字定位不对」。
+    pub fn begin_chord_edit_at(&mut self, index: usize, fallback: Option<egui::Rect>) {
         let Some(chord) = self.project.chords.get(index) else {
             return;
         };
@@ -2364,6 +2387,7 @@ impl App {
             .get(index)
             .copied()
             .filter(|rect| rect.width() > 1.0 && rect.height() > 1.0)
+            .or(fallback)
             .unwrap_or_else(|| self.default_marker_rect());
         self.inline_edit = Some(InlineEdit {
             target: InlineTarget::Chord(index),
