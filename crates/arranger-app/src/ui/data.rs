@@ -123,6 +123,17 @@ pub fn gain_text(gain: f32) -> String {
     }
 }
 
+/// 线性增益 → 带符号的 dB 文本；0 / 坏值显示 `-∞`。
+///
+/// 和 [`gain_text`] 的区别：那个是音源校准增益，0 dB 时不带符号；
+/// 这个是电平/推子的读数，静音要能看出来，正负都要带符号。
+pub fn db_text(linear: f32) -> String {
+    if !(linear.is_finite() && linear > 0.0) {
+        return "-∞".to_owned();
+    }
+    format!("{:+.1}", 20.0 * linear.log10())
+}
+
 pub fn next_track_id(project: &core::Project) -> core::TrackId {
     core::TrackId(
         project

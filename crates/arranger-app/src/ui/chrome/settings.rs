@@ -1,0 +1,461 @@
+//! 设置面板：输出设备、缓冲、主输出推子、限幅器。
+//!
+//! 全部是真实控件，没有一个装饰：
+//! - 设备行点了就切设备（重建引擎），切失败会自动回退选择；
+//! - 缓冲点了就重建引擎；
+//! - 推子和开关立刻下发到音频线程，松手时写进 `settings.json`。
+//!
+//! 设置是**应用级**的，不进工程文件：换工程不会把输出设备换掉。
+
+use eframe::egui::{self, Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2};
+
+use crate::ui::theme::*;
+use crate::ui::widgets;
+use crate::ui::{App, data, storage};
+
+const WIDTH: f32 = 452.0;
+const PAD: f32 = 14.0;
+const HEAD_H: f32 = 28.0;
+const SECT_H: f32 = 24.0;
+const DEV_ROW_H: f32 = 21.0;
+const CHIP_H: f32 = 24.0;
+const BTN_H: f32 = 26.0;
+const ROW_H: f32 = 26.0;
+const SEP: f32 = 8.0;
+/// 设备列表最多显示几行，多出来的用滚轮。
+const MAX_DEVICE_ROWS: usize = 6;
+
+pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
+    let device_rows = app.out_devices.len().clamp(1, MAX_DEVICE_ROWS);
+    let has_error = app.audio_error.is_some();
+    let height = PAD * 2.0
+        + HEAD_H
+        + SECT_H
+        + device_rows as f32 * DEV_ROW_H
+        + 4.0
+        + CHIP_H
+        + 4.0
+        + 18.0
+        + if has_error { 18.0 } else { 0.0 }
+        + 6.0
+        + BTN_H
+        + SEP
+        + 1.0
+        + SEP
+        + SECT_H
+        + ROW_H
+        + ROW_H
+        + PAD;
+    let rect = Rect::from_min_size(
+        pos2(anchor.right() + 8.0, (anchor.bottom() - height).max(8.0)),
+        Vec2::new(WIDTH, height),
+    );
+    let ctx = ui.ctx().clone();
+    let mut close = false;
+
+    egui::Area::new(egui::Id::new("settings_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(&ctx, |ui| {
+            ui.set_clip_rect(rect.expand(12.0));
+            let p = ui.painter().clone();
+            glow(
+                &p,
+                rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(9),
+                rgba(0x000000, 0.6),
+                14.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(8), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            let left = rect.left() + PAD;
+            let right = rect.right() - PAD;
+            let inner_w = (right - left).max(1.0);
+
+            // ---- 标题
+            text(
+                &p,
+                pos2(left, rect.top() + PAD + 9.0),
+                Align2::LEFT_CENTER,
+                "设置",
+                fbd(12.5),
+                TEXT,
+                0.0,
+            );
+            let close_rect = Rect::from_center_size(
+                pos2(right - 8.0, rect.top() + PAD + 9.0),
+                Vec2::splat(20.0),
+            );
+            let close_resp = ui.interact(
+                close_rect,
+                ui.scope_id().with("settings_close"),
+                Sense::click(),
+            );
+            if close_resp.hovered() {
+                p.rect_filled(close_rect, CornerRadius::same(4), HOVER);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let cross = close_rect.center();
+            let arm = 4.0;
+            let cross_color = if close_resp.hovered() { TEXT } else { TEXT_DIM };
+            p.line_segment(
+                [
+                    pos2(cross.x - arm, cross.y - arm),
+                    pos2(cross.x + arm, cross.y + arm),
+                ],
+                Stroke::new(1.4, cross_color),
+            );
+            p.line_segment(
+                [
+                    pos2(cross.x - arm, cross.y + arm),
+                    pos2(cross.x + arm, cross.y - arm),
+                ],
+                Stroke::new(1.4, cross_color),
+            );
+            if close_resp.clicked() {
+                close = true;
+            }
+
+            let mut y = rect.top() + PAD + HEAD_H;
+
+            // ---- 音频输出
+            section_label(&p, left, y, "音频输出");
+            y += SECT_H;
+
+            let current_device = app
+                .audio
+                .as_ref()
+                .map(|audio| audio.engine.device_name().to_owned())
+                .or_else(|| app.settings.device.clone());
+            if app.out_devices.is_empty() {
+                text_elided(
+                    &p,
+                    pos2(left, y + DEV_ROW_H * 0.5),
+                    Align2::LEFT_CENTER,
+                    "没有枚举到输出设备",
+                    f(10.5),
+                    REC,
+                    0.0,
+                    inner_w,
+                );
+                y += DEV_ROW_H;
+            } else {
+                let visible = app.out_devices.len().min(MAX_DEVICE_ROWS);
+                let list = Rect::from_min_size(
+                    pos2(left, y),
+                    Vec2::new(inner_w, visible as f32 * DEV_ROW_H),
+                );
+                // 设备多到放不下时滚轮翻列表；列表外面不劫持滚轮。
+                if app.out_devices.len() > MAX_DEVICE_ROWS
+                    && ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|pos| list.contains(pos))
+                {
+                    let delta = ui.input(|i| i.smooth_scroll_delta.y);
+                    let max = (app.out_devices.len() - MAX_DEVICE_ROWS) as f32 * DEV_ROW_H;
+                    app.settings_scroll = (app.settings_scroll - delta).clamp(0.0, max);
+                }
+                let p = ui.painter().with_clip_rect(list);
+                let first = (app.settings_scroll / DEV_ROW_H).floor() as usize;
+                let offset = app.settings_scroll - first as f32 * DEV_ROW_H;
+                for row in 0..=visible {
+                    let index = first + row;
+                    if index >= app.out_devices.len() {
+                        break;
+                    }
+                    let device = app.out_devices[index].clone();
+                    let row_rect = Rect::from_min_size(
+                        pos2(left, y + row as f32 * DEV_ROW_H - offset),
+                        Vec2::new(inner_w, DEV_ROW_H),
+                    );
+                    let resp = ui.interact(
+                        row_rect,
+                        ui.scope_id().with(("settings_device", index)),
+                        Sense::click(),
+                    );
+                    let active = current_device.as_deref() == Some(device.name.as_str());
+                    if resp.hovered() {
+                        p.rect_filled(row_rect, CornerRadius::same(4), HOVER);
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let dot = pos2(row_rect.left() + 8.0, row_rect.center().y);
+                    if active {
+                        p.circle_filled(dot, 3.4, ACCENT);
+                        p.circle_stroke(dot, 5.4, Stroke::new(1.0, alpha(ACCENT, 0.45)));
+                    } else {
+                        p.circle_stroke(dot, 3.4, Stroke::new(1.0, TEXT_FAINT));
+                    }
+                    let tag_w = if device.is_default { 40.0 } else { 0.0 };
+                    text_elided(
+                        &p,
+                        pos2(row_rect.left() + 22.0, row_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &device.name,
+                        f(10.5),
+                        if active { TEXT } else { TEXT_DIM },
+                        0.0,
+                        inner_w - 22.0 - tag_w,
+                    );
+                    if device.is_default {
+                        text(
+                            &p,
+                            pos2(row_rect.right() - 4.0, row_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            "系统默认",
+                            f(9.0),
+                            TEXT_FAINT,
+                            0.0,
+                        );
+                    }
+                    if resp.clicked() {
+                        app.select_output_device(&device);
+                    }
+                }
+                y += visible as f32 * DEV_ROW_H;
+            }
+
+            // ---- 缓冲
+            y += 4.0;
+            text(
+                &p,
+                pos2(left, y + CHIP_H * 0.5),
+                Align2::LEFT_CENTER,
+                "缓冲",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let mut cx = left + 42.0;
+            let choices = std::iter::once(None).chain(storage::BUFFER_CHOICES.map(Some));
+            for choice in choices {
+                let label = match choice {
+                    None => "默认".to_owned(),
+                    Some(frames) => frames.to_string(),
+                };
+                let w = if choice.is_none() { 44.0 } else { 48.0 };
+                let chip = Rect::from_min_size(pos2(cx, y), Vec2::new(w, CHIP_H));
+                let active = app.settings.buffer_size == choice;
+                if widgets::mini(ui, chip, ("settings_buf", choice), &label, active, ACCENT)
+                    .clicked()
+                {
+                    app.select_buffer_size(choice);
+                }
+                cx += w + 6.0;
+            }
+            y += CHIP_H + 4.0;
+
+            // ---- 引擎状态
+            let status = match &app.audio {
+                Some(audio) => format!(
+                    "{} kHz · {} 声道 · {} 声部 · 缓冲 {}",
+                    audio.engine.sample_rate() as f32 / 1000.0,
+                    audio.engine.channels(),
+                    audio.engine.active_voices(),
+                    match app.settings.buffer_size {
+                        Some(frames) => format!("{frames} 帧"),
+                        None => "设备默认".to_owned(),
+                    }
+                ),
+                None => "音频引擎没打开".to_owned(),
+            };
+            text_elided(
+                &p,
+                pos2(left, y + 9.0),
+                Align2::LEFT_CENTER,
+                &status,
+                f(9.5),
+                TEXT_FAINT,
+                0.0,
+                inner_w,
+            );
+            y += 18.0;
+            if let Some(error) = &app.audio_error {
+                text_elided(
+                    &p,
+                    pos2(left, y + 9.0),
+                    Align2::LEFT_CENTER,
+                    format!("错误：{error}"),
+                    f(9.5),
+                    REC,
+                    0.0,
+                    inner_w,
+                );
+                y += 18.0;
+            }
+
+            // ---- 重启引擎
+            y += 6.0;
+            let btn = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, BTN_H));
+            let resp = ui.interact(btn, ui.scope_id().with("settings_restart"), Sense::click());
+            p.rect_stroke(
+                btn,
+                CornerRadius::same(5),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                p.rect_filled(btn, CornerRadius::same(5), HOVER);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text(
+                &p,
+                btn.center(),
+                Align2::CENTER_CENTER,
+                "重启音频引擎",
+                f(10.5),
+                if resp.hovered() { TEXT } else { TEXT_DIM },
+                0.0,
+            );
+            if resp.clicked() {
+                app.rebuild_audio();
+                app.status_hint = match &app.audio_error {
+                    Some(err) => format!("音频重启失败：{err}"),
+                    None => "音频引擎已重启".to_owned(),
+                };
+            }
+            y += BTN_H + SEP;
+
+            // ---- 分隔线
+            p.line_segment(
+                [pos2(left, y + 0.5), pos2(right, y + 0.5)],
+                Stroke::new(1.0, BORDER),
+            );
+            y += 1.0 + SEP;
+
+            // ---- 主输出
+            section_label(&p, left, y, "主输出");
+            y += SECT_H;
+
+            let fader_w = (inner_w - 70.0 - 62.0).max(40.0);
+            let fader = Rect::from_center_size(
+                pos2(left + 70.0 + fader_w * 0.5, y + ROW_H * 0.5),
+                Vec2::new(fader_w, 9.0),
+            );
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "音量",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let resp = widgets::slider(
+                ui,
+                fader,
+                "settings_master",
+                &mut app.settings.master_gain,
+                storage::MASTER_MIN,
+                storage::MASTER_MAX,
+            );
+            let dragged = resp.dragged();
+            let clicked = resp.clicked();
+            let released = resp.drag_stopped();
+            let reset = resp.double_clicked();
+            if dragged || clicked {
+                let gain = app.settings.master_gain;
+                app.set_master_gain(gain);
+            }
+            if reset {
+                app.set_master_gain(arranger_audio::DEFAULT_MASTER_GAIN);
+                app.save_settings();
+            } else if released || clicked {
+                app.save_settings();
+            }
+            resp.on_hover_text("拖动调整总音量 · 双击复位");
+            text(
+                &p,
+                pos2(right, y + ROW_H * 0.5),
+                Align2::RIGHT_CENTER,
+                data::db_text(app.settings.master_gain),
+                fmono(10.5),
+                TEXT,
+                0.0,
+            );
+            y += ROW_H;
+
+            // ---- 限幅器
+            let switch = Rect::from_min_size(pos2(left, y + 5.0), Vec2::new(30.0, 16.0));
+            let resp = ui.interact(
+                switch,
+                ui.scope_id().with("settings_limiter"),
+                Sense::click(),
+            );
+            let on = app.settings.limiter;
+            let fill = if on { alpha(ACCENT, 0.85) } else { BG3 };
+            p.rect_filled(switch, CornerRadius::same(8), fill);
+            let knob_x = if on {
+                switch.right() - 8.0
+            } else {
+                switch.left() + 8.0
+            };
+            p.circle_filled(
+                pos2(knob_x, switch.center().y),
+                6.0,
+                if on { BG0 } else { TEXT_DIM },
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                app.set_limiter(!on);
+                app.save_settings();
+            }
+            text(
+                &p,
+                pos2(left + 40.0, y + 13.0),
+                Align2::LEFT_CENTER,
+                "限幅器",
+                f(10.5),
+                TEXT,
+                0.0,
+            );
+            let gr = app
+                .audio
+                .as_ref()
+                .map(|audio| audio.engine.limiter_gain_reduction_db())
+                .unwrap_or(0.0);
+            let gr_text = if !on {
+                "关".to_owned()
+            } else if gr < -0.05 {
+                format!("压了 {gr:.1} dB")
+            } else {
+                "没在压".to_owned()
+            };
+            text(
+                &p,
+                pos2(right, y + 13.0),
+                Align2::RIGHT_CENTER,
+                gr_text,
+                fmono(10.0),
+                if on && gr < -0.05 { YELLOW } else { TEXT_FAINT },
+                0.0,
+            );
+        });
+
+    let clicked_inside = ctx
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| rect.contains(pos) || anchor.contains(pos));
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    if close || (clicked && !clicked_inside) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.settings_open = false;
+    }
+}
+
+fn section_label(p: &egui::Painter, x: f32, y: f32, label: &str) {
+    text(
+        p,
+        pos2(x, y + 12.0),
+        Align2::LEFT_CENTER,
+        label,
+        fbd(9.5),
+        TEXT_FAINT,
+        0.8,
+    );
+}

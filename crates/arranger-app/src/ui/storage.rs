@@ -441,6 +441,115 @@ impl Registry {
     }
 }
 
+// ---------------------------------------------------------------- 应用设置
+
+/// 主输出推子的范围（线性）。0 = 静音，2.0 = +6 dB。
+pub const MASTER_MIN: f32 = 0.0;
+pub const MASTER_MAX: f32 = 2.0;
+
+/// 固定缓冲帧数的可选项。太小会爆音，太大延迟明显；设备默认通常最稳。
+pub const BUFFER_CHOICES: [u32; 4] = [128, 256, 512, 1024];
+
+/// 应用级设置。**不属于工程**：换工程、新建工程都保持不变。
+///
+/// 输出设备存的是**名字**不是下标：设备列表的顺序在插拔/换驱动后会变，
+/// 存下标下次启动可能开到另一个设备。名字找不到时回落到系统默认设备。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub device: Option<String>,
+    /// `None` = 用设备默认缓冲。
+    pub buffer_size: Option<u32>,
+    /// 主输出增益（线性）。
+    pub master_gain: f32,
+    /// 主总线限幅器。
+    pub limiter: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device: None,
+            buffer_size: None,
+            master_gain: arranger_audio::DEFAULT_MASTER_GAIN,
+            limiter: false,
+        }
+    }
+}
+
+pub fn settings_file() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        Self::load_from(&settings_file())
+    }
+
+    /// 坏文件/坏字段退回默认值，不让一个手改坏的 JSON 挡住启动。
+    pub fn load_from(file: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(file) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        let Some(fields) = value.as_object() else {
+            return Self::default();
+        };
+        let defaults = Self::default();
+        let device = fields
+            .get("device")
+            .and_then(|device| device.as_str())
+            .map(str::to_owned)
+            .filter(|device| !device.trim().is_empty());
+        let buffer_size = fields
+            .get("buffer_size")
+            .and_then(|size| size.as_u64())
+            .map(|size| size as u32)
+            .filter(|size| (16..=8192).contains(size));
+        let master_gain = fields
+            .get("master_gain")
+            .and_then(|gain| gain.as_f64())
+            .filter(|gain| gain.is_finite())
+            .map(|gain| (gain as f32).clamp(MASTER_MIN, MASTER_MAX))
+            .unwrap_or(defaults.master_gain);
+        let limiter = fields
+            .get("limiter")
+            .and_then(|limiter| limiter.as_bool())
+            .unwrap_or(defaults.limiter);
+        Self {
+            device,
+            buffer_size,
+            master_gain,
+            limiter,
+        }
+    }
+
+    /// 写回配置目录。失败只影响下次启动的设置，不影响当前会话。
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&settings_file())
+    }
+
+    pub fn save_to(&self, file: &Path) -> Result<(), String> {
+        let value = serde_json::json!({
+            "device": self.device,
+            "buffer_size": self.buffer_size,
+            // 推子的浮点噪声没有必要写进文件（0.800000011920929 这种）。
+            // 先转 f64 再取整：f32 → f64 会把误差原样带出来。
+            "master_gain": ((self.master_gain.clamp(MASTER_MIN, MASTER_MAX) as f64) * 1000.0).round() / 1000.0,
+            "limiter": self.limiter,
+        });
+        let text = serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?;
+        if let Some(dir) = file.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("创建目录 {} 失败：{err}", dir.display()))?;
+        }
+        write_atomic(file, text.as_bytes())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +792,47 @@ mod tests {
         assert!(Registry::load_from(&file).is_empty());
         // 不存在的文件同样当空表。
         assert!(Registry::load_from(&dir.join("nope.json")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_roundtrip_keeps_device_gain_and_limiter() {
+        let dir = temp_dir("settings");
+        let file = dir.join("settings.json");
+        let settings = Settings {
+            device: Some("Speakers (Realtek)".to_owned()),
+            buffer_size: Some(256),
+            master_gain: 0.65,
+            limiter: true,
+        };
+        settings.save_to(&file).unwrap();
+        assert_eq!(Settings::load_from(&file), settings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_fall_back_to_defaults_on_junk() {
+        let dir = temp_dir("settings-junk");
+        let file = dir.join("settings.json");
+        fs::write(&file, "not json").unwrap();
+        assert_eq!(Settings::load_from(&file), Settings::default());
+        // 不存在的文件同样给默认值。
+        assert_eq!(
+            Settings::load_from(&dir.join("nope.json")),
+            Settings::default()
+        );
+
+        // 手改坏的字段逐项退回，不影响其它字段。
+        fs::write(
+            &file,
+            r#"{"device":"  ","buffer_size":3,"master_gain":99,"limiter":"yes"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&file);
+        assert_eq!(loaded.device, None, "空白设备名不算选择");
+        assert_eq!(loaded.buffer_size, None, "3 帧缓冲是坏值");
+        assert_eq!(loaded.master_gain, MASTER_MAX, "增益要夹到范围里");
+        assert!(!loaded.limiter, "非布尔值按默认关闭");
         let _ = fs::remove_dir_all(&dir);
     }
 

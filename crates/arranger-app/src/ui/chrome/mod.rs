@@ -8,6 +8,7 @@ mod dialogs;
 mod keyboard;
 mod menus;
 mod panels;
+mod settings;
 mod statusbar;
 mod toolbar;
 

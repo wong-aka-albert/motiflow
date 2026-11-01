@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arranger_audio::{
-    Engine, EngineOptions, LiveEventKind, LiveSender, RecordedEvent, SourceStatus,
+    Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,
 };
 use arranger_core::project::{self as core, TrackId};
 use arranger_core::time::{PPQ, Tick};
@@ -196,8 +196,14 @@ pub struct App {
     pub midi: MidiState,
     pub midi_popup: bool,
     pub midi_popup_pos: egui::Pos2,
-    /// 左下角齿轮打开的音频状态弹层。
-    pub audio_popup: bool,
+    /// 左下角齿轮打开的设置面板。
+    pub settings_open: bool,
+    /// 应用级设置（输出设备 / 缓冲 / 主输出 / 限幅），存在配置目录里。
+    pub settings: storage::Settings,
+    /// 最近一次枚举到的输出设备，设置面板直接用。
+    pub out_devices: Vec<OutputDeviceInfo>,
+    /// 设置面板里设备列表的滚动偏移（设备多到放不下时用滚轮）。
+    pub settings_scroll: f32,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
@@ -355,17 +361,36 @@ impl App {
         let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
         let saved_project = project.clone();
         let loop_on = project.is_looping();
-        let audio_options = EngineOptions::default();
+
+        // 设置从配置目录读。输出设备存名字，启动时按名字找回下标：
+        // 设备列表的顺序在插拔/换驱动后会变，存下标下次可能开到另一个设备。
+        let settings = storage::Settings::load();
+        let out_devices = Engine::output_devices().unwrap_or_default();
+        let resolved = settings
+            .device
+            .as_ref()
+            .and_then(|wanted| out_devices.iter().find(|device| &device.name == wanted));
+        let missing_device = settings.device.clone().filter(|_| resolved.is_none());
+        let audio_options = EngineOptions {
+            device_index: resolved.map(|device| device.index),
+            sample_rate: None,
+            buffer_size: settings.buffer_size,
+        };
         let start_gains = instruments.engine_gains();
         let (audio, audio_error) = match Engine::new(&project, audio_options.clone(), &start_gains)
         {
-            Ok(engine) => (
-                Some(AudioState {
-                    engine,
-                    project: project.clone(),
-                }),
-                None,
-            ),
+            Ok(engine) => {
+                // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
+                engine.set_master_gain(settings.master_gain);
+                engine.set_limiter(settings.limiter);
+                (
+                    Some(AudioState {
+                        engine,
+                        project: project.clone(),
+                    }),
+                    None,
+                )
+            }
             Err(err) => (None, Some(err.to_string())),
         };
         let live = audio.as_ref().map(|audio| audio.engine.live_sender());
@@ -426,6 +451,9 @@ impl App {
                 format!("{unloaded} 轨没有音源 · 在浏览器里双击一个已导入音色挂上")
             };
         }
+        if let Some(name) = &missing_device {
+            status_hint = format!("{status_hint} · 找不到上次的输出设备「{name}」，已用系统默认");
+        }
 
         Self {
             project,
@@ -466,7 +494,10 @@ impl App {
             midi,
             midi_popup: false,
             midi_popup_pos: egui::Pos2::ZERO,
-            audio_popup: false,
+            settings_open: false,
+            settings,
+            out_devices,
+            settings_scroll: 0.0,
             audio_stale: false,
             window_title_sent: None,
             live,
@@ -679,7 +710,7 @@ impl App {
         }
         if cancel {
             self.midi_popup = false;
-            self.audio_popup = false;
+            self.settings_open = false;
             self.note_drag = None;
             self.note_draw = None;
             self.clip_drag = None;
@@ -1673,6 +1704,8 @@ impl App {
             Ok(engine) => {
                 engine.set_loop_enabled(self.loop_on);
                 engine.set_metronome(self.metro_on);
+                engine.set_master_gain(self.settings.master_gain);
+                engine.set_limiter(self.settings.limiter);
                 engine.set_monitor_track(monitor);
                 engine.seek(position);
                 if was_playing {
@@ -2078,6 +2111,94 @@ impl App {
             ),
             None => "音频未就绪".to_owned(),
         }
+    }
+
+    // ---------------------------------------------------------------- 设置
+
+    /// 重新枚举输出设备。设备插拔后设置面板能看到最新列表。
+    pub fn refresh_output_devices(&mut self) {
+        match Engine::output_devices() {
+            Ok(devices) => self.out_devices = devices,
+            Err(err) => self.status_hint = format!("枚举输出设备失败：{err}"),
+        }
+    }
+
+    /// 主输出推子。拖动时每帧都会调，下发原子量很便宜；落盘由调用方在松手时做。
+    pub fn set_master_gain(&mut self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
+        let gain = gain.clamp(storage::MASTER_MIN, storage::MASTER_MAX);
+        self.settings.master_gain = gain;
+        if let Some(audio) = &self.audio {
+            audio.engine.set_master_gain(gain);
+        }
+    }
+
+    /// 开关主总线限幅。调用方负责落盘。
+    pub fn set_limiter(&mut self, on: bool) {
+        self.settings.limiter = on;
+        if let Some(audio) = &self.audio {
+            audio.engine.set_limiter(on);
+        }
+        self.status_hint = if on {
+            "限幅器：开".to_owned()
+        } else {
+            "限幅器：关".to_owned()
+        };
+    }
+
+    /// 设置写回配置目录。失败只提示，不影响当前会话。
+    pub fn save_settings(&mut self) {
+        if let Err(err) = self.settings.save() {
+            self.status_hint = format!("设置没能写盘：{err}");
+        }
+    }
+
+    /// 切换输出设备。失败时回退到原来的选择，不让坏设置留在配置里。
+    pub fn select_output_device(&mut self, device: &OutputDeviceInfo) {
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.engine.device_name() == device.name)
+        {
+            return;
+        }
+        let previous_device = self.settings.device.clone();
+        let previous_index = self.audio_options.device_index;
+        self.settings.device = Some(device.name.clone());
+        self.audio_options.device_index = Some(device.index);
+        self.rebuild_audio();
+        if let Some(err) = self.audio_error.clone() {
+            self.settings.device = previous_device;
+            self.audio_options.device_index = previous_index;
+            self.status_hint = format!("切到「{}」失败：{err}", device.name);
+            return;
+        }
+        self.save_settings();
+        self.status_hint = format!("输出设备：{}", device.name);
+    }
+
+    /// 切缓冲。`None` = 设备默认。
+    pub fn select_buffer_size(&mut self, size: Option<u32>) {
+        if self.settings.buffer_size == size {
+            return;
+        }
+        let previous = self.settings.buffer_size;
+        self.settings.buffer_size = size;
+        self.audio_options.buffer_size = size;
+        self.rebuild_audio();
+        if let Some(err) = self.audio_error.clone() {
+            self.settings.buffer_size = previous;
+            self.audio_options.buffer_size = previous;
+            self.status_hint = format!("切缓冲失败：{err}");
+            return;
+        }
+        self.save_settings();
+        self.status_hint = match size {
+            Some(frames) => format!("缓冲：{frames} 帧"),
+            None => "缓冲：设备默认".to_owned(),
+        };
     }
 
     pub fn editor_clip(&self) -> Option<&core::Clip> {

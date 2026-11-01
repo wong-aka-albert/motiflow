@@ -1,12 +1,12 @@
-//! 状态栏：就绪 / 录音状态、提示文本、主输出电平、设备与播放位置。
+//! 状态栏：就绪 / 录音状态、提示文本、主输出推子 + 电平、设备与播放位置。
 
 use eframe::egui::{Align2, CornerRadius, Rect, Sense, Ui, Vec2};
 
-use crate::ui::App;
 use crate::ui::theme::*;
 use crate::ui::widgets;
+use crate::ui::{App, data, storage};
 
-pub fn statusbar(app: &App, ui: &mut Ui) {
+pub fn statusbar(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let p = ui.painter().clone();
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
@@ -83,9 +83,12 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         app.project_name(),
         if app.is_dirty() { " *" } else { "" }
     );
-    // 主输出电平：占掉原来 `v=N` 的位置。声部数是诊断信息，挪进 tooltip。
-    let meter_w = 56.0;
-    let meter_at = 3;
+    // 主输出：推子 + 电平表，占掉原来 `v=N` 的位置。声部数是诊断信息，挪进 tooltip。
+    const FADER_W: f32 = 64.0;
+    const METER_W: f32 = 56.0;
+    const GAP: f32 = 6.0;
+    let master_w = FADER_W + GAP + METER_W;
+    let master_at = 3;
     let items = [
         (
             project_text.as_str(),
@@ -102,8 +105,8 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
         .iter()
         .enumerate()
         .map(|(i, (s, font, _))| {
-            if i == meter_at {
-                meter_w
+            if i == master_at {
+                master_w
             } else {
                 text_size(&p, s, font.clone(), 0.0).x
             }
@@ -112,9 +115,46 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
     let total: f32 = widths.iter().sum::<f32>() + 14.0 * (items.len() as f32 - 1.0);
     let mut x = rect.right() - 11.0 - total;
     for (i, (s, font, color)) in items.iter().enumerate() {
-        if i == meter_at {
-            let meter =
-                Rect::from_center_size(pos2(x + meter_w * 0.5, cy), Vec2::new(meter_w, 9.0));
+        if i == master_at {
+            // 推子：拖 = 调总音量，松手落盘；双击回默认。
+            let fader =
+                Rect::from_center_size(pos2(x + FADER_W * 0.5, cy), Vec2::new(FADER_W, 9.0));
+            let resp = widgets::slider(
+                ui,
+                fader,
+                "master_gain",
+                &mut app.settings.master_gain,
+                storage::MASTER_MIN,
+                storage::MASTER_MAX,
+            );
+            let dragged = resp.dragged();
+            let clicked = resp.clicked();
+            let released = resp.drag_stopped();
+            let reset = resp.double_clicked();
+            if dragged || clicked {
+                let gain = app.settings.master_gain;
+                app.set_master_gain(gain);
+            }
+            if reset {
+                app.set_master_gain(arranger_audio::DEFAULT_MASTER_GAIN);
+                app.save_settings();
+                app.status_hint = format!(
+                    "主输出：{}（复位）",
+                    data::db_text(arranger_audio::DEFAULT_MASTER_GAIN)
+                );
+            } else if released || clicked {
+                app.save_settings();
+                app.status_hint = format!("主输出：{}", data::db_text(app.settings.master_gain));
+            }
+            resp.on_hover_text(format!(
+                "主输出音量 {}\n拖动调整 · 双击复位",
+                data::db_text(app.settings.master_gain)
+            ));
+
+            let meter = Rect::from_center_size(
+                pos2(x + FADER_W + GAP + METER_W * 0.5, cy),
+                Vec2::new(METER_W, 9.0),
+            );
             widgets::level_meter(
                 &p,
                 meter,
@@ -129,15 +169,30 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
                 Sense::hover(),
             );
             let (pl, pr) = (app.meters.master_l, app.meters.master_r);
+            let limiter = app.settings.limiter;
+            let gr = app
+                .audio
+                .as_ref()
+                .map(|audio| audio.engine.limiter_gain_reduction_db())
+                .unwrap_or(0.0);
+            let limiter_text = if limiter {
+                if gr < -0.05 {
+                    format!("开（压了 {gr:.1} dB）")
+                } else {
+                    "开（没在压）".to_owned()
+                }
+            } else {
+                "关".to_owned()
+            };
             let over = if app.meters.clip {
-                "\n⚠ 过载：峰值超过 0 dBFS，输出被钳成方波（没有总音量可拉，先降低轨道音量）"
+                "\n⚠ 过载：峰值超过 0 dBFS，输出被钳成方波（拉低主输出或开限幅器）"
             } else {
                 ""
             };
             hit.on_hover_text(format!(
-                "主输出电平\nL {:.1} dB\nR {:.1} dB\n{}{}",
-                db_text(pl),
-                db_text(pr),
+                "主输出电平\nL {}\nR {}\n限幅器：{limiter_text}\n{}{}",
+                data::db_text(pl),
+                data::db_text(pr),
                 voice_text,
                 over
             ));
@@ -153,14 +208,5 @@ pub fn statusbar(app: &App, ui: &mut Ui) {
             );
         }
         x += widths[i] + 14.0;
-    }
-}
-
-/// 电平 → 带符号的 dB 文本；静音时显示 `-∞`。
-fn db_text(peak: f32) -> String {
-    if peak <= 0.0 {
-        "-∞".to_owned()
-    } else {
-        format!("{:+.1}", 20.0 * peak.log10())
     }
 }
