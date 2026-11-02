@@ -2540,7 +2540,8 @@ impl App {
         track.volume = 0.75;
         self.project.tracks.push(track);
         self.selected_track = Some(index);
-        self.editor_clip = (index, 0);
+        // 不要碰 `editor_clip`：新轨没有片段，把它指过去只会让钢琴卷帘空掉
+        // （实机：点「添加轨道」之后编辑器里正在编的片段凭空消失）。
         self.rebuild_audio();
         self.status_hint = format!("已添加轨道 {}", index + 1);
     }

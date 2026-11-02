@@ -1092,6 +1092,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.add_track();
         // 新轨在列表末尾；如果已经溢出，滚到底让它和添加按钮立即可见。
         app.scroll_y = (track_content_h + TRACK_H - track_area.height()).max(0.0);
+        // 轨道行是在这行代码之前画的：不主动要一帧，新轨要等到下次鼠标动才出现
+        // （实机手感就是「点了没反应」）。
+        ui.ctx().request_repaint();
     }
     lane_p.rect_filled(
         Rect::from_min_max(pos2(lane_left, add.top()), pos2(lane_right, add.bottom())),
@@ -1380,12 +1383,16 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
     if let Some((ti, ci)) = delete_clip {
         app.delete_clip_at(ti, ci);
+        // 片段已经画过了：删完要一帧才看得出变化。
+        ui.ctx().request_repaint();
     }
     if let Some(ti) = rename_track {
         app.begin_track_rename(ti);
+        ui.ctx().request_repaint();
     }
     if let Some(ti) = delete_track {
         app.delete_track(ti);
+        ui.ctx().request_repaint();
     }
     if clip_rebuild {
         app.rebuild_audio();
@@ -2279,6 +2286,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     if delete_selected && app.delete_selected_notes() > 0 {
         // 音频重建统一放到帧末：这里正处在画帧中间。
         rebuild = true;
+        // 音符已经画过了（前面那一轮循环）：不主动要一帧，删完画面不动。
+        ui.ctx().request_repaint();
     }
 
     if rebuild || header_rebuild {
