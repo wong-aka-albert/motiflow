@@ -701,7 +701,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 Sense::click_and_drag(),
             );
             if resp.hovered() && !recording_clip {
-                let near_edge = resp.hover_pos().is_some_and(|pos| pos.x >= r.right() - 7.0);
+                let near_edge = resp
+                    .hover_pos()
+                    .is_some_and(|pos| edge_grab(r, pos.x).is_some());
                 ui.ctx().set_cursor_icon(if near_edge {
                     CursorIcon::ResizeHorizontal
                 } else {
@@ -758,11 +760,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && resp.drag_started_by(egui::PointerButton::Primary)
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
-                let mode = if ptr.x >= r.right() - 7.0 {
-                    super::NoteDragMode::Resize
-                } else {
-                    super::NoteDragMode::Move
-                };
+                // 判定抓没抓住边，用**按下的位置**：`interact_pointer_pos()` 是
+                // 拖起来那一帧的当前位置，已经跨过拖动阈值了。拿它判边，
+                // 从右端往左拉这一下刚好跑出判定带，于是变成整条拖动。
+                let press = ui
+                    .input(|i| i.pointer.press_origin())
+                    .filter(|pos| r.contains(*pos))
+                    .unwrap_or(ptr);
+                let mode = edge_grab(r, press.x).unwrap_or(super::NoteDragMode::Move);
                 app.push_undo();
                 app.editor_clip = (ti, ci);
                 app.selected_track = Some(ti);
@@ -803,7 +808,18 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                             new_len = current_len;
                             rebase = new_start_bar != desired;
                         }
-                        super::NoteDragMode::Resize => {
+                        super::NoteDragMode::ResizeStart => {
+                            // 左端：起点跟着走、右沿钉住，长度反着算。
+                            let (start, len) = resize_start_bars(
+                                drag.start_bar as i64,
+                                drag.start_len as i64,
+                                delta,
+                            );
+                            new_start_bar = start;
+                            new_len = len;
+                            rebase = start != drag.start_bar as i64 + delta;
+                        }
+                        super::NoteDragMode::ResizeEnd => {
                             let max_len = (total_bars - current_start_bar).max(1);
                             let desired = drag.start_len as i64 + delta;
                             new_len = desired.clamp(1, max_len);
@@ -2074,12 +2090,13 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             let Some(ptr) = resp.interact_pointer_pos() else {
                 continue;
             };
-            let mode = if ptr.x >= r.right() - 6.0 {
-                super::NoteDragMode::Resize
-            } else {
-                super::NoteDragMode::Move
-            };
-            let group: Vec<super::NoteSnapshot> = if mode == super::NoteDragMode::Resize {
+            // 同片段条：抓没抓住边看**按下位置**，别看拖起来之后的当前位置。
+            let press = ui
+                .input(|i| i.pointer.press_origin())
+                .filter(|pos| r.contains(*pos))
+                .unwrap_or(ptr);
+            let mode = edge_grab(r, press.x).unwrap_or(super::NoteDragMode::Move);
+            let group: Vec<super::NoteSnapshot> = if mode != super::NoteDragMode::Move {
                 // 改长只作用于抓住的那一只：一组音符一起改长没有意义。
                 app.select_note(index);
                 vec![snapshot(index)]
@@ -2123,7 +2140,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             rebuild |= drag.changed;
         }
         if hot {
-            ui.ctx().set_cursor_icon(if selected {
+            // 两端都能改长，所以两端都亮横拉光标；中间是「整条挪」。
+            let on_edge = pointer.is_some_and(|q| edge_grab(r, q.x).is_some());
+            ui.ctx().set_cursor_icon(if on_edge {
                 CursorIcon::ResizeHorizontal
             } else {
                 CursorIcon::Grab
@@ -2663,7 +2682,20 @@ fn drag_notes(
             }
             delta_ticks != 0 || pitch != 0
         }
-        super::NoteDragMode::Resize => {
+        super::NoteDragMode::ResizeStart => {
+            // 左端：起点跟指针走，尾巴钉在原处 —— 长度是反着算出来的。
+            let Some(item) = group.first() else {
+                return false;
+            };
+            let (at, length) =
+                resize_start_ticks(item.at_ticks, item.length_ticks, delta_beats, step);
+            if let Some(note) = clip.notes.get_mut(item.index) {
+                note.at = at;
+                note.length = length;
+            }
+            at.0 != item.at_ticks || length.0 != item.length_ticks
+        }
+        super::NoteDragMode::ResizeEnd => {
             // 改长只作用于抓住的那一只，其余选中的音符不动。
             let Some(item) = group.first() else {
                 return false;
@@ -2680,6 +2712,46 @@ fn drag_notes(
             }
             length.0 != item.length_ticks
         }
+    }
+}
+
+/// 左端改长（音符）：尾巴钉在原处，返回新的 `(起点, 长度)`。
+///
+/// 起点按吸附步长取整、长度反着算，所以「往右拖 = 缩短」「往左拖 = 加长」
+/// 都以不动的那一头为准；起点最左到 0，最短留一个吸附步长。
+fn resize_start_ticks(
+    at_ticks: i64,
+    length_ticks: i64,
+    delta_beats: f32,
+    step: f32,
+) -> (Tick, Tick) {
+    let end = Tick(at_ticks + length_ticks);
+    let end_beat = data::ticks_to_beats(end);
+    let desired = snap(data::ticks_to_beats(Tick(at_ticks)) + delta_beats, step);
+    let at = data::beats_to_ticks(desired.clamp(0.0, (end_beat - step).max(0.0)));
+    (at, Tick((end.0 - at.0).max(1)))
+}
+
+/// 左端改长（片段，整小节）：右沿钉住，返回新的 `(起始小节, 长度小节)`。
+fn resize_start_bars(start_bar: i64, len_bars: i64, delta: i64) -> (i64, i64) {
+    let right = start_bar + len_bars;
+    let start = (start_bar + delta).clamp(0, (right - 1).max(0));
+    (start, (right - start).max(1))
+}
+
+/// 横条（音符 / 片段）两端的抓边判定：`Some` 表示抓在端上要改长，
+/// `None` 表示抓在中间、整条挪。
+///
+/// 判定带按条宽收缩：默认缩放下一个 1/16 音符只有七八个点宽，
+/// 固定 7 点会把整条吃掉 —— 那样又变成「怎么抓都在改长」。
+fn edge_grab(rect: Rect, x: f32) -> Option<super::NoteDragMode> {
+    let edge = (rect.width() / 3.0).clamp(2.0, 6.0);
+    if x <= rect.left() + edge {
+        Some(super::NoteDragMode::ResizeStart)
+    } else if x >= rect.right() - edge {
+        Some(super::NoteDragMode::ResizeEnd)
+    } else {
+        None
     }
 }
 
@@ -2993,6 +3065,53 @@ mod tests {
         // 换片段才按它的音域定一次基准。
         assert_eq!(pitch_anchor_for_clip(Some(7), 8, &notes), Some(66));
         assert_eq!(pitch_anchor_for_clip(Some(7), 9, &[]), Some(48));
+    }
+
+    /// 两端都得能改长：左边抓在端上、右边抓在端上，中间才是整条拖动。
+    /// 判定带随条宽收缩 —— 1/16 音符在默认缩放下只有七八个点宽，
+    /// 固定 7 点会把整条吃掉，那样「怎么抓都在改长」，又没法挪了。
+    #[test]
+    fn both_ends_of_a_bar_resize_and_the_middle_moves() {
+        use super::super::NoteDragMode;
+        let wide = Rect::from_min_max(pos2(100.0, 0.0), pos2(200.0, 10.0));
+        assert_eq!(edge_grab(wide, 101.0), Some(NoteDragMode::ResizeStart));
+        assert_eq!(edge_grab(wide, 150.0), None);
+        assert_eq!(edge_grab(wide, 199.0), Some(NoteDragMode::ResizeEnd));
+
+        let thin = Rect::from_min_max(pos2(100.0, 0.0), pos2(107.5, 10.0));
+        assert_eq!(edge_grab(thin, 100.5), Some(NoteDragMode::ResizeStart));
+        assert_eq!(edge_grab(thin, 103.75), None, "再窄也得留出中间");
+        assert_eq!(edge_grab(thin, 107.0), Some(NoteDragMode::ResizeEnd));
+    }
+
+    /// 从左边改长，有尾的那一头必须钉死：往右拖 = 缩短、往左拖 = 加长。
+    /// 旧行为是往左一拉就整条平移 —— 想缩短反而把音符拖走了。
+    #[test]
+    fn left_edge_resize_keeps_the_note_tail_in_place() {
+        let step = 0.25;
+        let (at, len) = resize_start_ticks(PPQ, PPQ, 0.25, step);
+        assert_eq!(at.0, PPQ + PPQ / 4);
+        assert_eq!(at.0 + len.0, 2 * PPQ);
+        let (at, len) = resize_start_ticks(PPQ, PPQ, -0.5, step);
+        assert_eq!(at.0, PPQ / 2);
+        assert_eq!(at.0 + len.0, 2 * PPQ);
+        // 往左拖过头：夹在 0，尾巴仍然不动。
+        let (at, len) = resize_start_ticks(PPQ, PPQ, -8.0, step);
+        assert_eq!(at.0, 0);
+        assert_eq!(at.0 + len.0, 2 * PPQ);
+        // 往右拖到底：最短留一个吸附步长。
+        let (at, len) = resize_start_ticks(PPQ, PPQ, 8.0, step);
+        assert_eq!(at.0, 2 * PPQ - PPQ / 4);
+        assert_eq!(len.0, PPQ / 4);
+    }
+
+    /// 片段按整小节改长：左端拖动同样钉住右沿，最短一小节、最左到 0。
+    #[test]
+    fn left_edge_resize_keeps_the_clip_right_edge_in_place() {
+        assert_eq!(resize_start_bars(2, 4, -1), (1, 5));
+        assert_eq!(resize_start_bars(2, 4, 2), (4, 2));
+        assert_eq!(resize_start_bars(2, 4, 99), (5, 1));
+        assert_eq!(resize_start_bars(2, 4, -99), (0, 6));
     }
 
     /// 键列上滚轮 = 纵向缩放：指针压着的那一行音高必须留在原地。

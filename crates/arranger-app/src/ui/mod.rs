@@ -70,10 +70,19 @@ pub struct NoteMarquee {
     pub additive: bool,
 }
 
+/// 拖横条（音符 / 片段）时抓的是哪儿。
+///
+/// 两端都是改长：右端拖尾巴，左端拖起点、尾巴钉在原处。
+/// 早先只有右端能改长，而且判定用的是「拖起来那一刻的指针位置」——
+/// 从右端往左一拉就跨过阈值变成整条拖动，于是「想缩短反而把整条拖走了」。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteDragMode {
+    /// 抓的是中间：整条挪位置。
     Move,
-    Resize,
+    /// 抓的是左端：改起点，有尾的那一头不动。
+    ResizeStart,
+    /// 抓的是右端：改长度，起点不动。
+    ResizeEnd,
 }
 
 /// 在卷帘空白处用鼠标画的新音符。拖动只改长度，松开时才重建音频。
