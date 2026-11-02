@@ -39,6 +39,10 @@ pub const MAX_BAR_W: f32 = 200.0;
 const MIN_EDITOR_ZOOM_X: f32 = 18.0;
 const MAX_EDITOR_ZOOM_X: f32 = 110.0;
 
+/// 钢琴卷帘纵向的缩放范围（每个半音多少 pt）。卷帘头上的纵向滑杆共用。
+const MIN_EDITOR_ZOOM_Y: f32 = 5.0;
+const MAX_EDITOR_ZOOM_Y: f32 = 22.0;
+
 fn pitch_y(pitch: i32, inner: Rect) -> f32 {
     let t = ((pitch - LOW_PITCH) as f32 / (HIGH_PITCH - LOW_PITCH) as f32).clamp(0.0, 1.0);
     inner.bottom() - t * inner.height()
@@ -1614,8 +1618,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         "ce_zx",
         icons::Icon::ZoomH,
         &mut app.editor_zoom_x,
-        18.0,
-        110.0,
+        MIN_EDITOR_ZOOM_X,
+        MAX_EDITOR_ZOOM_X,
     );
     zoom_group(
         ui,
@@ -1624,8 +1628,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         "ce_zy",
         icons::Icon::ZoomV,
         &mut app.editor_zoom_y,
-        5.0,
-        22.0,
+        MIN_EDITOR_ZOOM_Y,
+        MAX_EDITOR_ZOOM_Y,
     );
 
     let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.right_bottom());
@@ -1664,9 +1668,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    // 滚轮只认顶部那条时间轴：在上面滚 = 横向缩放（锚在指针下）；
-    // 网格和左侧键列上滚 = 上下翻音域，**不缩放**（和编排区的分法对齐：
-    // 缩放只发生在时间轴上）。
+    // 滚轮按位置分三块：
+    // - 顶部时间轴上：横向缩放（锚在指针下）；
+    // - 左侧键列上：**纵向缩放**（锚在指针那一行音高上）；
+    // - 网格上：上下翻音域（不缩放）。
+    // Shift+滚轮在哪儿都是「翻音域」。
     // Ctrl+滚轮 / 捏合走 `zoom_delta()`、Shift 会把量挪到 `.x` —— 见 `arrangement` 里的注释。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
@@ -1674,18 +1680,23 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let (wheel, shift, pinch) =
             ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
         let scroll = wheel_scroll(wheel, shift);
-        if shift || !timeline_grid.contains(hover) {
+        let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
+        if !shift && timeline_grid.contains(hover) {
+            if log_zoom.abs() > 1e-4 {
+                zoom_editor_x(app, hover.x, grid.left(), log_zoom);
+                ui.ctx().request_repaint();
+            }
+        } else if !shift && keys.contains(hover) {
+            if log_zoom.abs() > 1e-4 {
+                zoom_editor_y(app, hover.y, grid, auto_center, log_zoom);
+                ui.ctx().request_repaint();
+            }
+        } else {
             // 纵向 = 音域，方向和拖键列一致：滚轮往上 = 看更高的音。
             let next =
                 (app.editor_pitch_offset + scroll / sem_h.max(1.0)).clamp(min_offset, max_offset);
             if (next - app.editor_pitch_offset).abs() > 0.01 {
                 app.editor_pitch_offset = next;
-                ui.ctx().request_repaint();
-            }
-        } else {
-            let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
-            if log_zoom.abs() > 1e-4 {
-                zoom_editor_x(app, hover.x, grid.left(), log_zoom);
                 ui.ctx().request_repaint();
             }
         }
@@ -2393,6 +2404,51 @@ fn zoom_editor_x(app: &mut App, pointer_x: f32, grid_left: f32, log_zoom: f32) {
     app.editor_scroll_x = scroll;
 }
 
+/// 纵向缩放卷帘（键列上滚轮）：指针压着的那一行音高停在原地。
+fn zoom_editor_y(app: &mut App, pointer_y: f32, grid: Rect, auto_center: i32, log_zoom: f32) {
+    let old = app.editor_zoom_y.max(1.0);
+    let new = (old * log_zoom.exp()).clamp(MIN_EDITOR_ZOOM_Y, MAX_EDITOR_ZOOM_Y);
+    if (new - old).abs() < 0.05 {
+        return;
+    }
+    app.editor_pitch_offset = zoomed_pitch_offset(
+        old,
+        app.editor_pitch_offset,
+        auto_center,
+        grid,
+        pointer_y,
+        new,
+    );
+    app.editor_zoom_y = new;
+}
+
+/// 纵向缩放后新的 `editor_pitch_offset`：指针下的音高在缩放前后是同一个。
+///
+/// 卷帘的纵向不是「滚动量」而是「视口中心对应的音高」（`center - rows/2`），
+/// 所以只能反解：先算出指针下的音高，缩放后把它放回同一像素，再换算回中心。
+/// 行数是整数（`rows / 2` 是整除），所以锚点最多差半个半音。
+fn zoomed_pitch_offset(
+    sem_h: f32,
+    offset: f32,
+    auto_center: i32,
+    grid: Rect,
+    pointer_y: f32,
+    new_sem_h: f32,
+) -> f32 {
+    let old = sem_h.max(1.0);
+    let new = new_sem_h.max(1.0);
+    let rows = (grid.height() / old).ceil() as i32;
+    let center = auto_center + offset.round() as i32;
+    let bottom = center - rows / 2;
+    // 指针下的音高（可以是小数，从下往上数）。
+    let pitch_under = bottom as f32 + (grid.bottom() - pointer_y) / old;
+    let rows_new = (grid.height() / new).ceil() as i32;
+    let bottom_new = pitch_under - (grid.bottom() - pointer_y) / new;
+    let center_new = (bottom_new + (rows_new / 2) as f32).round() as i32;
+    let (min, max) = pitch_offset_bounds(auto_center, rows_new);
+    ((center_new - auto_center) as f32).clamp(min, max)
+}
+
 /// 滚轮量在 egui 里的分流：**Shift 按下时 egui 把滚轮量从 `.y` 挪到 `.x`**
 /// （`InputOptions::horizontal_scroll_modifier`）。只读 `.y` 的话
 /// Shift+滚轮永远等于没滚——这正是之前「纵向滚轨道」完全没反应的原因。
@@ -2870,6 +2926,35 @@ mod tests {
             zoomed_view(MAX_BAR_W, 500.0, 300.0, 0.5, MIN_BAR_W, MAX_BAR_W),
             (MAX_BAR_W, 500.0)
         );
+    }
+
+    /// 键列上滚轮 = 纵向缩放：指针压着的那一行音高必须留在原地。
+    /// 行数是整数（`rows / 2` 整除），所以允许半个半音的取整误差。
+    #[test]
+    fn wheel_zoom_y_keeps_the_row_under_the_pointer() {
+        let grid = Rect::from_min_max(pos2(0.0, 100.0), pos2(400.0, 500.0));
+        let auto_center = 60;
+        let old = 12.0;
+        for (offset, pointer_y, new_sem_h) in [
+            (0.0f32, 300.0f32, 8.0f32),
+            (2.0, 150.0, 20.0),
+            (-5.0, 480.0, 6.0),
+            (0.0, 500.0, 22.0),
+        ] {
+            let new_offset =
+                zoomed_pitch_offset(old, offset, auto_center, grid, pointer_y, new_sem_h);
+            let pitch_at = |sem_h: f32, offset: f32| {
+                let rows = (grid.height() / sem_h).ceil() as i32;
+                let center = auto_center + offset.round() as i32;
+                (center - rows / 2) as f32 + (grid.bottom() - pointer_y) / sem_h
+            };
+            let before = pitch_at(old, offset);
+            let after = pitch_at(new_sem_h, new_offset);
+            assert!(
+                (before - after).abs() <= 0.5 + 1e-3,
+                "sem_h {old}→{new_sem_h}: 指针下的音高从 {before} 滑到 {after}"
+            );
+        }
     }
 
     /// 中键在两个主面板里是平移手势：划过滑杆（卷帘头的力度/缩放）不能改值。
