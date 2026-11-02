@@ -118,10 +118,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
-    // 滚轮：时间轴上 = 缩放（锚在指针下）；Shift+滚轮 = 纵向滚轨道；
-    // 指针在左边的固定列（轨道表头）上 = 纵向滚轨道，那里没有时间轴可缩。
+    // 滚轮分两块：
+    // - **标尺（时间轴）上**：横向缩放，锚在指针下；
+    // - 别的地方：只上下滚轨道（和 Shift+滚轮同一件事），**不缩放**。
+    //   在轨道池/段落行/和弦行上滚轮就换缩放，是实机反馈里最碍手的一条。
     //
-    // 两个都要按 egui 的实际分流来读，否则就是「按了没反应」：
+    // 两处都要按 egui 的实际分流来读，否则就是「按了没反应」：
     // - Shift 按下时 egui 把滚轮量从 `.y` 挪到 `.x`（`horizontal_scroll_modifier`），
     //   只读 `.y` 的话 Shift+滚轮永远等于没滚 —— 纵向滚动直接死掉。
     // - Ctrl+滚轮 / 触控板捏合的量不进 `smooth_scroll_delta`，而是 `zoom_delta()`，
@@ -133,20 +135,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let (wheel, shift, pinch) =
             ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
         let scroll = wheel_scroll(wheel, shift);
-        // 只有指针压在时间轴本体上才缩放：表头列和底部滚动条上滚轮仍然是
-        // 纵向滚轨道（在那里缩放，指针底下根本没有「那一小节」可锚）。
-        let over_timeline =
-            hover.x >= lane_left && hover.x <= lane_right && hover.y < rect.bottom() - SCROLLBAR_H;
-        if !over_timeline || shift {
-            let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
-            if (next - app.scroll_y).abs() > 0.01 {
-                app.scroll_y = next;
-                ui.ctx().request_repaint();
-            }
-        } else {
+        // 标尺永远贴在面板顶部（高度 RULER_H），这里直接用几何算，不依赖后面才建的 `ruler`。
+        let over_ruler = hover.x >= lane_left
+            && hover.x <= lane_right
+            && hover.y >= rect.top()
+            && hover.y <= rect.top() + RULER_H;
+        if over_ruler && !shift {
             let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
             if log_zoom.abs() > 1e-4 {
                 zoom_time_axis(app, hover.x, lane_left, log_zoom);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
+            if (next - app.scroll_y).abs() > 0.01 {
+                app.scroll_y = next;
                 ui.ctx().request_repaint();
             }
         }
@@ -1661,18 +1664,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    // 和编排区一致：滚轮 = 缩放（锚在指针下）、Shift+滚轮 = 上下翻音域、
-    // Ctrl+滚轮/捏合 = 缩放、中键拖动 = 横向平移 + 纵向翻音域。
-    // Shift 会把滚轮量挪到 `.x`、Ctrl 会把量挪进 `zoom_delta()` —— 见 `arrangement` 里的注释。
+    // 滚轮只认顶部那条时间轴：在上面滚 = 横向缩放（锚在指针下）；
+    // 网格和左侧键列上滚 = 上下翻音域，**不缩放**（和编排区的分法对齐：
+    // 缩放只发生在时间轴上）。
+    // Ctrl+滚轮 / 捏合走 `zoom_delta()`、Shift 会把量挪到 `.x` —— 见 `arrangement` 里的注释。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
     if over_editor && let Some(hover) = hover_pos {
         let (wheel, shift, pinch) =
             ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
         let scroll = wheel_scroll(wheel, shift);
-        if shift || hover.x < grid.left() {
-            // 纵向 = 音域：Shift+滚轮，或指针在左侧键列上（那儿本来就没有
-            // 横向内容可缩）。方向和拖键列一致：滚轮往上 = 看更高的音。
+        if shift || !timeline_grid.contains(hover) {
+            // 纵向 = 音域，方向和拖键列一致：滚轮往上 = 看更高的音。
             let next =
                 (app.editor_pitch_offset + scroll / sem_h.max(1.0)).clamp(min_offset, max_offset);
             if (next - app.editor_pitch_offset).abs() > 0.01 {
