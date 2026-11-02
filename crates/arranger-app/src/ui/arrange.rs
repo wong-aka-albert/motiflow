@@ -1448,7 +1448,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     p.rect_filled(head, CornerRadius::ZERO, BG1);
     border_bottom(&p, head, BORDER);
 
-    let (track_name, track_color, clip_name, clip_start, clip_len, clip_beats, notes) = {
+    let (track_name, track_color, clip_name, clip_start, clip_len, clip_beats, clip_id, notes) = {
         let Some(track) = app.editor_track() else {
             return;
         };
@@ -1466,6 +1466,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .round()
                 .max(1.0) as usize,
             data::ticks_to_beats(clip.length),
+            clip.id.0,
             clip.notes.clone(),
         )
     };
@@ -1666,12 +1667,15 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
 
     let sem_h = app.editor_zoom_y;
     let rows = (grid.height() / sem_h).ceil() as i32;
-    let (mut lo, mut hi) = (127, 0);
-    for n in &notes {
-        lo = lo.min(n.key as i32);
-        hi = hi.max(n.key as i32);
+    // 纵向基准跟着片段走：换片段（含刚打开）时按该片段的音域定一次，
+    // 之后一直钉着。绝不能每帧按音符音域现算 —— 画/拖一个音符就改了音域，
+    // 网格会在按着鼠标的当口自己上下滑，音符从指针底下跑掉。
+    if let Some(anchor) = pitch_anchor_for_clip(app.editor_pitch_anchor_clip, clip_id, &notes) {
+        app.editor_pitch_anchor = anchor;
+        app.editor_pitch_anchor_clip = Some(clip_id);
+        app.editor_pitch_offset = 0.0;
     }
-    let auto_center = if notes.is_empty() { 48 } else { (lo + hi) / 2 };
+    let auto_center = app.editor_pitch_anchor;
     // 可视边界对应的偏移范围；把 offset 本身钳进去，不能只钳 bottom_pitch，
     // 否则到顶后计数继续涨，回拖会先出现一段“看不见的偏移”。
     let (min_offset, max_offset) = pitch_offset_bounds(auto_center, rows);
@@ -2310,6 +2314,30 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// 换片段了就该重算卷帘的纵向基准，返回新的中心音高；没换片段返回 `None`。
+///
+/// 空片段落在中央 C（48），否则取音域的中间 —— 打开一个片段时能一眼看到它的音符。
+/// 判定用的是 `ClipId` 而不是 `editor_clip` 的下标：删/挪片段会让下标位移，
+/// 换成别的片段却还落在同一个下标上，视口就会停在上一段的位置。
+fn pitch_anchor_for_clip(
+    anchor_clip: Option<u64>,
+    clip_id: u64,
+    notes: &[core::Note],
+) -> Option<i32> {
+    if anchor_clip == Some(clip_id) {
+        return None;
+    }
+    if notes.is_empty() {
+        return Some(48);
+    }
+    let (mut lo, mut hi) = (127, 0);
+    for note in notes {
+        lo = lo.min(note.key as i32);
+        hi = hi.max(note.key as i32);
+    }
+    Some((lo + hi) / 2)
+}
+
 /// 视口中心对应的偏移边界。把偏移限制在“可视音域还能动”的范围内，
 /// 而不是只限制画出来的 `bottom_pitch`。
 fn pitch_offset_bounds(auto_center: i32, rows: i32) -> (f32, f32) {
@@ -2942,6 +2970,29 @@ mod tests {
             zoomed_view(MAX_BAR_W, 500.0, 300.0, 0.5, MIN_BAR_W, MAX_BAR_W),
             (MAX_BAR_W, 500.0)
         );
+    }
+
+    /// 卷帘的纵向基准必须「粘」在片段上。画音符会不断改片段的音域，
+    /// 基准要是跟着音域每帧重算，网格就在按着鼠标的当口自己滑走，
+    /// 音符从指针底下跑掉 —— 输入时视口一格都不能动。
+    #[test]
+    fn pitch_anchor_only_moves_when_the_clip_changes() {
+        let note = |key: u8| core::Note {
+            at: Tick(0),
+            key,
+            velocity: 100,
+            length: Tick(120),
+        };
+        // 第一次打开空片段：落在中央 C。
+        assert_eq!(pitch_anchor_for_clip(None, 7, &[]), Some(48));
+        // 还是同一个片段：音符增删、音域变了都不重算。
+        let notes = [note(60), note(72)];
+        assert_eq!(pitch_anchor_for_clip(Some(7), 7, &notes), None);
+        assert_eq!(pitch_anchor_for_clip(Some(7), 7, &[]), None);
+        assert_eq!(pitch_anchor_for_clip(Some(7), 7, &[note(21)]), None);
+        // 换片段才按它的音域定一次基准。
+        assert_eq!(pitch_anchor_for_clip(Some(7), 8, &notes), Some(66));
+        assert_eq!(pitch_anchor_for_clip(Some(7), 9, &[]), Some(48));
     }
 
     /// 键列上滚轮 = 纵向缩放：指针压着的那一行音高必须留在原地。

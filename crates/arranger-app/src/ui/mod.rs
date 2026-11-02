@@ -289,6 +289,14 @@ pub struct App {
     /// 钢琴卷帘的水平/垂直视口偏移（水平单位像素，垂直单位半音）。
     pub editor_scroll_x: f32,
     pub editor_pitch_offset: f32,
+    /// `editor_pitch_offset == 0` 时卷帘视口中心对应的音高。
+    ///
+    /// **只在换片段时按该片段的音域重算一次**，之后只由用户手势（滚轮 / 中键 /
+    /// 拖键列）改。早先每帧按 `(最低音 + 最高音) / 2` 现算，画一个音域外的音符
+    /// 就把整片网格推走一段，指针底下的音高跟着跑 —— 输入时视口必须钉死。
+    pub editor_pitch_anchor: i32,
+    /// 上面那个基准是按哪个片段算的（`ClipId`）。对不上就说明换片段了。
+    pub editor_pitch_anchor_clip: Option<u64>,
 
     pub selected_track: Option<usize>,
     /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
@@ -627,6 +635,8 @@ impl App {
             editor_clip: (2, 0),
             editor_scroll_x: 0.0,
             editor_pitch_offset: 0.0,
+            editor_pitch_anchor: 48,
+            editor_pitch_anchor_clip: None,
             selected_track,
             selected_browser: None,
             instruments,
