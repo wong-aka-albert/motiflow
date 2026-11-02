@@ -162,10 +162,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let content_w = (bars as f32 + 4.0) * app.bar_w;
     let max_scroll = (content_w - lane.width()).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll);
-    // 中键拖动 = 平移视图，横竖都拖（相当于同时拽住两条滚动条）。整个编排区
-    // 都生效，不挑位置：标尺、段落/和弦行、轨道池、表头上都能拖。
+    // 中键拖动 = 平移视口，横竖都拖（相当于同时拽住两条滚动条）。
+    // 只在**主工作区**里生效：标尺（时间轴）、左侧轨道表头列、两条滚动条上
+    // 不抢手势——那几块各有自己的点击含义。
     // 方向按「抓住画布」算：往右拖看到左边的内容，往下拖看到上边的轨道。
-    let middle_pan = hover_pos.is_some_and(|pos| rect.contains(pos))
+    let main_area = Rect::from_min_max(
+        pos2(lane_left, rect.top() + RULER_H),
+        pos2(lane_right, rect.bottom() - SCROLLBAR_H),
+    );
+    let middle_pan = hover_pos.is_some_and(|pos| main_area.contains(pos))
         && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
     if middle_pan {
         let delta = ui.input(|i| i.pointer.delta());
@@ -1704,8 +1709,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 缩放改过 `editor_zoom_x`：滚动上限重算再夹。
     let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    let middle_pan =
-        over_editor && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+    // 中键拖动 = 平移视口，横竖都拖（相当于同时拽住两条滚动条）。
+    // 只在主工作区（网格）里生效：顶部时间轴和左侧键盘列上不抢手势。
+    let middle_pan = hover_pos.is_some_and(|pos| grid.contains(pos))
+        && ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
     if middle_pan {
         // 中键拖动：横向平移时间轴、纵向翻音域（劲手同拖两条「滚动条」）。
         // 方向按「抓住画布」算：往右拖看到左边的内容，往下拖看到上边的音。
