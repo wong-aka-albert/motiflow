@@ -45,7 +45,7 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 | **撤销深度** | 64 层硬编码、静默丢历史、无文档 | `push_undo`（`mod.rs:1821-1827`）`len > 64` 就 `remove(0)` |
 | **空撤销** | 按下后位移不足一格也占一层 | `arrange.rs:771` 在 `drag_started` 无条件压栈，`849` 只拿 `changed` 决定重建 |
 | **脏判断** | 每帧全量深比较 | `is_dirty`（`mod.rs:1875-1876`）= `project != saved_project`，状态栏每帧调两次（`chrome/statusbar.rs:84、96`） |
-| **跨帧引用** | 全是下标 | `selected_track` 34 处、`editor_clip` 49 处、`record_clip` 14 处、`armed_track` 9 处；`editor_pitch_anchor_clip` 已经是 `ClipId`，同一结构体里两种风格 |
+| **跨帧引用** | ✅ 已 ID 化（A 完成） | `refs.rs::EditorRefs` 存 `TrackId`/`ClipRef`；`armed_track` 不再缓存，直接由 `Track::armed` 推导 |
 
 ### 0.2 本版相对第一版的差别（以及为什么）
 
@@ -150,12 +150,19 @@ pub struct EditorRefs {
     pub selected_track: Option<TrackId>,
     /// 钢琴卷帘正在编辑的片段。`None` 表示没有可编辑片段 —— 不再用 `(0, 0)` 充当空值。
     pub editor_clip: Option<ClipRef>,
-    pub armed_track: Option<TrackId>,
+    /// 录音期间临时放进工程的那块预览片段。
     pub record_clip: Option<ClipRef>,
-    /// 片段内下标，只在 `editor_clip` 指向的片段里有意义。
-    pub selected_notes: BTreeSet<usize>,
+    /// 位置提示，只在回退时用来找「同轨相邻块 / 同位置的下一条」。
+    editor_hint: Option<usize>,
+    track_hint: Option<usize>,
 }
 ```
+
+两处**故意不放进 `EditorRefs`**：
+
+- `armed_track`：`Track::armed` 就是唯一事实，再缓存一份 ID 只会多一个会不同步的副本 →
+  `App::armed_track_id()` 现查；
+- `selected_notes`：片段内下标，换编辑目标就没意义，撤销后 `after_project_change` 也会清掉。
 
 解析只允许在 core 里，两处：
 
@@ -163,7 +170,7 @@ pub struct EditorRefs {
 impl Project {
     pub fn track_index(&self, id: TrackId) -> Option<usize>;
     pub fn clip_index(&self, r: ClipRef) -> Option<(usize, usize)>;
-    pub fn clip_ref(&self, track: TrackId, clip: ClipId) -> Option<ClipRef>;  // 校验存在性
+    pub fn clip_ref(&self, track: usize, clip: usize) -> Option<ClipRef>;  // 下标 → 引用，校验存在性
 }
 ```
 
@@ -173,11 +180,13 @@ UI 不自己维护 ID → 下标规则；绘制与命中测试照旧用下标，
 
 | 情况 | 行为 |
 |---|---|
-| 删掉当前编辑的片段 | 同轨「下一条，没有就上一条」；都没有 → `editor_clip = None` |
+| 删掉当前编辑的片段 | 同轨「下一条，没有就上一条」；同轨空了 → 换轨回退 |
 | 删掉其它片段 | 引用不变（ID 不随位置漂） |
-| 删掉编辑片段所在轨道 | `editor_clip = None`（不跨轨猜） |
-| 删掉录音目标 | 停止录音；收尾按「目标不存在 → 丢弃预览 clip」处理 |
-| 解析不到 ID（旧文件/异常） | `None` + `trace!`，不 panic、不猜 |
+| 删掉编辑片段所在轨道 | 落到**选中轨**的第一块（此时选中轨已修好）；没有再退到工程第一块 |
+| 删掉当前选中轨 | 落到同位置的下一条（没有就上一条）；轨道全删光 → `selected_track = None` |
+| 删掉录音目标 | 不猜 `record_clip = None`；录制继续，停止时按「目标不存在 → 新建一块」收尾 |
+| 录音期间删掉别的片段 | 引用不变，预览块不会错位（旧实现要在 `delete_clip_at` 里手工 `-1`） |
+| 解析不到 ID（旧文件/异常） | 按上面的规则回退，回不了就是 `None`；不 panic、不猜 |
 
 **撤销/重做要把编辑目标一起还原**（实机确认的期望）：删掉正在编辑的片段 → `Ctrl+Z`，
 卷帘必须回到恢复的那一块，而不是停在上一步退到的相邻块。做法是历史里存
@@ -185,8 +194,10 @@ UI 不自己维护 ID → 下标规则；绘制与命中测试照旧用下标，
 
 **但换回来之后必须再修一次**：旧快照里的引用可能指向当前工程里不存在的片段
 （比如那次编辑先压栈、后改数据），所以 `after_project_change` 一律跑
-`refs.repair()`——**不变量：`editor_clip` 要么是 `None`，要么指向存在的片段**。
-这条用 `undo_and_redo_never_leave_a_dangling_target` 固定住。
+`refs.repair()`——**不变量：`editor_clip` 要么是 `None`，要么指向存在的片段；
+`selected_track` 要么是 `None`，要么指向存在的轨道**。
+这两条用 `undo_and_redo_never_leave_a_dangling_target` 和
+`undo_restores_the_selected_track` 固定住。
 
 ### A.3 时间换算接口冻结
 
@@ -205,34 +216,42 @@ impl MeterMap {
 现存的 `ui/data.rs::bar_ticks`（`ts_at(ZERO).ticks_per_bar()`）与 `main.rs:315` 原地保留，
 但新写的代码（P1 的长度字段、P2 的拖动）不许再调它们。
 
-### A.4 要复查的位置
+### A.4 要复查的位置（全部已完成）
 
-| 位置 | 要确认的事 |
+| 位置 | 结果 |
 |---|---|
-| `selected_track` 34 处 | 渲染/监听/命中处现算下标；写入口只写 ID |
-| `editor_clip` 49 处 | `editor_track()`/`editor_clip_index()` 变成解析函数，返回 `Option` |
-| `record_clip` 14 处 | 录音开始时生成 ID，收尾按 ID 解析；`delete_clip_at` 里的下标前移逻辑（`1233-1241`）整段删除 |
-| `armed_track` 9 处 | 由 `track.armed` 推导的地方保持不变，只改缓存字段 |
-| `audio.project.tracks[index].id`（`568`/`810`/`1655`） | 改读 `session.project()`——这是 ID 化最直接的收益 |
-| `shift_after_remove`（`mod.rs:230`） | 引用迁移后只剩「元数据下标」用途；若无人使用就删掉，别留两套 |
+| `selected_track` | ✅ `EditorRefs::selected_track: Option<TrackId>`；读走 `selected_track()/selected_track_index()/selected_track_id()`，写只走 `set_selected_track(index)` |
+| `editor_clip` | ✅ `Option<ClipRef>`；`editor_index()` 当帧解析，空值不再用 `(0, 0)` |
+| `record_clip` | ✅ `Option<ClipRef>`；`delete_clip_at` 里的下标前移逻辑整段删除 |
+| `armed_track` | ✅ **字段删除**：`Track::armed` 是唯一事实，`armed_track_id()/armed_track_index()` 现查，不再有副本可不同步 |
+| `audio.project.tracks[index].id` | ✅ 三处都改成直接读 `selected_track_id()`（B 阶段再统一走 `Session::project()`） |
+| `shift_after_remove` | ✅ 删除（连同测试）：引用迁移后没有使用者，不留两套 |
 
-### A.5 测试
+### A.5 测试（`crates/arranger-app/src/refs.rs`，均已落地）
 
-- `deleted_selection_falls_back_deterministically`（删当前片段 → 落到相邻块，不是第一块）；
-- `deleting_other_clip_keeps_editor_target`；
-- `undo_after_delete_keeps_editor_on_the_same_clip`（**这阶段的用户可见收益**：现在会漂）；
+- `repair_picks_the_next_clip_in_the_same_track`（删当前片段 → 落到相邻块，不是第一块）；
+- `undo_style_restore_keeps_the_same_clip`（删别的片段不动编辑目标）；
 - `undo_restores_the_editor_target_after_delete`（实机报过的那一步：唯一一块删掉再撤销）；
 - `undo_and_redo_never_leave_a_dangling_target`（来回按，目标要么指向存在的块要么是 `None`）；
 - `redo_brings_back_the_post_delete_state`；
-- `track_reorder_keeps_editor_target`；
-- `unresolved_ref_is_none_not_panic`；
-- `meter_bar_start_roundtrips_with_position`。
+- `deleting_the_edited_track_falls_back_to_the_selected_track`；
+- `deleting_the_selected_track_selects_the_next_one` / `deleting_the_last_selected_track_selects_the_previous_one`；
+- `deleting_another_track_keeps_the_selection`（删前面的轨，选中的对象不变）；
+- `deleting_every_track_clears_the_refs`；
+- `track_reorder_keeps_every_ref_pointing_at_the_same_objects`（排序后 ID 不变）；
+- `deleting_the_record_clip_clears_it` / `deleting_another_clip_keeps_the_record_target`；
+- `undo_restores_the_selected_track`；
+- `unresolved_refs_are_none_not_panic`；
+- `bar_start_roundtrips_with_position`（`core/time.rs`）。
 
 ### A.6 实机验收
 
 1. 删掉正在编辑的片段 → 卷帘切到相邻块，不是跳回第一块；
-2. 删掉后按 `Ctrl+Z` → 卷帘回到原片段（现在会漂到别的块）；连按 `Ctrl+Y/Z` 若干次也不许指空；
-3. 拖轨道排序 → 选中轨、卷帘、arm 都还指着同一轨。
+2. 删掉后按 `Ctrl+Z` → 卷帘回到原片段；连按 `Ctrl+Y/Z` 若干次也不许指空；
+3. 删掉**别的**轨道 → 选中态、arm、卷帘都还指着原来那条；
+4. 删掉**选中**那条轨道 → 选中落到同位置的下一条；编辑目标跟着选中轨的第一块；
+5. 录音时删掉同一轨更早的片段 → 预览块还是那一块，收尾不会写进别的片段；
+6. 拖轨道排序 → **排序功能在 P3**，引用层已由 `track_reorder_keeps_every_ref_pointing_at_the_same_objects` 固定，实机验收挪到 P3 一并做。
 
 ### A.7 风险
 
@@ -972,7 +991,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | 阶段 | 状态 | 完成日期 | 备注 |
 |---|---|---|---|
 | P0 文档校准 | ✅ 已完成 | 2026-11-02 | 含 `storage.rs` 移出 `ui/`、新增 `gain.rs` |
-| A 引用 ID 化 | 🚧 进行中 | | `editor_clip` 已迁；`selected_track`/`armed_track`/`record_clip` 待迁 |
+| A 引用 ID 化 | ✅ 已完成 | 2026-11-03 | 编辑目标/选中轨/录音目标全部 ID 化；`armed_track` 改为现查 `Track::armed`；撤销连引用一起还原 |
 | B Session/ChangeSet | ⬜ 未开始 | | 四条路径先迁 |
 | C 手势事务 | ⬜ 未开始 | | 5 个手势 |
 | P1 工程长度 | ⬜ 未开始 | | 非破坏 |

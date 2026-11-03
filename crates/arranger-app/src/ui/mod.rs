@@ -226,17 +226,6 @@ pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
         .collect()
 }
 
-/// 删除一条轨道后修正其它「轨道下标」引用。
-/// `value` 指向被删轨道时落到同位置的下一条（没有就落到最后一条）；
-/// 指向其后的轨道时前移一格。轨道全删光时返回 `None`。
-pub fn shift_after_remove(index: usize, value: Option<usize>, len: usize) -> Option<usize> {
-    match value {
-        Some(value) if value == index => len.checked_sub(1).map(|last| value.min(last)),
-        Some(value) if value > index => Some(value - 1),
-        other => other,
-    }
-}
-
 pub struct App {
     pub project: core::Project,
     /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
@@ -310,7 +299,6 @@ pub struct App {
     /// 上面那个基准是按哪个片段算的（`ClipId`）。对不上就说明换片段了。
     pub editor_pitch_anchor_clip: Option<u64>,
 
-    pub selected_track: Option<usize>,
     /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
     /// 直接从 `project.tracks[..].instrument` 推导，撤销/打开工程后不会错位。
     pub selected_browser: Option<(usize, usize)>,
@@ -359,14 +347,13 @@ pub struct App {
     pub octave: i32,
     pub note_velocity: u8,
 
-    /// 录音：目标轨由 armed 决定；事件时间戳来自音频线程。
-    pub armed_track: Option<usize>,
+    /// 录音：目标轨由 `Track::armed` 决定（工程数据是唯一事实，见 `armed_track_id`）。
     pub recording: bool,
     pub record_start: Tick,
     pub recorded_events: Vec<RecordedEvent>,
     /// 录音时先放进工程里的临时 clip；不重建引擎，所以它不会回放，
     /// 只用于编排区/钢琴卷帘实时显示。停止时原地收尾，不重复创建。
-    pub record_clip: Option<(usize, usize)>,
+    /// 引用存在 `refs.record_clip`。
 
     /// 编辑与撤销。历史里存的是「工程 + 编辑目标」成对的一层：
     /// 撤掉一次删除，卷帘要回到被恢复的那一块（实机确认过的期望）。
@@ -558,23 +545,21 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
         });
-        let armed_track = project.tracks.iter().position(|track| track.armed);
         // 默认选中带音源的那条轨（demo 里是 Pad）：一进来检查器就有东西可看、可弹。
         let selected_track = project
             .tracks
             .iter()
-            .position(|track| track.instrument.is_loaded())
-            .or(Some(0));
-        let monitor_track = audio
-            .as_ref()
-            .zip(selected_track)
-            .and_then(|(audio, index)| audio.project.tracks.get(index).map(|track| track.id));
+            .find(|track| track.instrument.is_loaded())
+            .or_else(|| project.tracks.first())
+            .map(|track| track.id);
+        let monitor_track = selected_track;
         if let Some(audio) = &audio {
             audio.engine.set_monitor_track(monitor_track);
         }
 
-        // A 阶段：编辑目标先改成稳定引用（其余跨帧状态下一步再搬进 `refs`）。
+        // 跨帧引用一次性立起来：选中轨 + 编辑目标（demo 的第 3 轨第 1 块）。
         let mut refs = EditorRefs::with_editor_clip(project.clip_ref(2, 0));
+        refs.selected_track = selected_track;
         refs.refresh(&project);
 
         let mut status_hint = match (&audio_error, &audio) {
@@ -653,7 +638,6 @@ impl App {
             editor_pitch_offset: 0.0,
             editor_pitch_anchor: 48,
             editor_pitch_anchor_clip: None,
-            selected_track,
             selected_browser: None,
             instruments,
             playing: false,
@@ -684,10 +668,8 @@ impl App {
             computer_keyboard: false,
             octave: 4,
             note_velocity: 100,
-            armed_track,
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
-            record_clip: None,
             history: History::default(),
             selected_notes: BTreeSet::new(),
             note_drag: None,
@@ -804,16 +786,11 @@ impl App {
 
     fn sync_monitor_track(&mut self) {
         // 录音时监听必须锁定在 armed 轨，点其它轨不能把输入带走。
-        let index = if self.recording {
-            self.armed_track
+        let id = if self.recording {
+            self.armed_track_id()
         } else {
-            self.selected_track
+            self.selected_track_id()
         };
-        let id = self
-            .audio
-            .as_ref()
-            .zip(index)
-            .and_then(|(audio, index)| audio.project.tracks.get(index).map(|track| track.id));
         if id != self.monitor_track {
             // 切轨/换监听前把正在按住的实时音在旧轨上松掉，否则旧轨会挂音。
             if let Some(old) = self.monitor_track
@@ -928,9 +905,9 @@ impl App {
         if !self.recording
             && !ctx.text_edit_focused()
             && ctx.input(|i| i.key_pressed(egui::Key::F2))
-            && let Some(track) = self.selected_track
+            && let Some(index) = self.selected_track_index()
         {
-            self.begin_track_rename(track);
+            self.begin_track_rename(index);
         }
         // Ctrl+C / Ctrl+V：卷帘里有选中音符时归音符，否则归片段。
         // 两个剪贴板互斥（复制时清掉另一个），所以粘贴只看哪个有货。
@@ -1217,49 +1194,23 @@ impl App {
         self.project.tracks[track_index].clips.push(clip);
         let index = self.project.tracks[track_index].clips.len() - 1;
         self.set_editor_clip(track_index, index);
-        self.selected_track = Some(track_index);
+        self.set_selected_track(track_index);
         self.rebuild_audio();
         self.status_hint = hint.to_owned();
         true
     }
 
-    /// 删除片段并修正选中状态。右键菜单和 Delete 键共用。
-    /// 返回是否真的删掉了。
+    /// 删除片段。右键菜单和 Delete 键共用。返回是否真的删掉了。
+    ///
+    /// 编辑目标 / 录音目标都是稳定引用，删完只跑一次 `repair_refs()`：
+    /// 删的正是编辑目标时，回退规则统一给「同轨下一条，没有就上一条」。
     pub fn delete_clip_at(&mut self, track: usize, clip: usize) -> bool {
-        let exists = self
-            .project
-            .tracks
-            .get(track)
-            .is_some_and(|track| clip < track.clips.len());
-        if !exists {
+        if self.project.clip_ref(track, clip).is_none() {
             return false;
         }
         self.push_undo();
         self.project.tracks[track].clips.remove(clip);
-        // 录音预览 clip 的索引会随删除前移，否则录音会被写进错误的片段。
-        if let Some((record_track, record_index)) = self.record_clip
-            && record_track == track
-        {
-            if record_index == clip {
-                self.record_clip = None;
-            } else if record_index > clip {
-                self.record_clip = Some((record_track, record_index - 1));
-            }
-        }
-        let (editor_track, editor_clip) = self.editor_index();
-        if editor_track == track {
-            if editor_clip == clip {
-                // 删的是当前编辑的片段：让后面的片段顶上，没有就落到最后一个。
-                let remaining = self.project.tracks[track].clips.len();
-                self.set_editor_clip(track, clip.min(remaining.saturating_sub(1)));
-                self.clear_note_selection();
-                self.note_drag = None;
-                self.note_draw = None;
-            } else if editor_clip > clip {
-                // 删的是本轨更靠前的片段，选中索引跟着前移。
-                self.set_editor_clip(editor_track, editor_clip - 1);
-            }
-        }
+        self.repair_refs();
         self.clip_drag = None;
         self.rebuild_audio();
         self.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
@@ -1403,8 +1354,7 @@ impl App {
     }
 
     fn monitor_name(&self) -> String {
-        self.selected_track
-            .and_then(|index| self.project.tracks.get(index))
+        self.selected_track()
             .map(|track| {
                 format!(
                     "{} · {}",
@@ -1439,7 +1389,13 @@ impl App {
     /// 录音中把已收到的事件实时写进临时 clip；只改 UI 工程，不重建音频，
     /// 所以不会打断正在录的播放。停止时才把它变成正式 clip。
     fn update_recording_clip(&mut self) {
-        let Some((ti, ci)) = self.record_clip else {
+        let Some((ti, ci)) = self
+            .refs
+            .record_clip
+            .and_then(|at| self.project.clip_index(at))
+        else {
+            // 目标片段没了（撤销/删除）：录制继续，停止时按「新建一块」收尾。
+            self.refs.record_clip = None;
             return;
         };
         let (end_at, bar_ticks) = match &self.audio {
@@ -1461,7 +1417,7 @@ impl App {
             .and_then(|track| track.clips.get(ci))
             .map(|clip| clip.id)
         else {
-            self.record_clip = None;
+            self.refs.record_clip = None;
             return;
         };
         let preview = recording_clip_from_events(
@@ -1479,7 +1435,7 @@ impl App {
             .get_mut(ti)
             .and_then(|track| track.clips.get_mut(ci))
         else {
-            self.record_clip = None;
+            self.refs.record_clip = None;
             return;
         };
         *clip = preview;
@@ -1607,11 +1563,12 @@ impl App {
         if index >= self.project.tracks.len() {
             return;
         }
-        self.selected_track = Some(index);
+        self.set_selected_track(index);
         self.sync_monitor_track();
     }
 
     /// 录音准备：同一时间只有一轨 armed。再次点同一轨取消。
+    /// 只改 `Track::armed`，不再维护一份下标副本。
     pub fn toggle_track_arm(&mut self, index: usize) {
         let Some(track) = self.project.tracks.get(index) else {
             return;
@@ -1620,7 +1577,6 @@ impl App {
         for (i, track) in self.project.tracks.iter_mut().enumerate() {
             track.armed = i == index && new_state;
         }
-        self.armed_track = new_state.then_some(index);
         let name = self.project.tracks[index].name.clone();
         self.status_hint = if new_state {
             format!("录音准备：{name}")
@@ -1638,7 +1594,10 @@ impl App {
     }
 
     pub fn start_recording(&mut self) {
-        let Some(index) = self.armed_track.or(self.selected_track) else {
+        let Some(index) = self
+            .armed_track_index()
+            .or_else(|| self.selected_track_index())
+        else {
             self.status_hint = "录音前先选中一条轨道".to_owned();
             trace::trace("record: start 被拒（没有选中轨）");
             return;
@@ -1681,14 +1640,14 @@ impl App {
         let track = &mut self.project.tracks[index];
         track.clips.push(clip);
         let clip_index = track.clips.len() - 1;
-        self.record_clip = Some((index, clip_index));
+        self.refs.record_clip = self.project.clip_ref(index, clip_index);
         self.set_editor_clip(index, clip_index);
         self.editor_open = true;
         self.editor_scroll_x = 0.0;
         self.editor_pitch_offset = 0.0;
         self.clear_note_selection();
         self.note_draw = None;
-        self.selected_track = Some(index);
+        self.set_selected_track(index);
         self.recorded_events.clear();
         self.record_start = position;
         self.recording = true;
@@ -1725,11 +1684,13 @@ impl App {
         self.recording = false;
         self.playing = false;
         let events = std::mem::take(&mut self.recorded_events);
-        let preview_clip = self.record_clip.take();
-        let Some(index) = preview_clip
+        // 录音目标按引用解析：录的过程中删过别的片段也不会错位（下标版本要手工 -1）。
+        let preview_clip = self.refs.record_clip.take();
+        let preview_index = preview_clip.and_then(|at| self.project.clip_index(at));
+        let Some(index) = preview_index
             .map(|(ti, _)| ti)
-            .or(self.armed_track)
-            .or(self.selected_track)
+            .or_else(|| self.armed_track_index())
+            .or_else(|| self.selected_track_index())
         else {
             self.status_hint = "录音停止：没有录音目标轨".to_owned();
             // 录音期间被压住的改动要在这里补回音频，否则引擎永远停在旧快照。
@@ -1746,7 +1707,7 @@ impl App {
             .map(|audio| audio.project.meter.ts_at(self.record_start).ticks_per_bar())
             .unwrap_or(4 * PPQ)
             .max(1);
-        let clip_id = preview_clip
+        let clip_id = preview_index
             .and_then(|(ti, ci)| {
                 self.project
                     .tracks
@@ -1765,13 +1726,13 @@ impl App {
             self.record_quantize_grid(),
         );
         trace::trace(format!(
-            "record: stop · events={} · notes={} · preview={preview_clip:?} · start={:?} · stop_at={stop_at:?}",
+            "record: stop · events={} · notes={} · preview={preview_index:?} · start={:?} · stop_at={stop_at:?}",
             events.len(),
             clip.notes.len(),
             self.record_start
         ));
         if clip.notes.is_empty() {
-            if let Some((ti, ci)) = preview_clip
+            if let Some((ti, ci)) = preview_index
                 && let Some(track) = self.project.tracks.get_mut(ti)
                 && ci < track.clips.len()
             {
@@ -1786,7 +1747,7 @@ impl App {
         let note_count = clip.notes.len();
 
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
-        let existing_target = preview_clip.filter(|(ti, ci)| {
+        let existing_target = preview_index.filter(|(ti, ci)| {
             self.project
                 .tracks
                 .get(*ti)
@@ -1807,7 +1768,7 @@ impl App {
             track.clips.push(clip);
             (index, track.clips.len() - 1)
         };
-        self.selected_track = Some(ti);
+        self.set_selected_track(ti);
         self.set_editor_clip(ti, ci);
         self.editor_open = true;
         self.clear_note_selection();
@@ -1850,13 +1811,8 @@ impl App {
         self.note_drag = None;
         self.note_draw = None;
         // 撤销/重做换进来的引用可能是旧快照里的：解析不到就按统一规则回退，
-        // 保证编辑目标永远不悬空。
+        // 保证选中轨和编辑目标都不悬空。
         self.repair_refs();
-        if let Some(index) = self.selected_track
-            && index >= self.project.tracks.len()
-        {
-            self.selected_track = self.project.tracks.len().checked_sub(1);
-        }
         self.rebuild_audio();
     }
 
@@ -2071,12 +2027,10 @@ impl App {
         self.chord_rects.clear();
         self.recording = false;
         self.recorded_events.clear();
-        self.record_clip = None;
         self.playhead = 0.0;
-        self.selected_track = (!self.project.tracks.is_empty()).then_some(0);
-        self.armed_track = self.project.tracks.iter().position(|track| track.armed);
-        // 换了工程：编辑目标从第一块重新起算，别让它指向上一个工程的 ID。
+        // 换了工程：所有引用都从新工程重新起算，别让它们指向上一个工程的 ID。
         self.refs = EditorRefs::with_editor_clip(self.project.clip_ref(0, 0));
+        self.refs.selected_track = self.project.tracks.first().map(|track| track.id);
         self.refs.refresh(&self.project);
         self.editor_open = self
             .project
@@ -2114,9 +2068,8 @@ impl App {
             audio.engine.stop();
         }
         let core_project = self.project.clone();
-        let monitor = self
-            .selected_track
-            .and_then(|index| core_project.tracks.get(index).map(|track| track.id));
+        // 监听轨本来就存 ID，不用再绕 `audio.project` 的下标。
+        let monitor = self.selected_track_id();
         let gains = self.instruments.engine_gains();
         match Engine::new(&core_project, self.audio_options.clone(), &gains) {
             Ok(engine) => {
@@ -2190,7 +2143,7 @@ impl App {
                 self.status_hint = format!("已经在列表里：{}", path.display());
             }
             (_, Some(file)) => {
-                if self.selected_track.is_some() {
+                if self.selected_track_id().is_some() {
                     self.load_patch(&file);
                 } else {
                     self.status_hint = format!("已导入 {added} 个音源（选一条轨道再双击挂上）");
@@ -2249,7 +2202,7 @@ impl App {
 
     /// 换音源 + 重建引擎 + 回报结果。浏览器双击的两种音源共用这一段。
     fn install_instrument(&mut self, instrument: core::Instrument, name: &str) {
-        let Some(index) = self.selected_track else {
+        let Some(index) = self.selected_track_index() else {
             self.status_hint = format!("先选一条轨道，再双击「{name}」");
             return;
         };
@@ -2550,14 +2503,14 @@ impl App {
         track.color = data::color_u32(theme::BLUE);
         track.volume = 0.75;
         self.project.tracks.push(track);
-        self.selected_track = Some(index);
+        self.set_selected_track(index);
         // 不要碰 `editor_clip`：新轨没有片段，把它指过去只会让钢琴卷帘空掉
         // （实机：点「添加轨道」之后编辑器里正在编的片段凭空消失）。
         self.rebuild_audio();
         self.status_hint = format!("已添加轨道 {}", index + 1);
     }
 
-    /// 删除一轨。轨道下标散落在选中/编辑器/录音状态里，必须一起修。
+    /// 删除一轨。选中/编辑/录音目标都是稳定引用，删完只跑一次 `repair_refs()`。
     pub fn delete_track(&mut self, index: usize) -> bool {
         if index >= self.project.tracks.len() {
             return false;
@@ -2569,16 +2522,14 @@ impl App {
         let removed = self.project.tracks.remove(index);
         let len = self.project.tracks.len();
         self.track_heads.truncate(len);
-        self.selected_track = shift_after_remove(index, self.selected_track, len);
-        // 编辑目标是稳定引用：轨道没了由 repair 统一回退，不再手工搬下标。
+        // 引用都还在工程里解析：选中轨落到同位置的下一条，编辑目标同轨相邻/第一块，
+        // 录音目标指不到就清空——不再有「删一条轨、手工搬三处下标」这一步。
         self.repair_refs();
         self.editor_open = self
             .project
             .tracks
             .iter()
             .any(|track| !track.clips.is_empty());
-        self.armed_track = self.project.tracks.iter().position(|track| track.armed);
-        self.record_clip = None;
         self.inline_edit = None;
         self.marker_drag = None;
         self.clip_drag = None;
@@ -2878,6 +2829,64 @@ impl App {
 
     pub fn editor_track(&self) -> Option<&core::Track> {
         self.project.tracks.get(self.editor_index().0)
+    }
+
+    // ---------------------------------------------------------------- 选中轨
+
+    /// 选中轨的稳定 ID。跨帧判断一律用它。
+    pub fn selected_track_id(&self) -> Option<TrackId> {
+        self.refs.selected_track
+    }
+
+    /// 选中轨的当帧下标（绘制、命中、需要 `Vec` 位置的地方用）。
+    pub fn selected_track_index(&self) -> Option<usize> {
+        self.refs
+            .selected_track
+            .and_then(|id| self.project.track_index(id))
+    }
+
+    pub fn selected_track(&self) -> Option<&core::Track> {
+        self.refs
+            .selected_track
+            .and_then(|id| self.project.track(id))
+    }
+
+    /// 这一轨是不是选中轨：按下标问，内部比 ID（删轨/排序之后不会认错）。
+    pub fn is_selected_track(&self, index: usize) -> bool {
+        matches!(
+            (self.project.tracks.get(index), self.refs.selected_track),
+            (Some(track), Some(id)) if track.id == id
+        )
+    }
+
+    /// 选中一轨：传当帧下标，存的是 ID。只改选中，监听由每帧的
+    /// `sync_monitor_track` 自己跟。
+    pub fn set_selected_track(&mut self, index: usize) {
+        self.refs.selected_track = self.project.tracks.get(index).map(|track| track.id);
+        self.refs.refresh(&self.project);
+    }
+
+    /// 录音准备轨。`Track::armed` 是唯一事实，这里不缓存副本，所以不会不同步。
+    pub fn armed_track_id(&self) -> Option<TrackId> {
+        self.project
+            .tracks
+            .iter()
+            .find(|track| track.armed)
+            .map(|track| track.id)
+    }
+
+    pub fn armed_track_index(&self) -> Option<usize> {
+        self.project.tracks.iter().position(|track| track.armed)
+    }
+
+    /// 这一块是不是正在录的那块预览片段（录音期间它换个颜色、不许拖动）。
+    pub fn is_recording_clip(&self, track: usize, clip: usize) -> bool {
+        self.recording
+            && self
+                .refs
+                .record_clip
+                .and_then(|at| self.project.clip_index(at))
+                == Some((track, clip))
     }
 
     fn window_resize(&self, ctx: &egui::Context) {
@@ -3443,19 +3452,6 @@ mod tests {
         assert_eq!(computer_key_offset(egui::Key::J), Some(11));
         assert_eq!(computer_key_offset(egui::Key::Semicolon), Some(16));
         assert_eq!(computer_key_offset(egui::Key::Z), None);
-    }
-
-    #[test]
-    fn removing_a_track_shifts_every_index() {
-        // 删中间一条：同位置的引用落到下一条，后面的引用前移。
-        assert_eq!(shift_after_remove(1, Some(0), 3), Some(0));
-        assert_eq!(shift_after_remove(1, Some(1), 3), Some(1));
-        assert_eq!(shift_after_remove(1, Some(2), 3), Some(1));
-        // 删最后一条：引用回退到新的最后一条。
-        assert_eq!(shift_after_remove(2, Some(2), 2), Some(1));
-        // 全删光：不再指向任何轨道。
-        assert_eq!(shift_after_remove(0, Some(0), 0), None);
-        assert_eq!(shift_after_remove(0, None, 2), None);
     }
 
     #[test]

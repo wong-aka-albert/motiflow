@@ -127,10 +127,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let nx = rect.left() + 5.0;
     let nw = rect.width() - 10.0;
 
-    let current = app
-        .selected_track
-        .and_then(|index| app.project.tracks.get(index))
-        .map(|track| track.instrument.clone());
+    let current = app.selected_track().map(|track| track.instrument.clone());
     let in_use = match &current {
         Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path.clone()),
         _ => None,
@@ -346,8 +343,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let scope = app
-        .selected_track
-        .and_then(|i| app.project.tracks.get(i))
+        .selected_track()
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "未选中".to_owned());
     let collapse = Rect::from_min_size(
@@ -361,7 +357,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         Align2::RIGHT_CENTER,
         scope,
         fsb(10.0),
-        if app.selected_track.is_some() {
+        if app.selected_track().is_some() {
             ACCENT
         } else {
             TEXT_FAINT
@@ -388,7 +384,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let body = Rect::from_min_max(pos2(rect.left(), rect.top() + head_h), rect.right_bottom());
     border_bottom(&p, body, BORDER);
 
-    let Some(ti) = app.selected_track else {
+    let Some(ti) = app.selected_track_index() else {
         let text_rect = Rect::from_min_max(
             pos2(body.left() + 12.0, body.top() + 11.0),
             pos2(body.right() - 12.0, body.bottom()),

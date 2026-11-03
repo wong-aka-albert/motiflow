@@ -644,9 +644,7 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
 
 /// 轨道菜单：添加 / 重命名 / 删除当前选中轨道。
 fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
-    let selected = app
-        .selected_track
-        .filter(|index| *index < app.project.tracks.len());
+    let selected = app.selected_track_index();
     let loaded = selected
         .and_then(|index| app.project.tracks.get(index))
         .is_some_and(|track| track.instrument.is_loaded());

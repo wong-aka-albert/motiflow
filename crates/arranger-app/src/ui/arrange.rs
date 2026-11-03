@@ -693,7 +693,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             if r_hit.width() <= 0.0 || r_hit.height() <= 0.0 {
                 continue;
             }
-            let recording_clip = app.recording && app.record_clip == Some((ti, ci));
+            let recording_clip = app.is_recording_clip(ti, ci);
             let clip_color = if recording_clip { REC } else { tcolor };
             let resp = ui.interact(
                 r_hit,
@@ -711,7 +711,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 });
             }
             if !recording_clip && resp.clicked() {
-                app.selected_track = Some(ti);
+                app.set_selected_track(ti);
                 if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
@@ -726,7 +726,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if !recording_clip && resp.double_clicked() {
-                app.selected_track = Some(ti);
+                app.set_selected_track(ti);
                 if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
@@ -739,7 +739,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             // 右键只负责选中并弹出菜单，不直接删除。
             if !recording_clip && resp.secondary_clicked() {
-                app.selected_track = Some(ti);
+                app.set_selected_track(ti);
                 if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
@@ -770,7 +770,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 let mode = edge_grab(r, press.x).unwrap_or(super::NoteDragMode::Move);
                 app.push_undo();
                 app.set_editor_clip(ti, ci);
-                app.selected_track = Some(ti);
+                app.set_selected_track(ti);
                 app.note_draw = None;
                 app.clip_drag = Some(super::ClipDrag {
                     track: ti,
@@ -915,7 +915,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.track_heads.resize(ti + 1, Rect::NOTHING);
         }
         app.track_heads[ti] = head;
-        let selected = app.selected_track == Some(ti);
+        let selected = app.is_selected_track(ti);
         // 整行一个控件：按位置分派——落在音量条上就是调音量，别处就是选中。
         // 用两个重叠的 `interact` 会依赖 egui 的命中顺序，不值得赌。
         let resp = ui.interact(
@@ -943,7 +943,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         // 右键：选中这条轨道并弹出菜单。重命名/删除都从菜单走，
         // 和片段一样，右键本身不做破坏性操作。
         if resp.secondary_clicked() {
-            app.selected_track = Some(ti);
+            app.set_selected_track(ti);
             ui.ctx().request_repaint();
         }
         resp.context_menu(|ui| {
@@ -997,7 +997,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let arm = widgets::mini(ui, r, ("r", ti), "R", tarmed, REC);
         if arm.clicked() {
             app.toggle_track_arm(ti);
-            app.selected_track = Some(ti);
+            app.set_selected_track(ti);
             ui.ctx().request_repaint();
         }
         let mute = widgets::mini(ui, m, ("m", ti), "M", tmuted, RED);
@@ -1064,7 +1064,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             let t = ((ptr.x - vol_bg.left()) / vol_bg.width().max(1.0)).clamp(0.0, 1.0);
             app.set_track_volume(ti, t);
         } else if resp.clicked() {
-            app.selected_track = Some(ti);
+            app.set_selected_track(ti);
             app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);
             ui.ctx().request_repaint();
         }
@@ -1427,7 +1427,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let (editor_ti, editor_ci) = app.editor_index();
-    let recording_clip = app.recording && app.record_clip == Some((editor_ti, editor_ci));
+    let recording_clip = app.is_recording_clip(editor_ti, editor_ci);
     let mut header_rebuild = false;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
