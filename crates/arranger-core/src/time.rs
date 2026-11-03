@@ -173,6 +173,11 @@ impl TempoMap {
         }
     }
 
+    /// 内部 `Vec` 占的堆内存估算。只给撤销预算用，不假装精确。
+    pub fn heap_weight(&self) -> usize {
+        self.segs.capacity() * std::mem::size_of::<TempoSeg>()
+    }
+
     /// 播放中改速度也走这里：改的就是第一段。
     pub fn set_constant(&mut self, bpm: f64) {
         assert!(bpm > 0.0, "bpm 必须为正");
@@ -287,6 +292,11 @@ impl MeterMap {
                 ts,
             }],
         }
+    }
+
+    /// 内部 `Vec` 占的堆内存估算。只给撤销预算用，不假装精确。
+    pub fn heap_weight(&self) -> usize {
+        self.segs.capacity() * std::mem::size_of::<MeterSeg>()
     }
 
     fn seg_index_at(&self, t: Tick) -> usize {

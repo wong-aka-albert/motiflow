@@ -10,6 +10,7 @@ mod gain;
 mod library;
 mod midi;
 mod refs;
+mod session;
 mod storage;
 mod ui;
 

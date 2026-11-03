@@ -400,7 +400,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         );
         return;
     };
-    let Some(track) = app.project.tracks.get(ti) else {
+    let Some(track) = app.project().tracks.get(ti) else {
         return;
     };
     let (name, color, instrument, volume, pan, armed, loaded) = (

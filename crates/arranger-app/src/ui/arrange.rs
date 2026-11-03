@@ -78,8 +78,8 @@ fn track_name_band(head: Rect) -> Rect {
 
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
-    let bars = data::project_bars(&app.project);
-    let bar_ticks = data::bar_ticks(&app.project);
+    let bars = data::project_bars(app.project());
+    let bar_ticks = data::bar_ticks(app.project());
     let mut clip_rebuild = false;
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut rename_track: Option<usize> = None;
@@ -102,7 +102,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     app.arrange_lane = Some(lane);
     if let Some(drag) = &app.clip_drag
         && app
-            .project
+            .project()
             .tracks
             .get(drag.track)
             .and_then(|track| track.clips.get(drag.clip))
@@ -118,7 +118,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let track_bottom = (rect.bottom() - SCROLLBAR_H).max(track_top);
     let track_area =
         Rect::from_min_max(pos2(rect.left(), track_top), pos2(lane_right, track_bottom));
-    let track_content_h = app.project.tracks.len() as f32 * TRACK_H + ADD_TRACK_H;
+    let track_content_h = app.project().tracks.len() as f32 * TRACK_H + ADD_TRACK_H;
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
@@ -316,12 +316,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // 段落块的屏幕矩形每帧都算：就地改名要知道输入框盖在哪一段上，
     // 哪怕这一段已经被横向滚出视口（改名时再夹回可见区域）。
     let section_rects: Vec<Rect> = app
-        .project
+        .project()
         .sections
         .iter()
         .map(|sec| {
-            let x = lane_left + data::tick_to_bars(&app.project, sec.start) * bar - scroll;
-            let w = data::tick_to_bars(&app.project, sec.length) * bar;
+            let x = lane_left + data::tick_to_bars(app.project(), sec.start) * bar - scroll;
+            let w = data::tick_to_bars(app.project(), sec.length) * bar;
             Rect::from_min_max(
                 pos2(x, section_row.top() + 3.0),
                 pos2(x + w, section_row.bottom() - 3.0),
@@ -329,13 +329,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         })
         .collect();
     let sections: Vec<(String, i64)> = app
-        .project
+        .project()
         .sections
         .iter()
         .map(|sec| {
             (
                 sec.name.clone(),
-                (data::tick_to_bars(&app.project, sec.start)).round() as i64,
+                (data::tick_to_bars(app.project(), sec.start)).round() as i64,
             )
         })
         .collect();
@@ -503,23 +503,23 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     let chord_rects: Vec<Rect> = app
-        .project
+        .project()
         .chords
         .iter()
         .map(|chord| {
-            let x = lane_left + data::tick_to_bars(&app.project, chord.at) * bar - scroll;
-            let w = (data::tick_to_bars(&app.project, chord.length) * bar).max(1.0);
+            let x = lane_left + data::tick_to_bars(app.project(), chord.at) * bar - scroll;
+            let w = (data::tick_to_bars(app.project(), chord.length) * bar).max(1.0);
             Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + w, chord_row.bottom()))
         })
         .collect();
     let chords: Vec<(String, i64)> = app
-        .project
+        .project()
         .chords
         .iter()
         .map(|chord| {
             (
                 chord.symbol.clone(),
-                (data::tick_to_bars(&app.project, chord.at)).round() as i64,
+                (data::tick_to_bars(app.project(), chord.at)).round() as i64,
             )
         })
         .collect();
@@ -618,7 +618,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     // ---- 轨道 ----
-    let any_solo = app.project.tracks.iter().any(|track| track.solo);
+    let any_solo = app.project().tracks.iter().any(|track| track.solo);
     let track_origin = y - app.scroll_y;
     let full_lane_p = lane_p.clone();
     let full_p = p.clone();
@@ -627,7 +627,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     ui.set_clip_rect(prev_clip.intersect(track_area));
     let p = p.with_clip_rect(track_area);
     let lane_p = lane_p.with_clip_rect(track_area);
-    for ti in 0..app.project.tracks.len() {
+    for ti in 0..app.project().tracks.len() {
         let row = Rect::from_min_size(
             pos2(rect.left(), track_origin + ti as f32 * TRACK_H),
             Vec2::new(rect.width(), TRACK_H),
@@ -663,7 +663,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
         // 片段
         let (tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo, tarmed) = {
-            let t = &app.project.tracks[ti];
+            let t = &app.project().tracks[ti];
             (
                 t.name.clone(),
                 data::instrument_label(&t.instrument),
@@ -678,8 +678,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let audible = !tmuted && (!any_solo || tsolo);
         let tcolor = if audible { tcolor } else { alpha(tcolor, 0.30) };
         for (ci, clip) in tclips.iter().enumerate() {
-            let x = lane_left + data::tick_to_bars(&app.project, clip.start) * bar - scroll;
-            let w = (data::tick_to_bars(&app.project, clip.length) * bar).max(1.0);
+            let x = lane_left + data::tick_to_bars(app.project(), clip.start) * bar - scroll;
+            let w = (data::tick_to_bars(app.project(), clip.length) * bar).max(1.0);
             if x + w < lane_left || x > lane_right {
                 continue;
             }
@@ -792,7 +792,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
                 let total_bars = bars as i64;
                 if let Some(clip) = app
-                    .project
+                    .project_mut()
                     .tracks
                     .get_mut(ti)
                     .and_then(|track| track.clips.get_mut(ci))
@@ -1071,7 +1071,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     // ---- 添加轨道 ----
-    let add_y = track_origin + app.project.tracks.len() as f32 * TRACK_H;
+    let add_y = track_origin + app.project().tracks.len() as f32 * TRACK_H;
     let add = Rect::from_min_size(
         pos2(rect.left(), add_y),
         Vec2::new(rect.width(), ADD_TRACK_H),
@@ -1299,13 +1299,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some(index) = delete_section {
         let name = app
-            .project
+            .project()
             .sections
             .get(index)
             .map(|sec| sec.name.clone())
             .unwrap_or_default();
         app.push_undo();
-        if app.project.remove_section(index) {
+        if app.project_mut().remove_section(index) {
             app.inline_edit = None;
             app.marker_drag = None;
             app.status_hint = format!("已删除段落：{name}（Ctrl+Z 可撤销）");
@@ -1318,13 +1318,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some(index) = delete_chord {
         let symbol = app
-            .project
+            .project()
             .chords
             .get(index)
             .map(|chord| chord.symbol.clone())
             .unwrap_or_default();
         app.push_undo();
-        if app.project.remove_chord(index) {
+        if app.project_mut().remove_chord(index) {
             app.inline_edit = None;
             app.marker_drag = None;
             app.status_hint = format!("已删除和弦：{symbol}（Ctrl+Z 可撤销）");
@@ -1332,21 +1332,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(bar_index) = add_section_at {
-        let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+        let ticks_per_bar = data::bar_ticks(app.project()).max(1);
         let at = Tick(bar_index * ticks_per_bar);
-        if at.0 < 0 || at.0 >= app.project.length.0 {
+        if at.0 < 0 || at.0 >= app.project().length.0 {
             app.status_hint = "新建段落：播放头不在工程范围内".to_owned();
         } else if app
-            .project
+            .project()
             .sections
             .iter()
             .any(|section| section.start == at)
         {
             app.status_hint = format!("第 {} 小节已经有段落了", bar_index + 1);
         } else {
-            let name = format!("段落 {}", app.project.sections.len() + 1);
+            let name = format!("段落 {}", app.project().sections.len() + 1);
             app.push_undo();
-            match app.project.add_section(at, name) {
+            match app.project_mut().add_section(at, name) {
                 Some(index) => {
                     super::trace::trace(format!("section: 新建于第 {} 小节", bar_index + 1));
                     // 新块这一帧还没画过，`section_rects` 里没有它；
@@ -1365,13 +1365,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(bar_index) = add_chord_at {
-        let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+        let ticks_per_bar = data::bar_ticks(app.project()).max(1);
         let at = Tick(bar_index * ticks_per_bar);
         let overlaps =
-            app.project.chords.iter().any(|chord| {
+            app.project().chords.iter().any(|chord| {
                 at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + ticks_per_bar
             });
-        if at.0 < 0 || at.0 + ticks_per_bar > app.project.length.0 {
+        if at.0 < 0 || at.0 + ticks_per_bar > app.project().length.0 {
             app.status_hint = "新建和弦：这一小节放不下（工程末尾）".to_owned();
         } else if overlaps {
             app.status_hint = format!("第 {} 小节已经有和弦了", bar_index + 1);
@@ -1379,7 +1379,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.push_undo();
             // 先放一个占位符号：空字符串的块在编排区上完全看不见，
             // 用户会以为「点了没反应」。输入框打开时原文是全选的，直接打就替换掉了。
-            match app.project.add_chord(at, Tick(ticks_per_bar), "?") {
+            match app.project_mut().add_chord(at, Tick(ticks_per_bar), "?") {
                 Some(index) => {
                     super::trace::trace(format!("chord: 新建于第 {} 小节", bar_index + 1));
                     let left = lane_left + bar_index as f32 * bar - app.scroll_x;
@@ -1475,10 +1475,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             track.name.clone(),
             data::color32(track.color),
             clip.name.clone(),
-            data::tick_to_bars(&app.project, clip.start)
+            data::tick_to_bars(app.project(), clip.start)
                 .round()
                 .max(0.0) as usize,
-            data::tick_to_bars(&app.project, clip.length)
+            data::tick_to_bars(app.project(), clip.length)
                 .round()
                 .max(1.0) as usize,
             data::ticks_to_beats(clip.length),
@@ -1587,7 +1587,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         }
         if value != notes[index].velocity
             && let Some(clip) = app
-                .project
+                .project_mut()
                 .tracks
                 .get_mut(editor_ti)
                 .and_then(|track| track.clips.get_mut(editor_ci))
@@ -1791,7 +1791,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
             .clamp(0.0, clip_beats);
         let bars =
-            (clip_start as f32 + beat / 4.0).clamp(0.0, data::project_bars(&app.project) as f32);
+            (clip_start as f32 + beat / 4.0).clamp(0.0, data::project_bars(app.project()) as f32);
         app.seek_bars(bars);
         ui.ctx().request_repaint();
     }
@@ -1959,7 +1959,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         draw.track != editor_ti
             || draw.clip != editor_ci
             || app
-                .project
+                .project()
                 .tracks
                 .get(draw.track)
                 .and_then(|track| track.clips.get(draw.clip))
@@ -2246,7 +2246,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             app.push_undo();
             let mut created = None;
             if let Some(clip) = app
-                .project
+                .project_mut()
                 .tracks
                 .get_mut(editor_ti)
                 .and_then(|track| track.clips.get_mut(editor_ci))
@@ -2286,7 +2286,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let raw_end = ((ptr.x - grid.left() + scroll_x) / zoom_x).clamp(0.0, clip_beats);
         let end = snap(raw_end, step);
         if let Some(note) = app
-            .project
+            .project_mut()
             .tracks
             .get_mut(draw.track)
             .and_then(|track| track.clips.get_mut(draw.clip))
@@ -2408,13 +2408,13 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
         // 轨道头不参与横向拖动。
         super::Marker::Track(_) => return,
     };
-    let ticks_per_bar = data::bar_ticks(&app.project).max(1);
+    let ticks_per_bar = data::bar_ticks(app.project()).max(1);
     let delta_bars = ((pointer_x - drag.start_pointer_x) / bar.max(1.0)).round() as i64;
     let want = drag.start_bar + delta_bars;
     let (lower, upper) = if is_section {
-        app.project.section_start_bounds(index)
+        app.project().section_start_bounds(index)
     } else {
-        app.project.chord_start_bounds(index)
+        app.project().chord_start_bounds(index)
     };
     let first_bar =
         lower.div_euclid(ticks_per_bar) + i64::from(lower.rem_euclid(ticks_per_bar) != 0);
@@ -2424,10 +2424,10 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     }
     let target_bar = want.clamp(first_bar, last_bar);
     let moved = if is_section {
-        app.project
+        app.project_mut()
             .move_section(index, Tick(target_bar * ticks_per_bar))
     } else {
-        app.project
+        app.project_mut()
             .move_chord(index, Tick(target_bar * ticks_per_bar))
     };
     if !moved {
@@ -2439,9 +2439,9 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
         target_bar + 1
     ));
     let label = if is_section {
-        app.project.sections.get(index).map(|s| s.name.clone())
+        app.project().sections.get(index).map(|s| s.name.clone())
     } else {
-        app.project.chords.get(index).map(|c| c.symbol.clone())
+        app.project().chords.get(index).map(|c| c.symbol.clone())
     }
     .unwrap_or_default();
     let kind = if is_section { "段落" } else { "和弦" };
@@ -2562,7 +2562,7 @@ fn zoom_time_axis(app: &mut App, pointer_x: f32, lane_left: f32, log_zoom: f32) 
 /// 平移时间轴归中键（见 `arrange()` 开头）。左键拖动以前是平移，
 /// 结果是「想定位却把整条时间轴拖走了」——两个手势不该挤在同一个按键上。
 fn pan_or_seek(app: &mut App, ui: &mut Ui, resp: &egui::Response, lane_left: f32, bar: f32) {
-    let bars = data::project_bars(&app.project) as f32;
+    let bars = data::project_bars(app.project()) as f32;
     // 只认左键：`Response::dragged()` 不区分按键，中键平移时间轴时它也是 true，
     // 拿它做定位判定就等于「中键拖时间轴，游标跟着跑」。
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -2659,7 +2659,7 @@ fn drag_notes(
     }
     let clip_ticks = (clip_beats as f64 * PPQ as f64).round() as i64;
     let Some(clip) = app
-        .project
+        .project_mut()
         .tracks
         .get_mut(drag.track)
         .and_then(|track| track.clips.get_mut(drag.clip))
@@ -2778,7 +2778,7 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
         scroll,
         ruler,
     } = *view;
-    let Some((start, end)) = app.project.loop_range else {
+    let Some((start, end)) = app.project().loop_range else {
         app.loop_drag = None;
         return;
     };
@@ -2786,8 +2786,8 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
         pos2(lane_left, ruler.bottom() - LOOP_STRIP_H),
         pos2(lane_right, ruler.bottom()),
     );
-    let x0 = lane_left + data::tick_to_bars(&app.project, start) * bar - scroll;
-    let x1 = lane_left + data::tick_to_bars(&app.project, end) * bar - scroll;
+    let x0 = lane_left + data::tick_to_bars(app.project(), start) * bar - scroll;
+    let x1 = lane_left + data::tick_to_bars(app.project(), end) * bar - scroll;
     let brace = Rect::from_min_max(
         pos2(x0.max(lane_left), strip.top()),
         pos2(x1.min(lane_right), strip.bottom()),
@@ -2813,8 +2813,8 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
         Sense::drag(),
     );
 
-    let bar_ticks = data::bar_ticks(&app.project);
-    let bars_total = data::project_bars(&app.project) as i64;
+    let bar_ticks = data::bar_ticks(app.project());
+    let bars_total = data::project_bars(app.project()) as i64;
     for (resp, mode) in [
         (&left_resp, super::LoopDragMode::Start),
         (&right_resp, super::LoopDragMode::End),

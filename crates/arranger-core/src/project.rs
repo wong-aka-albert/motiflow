@@ -295,6 +295,38 @@ impl Project {
         self.loop_range.is_some_and(|(start, end)| end > start)
     }
 
+    /// 估算一份快照占的堆内存，给撤销栈做预算用。
+    ///
+    /// 按嵌套容器的 `capacity()` + 字符串容量算，**不假装精确**：误差主要来自
+    /// 分配器取整，不影响「256 MB 够不够」这种量级的判断。只用于提交时算一次，
+    /// 不进每帧路径。
+    pub fn undo_weight(&self) -> usize {
+        let mut bytes =
+            std::mem::size_of::<Self>() + self.tempo.heap_weight() + self.meter.heap_weight();
+        bytes += self.key.capacity();
+        bytes += self.tracks.capacity() * std::mem::size_of::<Track>();
+        for track in &self.tracks {
+            bytes += track.name.capacity();
+            if let Instrument::Sfizz { sfz_path } = &track.instrument {
+                bytes += sfz_path.capacity();
+            }
+            bytes += track.clips.capacity() * std::mem::size_of::<Clip>();
+            for clip in &track.clips {
+                bytes += clip.name.capacity();
+                bytes += clip.notes.capacity() * std::mem::size_of::<Note>();
+            }
+        }
+        bytes += self.sections.capacity() * std::mem::size_of::<Section>();
+        for section in &self.sections {
+            bytes += section.name.capacity();
+        }
+        bytes += self.chords.capacity() * std::mem::size_of::<Chord>();
+        for chord in &self.chords {
+            bytes += chord.symbol.capacity();
+        }
+        bytes
+    }
+
     /// 段落的规矩：按起点排序、起点不许重复、长度一律算到下一个段落。
     ///
     /// 故意不让长度独立存在：两块重叠或中间留缝的段落在编排区看着就是坏数据，

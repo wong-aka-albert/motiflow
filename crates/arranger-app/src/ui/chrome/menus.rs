@@ -344,8 +344,8 @@ fn menu_popup(
 /// 编辑菜单：撤销/重做 + 片段剪贴板。走的是和快捷键同一套 `App` 方法。
 fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let items = [
-        MenuItem::row("撤销", "Ctrl+Z").enabled_if(app.history.can_undo()),
-        MenuItem::row("重做", "Ctrl+Y").enabled_if(app.history.can_redo()),
+        MenuItem::row("撤销", "Ctrl+Z").enabled_if(app.session.can_undo()),
+        MenuItem::row("重做", "Ctrl+Y").enabled_if(app.session.can_redo()),
         MenuItem::row("复制片段", "Ctrl+C").after_sep(),
         MenuItem::row("粘贴片段", "Ctrl+V").enabled_if(app.clip_clipboard.is_some()),
         MenuItem::row("再制片段", "Ctrl+D"),
@@ -646,7 +646,7 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
 fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let selected = app.selected_track_index();
     let loaded = selected
-        .and_then(|index| app.project.tracks.get(index))
+        .and_then(|index| app.project().tracks.get(index))
         .is_some_and(|track| track.instrument.is_loaded());
     let items: [(&str, &str, bool); 4] = [
         ("添加轨道", "", true),

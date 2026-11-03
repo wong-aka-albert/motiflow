@@ -28,6 +28,9 @@ pub struct ChangeSet {
     pub tempo_map: bool,
     pub meter_map: bool,
     pub loop_range: bool,
+    /// 整份工程被换掉了（撤销 / 重做换快照）。增量描述不再成立，
+    /// 音频侧只能整份重建。
+    pub project_replaced: bool,
 }
 
 impl ChangeSet {
@@ -39,6 +42,7 @@ impl ChangeSet {
             && !self.tempo_map
             && !self.meter_map
             && !self.loop_range
+            && !self.project_replaced
     }
 
     /// 只报「哪个片段的音符变了」。下标是否同时失效由调用方按自己的语义决定。
@@ -48,6 +52,22 @@ impl ChangeSet {
                 clip,
                 selection_invalidated: false,
             }],
+            ..Default::default()
+        }
+    }
+
+    /// 撤销 / 重做：整份快照换入，片段内下标一律不可信。
+    pub fn replaced_everything(editor_clip: Option<ClipRef>) -> Self {
+        Self {
+            project_replaced: true,
+            notes: editor_clip
+                .map(|at| {
+                    vec![NoteChange {
+                        clip: at.clip,
+                        selection_invalidated: true,
+                    }]
+                })
+                .unwrap_or_default(),
             ..Default::default()
         }
     }

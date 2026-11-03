@@ -74,7 +74,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     // BPM：连续量，点一下就地输入。
     let bpm = format!(
         "{:.1}",
-        app.project.tempo.bpm_at(arranger_core::time::Tick::ZERO)
+        app.project().tempo.bpm_at(arranger_core::time::Tick::ZERO)
     )
     .trim_end_matches(".0")
     .to_owned();
@@ -93,7 +93,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
 
     // 拍号：分子（1–32）+ 分母（1/2/4/8/16/32）两个有限维度，走弹层。
     let ts_text = app
-        .project
+        .project()
         .meter
         .ts_at(arranger_core::time::Tick::ZERO)
         .to_string();
@@ -104,7 +104,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     x += 76.0 + 5.0;
 
     // 调性是有限选项（12 根音 × 大小调），所以是下拉不是输入框。
-    let key = Key::parse(&app.project.key);
+    let key = Key::parse(&app.project().key);
     let key_text = key.map(|key| key.label()).unwrap_or_else(|| "—".to_owned());
     let r = Rect::from_min_size(pos2(x, fy), Vec2::new(82.0, fh));
     if widgets::field(ui, r, "key", "调性", &key_text, FieldKind::Filled).clicked() {
@@ -130,7 +130,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         &mut x,
         "undo",
         Icon::Undo,
-        app.history.can_undo(),
+        app.session.can_undo(),
         TEXT_DIM,
     )
     .clicked()
@@ -142,7 +142,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         &mut x,
         "redo",
         Icon::Redo,
-        app.history.can_redo(),
+        app.session.can_redo(),
         TEXT_DIM,
     )
     .clicked()

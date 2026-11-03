@@ -102,10 +102,11 @@
   都走 Windows 的 `IFileOpenDialog`。最近位置、网络盘、搜索、类型过滤、无障碍是系统
   替我们做的，自绘一套追不上。不要再自绘文件浏览器。
 - **每个可见控件必须对应真实行为**；做不到就隐藏/删除，不能留假按钮、假数据、点了没反应的菜单。
-- **编辑入口只有一个**：编辑走 `ProjectEditor` 的语义方法（纯函数放 `edit/*`，返回 `ChangeSet`），
-  不要在绘制函数里直接改 `project`，不要自己 `push_undo` / `rebuild_audio`。
-  现状还没做到（31 个 `push_undo` 点、17 个 `rebuild_audio` 点），按 `docs/BASELINE_PLAN.md`
-  的 A/B/C 三段迁移；**新写的代码必须先满足这条**。
+- **编辑入口只有一个**：编辑走 `Session::apply`（纯函数放 `edit/*`，返回 `ChangeSet`），
+  UI 只读 `App::project()`；不要自己 `push_undo` / `rebuild_audio`，也不要直接改工程。
+  现状：7 个入口已迁（粘贴/删除音符、粘贴/再制/删除片段、增删轨道、轨道改名），
+  还剩 24 个 `push_undo` 点、12 个 `rebuild_audio` 点、30 处过渡期的 `project_mut()`，
+  按 `docs/BASELINE_PLAN.md` 的 B/C 两段收口；**新写的代码必须先满足这条**。
 - **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销。
   不要每帧压栈，也不要每帧克隆整份 `Project`（`Project` 里全是嵌套 `Vec`/`String`）。
 - **跨帧状态用稳定 ID**（`TrackId`/`ClipId`），不要存 `Vec` 下标；下标只在当帧命中测试与绘制里用。

@@ -372,7 +372,7 @@ pub fn key_menu(app: &mut App, ctx: &egui::Context) {
         below
     };
     let rect = Rect::from_min_size(pos2(anchor.left(), top), Vec2::new(width, height));
-    let current = Key::parse(&app.project.key);
+    let current = Key::parse(&app.project().key);
     let mut picked: Option<Option<Key>> = None;
 
     egui::Area::new(egui::Id::new("key_menu_area"))
@@ -523,7 +523,7 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
     };
     let rect = Rect::from_min_size(pos2(anchor.left(), top), Vec2::new(WIDTH, height));
 
-    let ts = app.project.meter.ts_at(Tick::ZERO);
+    let ts = app.project().meter.ts_at(Tick::ZERO);
     let id = egui::Id::new("time_sig_num");
     let mut draft = app.time_sig_text.clone();
     let mut num_commit = false;
