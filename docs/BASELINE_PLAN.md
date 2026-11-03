@@ -179,6 +179,15 @@ UI 不自己维护 ID → 下标规则；绘制与命中测试照旧用下标，
 | 删掉录音目标 | 停止录音；收尾按「目标不存在 → 丢弃预览 clip」处理 |
 | 解析不到 ID（旧文件/异常） | `None` + `trace!`，不 panic、不猜 |
 
+**撤销/重做要把编辑目标一起还原**（实机确认的期望）：删掉正在编辑的片段 → `Ctrl+Z`，
+卷帘必须回到恢复的那一块，而不是停在上一步退到的相邻块。做法是历史里存
+「工程 + 引用」成对的一层（`refs::Snapshot`），撤销时两者一起换回来。
+
+**但换回来之后必须再修一次**：旧快照里的引用可能指向当前工程里不存在的片段
+（比如那次编辑先压栈、后改数据），所以 `after_project_change` 一律跑
+`refs.repair()`——**不变量：`editor_clip` 要么是 `None`，要么指向存在的片段**。
+这条用 `undo_and_redo_never_leave_a_dangling_target` 固定住。
+
 ### A.3 时间换算接口冻结
 
 `MeterMap::position(tick) -> MusicalPosition { bar, beat, tick }` **已经有**（`core/time.rs:311`），
@@ -212,6 +221,9 @@ impl MeterMap {
 - `deleted_selection_falls_back_deterministically`（删当前片段 → 落到相邻块，不是第一块）；
 - `deleting_other_clip_keeps_editor_target`；
 - `undo_after_delete_keeps_editor_on_the_same_clip`（**这阶段的用户可见收益**：现在会漂）；
+- `undo_restores_the_editor_target_after_delete`（实机报过的那一步：唯一一块删掉再撤销）；
+- `undo_and_redo_never_leave_a_dangling_target`（来回按，目标要么指向存在的块要么是 `None`）；
+- `redo_brings_back_the_post_delete_state`；
 - `track_reorder_keeps_editor_target`；
 - `unresolved_ref_is_none_not_panic`；
 - `meter_bar_start_roundtrips_with_position`。
@@ -219,7 +231,7 @@ impl MeterMap {
 ### A.6 实机验收
 
 1. 删掉正在编辑的片段 → 卷帘切到相邻块，不是跳回第一块；
-2. 删掉后按 `Ctrl+Z` → 卷帘回到原片段（现在会漂到别的块）；
+2. 删掉后按 `Ctrl+Z` → 卷帘回到原片段（现在会漂到别的块）；连按 `Ctrl+Y/Z` 若干次也不许指空；
 3. 拖轨道排序 → 选中轨、卷帘、arm 都还指着同一轨。
 
 ### A.7 风险
@@ -960,7 +972,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | 阶段 | 状态 | 完成日期 | 备注 |
 |---|---|---|---|
 | P0 文档校准 | ✅ 已完成 | 2026-11-02 | 含 `storage.rs` 移出 `ui/`、新增 `gain.rs` |
-| A 引用 ID 化 | ⬜ 未开始 | | 先写测试 |
+| A 引用 ID 化 | 🚧 进行中 | | `editor_clip` 已迁；`selected_track`/`armed_track`/`record_clip` 待迁 |
 | B Session/ChangeSet | ⬜ 未开始 | | 四条路径先迁 |
 | C 手势事务 | ⬜ 未开始 | | 5 个手势 |
 | P1 工程长度 | ⬜ 未开始 | | 非破坏 |

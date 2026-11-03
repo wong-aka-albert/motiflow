@@ -17,6 +17,18 @@ pub struct TrackId(pub u64);
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClipId(pub u64);
 
+/// 指向一个片段：轨 + 片段两个稳定 ID。
+///
+/// **跨帧状态一律用它**（选中片段、卷帘编辑目标、录音目标）。`Vec` 下标只在
+/// 当帧命中测试与绘制里出现——删片段、撤销、排轨道顺序之后，下标会指向别人，
+/// 而 `ClipRef` 要么指回同一个片段，要么解析成 `None`。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ClipRef {
+    pub track: TrackId,
+    pub clip: ClipId,
+}
+
 /// 一轨使用什么音源。
 ///
 /// 轨道默认**没有**音源：新轨道、以及还没导入音色的工程都停在 [`Instrument::Unloaded`]，
@@ -126,6 +138,19 @@ impl Track {
     /// 有任意轨道 solo 时，只有 solo 轨可听。
     pub fn is_audible(&self, any_solo: bool) -> bool {
         !self.muted && (!any_solo || self.solo)
+    }
+
+    /// 按 `ClipId` 找片段下标。只给当帧命中/绘制用，不要存起来。
+    pub fn clip_index(&self, id: ClipId) -> Option<usize> {
+        self.clips.iter().position(|clip| clip.id == id)
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<&Clip> {
+        self.clips.iter().find(|clip| clip.id == id)
+    }
+
+    pub fn clip_mut(&mut self, id: ClipId) -> Option<&mut Clip> {
+        self.clips.iter_mut().find(|clip| clip.id == id)
     }
 }
 
@@ -447,6 +472,41 @@ impl Project {
     pub fn track_mut(&mut self, id: TrackId) -> Option<&mut Track> {
         self.tracks.iter_mut().find(|track| track.id == id)
     }
+
+    /// 轨道 ID → 下标。只有当帧命中/绘制/音频需要下标时才用，别存起来。
+    pub fn track_index(&self, id: TrackId) -> Option<usize> {
+        self.tracks.iter().position(|track| track.id == id)
+    }
+
+    pub fn clip(&self, at: ClipRef) -> Option<&Clip> {
+        self.track(at.track)?.clip(at.clip)
+    }
+
+    pub fn clip_mut(&mut self, at: ClipRef) -> Option<&mut Clip> {
+        self.track_mut(at.track)?.clip_mut(at.clip)
+    }
+
+    /// 片段引用 → `(轨道下标, 片段下标)`。
+    pub fn clip_index(&self, at: ClipRef) -> Option<(usize, usize)> {
+        let track_index = self.track_index(at.track)?;
+        let clip_index = self.tracks[track_index].clip_index(at.clip)?;
+        Some((track_index, clip_index))
+    }
+
+    /// 引用是否还指向存在的片段（不解下标，用于状态修正）。
+    pub fn has_clip(&self, at: ClipRef) -> bool {
+        self.clip(at).is_some()
+    }
+
+    /// 下标 → 片段引用：命中测试拿到下标之后，转成可跨帧保存的引用。
+    pub fn clip_ref(&self, track: usize, clip: usize) -> Option<ClipRef> {
+        let track = self.tracks.get(track)?;
+        let clip = track.clips.get(clip)?;
+        Some(ClipRef {
+            track: track.id,
+            clip: clip.id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -760,5 +820,63 @@ mod tests {
             length: Tick(0),
         };
         assert_eq!(note.end(), Tick(11));
+    }
+
+    #[test]
+    fn clip_ref_roundtrips_through_indices() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new(TrackId(7), "Piano", Instrument::Unloaded);
+        track
+            .clips
+            .push(Clip::new(ClipId(11), "A", Tick::ZERO, Tick(3840)));
+        track
+            .clips
+            .push(Clip::new(ClipId(12), "B", Tick(3840), Tick(3840)));
+        project.tracks.push(track);
+
+        let r = ClipRef {
+            track: TrackId(7),
+            clip: ClipId(12),
+        };
+        assert_eq!(project.clip_index(r), Some((0, 1)));
+        assert_eq!(project.clip_ref(0, 1), Some(r));
+        assert!(project.has_clip(r));
+    }
+
+    #[test]
+    fn clip_index_is_none_after_clip_removed() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Unloaded);
+        track
+            .clips
+            .push(Clip::new(ClipId(5), "A", Tick::ZERO, Tick(3840)));
+        project.tracks.push(track);
+        let r = ClipRef {
+            track: TrackId(1),
+            clip: ClipId(5),
+        };
+
+        project.tracks[0].clips.clear();
+        assert_eq!(project.clip_index(r), None, "删掉之后必须解析不出来");
+        assert!(project.clip(r).is_none());
+    }
+
+    #[test]
+    fn track_index_follows_reorder_instead_of_position() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        project
+            .tracks
+            .push(Track::new(TrackId(1), "A", Instrument::Unloaded));
+        project
+            .tracks
+            .push(Track::new(TrackId(2), "B", Instrument::Unloaded));
+        assert_eq!(project.track_index(TrackId(2)), Some(1));
+
+        project.tracks.swap(0, 1);
+        assert_eq!(
+            project.track_index(TrackId(2)),
+            Some(0),
+            "重排之后按 ID 找，下标自己跟着变"
+        );
     }
 }

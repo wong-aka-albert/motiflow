@@ -130,7 +130,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         &mut x,
         "undo",
         Icon::Undo,
-        !app.undo_stack.is_empty(),
+        app.history.can_undo(),
         TEXT_DIM,
     )
     .clicked()
@@ -142,7 +142,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         &mut x,
         "redo",
         Icon::Redo,
-        !app.redo_stack.is_empty(),
+        app.history.can_redo(),
         TEXT_DIM,
     )
     .clicked()

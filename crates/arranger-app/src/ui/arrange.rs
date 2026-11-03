@@ -712,11 +712,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip && resp.clicked() {
                 app.selected_track = Some(ti);
-                if app.editor_clip != (ti, ci) {
+                if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
                 }
-                app.editor_clip = (ti, ci);
+                app.set_editor_clip(ti, ci);
                 app.clear_note_selection();
                 app.note_draw = None;
                 app.status_hint = format!(
@@ -727,11 +727,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip && resp.double_clicked() {
                 app.selected_track = Some(ti);
-                if app.editor_clip != (ti, ci) {
+                if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
                 }
-                app.editor_clip = (ti, ci);
+                app.set_editor_clip(ti, ci);
                 app.editor_open = true;
                 app.note_draw = None;
                 app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
@@ -740,11 +740,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             // 右键只负责选中并弹出菜单，不直接删除。
             if !recording_clip && resp.secondary_clicked() {
                 app.selected_track = Some(ti);
-                if app.editor_clip != (ti, ci) {
+                if app.editor_index() != (ti, ci) {
                     app.editor_scroll_x = 0.0;
                     app.editor_pitch_offset = 0.0;
                 }
-                app.editor_clip = (ti, ci);
+                app.set_editor_clip(ti, ci);
                 app.clear_note_selection();
                 app.note_draw = None;
                 ui.ctx().request_repaint();
@@ -769,7 +769,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     .unwrap_or(ptr);
                 let mode = edge_grab(r, press.x).unwrap_or(super::NoteDragMode::Move);
                 app.push_undo();
-                app.editor_clip = (ti, ci);
+                app.set_editor_clip(ti, ci);
                 app.selected_track = Some(ti);
                 app.note_draw = None;
                 app.clip_drag = Some(super::ClipDrag {
@@ -1426,7 +1426,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
-    let (editor_ti, editor_ci) = app.editor_clip;
+    let (editor_ti, editor_ci) = app.editor_index();
     let recording_clip = app.recording && app.record_clip == Some((editor_ti, editor_ci));
     let mut header_rebuild = false;
     let p = ui.painter().with_clip_rect(rect);
@@ -1468,7 +1468,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let Some(track) = app.editor_track() else {
             return;
         };
-        let Some(clip) = track.clips.get(app.editor_clip.1) else {
+        let Some(clip) = track.clips.get(app.editor_index().1) else {
             return;
         };
         (

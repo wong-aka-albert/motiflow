@@ -328,6 +328,32 @@ impl MeterMap {
         }
         Tick((t.0 as f64 / grid as f64).round() as i64 * grid)
     }
+
+    /// 该 tick 所在小节的序号（0 起）。
+    ///
+    /// 新代码用这个，不要再写 `tick / bar_ticks`——拍号变化点上线后，
+    /// "一小节多少 tick" 会随位置变。
+    pub fn bar_index_at(&self, t: Tick) -> i64 {
+        self.position(t).bar
+    }
+
+    /// 小节序号 → 该小节起点的 tick。
+    ///
+    /// 段表里每段自带 `start_bar`，所以拍号变化后编号仍然连续。
+    pub fn bar_start(&self, bar: i64) -> Tick {
+        let seg = self
+            .segs
+            .iter()
+            .rev()
+            .find(|seg| seg.start_bar <= bar)
+            .unwrap_or(&self.segs[0]);
+        Tick(seg.start.0 + (bar - seg.start_bar) * seg.ts.ticks_per_bar())
+    }
+
+    /// 该 tick 所在小节有多少 tick（拍号变化后与全局 `ts_at(0)` 不同）。
+    pub fn ticks_per_bar_at(&self, t: Tick) -> i64 {
+        self.ts_at(t).ticks_per_bar()
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +477,20 @@ mod tests {
         assert_eq!(map.snap(Tick(370), sixteenth), Tick(480));
         // grid=0 是关闭吸附
         assert_eq!(map.snap(Tick(371), 0), Tick(371));
+    }
+
+    #[test]
+    fn bar_start_roundtrips_with_position() {
+        // 6/8：一拍 480、一小节 2880，和 4/4 不同，正好能验证换算没写死。
+        let map = MeterMap::constant(TimeSignature::new(6, 8));
+        assert_eq!(map.ticks_per_bar_at(Tick::ZERO), 2880);
+        for bar in 0..8 {
+            let start = map.bar_start(bar);
+            assert_eq!(map.bar_index_at(start), bar, "bar {bar} 起点反解不回去");
+            assert_eq!(start, Tick(bar * 2880));
+        }
+        // 小节中间：还是同一小节，但位置换算要知道偏移。
+        assert_eq!(map.bar_index_at(Tick(2880 + 500)), 1);
+        assert_eq!(map.position(Tick(2880 + 500)).beat, 1);
     }
 }

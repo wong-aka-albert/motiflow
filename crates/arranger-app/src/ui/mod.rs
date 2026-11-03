@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::refs::{EditorRefs, History};
 use crate::storage;
 
 use arranger_audio::{
@@ -295,7 +296,8 @@ pub struct App {
     pub editor_h: f32,
     pub editor_zoom_x: f32,
     pub editor_zoom_y: f32,
-    pub editor_clip: (usize, usize),
+    /// 跨帧引用（选中轨 / 编辑片段 / 录音目标 / 音符选择）。**存 ID，不存下标**。
+    pub refs: EditorRefs,
     /// 钢琴卷帘的水平/垂直视口偏移（水平单位像素，垂直单位半音）。
     pub editor_scroll_x: f32,
     pub editor_pitch_offset: f32,
@@ -366,9 +368,9 @@ pub struct App {
     /// 只用于编排区/钢琴卷帘实时显示。停止时原地收尾，不重复创建。
     pub record_clip: Option<(usize, usize)>,
 
-    /// 编辑与撤销。
-    pub undo_stack: Vec<core::Project>,
-    pub redo_stack: Vec<core::Project>,
+    /// 编辑与撤销。历史里存的是「工程 + 编辑目标」成对的一层：
+    /// 撤掉一次删除，卷帘要回到被恢复的那一块（实机确认过的期望）。
+    pub history: History,
     /// 卷帘里选中的音符（片段内下标，升序）。多选是常态：画鼓、改和弦力度、
     /// 整段挪动都要一次动一批，所以从一开始就用集合而不是 `Option<usize>`。
     pub selected_notes: BTreeSet<usize>,
@@ -571,6 +573,10 @@ impl App {
             audio.engine.set_monitor_track(monitor_track);
         }
 
+        // A 阶段：编辑目标先改成稳定引用（其余跨帧状态下一步再搬进 `refs`）。
+        let mut refs = EditorRefs::with_editor_clip(project.clip_ref(2, 0));
+        refs.refresh(&project);
+
         let mut status_hint = match (&audio_error, &audio) {
             (Some(err), _) => format!("音频未启动：{err}"),
             (None, Some(audio)) => {
@@ -642,7 +648,7 @@ impl App {
             editor_h: theme::EDITOR_H,
             editor_zoom_x: 30.0,
             editor_zoom_y: 10.0,
-            editor_clip: (2, 0),
+            refs,
             editor_scroll_x: 0.0,
             editor_pitch_offset: 0.0,
             editor_pitch_anchor: 48,
@@ -682,8 +688,7 @@ impl App {
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
             record_clip: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            history: History::default(),
             selected_notes: BTreeSet::new(),
             note_drag: None,
             note_draw: None,
@@ -916,7 +921,7 @@ impl App {
         // 避免一次按键同时删掉音符和整个片段。
         if delete && !self.recording && !ctx.text_edit_focused() && !self.note_selected_in_editor()
         {
-            let (track, clip) = self.editor_clip;
+            let (track, clip) = self.editor_index();
             self.delete_clip_at(track, clip);
         }
         // F2 改选中轨道的名字（轨道菜单里也挂了同一个入口）。
@@ -954,8 +959,8 @@ impl App {
     fn editor_note_count(&self) -> usize {
         self.project
             .tracks
-            .get(self.editor_clip.0)
-            .and_then(|track| track.clips.get(self.editor_clip.1))
+            .get(self.editor_index().0)
+            .and_then(|track| track.clips.get(self.editor_index().1))
             .map_or(0, |clip| clip.notes.len())
     }
 
@@ -1006,7 +1011,7 @@ impl App {
     /// 复制音符会把片段剪贴板清空：两个剪贴板同时有内容时，Ctrl+V 粘哪个
     /// 只能靠猜，不如让「最后一次复制」说了算。
     pub fn copy_notes(&mut self) -> bool {
-        let (track_index, clip_index) = self.editor_clip;
+        let (track_index, clip_index) = self.editor_index();
         let indices = self.selected_note_indices();
         if indices.is_empty() {
             self.status_hint = "没有选中音符".to_owned();
@@ -1048,7 +1053,7 @@ impl App {
             self.status_hint = "剪贴板是空的".to_owned();
             return false;
         }
-        let (track_index, clip_index) = self.editor_clip;
+        let (track_index, clip_index) = self.editor_index();
         let bar_ticks = data::bar_ticks(&self.project);
         let playhead_ticks = (self.playhead * bar_ticks as f32).round() as i64;
         let Some(clip) = self
@@ -1111,11 +1116,12 @@ impl App {
             return 0;
         }
         self.push_undo();
+        let (editor_track, editor_clip) = self.editor_index();
         if let Some(clip) = self
             .project
             .tracks
-            .get_mut(self.editor_clip.0)
-            .and_then(|track| track.clips.get_mut(self.editor_clip.1))
+            .get_mut(editor_track)
+            .and_then(|track| track.clips.get_mut(editor_clip))
         {
             for index in indices.iter().rev() {
                 if *index < clip.notes.len() {
@@ -1132,7 +1138,7 @@ impl App {
 
     /// 复制当前编辑的片段。返回是否真的复制了。
     pub fn copy_clip(&mut self) -> bool {
-        let (track_index, clip_index) = self.editor_clip;
+        let (track_index, clip_index) = self.editor_index();
         let Some(original) = self
             .project
             .tracks
@@ -1162,7 +1168,7 @@ impl App {
 
     /// 再制当前片段：紧跟在它（或者它后面那个片段）之前。
     pub fn duplicate_clip(&mut self) -> bool {
-        let (track_index, clip_index) = self.editor_clip;
+        let (track_index, clip_index) = self.editor_index();
         let Some(source) = self
             .project
             .tracks
@@ -1195,7 +1201,7 @@ impl App {
             return false;
         }
         let track_index = self
-            .editor_clip
+            .editor_index()
             .0
             .min(self.project.tracks.len().saturating_sub(1));
         let bar_ticks = data::bar_ticks(&self.project);
@@ -1210,7 +1216,7 @@ impl App {
         self.push_undo();
         self.project.tracks[track_index].clips.push(clip);
         let index = self.project.tracks[track_index].clips.len() - 1;
-        self.editor_clip = (track_index, index);
+        self.set_editor_clip(track_index, index);
         self.selected_track = Some(track_index);
         self.rebuild_audio();
         self.status_hint = hint.to_owned();
@@ -1240,18 +1246,18 @@ impl App {
                 self.record_clip = Some((record_track, record_index - 1));
             }
         }
-        let (editor_track, editor_clip) = self.editor_clip;
+        let (editor_track, editor_clip) = self.editor_index();
         if editor_track == track {
             if editor_clip == clip {
                 // 删的是当前编辑的片段：让后面的片段顶上，没有就落到最后一个。
                 let remaining = self.project.tracks[track].clips.len();
-                self.editor_clip = (track, clip.min(remaining.saturating_sub(1)));
+                self.set_editor_clip(track, clip.min(remaining.saturating_sub(1)));
                 self.clear_note_selection();
                 self.note_drag = None;
                 self.note_draw = None;
             } else if editor_clip > clip {
                 // 删的是本轨更靠前的片段，选中索引跟着前移。
-                self.editor_clip = (editor_track, editor_clip - 1);
+                self.set_editor_clip(editor_track, editor_clip - 1);
             }
         }
         self.clip_drag = None;
@@ -1676,7 +1682,7 @@ impl App {
         track.clips.push(clip);
         let clip_index = track.clips.len() - 1;
         self.record_clip = Some((index, clip_index));
-        self.editor_clip = (index, clip_index);
+        self.set_editor_clip(index, clip_index);
         self.editor_open = true;
         self.editor_scroll_x = 0.0;
         self.editor_pitch_offset = 0.0;
@@ -1770,10 +1776,8 @@ impl App {
                 && ci < track.clips.len()
             {
                 track.clips.remove(ci);
-                if self.editor_clip == (ti, ci) {
-                    self.editor_clip = (ti, track.clips.len().saturating_sub(1));
-                }
             }
+            self.repair_refs();
             self.status_hint = "录音停止：没有收到音符".to_owned();
             self.rebuild_audio();
             return;
@@ -1804,7 +1808,7 @@ impl App {
             (index, track.clips.len() - 1)
         };
         self.selected_track = Some(ti);
-        self.editor_clip = (ti, ci);
+        self.set_editor_clip(ti, ci);
         self.editor_open = true;
         self.clear_note_selection();
         self.note_draw = None;
@@ -1820,31 +1824,23 @@ impl App {
     }
 
     pub fn push_undo(&mut self) {
-        self.undo_stack.push(self.project.clone());
-        if self.undo_stack.len() > 64 {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
+        self.history.push(&self.project, &self.refs);
     }
 
     pub fn undo(&mut self) {
-        let Some(previous) = self.undo_stack.pop() else {
+        if !self.history.undo(&mut self.project, &mut self.refs) {
             self.status_hint = "没有可撤销的操作".to_owned();
             return;
-        };
-        self.redo_stack.push(self.project.clone());
-        self.project = previous;
+        }
         self.after_project_change();
         self.status_hint = "已撤销".to_owned();
     }
 
     pub fn redo(&mut self) {
-        let Some(next) = self.redo_stack.pop() else {
+        if !self.history.redo(&mut self.project, &mut self.refs) {
             self.status_hint = "没有可重做的操作".to_owned();
             return;
-        };
-        self.undo_stack.push(self.project.clone());
-        self.project = next;
+        }
         self.after_project_change();
         self.status_hint = "已重做".to_owned();
     }
@@ -1853,16 +1849,9 @@ impl App {
         self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
-        let (track, clip) = self.editor_clip;
-        let valid = self
-            .project
-            .tracks
-            .get(track)
-            .and_then(|track| track.clips.get(clip))
-            .is_some();
-        if !valid {
-            self.editor_clip = (0, 0);
-        }
+        // 撤销/重做换进来的引用可能是旧快照里的：解析不到就按统一规则回退，
+        // 保证编辑目标永远不悬空。
+        self.repair_refs();
         if let Some(index) = self.selected_track
             && index >= self.project.tracks.len()
         {
@@ -2066,8 +2055,8 @@ impl App {
     fn replace_project(&mut self, path: Option<PathBuf>) {
         self.saved_project = self.project.clone();
         self.project_path = path;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.history.clear();
+
         self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
@@ -2086,7 +2075,9 @@ impl App {
         self.playhead = 0.0;
         self.selected_track = (!self.project.tracks.is_empty()).then_some(0);
         self.armed_track = self.project.tracks.iter().position(|track| track.armed);
-        self.editor_clip = (0, 0);
+        // 换了工程：编辑目标从第一块重新起算，别让它指向上一个工程的 ID。
+        self.refs = EditorRefs::with_editor_clip(self.project.clip_ref(0, 0));
+        self.refs.refresh(&self.project);
         self.editor_open = self
             .project
             .tracks
@@ -2579,27 +2570,8 @@ impl App {
         let len = self.project.tracks.len();
         self.track_heads.truncate(len);
         self.selected_track = shift_after_remove(index, self.selected_track, len);
-        let (editor_track, editor_clip) = self.editor_clip;
-        self.editor_clip = (
-            shift_after_remove(index, Some(editor_track), len).unwrap_or(0),
-            editor_clip,
-        );
-        if self.editor_clip.0 >= len {
-            self.editor_clip.0 = len.saturating_sub(1);
-        }
-        // 被删轨道正好是当前编辑的那条：片段下标可能越界，夹到新轨道里。
-        let clip_count = self
-            .project
-            .tracks
-            .get(self.editor_clip.0)
-            .map(|track| track.clips.len())
-            .unwrap_or(0);
-        if self.editor_clip.1 >= clip_count {
-            self.editor_clip.1 = clip_count.saturating_sub(1);
-        }
-        if self.editor_track().is_none() {
-            self.editor_clip.1 = 0;
-        }
+        // 编辑目标是稳定引用：轨道没了由 repair 统一回退，不再手工搬下标。
+        self.repair_refs();
         self.editor_open = self
             .project
             .tracks
@@ -2869,12 +2841,43 @@ impl App {
     }
 
     pub fn editor_clip(&self) -> Option<&core::Clip> {
-        let (ti, ci) = self.editor_clip;
+        let (ti, ci) = self.editor_index();
         self.project.tracks.get(ti)?.clips.get(ci)
     }
 
+    /// 当前编辑片段的 `(轨, 片段)` 下标。
+    ///
+    /// **只在当帧用**：命中测试、绘制、读音符。跨帧保存的是 `refs.editor_clip`。
+    /// 没有可编辑片段时返回 `(0, 0)`（旧行为），调用方必须再用 `.get()` 兜底。
+    pub fn editor_index(&self) -> (usize, usize) {
+        self.refs
+            .editor_clip
+            .and_then(|at| self.project.clip_index(at))
+            .unwrap_or((0, 0))
+    }
+
+    /// 设置编辑目标：传当帧拿到的下标，内部转成稳定引用。
+    pub fn set_editor_clip(&mut self, track: usize, clip: usize) {
+        self.refs.editor_clip = self.project.clip_ref(track, clip);
+        self.refs.refresh(&self.project);
+    }
+
+    /// 修一次跨帧引用：删片段 / 删轨 / 撤销之后调用，每帧开头也顺手修一次。
+    ///
+    /// 编辑目标换了对象就清掉音符选择和手势状态——片段内下标对新片段没有意义。
+    fn repair_refs(&mut self) {
+        let before = self.refs.editor_clip;
+        self.refs.repair(&self.project);
+        if self.refs.editor_clip != before {
+            self.clear_note_selection();
+            self.note_drag = None;
+            self.note_draw = None;
+        }
+        self.refs.refresh(&self.project);
+    }
+
     pub fn editor_track(&self) -> Option<&core::Track> {
-        self.project.tracks.get(self.editor_clip.0)
+        self.project.tracks.get(self.editor_index().0)
     }
 
     fn window_resize(&self, ctx: &egui::Context) {
@@ -3089,6 +3092,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        // 跨帧引用每帧修一次：删片段/删轨/撤销之后，编辑目标自动落到相邻块。
+        self.repair_refs();
         // 标题只在变化时发：send_viewport_cmd 内部会 request_repaint，
         // 每帧发一次就等于界面永远不停帧（空闲 CPU 就是这么烧起来的）。
         let title = self.window_title();

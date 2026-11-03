@@ -8,6 +8,7 @@ mod dialogs;
 mod gain;
 mod library;
 mod midi;
+mod refs;
 mod storage;
 mod ui;
 
