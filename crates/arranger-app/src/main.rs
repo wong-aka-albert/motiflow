@@ -5,6 +5,7 @@
 
 mod demo;
 mod dialogs;
+mod edit;
 mod gain;
 mod library;
 mod midi;

@@ -1,0 +1,178 @@
+//! 纯编辑函数：只改工程，别的事一概不做。
+//!
+//! 三条硬规矩（`docs/BASELINE_PLAN.md` B.3）：
+//!
+//! 1. **不压撤销、不改选择、不碰音频、不写状态栏**——那些是调用方的事；
+//! 2. 目标不存在 / 越界 / 重叠 → [`EditError`]，不静默返回 `false`；
+//!    `EditError` 的 `Display` 就是给用户看的那句话，UI 不再写 match 表；
+//! 3. 返回的 [`ChangeSet`] 必须与实际改动一致——它描述**事实**，不描述策略
+//!    （没有 `ClearSelection` / `RebuildAudio` 这种指令）。
+//!
+//! 出错时函数保证不改工程（先校验、后动手），上层再拿工作副本兜一层。
+
+use std::fmt;
+
+use arranger_core::project::{ClipId, ClipRef, TrackId};
+
+pub mod clips;
+pub mod notes;
+pub mod tracks;
+
+/// 一次编辑实际改了哪些东西。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub notes: Vec<NoteChange>,
+    pub clips: Vec<ClipChange>,
+    pub tracks: Vec<TrackChange>,
+    pub project_length: bool,
+    pub tempo_map: bool,
+    pub meter_map: bool,
+    pub loop_range: bool,
+}
+
+impl ChangeSet {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+            && self.clips.is_empty()
+            && self.tracks.is_empty()
+            && !self.project_length
+            && !self.tempo_map
+            && !self.meter_map
+            && !self.loop_range
+    }
+
+    /// 只报「哪个片段的音符变了」。下标是否同时失效由调用方按自己的语义决定。
+    pub fn notes_changed(clip: ClipId) -> Self {
+        Self {
+            notes: vec![NoteChange {
+                clip,
+                selection_invalidated: false,
+            }],
+            ..Default::default()
+        }
+    }
+}
+
+/// 音符变化。**只有下标确实失效时才 push**——没失效就不出现，
+/// 免得每个编辑函数都要判一次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteChange {
+    pub clip: ClipId,
+    /// 片段内下标已经不能代表原来选中的那批音符（删除 / 撤销换快照）。
+    pub selection_invalidated: bool,
+}
+
+/// 片段变化。**只列现在真会报的种类**——没实现的动作不在这里占位，
+/// 免得读代码的人以为早就有增量同步了。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipChange {
+    Added { at: ClipRef },
+    Removed { from: ClipRef },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackChange {
+    Added { id: TrackId },
+    Removed { id: TrackId },
+    Renamed { id: TrackId },
+}
+
+/// 编辑失败。`Display` 直接是状态栏里那句话。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// 片段没了（撤销 / 别的窗口改过 / 调用方算错了下标）。
+    ClipMissing(ClipRef),
+    TrackMissing(TrackId),
+    /// 片段内下标越界，`index` 是第一个越界的那个。
+    NoteOutOfRange {
+        at: ClipRef,
+        index: usize,
+    },
+    /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
+    DuplicateClipId(ClipId),
+    DuplicateTrackId(TrackId),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClipMissing(at) => write!(f, "片段已不存在（{}:{}）", at.track.0, at.clip.0),
+            Self::TrackMissing(id) => write!(f, "轨道已不存在（{}）", id.0),
+            Self::NoteOutOfRange { at, index } => write!(
+                f,
+                "音符下标越界（{}:{} 上第 {index} 个）",
+                at.track.0, at.clip.0
+            ),
+            Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
+            Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// 测试用的小工具：造一个带轨和片段的工程。
+#[cfg(test)]
+pub(crate) mod testing {
+    use arranger_core::project::{Clip, ClipId, ClipRef, Instrument, Project, Track, TrackId};
+    use arranger_core::time::{Tick, TimeSignature};
+
+    /// 一条轨，每块片段 1 小节、首尾相接。
+    pub fn project_with(track: TrackId, clips: &[ClipId]) -> Project {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut t = Track::new(track, "T", Instrument::Unloaded);
+        for (index, id) in clips.iter().enumerate() {
+            t.clips
+                .push(Clip::new(*id, "c", Tick(index as i64 * 3840), Tick(3840)));
+        }
+        project.tracks.push(t);
+        project
+    }
+
+    pub fn at(track: TrackId, clip: ClipId) -> ClipRef {
+        ClipRef { track, clip }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_changeset_reports_empty() {
+        assert!(ChangeSet::default().is_empty());
+    }
+
+    #[test]
+    fn notes_changed_is_not_empty_but_keeps_selection_flag_off() {
+        let changes = ChangeSet::notes_changed(ClipId(1));
+        assert!(!changes.is_empty());
+        assert_eq!(
+            changes.notes,
+            vec![NoteChange {
+                clip: ClipId(1),
+                selection_invalidated: false
+            }]
+        );
+    }
+
+    #[test]
+    fn display_is_a_sentence_for_the_status_bar() {
+        let at = ClipRef {
+            track: TrackId(2),
+            clip: ClipId(7),
+        };
+        assert_eq!(
+            EditError::ClipMissing(at).to_string(),
+            "片段已不存在（2:7）"
+        );
+        assert_eq!(
+            EditError::TrackMissing(TrackId(3)).to_string(),
+            "轨道已不存在（3）"
+        );
+        assert_eq!(
+            EditError::NoteOutOfRange { at, index: 4 }.to_string(),
+            "音符下标越界（2:7 上第 4 个）"
+        );
+    }
+}
