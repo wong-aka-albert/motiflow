@@ -9,9 +9,10 @@
 
 use eframe::egui::{self, Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::storage;
 use crate::ui::theme::*;
 use crate::ui::widgets;
-use crate::ui::{App, data, storage};
+use crate::ui::{App, data};
 
 const WIDTH: f32 = 452.0;
 const PAD: f32 = 14.0;

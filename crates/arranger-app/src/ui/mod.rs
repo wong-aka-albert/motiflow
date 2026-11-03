@@ -12,7 +12,6 @@ mod arrange;
 mod chrome;
 pub(crate) mod data;
 mod icons;
-pub(crate) mod storage;
 mod theme;
 mod trace;
 mod widgets;
@@ -20,6 +19,8 @@ mod widgets;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::storage;
 
 use arranger_audio::{
     Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,

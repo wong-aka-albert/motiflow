@@ -5,8 +5,10 @@
 
 mod demo;
 mod dialogs;
+mod gain;
 mod library;
 mod midi;
+mod storage;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -157,8 +159,8 @@ fn print_output_devices() {
 /// 打印已导入的音源。排查「浏览器里为什么没有我的音色」时先跑这个：
 /// 音源必须先导入（文件 → 导入音源…）才会进列表。
 fn print_patches() {
-    let registry = ui::storage::Registry::load();
-    println!("登记表: {}", ui::storage::instruments_file().display());
+    let registry = storage::Registry::load();
+    println!("登记表: {}", storage::instruments_file().display());
     if registry.is_empty() {
         println!("还没有导入音源：UI 里 文件 → 导入音源…，或把 .sfz 路径写进上面的文件。");
         return;
@@ -240,7 +242,7 @@ fn run_headless(cli: Cli) {
     let d = demo::build(cli.sfz.clone());
     let project = &d.project;
     print_project(project, &d.sfz_path);
-    let gains = ui::storage::Registry::load().engine_gains();
+    let gains = storage::Registry::load().engine_gains();
 
     println!("正在加载音源并打开输出设备…（大钢琴库可能需要几秒）");
     let engine = match Engine::new(

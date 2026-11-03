@@ -2,9 +2,10 @@
 
 use eframe::egui::{Align2, CornerRadius, Rect, Sense, Ui, Vec2};
 
+use crate::storage;
 use crate::ui::theme::*;
 use crate::ui::widgets;
-use crate::ui::{App, data, storage};
+use crate::ui::{App, data};
 
 pub fn statusbar(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();

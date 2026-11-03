@@ -46,16 +46,6 @@ pub fn default_dir() -> PathBuf {
     exe_dir.join("projects")
 }
 
-pub fn default_file(dir: &Path, name: &str) -> PathBuf {
-    let name = name.trim();
-    let name = if name.is_empty() {
-        "未命名工程"
-    } else {
-        name
-    };
-    dir.join(format!("{name}.{EXTENSION}"))
-}
-
 /// 补上默认扩展名，避免用户输入 `demo` 时存成无后缀文件。
 pub fn with_extension(path: &Path) -> PathBuf {
     if path.extension().is_some_and(|ext| ext == EXTENSION) {
@@ -147,25 +137,6 @@ pub fn load(path: &Path) -> Result<Project, String> {
     Ok(project)
 }
 
-/// 列出目录下可打开的工程文件，按文件名排序。
-pub fn list(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == EXTENSION)
-        })
-        .collect();
-    files.sort();
-    files
-}
-
 /// 尽量把路径变成绝对路径，避免从不同 cwd 启动时最近列表出现「同名不同文件」。
 pub fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -247,7 +218,7 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
 /// （不然文件里会出现 `5.9999847` 这种）。
 fn round_tenth(db: f32) -> f32 {
     let db = if db.is_finite() { db } else { 0.0 };
-    let clamped = db.clamp(super::data::GAIN_MIN_DB, super::data::GAIN_MAX_DB);
+    let clamped = db.clamp(crate::gain::GAIN_MIN_DB, crate::gain::GAIN_MAX_DB);
     (clamped * 10.0).round() / 10.0
 }
 
@@ -366,7 +337,7 @@ impl Registry {
 
     /// 某个音源的校准增益（线性）。没登记过按 0 dB 处理。
     pub fn gain_of(&self, path: &Path) -> f32 {
-        super::data::db_to_gain(self.gain_db_of(path).unwrap_or(0.0))
+        crate::gain::db_to_gain(self.gain_db_of(path).unwrap_or(0.0))
     }
 
     /// 一条轨道应该用多大的增益（线性）：认它的音源路径，没挂音源按 1.0。
@@ -381,7 +352,7 @@ impl Registry {
     pub fn engine_gains(&self) -> arranger_audio::InstrumentGains {
         let mut gains = arranger_audio::InstrumentGains::new();
         for entry in &self.entries {
-            gains.insert(entry.path.clone(), super::data::db_to_gain(entry.gain_db));
+            gains.insert(entry.path.clone(), crate::gain::db_to_gain(entry.gain_db));
         }
         gains
     }
@@ -598,7 +569,6 @@ mod tests {
         save(&sample_project(), &path).unwrap();
         let expected = dir.join("nested/demo.arranger");
         assert!(expected.is_file());
-        assert!(list(&dir.join("nested")).contains(&expected));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -773,11 +743,11 @@ mod tests {
 
         let loaded = Registry::load_from(&file);
         assert_eq!(loaded.gain_db_of(&path), Some(18.0));
-        assert!((loaded.gain_of(&path) - crate::ui::data::db_to_gain(18.0)).abs() < 1e-5);
+        assert!((loaded.gain_of(&path) - crate::gain::db_to_gain(18.0)).abs() < 1e-5);
 
         let mut loaded = loaded;
         loaded.set_gain(&path, 999.0);
-        assert_eq!(loaded.gain_db_of(&path), Some(crate::ui::data::GAIN_MAX_DB));
+        assert_eq!(loaded.gain_db_of(&path), Some(crate::gain::GAIN_MAX_DB));
         // 没登记的音源没有增益，但按 0 dB 用。
         assert_eq!(loaded.gain_db_of(&dir.join("nope.sfz")), None);
         assert_eq!(loaded.gain_of(&dir.join("nope.sfz")), 1.0);
