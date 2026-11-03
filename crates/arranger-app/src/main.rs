@@ -3,6 +3,7 @@
 //! 默认开图形界面；加 `--headless` 则只跑音频链路并在控制台打印播放头，
 //! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
 
+mod audio_controller;
 mod demo;
 mod dialogs;
 mod edit;

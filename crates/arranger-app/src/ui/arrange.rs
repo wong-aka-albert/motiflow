@@ -1297,39 +1297,19 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.begin_section_rename(index);
         ui.ctx().request_repaint();
     }
-    if let Some(index) = delete_section {
-        let name = app
-            .project()
-            .sections
-            .get(index)
-            .map(|sec| sec.name.clone())
-            .unwrap_or_default();
-        app.push_undo();
-        if app.project_mut().remove_section(index) {
-            app.inline_edit = None;
-            app.marker_drag = None;
-            app.status_hint = format!("已删除段落：{name}（Ctrl+Z 可撤销）");
-            ui.ctx().request_repaint();
-        }
+    if let Some(index) = delete_section
+        && app.delete_section_at(index).is_some()
+    {
+        ui.ctx().request_repaint();
     }
     if let Some(index) = edit_chord {
         app.begin_chord_edit(index);
         ui.ctx().request_repaint();
     }
-    if let Some(index) = delete_chord {
-        let symbol = app
-            .project()
-            .chords
-            .get(index)
-            .map(|chord| chord.symbol.clone())
-            .unwrap_or_default();
-        app.push_undo();
-        if app.project_mut().remove_chord(index) {
-            app.inline_edit = None;
-            app.marker_drag = None;
-            app.status_hint = format!("已删除和弦：{symbol}（Ctrl+Z 可撤销）");
-            ui.ctx().request_repaint();
-        }
+    if let Some(index) = delete_chord
+        && app.delete_chord_at(index).is_some()
+    {
+        ui.ctx().request_repaint();
     }
     if let Some(bar_index) = add_section_at {
         let ticks_per_bar = data::bar_ticks(app.project()).max(1);
@@ -1345,8 +1325,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.status_hint = format!("第 {} 小节已经有段落了", bar_index + 1);
         } else {
             let name = format!("段落 {}", app.project().sections.len() + 1);
-            app.push_undo();
-            match app.project_mut().add_section(at, name) {
+            match app.add_section_at(at, &name) {
                 Some(index) => {
                     super::trace::trace(format!("section: 新建于第 {} 小节", bar_index + 1));
                     // 新块这一帧还没画过，`section_rects` 里没有它；
@@ -1376,10 +1355,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         } else if overlaps {
             app.status_hint = format!("第 {} 小节已经有和弦了", bar_index + 1);
         } else {
-            app.push_undo();
             // 先放一个占位符号：空字符串的块在编排区上完全看不见，
             // 用户会以为「点了没反应」。输入框打开时原文是全选的，直接打就替换掉了。
-            match app.project_mut().add_chord(at, Tick(ticks_per_bar), "?") {
+            match app.add_chord_at(at, Tick(ticks_per_bar), "?") {
                 Some(index) => {
                     super::trace::trace(format!("chord: 新建于第 {} 小节", bar_index + 1));
                     let left = lane_left + bar_index as f32 * bar - app.scroll_x;

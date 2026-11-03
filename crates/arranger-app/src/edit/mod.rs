@@ -15,7 +15,9 @@ use std::fmt;
 use arranger_core::project::{ClipId, ClipRef, TrackId};
 
 pub mod clips;
+pub mod markers;
 pub mod notes;
+pub mod project;
 pub mod tracks;
 
 /// 一次编辑实际改了哪些东西。
@@ -28,6 +30,12 @@ pub struct ChangeSet {
     pub tempo_map: bool,
     pub meter_map: bool,
     pub loop_range: bool,
+    /// 调性文本变了。不进引擎，只影响显示和存盘。
+    pub key: bool,
+    /// 段落标记变了。音频侧不关心，但占用撤销、要存盘。
+    pub sections: bool,
+    /// 和弦标记变了。同上。
+    pub chords: bool,
     /// 整份工程被换掉了（撤销 / 重做换快照）。增量描述不再成立，
     /// 音频侧只能整份重建。
     pub project_replaced: bool,
@@ -42,6 +50,9 @@ impl ChangeSet {
             && !self.tempo_map
             && !self.meter_map
             && !self.loop_range
+            && !self.key
+            && !self.sections
+            && !self.chords
             && !self.project_replaced
     }
 
@@ -92,9 +103,19 @@ pub enum ClipChange {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackChange {
-    Added { id: TrackId },
-    Removed { id: TrackId },
-    Renamed { id: TrackId },
+    Added {
+        id: TrackId,
+    },
+    Removed {
+        id: TrackId,
+    },
+    Renamed {
+        id: TrackId,
+    },
+    /// 换了音源。引擎必须重载这一轨的采样器，所以算结构变化。
+    InstrumentChanged {
+        id: TrackId,
+    },
 }
 
 /// 编辑失败。`Display` 直接是状态栏里那句话。
@@ -111,6 +132,16 @@ pub enum EditError {
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
     DuplicateTrackId(TrackId),
+    /// 速度不是有限数（NaN / inf）。
+    InvalidTempo,
+    /// 拍号非法（分子 0、分母不是 2 的幂……见 `TimeSignature::is_valid`）。
+    InvalidTimeSignature,
+    /// 这个位置放不下段落标记（越界，或这一小节已经有段落）。
+    AddSectionRejected,
+    /// 这个位置放不下和弦（越界或和已有和弦叠上了）。
+    AddChordRejected,
+    SectionMissing(usize),
+    ChordMissing(usize),
 }
 
 impl fmt::Display for EditError {
@@ -125,6 +156,12 @@ impl fmt::Display for EditError {
             ),
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
             Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
+            Self::InvalidTempo => write!(f, "速度必须是有限数"),
+            Self::InvalidTimeSignature => write!(f, "拍号不合法"),
+            Self::AddSectionRejected => write!(f, "这个位置放不下段落标记"),
+            Self::AddChordRejected => write!(f, "这个位置放不下和弦（越界或已有一块）"),
+            Self::SectionMissing(index) => write!(f, "段落标记已不存在（第 {index} 个）"),
+            Self::ChordMissing(index) => write!(f, "和弦标记已不存在（第 {index} 个）"),
         }
     }
 }

@@ -29,7 +29,7 @@ use arranger_audio::{
     Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,
 };
 use arranger_core::project::{self as core, TrackId};
-use arranger_core::time::{BPM_MAX, BPM_MIN, MeterMap, PPQ, Tick, TimeSignature, parse_bpm};
+use arranger_core::time::{PPQ, Tick, TimeSignature, parse_bpm};
 use eframe::egui::{self, Frame, Ui};
 
 use crate::midi::{LiveRelay, MidiState};
@@ -331,6 +331,8 @@ pub struct App {
     pub time_sig_text: String,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
+    /// 本帧有待重建的音频（同一帧多次结构编辑只重建一次，帧末执行）。
+    audio_pending_rebuild: bool,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -657,6 +659,7 @@ impl App {
             time_sig_popup: None,
             time_sig_text: String::new(),
             audio_stale: false,
+            audio_pending_rebuild: false,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -1815,12 +1818,57 @@ impl App {
         );
     }
 
-    /// 编辑落地之后：按 `ChangeSet` 决定怎么同步音频。
+    /// 编辑落地之后：把事实交给音频侧，由它决定做多大动作。
     ///
-    /// 现在只有「改没改」一档：非空就重建。B.7 交给 `AudioController`
-    /// 按条目种类决定（重建 / 单轨替换 / 只改混音）。
+    /// 重建只排队、不立刻做——同一帧里连做几次结构编辑，帧末只重建一次。
     fn after_edit(&mut self, changes: &edit::ChangeSet) {
-        if changes.is_empty() {
+        match crate::audio_controller::plan(changes) {
+            crate::audio_controller::AudioSync::Nothing => {}
+            crate::audio_controller::AudioSync::Realtime => self.sync_audio_realtime(changes),
+            crate::audio_controller::AudioSync::Rebuild => self.request_audio_rebuild(),
+        }
+    }
+
+    /// 只改实时字段：速度/拍号/循环区间/轨道名。不重载音源。
+    fn sync_audio_realtime(&mut self, changes: &edit::ChangeSet) {
+        let Some(audio) = &mut self.audio else {
+            return;
+        };
+        let project = self.session.project();
+        if changes.tempo_map {
+            audio.project.tempo = project.tempo.clone();
+            audio.engine.set_tempo(project.tempo.bpm_at(Tick::ZERO));
+        }
+        if changes.meter_map {
+            audio.project.meter = project.meter.clone();
+            audio
+                .engine
+                .set_time_signature(project.meter.ts_at(Tick::ZERO));
+        }
+        if changes.loop_range {
+            audio.project.loop_range = project.loop_range;
+            audio.engine.set_loop_range(project.loop_range);
+        }
+        for change in &changes.tracks {
+            if let edit::TrackChange::Renamed { id } = change
+                && let Some(track) = audio.project.track_mut(*id)
+            {
+                track.name = project
+                    .track(*id)
+                    .map(|track| track.name.clone())
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    /// 排队一次音频重建；真正执行在帧末的 [`App::flush_audio`]。
+    fn request_audio_rebuild(&mut self) {
+        self.audio_pending_rebuild = true;
+    }
+
+    /// 帧末统一重建。同一帧里改了几次结构，引擎只重装一次。
+    fn flush_audio(&mut self) {
+        if !std::mem::take(&mut self.audio_pending_rebuild) {
             return;
         }
         self.rebuild_audio();
@@ -2104,6 +2152,8 @@ impl App {
 
     /// 把 UI 工程重新装进音频引擎。结构性编辑后调用；拖动过程中不要调。
     pub fn rebuild_audio(&mut self) {
+        // 现在正在重建：帧末那次排队就不必再做了。
+        self.audio_pending_rebuild = false;
         if self.recording {
             // 录音期间不能重建音频，否则会打断正在录的 transport；
             // 临时 clip 只是 UI 预览，本来就还没有进引擎。
@@ -2232,14 +2282,22 @@ impl App {
 
     /// 把音源装到指定轨道，只改工程数据、不动音频。已经是同一音源时返回 `false`。
     pub fn assign_instrument(&mut self, index: usize, instrument: core::Instrument) -> bool {
-        let Some(track) = self.project().tracks.get(index) else {
+        let Some(id) = self.project().tracks.get(index).map(|track| track.id) else {
             return false;
         };
-        if track.instrument == instrument {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_instrument(project, id, instrument).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return false;
+            }
+        };
+        if !commit.changed {
             return false;
         }
-        self.push_undo();
-        self.project_mut().tracks[index].instrument = instrument;
+        self.after_edit(&commit.changes);
         true
     }
 
@@ -2508,47 +2566,119 @@ impl App {
                 if !commit.changed {
                     return;
                 }
-                // 音频快照里也存着名字（B.7 之后由 AudioController 按 ChangeSet 处理）。
-                if let Some(audio) = &mut self.audio
-                    && let Some(track) = audio.project.track_mut(id)
-                {
-                    track.name = text.clone();
-                }
+                self.after_edit(&commit.changes);
                 self.status_hint = format!("轨道已改名：{text}");
             }
             InlineTarget::Section(index) => {
-                let Some(old) = self
-                    .project()
-                    .sections
-                    .get(index)
-                    .map(|section| section.name.clone())
-                else {
-                    return;
+                let commit = match self.session.apply(&mut self.refs, |project| {
+                    edit::markers::rename_section(project, index, &text)
+                        .map(|changes| ((), changes))
+                }) {
+                    Ok(commit) => commit,
+                    Err(err) => {
+                        self.status_hint = err.to_string();
+                        return;
+                    }
                 };
-                if text == old {
+                if !commit.changed {
                     return;
                 }
-                self.push_undo();
-                self.project_mut().sections[index].name = text.clone();
+                self.after_edit(&commit.changes);
                 self.status_hint = format!("段落已改名：{text}");
             }
             InlineTarget::Chord(index) => {
-                let Some(old) = self
-                    .project()
-                    .chords
-                    .get(index)
-                    .map(|chord| chord.symbol.clone())
-                else {
-                    return;
+                let commit = match self.session.apply(&mut self.refs, |project| {
+                    edit::markers::rename_chord(project, index, &text).map(|changes| ((), changes))
+                }) {
+                    Ok(commit) => commit,
+                    Err(err) => {
+                        self.status_hint = err.to_string();
+                        return;
+                    }
                 };
-                if text == old {
+                if !commit.changed {
                     return;
                 }
-                self.push_undo();
-                self.project_mut().chords[index].symbol = text.clone();
+                self.after_edit(&commit.changes);
                 self.status_hint = format!("和弦已改为：{text}");
             }
         }
+    }
+
+    // ---------------------------------------------------------------- 段落 / 和弦
+
+    /// 在 `at` 处切一刀新建段落，返回新下标（内联输入框要用它定位）。
+    pub fn add_section_at(&mut self, at: Tick, name: &str) -> Option<usize> {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::markers::add_section(project, at, name)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return None;
+            }
+        };
+        self.after_edit(&commit.changes);
+        Some(commit.value)
+    }
+
+    /// 删掉一个段落标记，返回它的名字（状态栏要用）。
+    pub fn delete_section_at(&mut self, index: usize) -> Option<String> {
+        let name = self.project().sections.get(index)?.name.clone();
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::markers::remove_section(project, index).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return None;
+            }
+        };
+        if !commit.changed {
+            return None;
+        }
+        self.inline_edit = None;
+        self.marker_drag = None;
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("已删除段落：{name}（Ctrl+Z 可撤销）");
+        Some(name)
+    }
+
+    /// 在 `at` 处放一个和弦块，返回新下标。
+    pub fn add_chord_at(&mut self, at: Tick, length: Tick, symbol: &str) -> Option<usize> {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::markers::add_chord(project, at, length, symbol)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return None;
+            }
+        };
+        self.after_edit(&commit.changes);
+        Some(commit.value)
+    }
+
+    /// 删掉一个和弦标记，返回它的符号。
+    pub fn delete_chord_at(&mut self, index: usize) -> Option<String> {
+        let symbol = self.project().chords.get(index)?.symbol.clone();
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::markers::remove_chord(project, index).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return None;
+            }
+        };
+        if !commit.changed {
+            return None;
+        }
+        self.inline_edit = None;
+        self.marker_drag = None;
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("已删除和弦：{symbol}（Ctrl+Z 可撤销）");
+        Some(symbol)
     }
 
     /// 添加一条内置音源轨道并选中它。菜单和「添加轨道」按钮共用。
@@ -2798,33 +2928,38 @@ impl App {
 
     /// 改速度。工程只改第一段（MVP 没有速度轨），播放中的引擎下一块生效。
     pub fn set_tempo(&mut self, bpm: f64) {
-        if !bpm.is_finite() {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_tempo(project, bpm).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if !commit.changed {
             return;
         }
-        let bpm = bpm.clamp(BPM_MIN, BPM_MAX);
-        if (self.project().tempo.bpm_at(Tick::ZERO) - bpm).abs() < 1e-9 {
-            return;
-        }
-        self.push_undo();
-        self.project_mut().tempo.set_constant(bpm);
-        if let Some(audio) = &mut self.audio {
-            audio.project.tempo.set_constant(bpm);
-            audio.engine.set_tempo(bpm);
-        }
+        let bpm = self.project().tempo.bpm_at(Tick::ZERO);
+        self.after_edit(&commit.changes);
         self.status_hint = format!("速度：{bpm:.1} BPM");
     }
 
     /// 改拍号。编排区的行高/吸附都从 `project.meter` 推导，改完立刻生效。
     pub fn set_time_signature(&mut self, ts: TimeSignature) {
-        if !ts.is_valid() || self.project().meter.ts_at(Tick::ZERO) == ts {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_time_signature(project, ts).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if !commit.changed {
             return;
         }
-        self.push_undo();
-        self.project_mut().meter = MeterMap::constant(ts);
-        if let Some(audio) = &mut self.audio {
-            audio.project.meter = MeterMap::constant(ts);
-            audio.engine.set_time_signature(ts);
-        }
+        self.after_edit(&commit.changes);
         self.status_hint = format!("拍号：{ts}");
     }
 
@@ -2832,11 +2967,19 @@ impl App {
     /// [`arranger_core::project::Key`]；`None` = 清除。
     pub fn set_key_value(&mut self, key: Option<core::Key>) {
         let text = key.map(|key| key.label()).unwrap_or_default();
-        if text == self.project().key {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_key(project, &text).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if !commit.changed {
             return;
         }
-        self.push_undo();
-        self.project_mut().key = text.clone();
+        self.after_edit(&commit.changes);
         self.status_hint = if text.is_empty() {
             "调性：未设置".to_owned()
         } else {
@@ -3272,6 +3415,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.window_resize(&ctx);
+        // 帧末统一处理这一帧攒下的结构编辑：引擎只重装一次。
+        self.flush_audio();
     }
 }
 

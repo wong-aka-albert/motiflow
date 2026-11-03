@@ -1,6 +1,6 @@
 //! 轨道的纯编辑。
 
-use arranger_core::project::{Project, Track, TrackId};
+use arranger_core::project::{Instrument, Project, Track, TrackId};
 
 use super::{ChangeSet, EditError, TrackChange};
 
@@ -15,6 +15,25 @@ pub fn rename_track(p: &mut Project, id: TrackId, name: &str) -> Result<ChangeSe
     track.name = name.to_owned();
     Ok(ChangeSet {
         tracks: vec![TrackChange::Renamed { id }],
+        ..Default::default()
+    })
+}
+
+/// 换一条轨的音源。换成同一个就是空改动。
+pub fn set_instrument(
+    p: &mut Project,
+    id: TrackId,
+    instrument: Instrument,
+) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.instrument == instrument {
+        return Ok(ChangeSet::default());
+    }
+    track.instrument = instrument;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::InstrumentChanged { id }],
         ..Default::default()
     })
 }
@@ -139,5 +158,44 @@ mod tests {
             EditError::TrackMissing(TrackId(9))
         );
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn set_instrument_reports_the_track() {
+        use std::path::PathBuf;
+        let mut project = project_with(TrackId(1), &[]);
+
+        let changes = set_instrument(
+            &mut project,
+            TrackId(1),
+            Instrument::Sfizz {
+                sfz_path: PathBuf::from("pad.sfz"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            changes.tracks,
+            vec![TrackChange::InstrumentChanged { id: TrackId(1) }]
+        );
+        assert!(project.track(TrackId(1)).unwrap().instrument.is_loaded());
+    }
+
+    #[test]
+    fn set_instrument_to_the_same_source_is_a_noop() {
+        let mut project = project_with(TrackId(1), &[]);
+
+        let changes = set_instrument(&mut project, TrackId(1), Instrument::Unloaded).unwrap();
+
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn set_instrument_on_a_missing_track_errors() {
+        let mut project = project_with(TrackId(1), &[]);
+        assert_eq!(
+            set_instrument(&mut project, TrackId(9), Instrument::Unloaded).unwrap_err(),
+            EditError::TrackMissing(TrackId(9))
+        );
     }
 }
