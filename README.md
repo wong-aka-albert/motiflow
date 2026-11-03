@@ -2,10 +2,11 @@
 
 能跑回放的 MIDI 编曲工作台。
 
-**当前进度：M2 收尾（录音量化 + 卷帘多选/复制粘贴）+ M3 UI 全量接线中**
+**当前进度：M3 收口（菜单/弹层/快捷键/存盘/未保存确认/最近工程已接）**
 `design/autodemo.html` 的视觉稿已经用 egui 重画了一版：菜单栏、工具栏、浏览器、
 编排区、检查器、钢琴卷帘、88 键键盘、状态栏。主界面的播放/暂停/停止/回开头/
 跳结尾/循环/节拍器已经接真实音频引擎；播放头由音频线程拥有，UI 只读原子量。
+剩下的「做成一首完整的歌还缺什么」见 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md)。
 
 现在可以：
 
@@ -47,7 +48,7 @@ cargo run -p arranger-app                          # 开窗口，看 UI demo
 cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p arranger-app -- --headless --device 1 --seconds 5
 cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 53 个测试
+cargo test --workspace                             # 131 个测试
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -61,6 +62,7 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 开发文档：
 
 - [MVP 方案](docs/MVP_PLAN.md)
+- [基础功能补齐方案](docs/BASELINE_PLAN.md)
 - [开发日志](devlog.md)
 - [开发规范](AGENTS.md)
 
@@ -74,8 +76,9 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
   这套界面够用。真要抠高斯模糊再加。
 - **目标不是像素 1:1**：浏览器和 egui 的字形、行高、抗锯齿不同，追求像素级会陷进
   永远调不完的字距。目标是「同款」：远看和 `design/autodemo.html` 一致，近看能认出是 egui 的实现。
-- **未做**：编辑/视图/轨道/播放菜单弹层、录音量化、卷帘框选、轨道改名/删除、
-  未保存关闭提示。
+- **未做**：采样率选择（只显示不可选）、MIDI 输入并入设置面板、浏览器搜索/拖拽分配、
+  调性接卷帘音阶高亮、编排区多选/框选。工程长度可编辑、片段拆分、跨轨搬片段、
+  轨道排序也还没有——这些按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
 
 ## 分层
 
@@ -138,14 +141,15 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 
 ## 下一步
 
-详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
+详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，正在执行的补齐方案见
+[`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
 
-- **M2 剩余**：真实 MIDI 键盘 4 小节录音验收；录音量化；卷帘框选/复制粘贴；
-  轨道改名/删除。
-- **M1 剩余**：显示器开启后复测实机听音；`TempoMap` 变速接进调度。
-- **M3** UI 全量接线；工程存盘已完成 `.arranger` JSON，剩未保存提示/最近工程、
-  设置和浏览器 `.sfz` 选择；
+- **M1 剩余**：`TempoMap` 变速接进音频调度（`BASELINE_PLAN` 的 P6）。
+- **M2**：已完成（真实 MIDI 键盘 4 小节录音验收、录音量化、卷帘框选/复制粘贴、轨道改名/删除）。
+- **M3 剩余**：采样率选择、MIDI 输入并入设置面板、浏览器搜索/拖拽分配、调性音阶高亮。
 - **M4** 4 轨压力测试、打包、署名/许可。
+- **基础功能补齐**：工程长度可编辑、片段边界=播放边界、拆分/跨轨/轨道排序；
+  前面先做跨帧引用 ID 化、统一编辑提交入口、手势事务三段重构。
 
 Kontakt 不再是 MVP 依赖；以后如果有 VST3 版 Kontakt，可作为可选音源另做宿主模块。
 SoundFont 不作为主线；内置兜底音源目前是 `PolySynth`，后续再评估。
