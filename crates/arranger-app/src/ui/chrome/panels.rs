@@ -469,16 +469,21 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if volume_resp.double_clicked() {
-        app.push_undo();
+        app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_volume(ti, 1.0);
+        app.commit_gesture();
     } else if (volume_resp.dragged() || volume_resp.clicked())
         && let Some(ptr) = volume_resp.interact_pointer_pos()
     {
         if volume_resp.drag_started() || volume_resp.clicked() {
-            app.push_undo();
+            app.begin_gesture(crate::ui::GestureKind::Realtime);
         }
         let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_volume(ti, t);
+    }
+    if volume_resp.drag_stopped() {
+        // 松手提交：音量没变就不占历史。
+        app.commit_gesture();
     }
     y += 25.0;
 
@@ -501,16 +506,20 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if pan_resp.double_clicked() {
-        app.push_undo();
+        app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_pan(ti, 0.0);
+        app.commit_gesture();
     } else if (pan_resp.dragged() || pan_resp.clicked())
         && let Some(ptr) = pan_resp.interact_pointer_pos()
     {
         if pan_resp.drag_started() || pan_resp.clicked() {
-            app.push_undo();
+            app.begin_gesture(crate::ui::GestureKind::Realtime);
         }
         let t = ((ptr.x - pan_rect.left()) / pan_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_pan(ti, t * 2.0 - 1.0);
+    }
+    if pan_resp.drag_stopped() {
+        app.commit_gesture();
     }
     y += 25.0;
 

@@ -333,6 +333,8 @@ pub struct App {
     pub audio_stale: bool,
     /// 本帧有待重建的音频（同一帧多次结构编辑只重建一次，帧末执行）。
     audio_pending_rebuild: bool,
+    /// 当前手势属于哪一类：结构类提交/取消要重建，实时类只把参数推回引擎。
+    gesture_kind: GestureKind,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -381,6 +383,15 @@ pub struct App {
     monitor_track: Option<TrackId>,
     /// 电平表显示值（峰值保持 + 回落都在 UI 侧算）。
     pub meters: Meters,
+}
+
+/// 手势分两类，落地时音频侧的代价不一样。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    /// 改了结构（片段/音符/标记位置）：要重建引擎。
+    Structure,
+    /// 只动实时参数（推子、声像、循环括号）：把参数推回引擎就够，别重载采样器。
+    Realtime,
 }
 
 /// 电平表的显示状态。音频线程只发布峰值，时间常数全在这里。
@@ -660,6 +671,7 @@ impl App {
             time_sig_text: String::new(),
             audio_stale: false,
             audio_pending_rebuild: false,
+            gesture_kind: GestureKind::Structure,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -814,6 +826,20 @@ impl App {
     }
 
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
+        // 拖动中按 Esc / Ctrl+Z：取消这次拖动，回起点、不占历史。
+        // 这一条必须排在最前面：拖动期间按撤销如果去动历史，工程会在拖动状态底下被换掉。
+        if self.session.in_gesture()
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.modifiers.command && i.key_pressed(egui::Key::Z))
+            })
+        {
+            self.cancel_gesture();
+            self.drop_gesture_ui();
+            self.status_hint = "已取消拖动".to_owned();
+            ctx.request_repaint();
+            return;
+        }
         // 确认弹窗/内联输入打开时只响应 Esc，避免空格/Delete 等穿透到工程。
         if self.pending.is_some() || self.inline_edit.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1662,7 +1688,6 @@ impl App {
         }
         // 先把空 clip 放进 UI 工程。录音期间不重建引擎，所以它不会回放，
         // 但编排区和钢琴卷帘能立刻看到它，并随着音符输入实时变长。
-        self.push_undo();
         let clip_start_tick = position.0.div_euclid(bar_ticks) * bar_ticks;
         let clip = core::Clip {
             id: data::next_clip_id(self.project()),
@@ -1671,10 +1696,23 @@ impl App {
             length: Tick(bar_ticks),
             notes: Vec::new(),
         };
-        let track = &mut self.project_mut().tracks[index];
-        track.clips.push(clip);
-        let clip_index = track.clips.len() - 1;
-        self.refs.record_clip = self.project().clip_ref(index, clip_index);
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::clips::add_clip(project, track_id, clip)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        // 录音期间 `after_edit` 只把音频标成待同步，不会真重建（见 `rebuild_audio`）。
+        self.after_edit(&commit.changes);
+        let clip_index = self
+            .project()
+            .clip_index(commit.value)
+            .map(|(_, clip)| clip)
+            .unwrap_or(0);
+        self.refs.record_clip = Some(commit.value);
         self.set_editor_clip(index, clip_index);
         self.editor_open = true;
         self.editor_scroll_x = 0.0;
@@ -1861,6 +1899,65 @@ impl App {
         }
     }
 
+    /// 开始一次手势（拖动）：只在这里拍一份工程快照。
+    pub fn begin_gesture(&mut self, kind: GestureKind) {
+        self.gesture_kind = kind;
+        self.session.begin_gesture(&self.refs);
+    }
+
+    /// 手势收尾：真改了才记一层，没改什么都不留。返回是否产生了历史层。
+    pub fn commit_gesture(&mut self) -> bool {
+        if !self.session.commit_gesture() {
+            return false;
+        }
+        self.sync_after_gesture();
+        true
+    }
+
+    /// 手势取消（Esc / 拖动中按撤销）：工程和编辑目标回起点，不占历史。
+    pub fn cancel_gesture(&mut self) -> bool {
+        if !self.session.cancel_gesture(&mut self.refs) {
+            return false;
+        }
+        self.repair_refs();
+        self.clear_note_selection();
+        self.sync_after_gesture();
+        true
+    }
+
+    /// 手势落地/回退之后同步音频：结构类重建；实时类只把参数推回引擎
+    /// （推子撤销不能重载采样器，否则会「界面回原位、声音卡一下」）。
+    fn sync_after_gesture(&mut self) {
+        match self.gesture_kind {
+            GestureKind::Structure => self.request_audio_rebuild(),
+            GestureKind::Realtime => self.push_realtime_params(),
+        }
+    }
+
+    /// 把工程里的实时参数（音量/声像/静音/独奏/循环）重新推给引擎。
+    fn push_realtime_params(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        for index in 0..self.session.project().tracks.len() {
+            self.sync_track_mix(index);
+        }
+        let loop_range = self.session.project().loop_range;
+        if let Some(audio) = &mut self.audio {
+            audio.project.loop_range = loop_range;
+            audio.engine.set_loop_range(loop_range);
+        }
+    }
+
+    /// 把所有进行中的手势状态清掉（取消时用）。
+    fn drop_gesture_ui(&mut self) {
+        self.clip_drag = None;
+        self.note_drag = None;
+        self.note_draw = None;
+        self.marker_drag = None;
+        self.loop_drag = None;
+    }
+
     /// 排队一次音频重建；真正执行在帧末的 [`App::flush_audio`]。
     fn request_audio_rebuild(&mut self) {
         self.audio_pending_rebuild = true;
@@ -1874,11 +1971,13 @@ impl App {
         self.rebuild_audio();
     }
 
-    pub fn push_undo(&mut self) {
-        self.session.push_undo(&self.refs);
-    }
-
     pub fn undo(&mut self) {
+        if self.session.in_gesture() {
+            self.cancel_gesture();
+            self.drop_gesture_ui();
+            self.status_hint = "已取消拖动".to_owned();
+            return;
+        }
         let Some(changes) = self.session.undo(&mut self.refs) else {
             self.status_hint = "没有可撤销的操作".to_owned();
             return;
@@ -1888,6 +1987,9 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        if self.session.in_gesture() {
+            return;
+        }
         let Some(changes) = self.session.redo(&mut self.refs) else {
             self.status_hint = "没有可重做的操作".to_owned();
             return;
@@ -2026,6 +2128,9 @@ impl App {
     }
 
     fn perform_action(&mut self, action: PendingAction) {
+        // 手势没结束就换工程，base 和当前工程的关系会说不清。
+        self.cancel_gesture();
+        self.drop_gesture_ui();
         match action {
             PendingAction::NewProject => {
                 if self.recording {
@@ -2095,6 +2200,8 @@ impl App {
 
     /// 读取工程文件。调用方负责处理「当前有未保存改动」这件事。
     pub fn open_project(&mut self, path: &std::path::Path) -> bool {
+        self.cancel_gesture();
+        self.drop_gesture_ui();
         match storage::load(path) {
             Ok(project) => {
                 if self.recording {

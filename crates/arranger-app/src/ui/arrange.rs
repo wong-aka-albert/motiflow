@@ -390,7 +390,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
             // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
             app.marker_click = None;
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Section(i),
                 start_pointer_x: ptr.x,
@@ -411,6 +411,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 .is_some_and(|d| d.marker == super::Marker::Section(i))
         {
             app.marker_drag = None;
+            // 松手提交：位置没变就不占历史。
+            app.commit_gesture();
             ui.ctx().request_repaint();
         }
         // 新建段落用右键那一下的位置：段落是连续的，整行没有真正的「空白」，
@@ -580,7 +582,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         {
             super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
             app.marker_click = None;
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Chord(i),
                 start_pointer_x: ptr.x,
@@ -601,6 +603,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 .is_some_and(|d| d.marker == super::Marker::Chord(i))
         {
             app.marker_drag = None;
+            app.commit_gesture();
             ui.ctx().request_repaint();
         }
         resp.context_menu(|ui| {
@@ -768,7 +771,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     .filter(|pos| r.contains(*pos))
                     .unwrap_or(ptr);
                 let mode = edge_grab(r, press.x).unwrap_or(super::NoteDragMode::Move);
-                app.push_undo();
+                // 拖动开始：只拍一份快照，松手时才决定要不要记一层。
+                app.begin_gesture(super::GestureKind::Structure);
                 app.set_editor_clip(ti, ci);
                 app.set_selected_track(ti);
                 app.note_draw = None;
@@ -844,9 +848,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip
                 && resp.drag_stopped_by(egui::PointerButton::Primary)
-                && let Some(drag) = app.clip_drag.take()
+                && app.clip_drag.take().is_some()
             {
-                clip_rebuild |= drag.changed;
+                // 松手提交：真挪动了才记一层；原地抖两下不占历史。
+                clip_rebuild |= app.commit_gesture();
             }
 
             vgrad(
@@ -1052,13 +1057,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             });
         }
         if pressed_on_fader && resp.double_clicked() {
-            app.push_undo();
+            // 双击复位也是一次手势：begin+commit 同帧，只占一层。
+            app.begin_gesture(super::GestureKind::Realtime);
             app.set_track_volume(ti, 1.0);
+            app.commit_gesture();
         } else if pressed_on_fader
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
         {
             if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
-                app.push_undo();
+                app.begin_gesture(super::GestureKind::Realtime);
             }
             let ptr = resp.interact_pointer_pos().unwrap_or(vol_bg.center());
             let t = ((ptr.x - vol_bg.left()) / vol_bg.width().max(1.0)).clamp(0.0, 1.0);
@@ -1067,6 +1074,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.set_selected_track(ti);
             app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);
             ui.ctx().request_repaint();
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            // 推子松手提交（没开始过手势时是空操作）。
+            app.commit_gesture();
         }
     }
 
@@ -1561,7 +1572,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let resp = widgets::slider(ui, slider, "ce_velocity", &mut velocity, 1.0, 127.0);
         let value = velocity.round().clamp(1.0, 127.0) as u8;
         if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
         }
         if value != notes[index].velocity
             && let Some(clip) = app
@@ -1580,6 +1591,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         if resp.drag_stopped_by(egui::PointerButton::Primary)
             || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary))
         {
+            // 拖力度也走手势：松手才决定记不记一层。
+            app.commit_gesture();
             header_rebuild = true;
         }
         text(
@@ -2088,7 +2101,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 app.select_note(index);
                 vec![snapshot(index)]
             };
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
             app.note_drag = Some(super::NoteDrag {
                 track: editor_ti,
                 clip: editor_ci,
@@ -2112,10 +2125,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 current.changed = true;
             }
         }
-        if resp.drag_stopped_by(egui::PointerButton::Primary)
-            && let Some(drag) = app.note_drag.take()
-        {
-            rebuild |= drag.changed;
+        if resp.drag_stopped_by(egui::PointerButton::Primary) && app.note_drag.take().is_some() {
+            rebuild |= app.commit_gesture();
         }
         if hot {
             // 两端都能改长，所以两端都亮横拉光标；中间是「整条挪」。
@@ -2128,10 +2139,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         }
     }
     // 指针在音符外松开也要收尾，避免 drag 状态卡住。
-    if !ui.input(|i| i.pointer.primary_down())
-        && let Some(drag) = app.note_drag.take()
-    {
-        rebuild |= drag.changed;
+    if !ui.input(|i| i.pointer.primary_down()) && app.note_drag.take().is_some() {
+        rebuild |= app.commit_gesture();
     }
 
     // ---- 框选：Shift+空白拖动起框，松手时按矩形选中音符 ----
@@ -2201,7 +2210,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
 
     // 松开的那一帧收尾画笔；长度已经写进工程，再重建一次音频。
     if !ui.input(|i| i.pointer.primary_down()) && app.note_draw.take().is_some() {
-        rebuild = true;
+        // 画笔也是手势：起笔时拍快照，松笔时提交（真正加了音符才记层）。
+        rebuild |= app.commit_gesture();
     }
 
     if !shift_held
@@ -2221,7 +2231,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             let row = ((grid.bottom() - anchor.y) / zoom_y).floor() as i32;
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
             let mut created = None;
             if let Some(clip) = app
                 .project_mut()
@@ -2809,7 +2819,7 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
-            app.push_undo();
+            app.begin_gesture(super::GestureKind::Structure);
             app.loop_drag = Some(super::LoopDrag {
                 mode,
                 anchor_bar: bar_at(ptr.x),
@@ -2840,8 +2850,9 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
             ui.ctx().request_repaint();
         }
     }
-    if !ui.input(|i| i.pointer.primary_down()) {
-        app.loop_drag = None;
+    if !ui.input(|i| i.pointer.primary_down()) && app.loop_drag.take().is_some() {
+        // 循环括号松手：区间真变了才记一层。
+        app.commit_gesture();
     }
 }
 

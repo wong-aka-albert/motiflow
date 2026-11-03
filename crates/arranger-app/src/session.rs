@@ -41,6 +41,13 @@ struct Revision {
     bytes: usize,
 }
 
+/// 进行中的手势：只存一份起点，过程中不动历史。
+struct GestureBase {
+    project: Project,
+    refs: EditorRefs,
+    state: u64,
+}
+
 pub struct Session {
     project: Project,
     undo: Vec<Revision>,
@@ -59,6 +66,8 @@ pub struct Session {
     undo_bytes: usize,
     /// 上次裁剪发生过。读一次就清（状态栏提示一次）。
     trimmed: bool,
+    /// 进行中的手势。`Some` 期间不许 `apply` / `push_undo`：一次拖动只能记一层。
+    gesture: Option<GestureBase>,
 }
 
 impl Session {
@@ -75,6 +84,7 @@ impl Session {
             suspect: false,
             undo_bytes: 0,
             trimmed: false,
+            gesture: None,
         }
     }
 
@@ -120,6 +130,10 @@ impl Session {
         refs: &mut EditorRefs,
         op: impl FnOnce(&mut Project) -> Result<(T, ChangeSet), EditError>,
     ) -> Result<Commit<T>, EditError> {
+        debug_assert!(
+            self.gesture.is_none(),
+            "手势进行中调了 apply：一次拖动只能记一层，别在拖动里做一次性编辑"
+        );
         let mut work = self.project.clone();
         let (value, changes) = op(&mut work)?;
         if work == self.project {
@@ -146,21 +160,76 @@ impl Session {
         })
     }
 
-    /// 过渡期出口：还没迁到 `apply` 的手势 / 拖动路径（C 阶段收口）。
+    /// 手势期间的写入口：直接改当前工程，历史只在 commit 时动。
     ///
-    /// 用它改工程之后，调用方必须自己 [`Session::push_undo`] 并同步音频。
+    /// 它同时立起 `suspect`：这条路的改动状态编号看不见，`is_dirty` 会拿内容和
+    /// 保存点比一次。调它之后调用方自己负责同步音频（手势提交/取消时统一做）。
     pub fn project_mut(&mut self) -> &mut Project {
+        self.suspect = true;
         &mut self.project
     }
 
-    /// 过渡期：手势开始前手工压一层。`apply` 之外的改动都得走这条。
+    // ------------------------------------------------------------ 手势事务
+
+    /// 开始一次手势：**只在这里**拍一份工程快照，过程中不再压栈。
     ///
-    /// 它拿不到「改成了什么」，所以不分配新状态编号，只把 `suspect` 立起来：
-    /// dirty 判定会拿内容和保存点比一次，没真改就还是干净的。
-    pub fn push_undo(&mut self, refs: &EditorRefs) {
-        let previous = self.project.clone();
-        self.push(previous, refs.clone());
-        self.suspect = true;
+    /// 手势期间直接改工程（`project_mut`），历史只在 `commit_gesture` 时动。
+    pub fn begin_gesture(&mut self, refs: &EditorRefs) {
+        // 重复 begin 保留最早那份 base：宁可多记一点，也不能把手势起点冲掉。
+        if self.gesture.is_some() {
+            return;
+        }
+        self.gesture = Some(GestureBase {
+            project: self.project.clone(),
+            refs: refs.clone(),
+            state: self.state,
+        });
+    }
+
+    pub fn in_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// 手势收尾：真改了才记一层，没改就什么都不留（空拖动不该出现「撤销没反应」）。
+    ///
+    /// 返回是否产生了历史层。
+    pub fn commit_gesture(&mut self) -> bool {
+        let Some(base) = self.gesture.take() else {
+            return false;
+        };
+        if self.project == base.project {
+            return false;
+        }
+        let bytes = base.project.undo_weight();
+        self.undo.push(Revision {
+            project: base.project,
+            refs: base.refs,
+            state: base.state,
+            bytes,
+        });
+        self.undo_bytes += bytes;
+        self.redo.clear();
+        self.state = self.next();
+        self.suspect = false;
+        self.trim();
+        true
+    }
+
+    /// 取消手势：工程和编辑目标都回起点，**不占历史**。
+    ///
+    /// 返回是否真的回退了（没改过就是 `false`，调用方不用刷界面）。
+    pub fn cancel_gesture(&mut self, refs: &mut EditorRefs) -> bool {
+        let Some(base) = self.gesture.take() else {
+            return false;
+        };
+        if self.project == base.project {
+            *refs = base.refs;
+            return false;
+        }
+        self.project = base.project;
+        *refs = base.refs;
+        self.suspect = false;
+        true
     }
 
     /// 撤销一步。成功时返回「整份工程换了」的 `ChangeSet`。
@@ -286,6 +355,13 @@ mod tests {
         }
     }
 
+    /// 模拟一次「改了再提交」的手势：只记一层。
+    fn gesture(session: &mut Session, refs: &EditorRefs, edit: impl FnOnce(&mut Project)) {
+        session.begin_gesture(refs);
+        edit(session.project_mut());
+        session.commit_gesture();
+    }
+
     fn rename(to: &'static str) -> impl FnOnce(&mut Project) -> Result<((), ChangeSet), EditError> {
         move |project| {
             edit::tracks::rename_track(project, TrackId(1), to).map(|changes| ((), changes))
@@ -406,7 +482,9 @@ mod tests {
         assert!(!session.take_trimmed_notice(), "没裁剪过就别提示");
         // 手工塞进超预算的历史：只验提示语义，不真造 256 MB。
         session.undo_bytes = MAX_BYTES + 1;
-        session.push_undo(&refs);
+        gesture(&mut session, &refs, |project| {
+            project.tracks[0].name = "Snare".to_owned();
+        });
 
         assert!(session.take_trimmed_notice());
         assert!(!session.take_trimmed_notice(), "提示只报一次");
@@ -418,7 +496,9 @@ mod tests {
         let refs = EditorRefs::default();
         session.undo_bytes = MAX_BYTES + 1;
 
-        session.push_undo(&refs);
+        gesture(&mut session, &refs, |project| {
+            project.tracks[0].name = "Kick".to_owned();
+        });
 
         assert_eq!(session.undo_depth(), 1, "单层可以超预算，但不许裁空");
     }
@@ -435,7 +515,9 @@ mod tests {
         // 现在把保存点那一层裁掉：再也回不去了，dirty 必须一直是真。
         // 把预算撑到远超上限，保证裁剪一路裁到只剩最近一层。
         session.undo_bytes = MAX_BYTES * 2;
-        session.push_undo(&refs);
+        gesture(&mut session, &refs, |project| {
+            project.tracks[0].name = "Lead".to_owned();
+        });
 
         assert!(session.is_dirty());
         assert_eq!(session.saved, None);
@@ -504,9 +586,10 @@ mod tests {
         let mut refs = EditorRefs::with_editor_clip(Some(target));
         refs.refresh(session.project());
 
-        // 删除之前压栈：快照里的工程还带着那块。
-        session.push_undo(&refs);
+        // 删除 = 一次手势：起点快照里还带着那块。
+        session.begin_gesture(&refs);
         session.project_mut().tracks[0].clips.clear();
+        session.commit_gesture();
         refs.repair(session.project());
         assert_eq!(refs.editor_clip, Some(lead), "删完先退到别的轨");
 
@@ -528,8 +611,9 @@ mod tests {
         refs.selected_track = Some(TrackId(1));
         refs.refresh(session.project());
 
-        session.push_undo(&refs);
+        session.begin_gesture(&refs);
         session.project_mut().tracks[0].clips.clear();
+        session.commit_gesture();
         refs.repair(session.project());
 
         for round in 0..4 {
@@ -556,7 +640,9 @@ mod tests {
 
             assert!(session.undo(&mut refs).is_some());
             refs.repair(session.project());
-            session.push_undo(&refs);
+            session.begin_gesture(&refs);
+            session.project_mut().tracks[0].name = format!("改名{round}");
+            session.commit_gesture();
         }
     }
 
@@ -568,8 +654,9 @@ mod tests {
         refs.selected_track = Some(TrackId(2));
         refs.refresh(session.project());
 
-        session.push_undo(&refs);
+        session.begin_gesture(&refs);
         session.project_mut().tracks.remove(1);
+        session.commit_gesture();
         refs.repair(session.project());
         assert_eq!(refs.selected_track, Some(TrackId(1)), "删完先落到邻居");
 
@@ -586,8 +673,9 @@ mod tests {
         let mut refs = EditorRefs::with_editor_clip(Some(clip()));
         refs.refresh(session.project());
 
-        session.push_undo(&refs);
+        session.begin_gesture(&refs);
         session.project_mut().tracks.clear();
+        session.commit_gesture();
         refs.repair(session.project());
         let after_delete = refs.clone();
 
@@ -600,31 +688,28 @@ mod tests {
         assert!(session.project().tracks.is_empty());
     }
 
-    /// 过渡期：手势开始时先压一层，但用户只是点了一下没真改——不许标成「已修改」。
+    /// 手势提交之后 dirty 必须是脏的（状态编号在 commit 时才换）。
     #[test]
-    fn push_undo_alone_does_not_make_the_project_dirty() {
+    fn a_committed_gesture_marks_the_project_dirty() {
         let mut session = Session::new(project());
         let refs = EditorRefs::default();
 
-        session.push_undo(&refs);
-
-        assert!(session.can_undo(), "层还是要压的");
-        assert!(!session.is_dirty(), "没真改就还是干净的");
-    }
-
-    /// 过渡期：绕开 `apply` 直接改工程（手势路径），dirty 也得认出来。
-    #[test]
-    fn a_gesture_change_outside_apply_still_counts_as_dirty() {
-        let mut session = Session::new(project());
-        let refs = EditorRefs::default();
-
-        session.push_undo(&refs);
-        session.project_mut().tracks[0].name = "Kick".to_owned();
+        gesture(&mut session, &refs, |project| {
+            project.tracks[0].name = "Kick".to_owned();
+        });
 
         assert!(session.is_dirty(), "内容变了就必须是脏的");
     }
 
-    /// 保存点之后又来一次没改动的 push_undo：还是干净的。
+    /// 不进撤销的改动（arm/mute 这类）也要算脏：`project_mut` 会立 `suspect`。
+    #[test]
+    fn a_mutation_outside_a_gesture_still_counts_as_dirty() {
+        let mut session = Session::new(project());
+        session.project_mut().tracks[0].armed = true;
+        assert!(session.is_dirty());
+    }
+
+    /// 保存点之后又来一次空手势：还是干净的。
     #[test]
     fn a_noop_gesture_after_save_stays_clean() {
         let mut session = Session::new(project());
@@ -632,9 +717,110 @@ mod tests {
         session.apply(&mut refs, rename("Kick")).unwrap();
         session.mark_saved();
 
-        session.push_undo(&refs);
-        session.push_undo(&refs);
+        session.begin_gesture(&refs);
+        session.commit_gesture();
+        session.begin_gesture(&refs);
+        session.commit_gesture();
 
         assert!(!session.is_dirty());
+    }
+
+    // ------------------------------------------------------------ 手势事务
+
+    /// 一次拖动只记一层：过程中改多少次都不进历史。
+    #[test]
+    fn one_gesture_produces_exactly_one_undo_entry() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let before = session.project().clone();
+
+        session.begin_gesture(&refs);
+        for bar in 1..=5 {
+            session.project_mut().tracks[0].clips[0].start = Tick(bar * 3840);
+        }
+        assert_eq!(session.undo_depth(), 0, "拖动过程中不许进历史");
+        assert!(session.commit_gesture());
+
+        assert_eq!(session.undo_depth(), 1);
+        session.undo(&mut refs).unwrap();
+        assert_eq!(session.project(), &before, "撤销要回到拖动开始前");
+    }
+
+    /// 挪了 2 像素又挪回来：没有变化就不该留下「按了没反应」的一层。
+    #[test]
+    fn a_gesture_that_changes_nothing_leaves_no_history() {
+        let mut session = Session::new(project());
+        let refs = EditorRefs::default();
+
+        session.begin_gesture(&refs);
+        session.project_mut().tracks[0].clips[0].start = Tick(3840);
+        session.project_mut().tracks[0].clips[0].start = Tick(0);
+        assert!(!session.commit_gesture());
+
+        assert_eq!(session.undo_depth(), 0);
+        assert!(!session.can_undo());
+        assert!(!session.is_dirty());
+    }
+
+    /// Esc：回起点、不占历史、编辑目标也一起回去。
+    #[test]
+    fn cancel_gesture_restores_base_without_history() {
+        let mut session = Session::new(two_track_project());
+        let mut refs = EditorRefs::with_editor_clip(Some(clip()));
+        let before = session.project().clone();
+        let refs_before = refs.clone();
+
+        session.begin_gesture(&refs);
+        session.project_mut().tracks[0].clips[0].start = Tick(7680);
+        refs.selected_track = Some(TrackId(2));
+        assert!(session.cancel_gesture(&mut refs));
+
+        assert_eq!(session.project(), &before);
+        assert_eq!(refs, refs_before, "取消也要把编辑目标送回起点");
+        assert_eq!(session.undo_depth(), 0);
+        assert!(!session.is_dirty());
+    }
+
+    /// 没改过就取消：不报「回退了」，也不该占历史。
+    #[test]
+    fn cancelling_an_untouched_gesture_reports_no_change() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+
+        session.begin_gesture(&refs);
+        assert!(!session.cancel_gesture(&mut refs));
+        assert!(!session.can_undo());
+    }
+
+    /// commit 之后手势就结束了：再 commit / cancel 都是空操作。
+    #[test]
+    fn a_finished_gesture_cannot_be_committed_twice() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+
+        session.begin_gesture(&refs);
+        session.project_mut().tracks[0].name = "Kick".to_owned();
+        assert!(session.commit_gesture());
+        assert!(!session.commit_gesture());
+        assert!(!session.cancel_gesture(&mut refs));
+        assert_eq!(session.undo_depth(), 1);
+    }
+
+    /// 重复 begin：保留最早那份 base，撤销仍然回到这次拖动最开始的位置。
+    #[test]
+    fn a_second_begin_keeps_the_first_base() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let before = session.project().clone();
+
+        session.begin_gesture(&refs);
+        session.project_mut().tracks[0].clips[0].start = Tick(3840);
+        // 第二次 begin（比如拖动中途又触发了一次 hit）不该把起点冲掉。
+        session.begin_gesture(&refs);
+        session.project_mut().tracks[0].clips[0].start = Tick(7680);
+        assert!(session.commit_gesture());
+
+        session.undo(&mut refs).unwrap();
+        assert_eq!(session.project(), &before);
     }
 }
