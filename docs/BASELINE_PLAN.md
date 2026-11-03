@@ -1,0 +1,988 @@
+# 基础功能补齐方案（第二版）
+
+> 状态：待执行（每个阶段完成后改附录 D）
+> 依据：2026-11-01 的代码核对 + 2026-11-02 的两轮评审（`review.md`）
+> 相关：`docs/MVP_PLAN.md`（产品范围）、`DEVLOG.md`（实际进度）、`AGENTS.md`（开发规范）
+>
+> **本版相对第一版的改动**：把「`Effect` + `App::commit`」换成「`ChangeSet` + `Session` + 静态编辑方法」；
+> 跨帧引用 ID 化从「可砍」改成前置；手势不再每帧克隆整份工程；应用设置独立出工程事务；
+> 工程长度改非破坏语义；试听下沉到音频线程。逐条理由见 §0.2。
+
+## 0. 这份方案解决什么
+
+MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一首完整的歌做出来**仍然走不通：
+新建工程固定 8 小节、片段缩短后超出的音符照样发声、片段不能拆也不能跨轨搬、轨道不能排序。
+本方案只补这一类「不做就没法当工具用」的东西，不扩产品边界。
+
+判定标准（每条都对得上才是「基础完成」）：
+
+1. 新建一个空工程，能把它做成 16 小节的曲子，中途不需要绕过任何功能；
+2. 编排区看到的边界 = 听到的声音，不存在「看得到但不响 / 看不到却响了」；
+3. 一个乐句能被拆、搬、复制到任意轨道，且轨道顺序可以调；
+4. 所有可见控件都有真实行为；
+5. **同一编辑只有一个实现**：撤销、引用修正、音频同步在一个事务里完成，UI 层不各抄一份；
+6. **跨帧引用指向对象，不指向位置**：删掉一块、撤销一次、排一次轨道顺序之后，选中态还指着同一个东西。
+
+### 0.1 现状对照
+
+| 项 | 现状 | 证据 |
+|---|---|---|
+| 工程长度 | 固定 8 小节，界面无处可改 | `ui/data.rs::new_project` → `Project::new(120.0, 4/4, 8)` |
+| 片段边界 | **不挡播放** | `core/schedule.rs::flatten_track` 只用 `clip.start + note.at`，从不读 `clip.length` |
+| 同轨重叠 | 允许，两份音符同时发声 | `place_clip` 与片段拖动都不查重叠 |
+| 拆分片段 | 无 | 全仓无 split 相关代码 |
+| 跨轨搬片段 | 无 | `arrange.rs` 拖动分支要求 `drag.track == ti` |
+| 轨道排序 | 无 | 全仓无 reorder |
+| 卷帘试听 | 无 | `note_on` 只服务演奏/录音，且会写 `status_hint` |
+| 编排区多选 | 无 | 选中态是单个 `editor_clip: (usize, usize)` |
+| 手动量化 | 只有「录音后量化」 | `record_quantize`，没有「量化选中音符」 |
+| 采样率 | 只显示不可选 | `chrome/settings.rs` 里 `{} kHz` 是文本 |
+| 浏览器搜索 | 无 | `chrome/panels.rs::sidebar` 只有列表与导入 |
+| **提交入口** | **两套** | `after_project_change` 只被 `undo`/`redo` 调（`ui/mod.rs:1836、1847`）；`mod.rs` 里 14 个 `push_undo` 点各写各的修正 |
+| **音符插入** | **三条路径**，规则子集还不同 | 画音符 `arrange.rs:2246`、粘贴 `mod.rs:1086`、录音收尾 `mod.rs:1790` |
+| **音频同步时机** | **三种约定**：立即重建 / 延后到帧末 / 只发引擎 | 全仓 17 处 `rebuild_audio()`（`mod.rs` 14、`arrange.rs` 2、`settings.rs` 1） |
+| **可撤销** | mute/solo 改的是会存盘的字段，却撤不了 | `toggle_track_mute`/`toggle_track_solo`（`mod.rs:2297、2319`）没有 `push_undo` |
+| **撤销深度** | 64 层硬编码、静默丢历史、无文档 | `push_undo`（`mod.rs:1821-1827`）`len > 64` 就 `remove(0)` |
+| **空撤销** | 按下后位移不足一格也占一层 | `arrange.rs:771` 在 `drag_started` 无条件压栈，`849` 只拿 `changed` 决定重建 |
+| **脏判断** | 每帧全量深比较 | `is_dirty`（`mod.rs:1875-1876`）= `project != saved_project`，状态栏每帧调两次（`chrome/statusbar.rs:84、96`） |
+| **跨帧引用** | 全是下标 | `selected_track` 34 处、`editor_clip` 49 处、`record_clip` 14 处、`armed_track` 9 处；`editor_pitch_anchor_clip` 已经是 `ClipId`，同一结构体里两种风格 |
+
+### 0.2 本版相对第一版的差别（以及为什么）
+
+| 第一版 | 第二版 | 为什么 |
+|---|---|---|
+| `Effect` 粗分类 + `App::commit(base, effect)` | `ChangeSet` 具体事实 + `ProjectEditor::apply` | `commit` 拿不到 `from/to/left/right`，P3 的拆分和跨轨根本没法修引用 |
+| ID 化列为「可砍」 | 提前到所有功能之前 | 真做完之后 `fix_refs` 的下标算术整个不存在，跨轨/排序/删除只剩「解析失败就回退」 |
+| 手势每帧 `preview` 返回整份 `Project` | 手势开始一次快照，每帧只重算受影响对象 | `Project` 含嵌套 `Vec`/`String`/`PathBuf`，每帧深克隆是上百次堆分配，把局部手势变成全工程复杂度 |
+| `Effect::LiveParam` 混装 mute/solo 与主输出 | 工程编辑走 `ProjectEditor`，应用设置走 `SettingsController` | 主输出/设备/采样率不在 `Project` 里，`base == project` 判不出它们变过 |
+| 缩短长度时把越界片段夹短、必要时挪到最后一小节 | 缩短**不移动、不删除、不改短**数据 | 夹短是静默改用户数据，挪动还会制造重叠 |
+| 试听用 UI 截止时间每帧发 Note Off | `Engine::audition(...)`，音频线程按帧数结束 | UI 卡顿会挂音；且 UI 侧 `held_notes` 判重会挡掉真实演奏 |
+| 状态栏文案由 `commit` 生成 | 编辑方法返回 `Commit<T>`，文案留在调用点 | 语气是交互问题，不是领域事实；放进去会让事务函数认识状态栏 |
+
+---
+
+## 1. 阶段总览
+
+| 阶段 | 内容 | 依赖 | 估时 | 出口 |
+|---|---|---|---|---|
+| P0 | 文档校准 + `storage.rs` 移出 `ui/` | — | 0.5 d | 文档不再与代码矛盾 |
+| A | 跨帧引用 ID 化 + 时间换算接口冻结 | P0 | 2 d | 删除/撤销/重排后选中态不漂；新代码不写裸 `bars * 4` |
+| B | `Session` + `ChangeSet` + 静态编辑入口 | A | 3 d | UI 里不再出现 `push_undo` / `rebuild_audio` / 可变 `project` |
+| C | 手势事务（begin/update/commit/cancel） | B | 1.5 d | 拖 100 次 = 100 层撤销；Esc 回 base；不吃全工程快照 |
+| P1 | 工程长度可编辑（非破坏） | C | 2 d | 能做出 16 小节以上的工程，缩小时不丢数据 |
+| P2 | 片段边界=播放边界；禁止重叠 | P1 | 2 d | 拖短就是变短；拖到别人身上会被挡住 |
+| P3 | 拆分 / 跨轨 / 轨道排序 | P2 | 4 d | 乐句可拆可搬，轨道可排 |
+| P4 | 卷帘手感：试听 / 全选 / 量化选区 | B | 1.5 d | 点音符有声音且不会挂音 |
+| P5 | 音源与设置 | B | 4 d | 音源一多还能用；48k 可选且失败能回退 |
+| P6 | 速度与拍号变化点 | A,P1 | 5 d | 能做渐慢/中途变拍号 |
+
+串行约 **25.5 个工作日**。P4、P5 与 C/P1‑P3 互不依赖，可并行。
+
+**每阶段的完成定义（DoD）**，六条缺一不可：
+
+1. `cargo test --workspace` 全绿；`cargo fmt --check` 干净；clippy 无**新增**警告；
+2. 新增单测覆盖规则本身，不只覆盖顺路；
+3. 用 computer-use 在实机上按「验收」清单走一遍，结果写进 `DEVLOG.md`；
+4. 文档同步：`README.md` 功能列表、`MVP_PLAN.md` 状态格、本文件附录 D；
+5. 不画假控件：新界面元素要么有行为，要么这次不做；
+6. 新编辑操作不在 UI 层直接改 `project`、不自己 `push_undo` / `rebuild_audio`（B 之后适用）。
+
+---
+
+## 2. 长期契约（所有阶段的不变量）
+
+> UI 只调用静态语义方法；纯编辑函数只修改工程并报告具体事实；`Session` 统一事务和撤销；
+> `ProjectEditor` 统一修引用；`AudioController` 独立决定怎么同步。
+
+配套三条**可 grep 的硬指标**，每阶段结束都要成立：
+
+| 指标 | 现在 | B 之后 |
+|---|---|---|
+| `push_undo()` 调用点 | 31（`mod.rs` 14 / `arrange.rs` 13 / `panels.rs` 4） | 1（`session.rs` 内） |
+| `rebuild_audio()` / `Engine::new` 调用点 | 17 | 1（`audio_controller.rs` 内） |
+| UI 层写 `notes.push` / `clips.push` | 4 | 0（只出现在 `edit/*`） |
+| `clear_note_selection()` 调用点 | 10 | 2（`refs::repair` + 打开工程） |
+
+可见性约束（**这不是风格，是防绕过**）：
+
+- `Session::project`、`ProjectEditor::session` 都是私有字段，不提供 `project_mut()`；
+- UI 能读 `project()` 的不可变引用，写入一律走语义方法；
+- `ProjectEditor` 只允许三个字段：`session` / `refs` / `audio`，不许挂 UI 状态；
+- 本版不引入任何 trait，也不做命令注册表（见附录 A）。
+
+---
+
+# 第一部分：先把地基换掉
+
+## P0 文档校准与文件归位（0.5 d）
+
+**做什么**
+
+1. `README.md` 第 31 行「仍未接」清单与事实对齐（采样率、MIDI 输入面板、浏览器搜索/拖拽、调性高亮仍缺，保留）。
+2. `README.md` 第 77-78 行「未做」清单整条已过时（菜单弹层、录音量化、卷帘框选、轨道改名/删除、未保存关闭提示都做完了），改写成真正的剩余项。
+3. `docs/MVP_PLAN.md` §3.1 / §5-M1「剩余」里已完成的打勾（`App::handle_close_request`、`storage::load_recent`、文件菜单「最近打开」）。
+4. 把 `crates/arranger-app/src/ui/storage.rs` 移到 `crates/arranger-app/src/storage.rs`（`git mv` + 改 5 处引用：`main.rs`、`dialogs.rs`、`library.rs`、`chrome/settings.rs`、`chrome/statusbar.rs`）。它装着工程存盘、最近列表、音源登记、应用设置四件事，CLI 现在得通过 `ui::storage` 用它（`main.rs:159-162`）；放在 `ui/` 下，「UI 层不碰文件」这条没法执行。
+5. 顺手把 `ui/data.rs` 里的增益换算（`GAIN_MIN_DB`/`GAIN_MAX_DB`/`gain_db`/`db_to_gain`/`gain_text`）提到 `crates/arranger-app/src/gain.rs`：`storage.rs` 读 `instruments.json` 要用它，不能让 crate 根反向依赖 `ui`。`ui/data.rs` 只 re-export 仍在用的名字。
+6. `AGENTS.md` 加/改四条：编辑入口只有一个、手势一次快照、跨帧状态用 ID、一条规则只写一份；并注明「现状还没做到，新代码先满足」。
+
+**怎么验**：`rg -n "未做|仍未接|未完成" README.md docs/MVP_PLAN.md` 逐条对照代码。
+
+---
+
+## A 跨帧引用 ID 化 + 时间接口冻结（2 d）
+
+**为什么排在最前**：这一阶段**不加任何功能**，但它决定后面每个功能是「多写 40 行下标修正」还是「什么都不用写」。
+`DEVLOG` 里下标错位是历史高发区；P3 的跨轨与排序会把这张修正矩阵再放大一倍。
+
+### A.1 引用模型
+
+新增 `crates/arranger-app/src/refs.rs`：
+
+```rust
+pub struct ClipRef {
+    pub track: TrackId,
+    pub clip: ClipId,
+}
+
+#[derive(Default)]
+pub struct EditorRefs {
+    /// 选中轨。`None` = 没有选中（空工程）。
+    pub selected_track: Option<TrackId>,
+    /// 钢琴卷帘正在编辑的片段。`None` 表示没有可编辑片段 —— 不再用 `(0, 0)` 充当空值。
+    pub editor_clip: Option<ClipRef>,
+    pub armed_track: Option<TrackId>,
+    pub record_clip: Option<ClipRef>,
+    /// 片段内下标，只在 `editor_clip` 指向的片段里有意义。
+    pub selected_notes: BTreeSet<usize>,
+}
+```
+
+解析只允许在 core 里，两处：
+
+```rust
+impl Project {
+    pub fn track_index(&self, id: TrackId) -> Option<usize>;
+    pub fn clip_index(&self, r: ClipRef) -> Option<(usize, usize)>;
+    pub fn clip_ref(&self, track: TrackId, clip: ClipId) -> Option<ClipRef>;  // 校验存在性
+}
+```
+
+UI 不自己维护 ID → 下标规则；绘制与命中测试照旧用下标，**下标只在当帧存在**。
+
+### A.2 回退规则（写死，不留"看情况"）
+
+| 情况 | 行为 |
+|---|---|
+| 删掉当前编辑的片段 | 同轨「下一条，没有就上一条」；都没有 → `editor_clip = None` |
+| 删掉其它片段 | 引用不变（ID 不随位置漂） |
+| 删掉编辑片段所在轨道 | `editor_clip = None`（不跨轨猜） |
+| 删掉录音目标 | 停止录音；收尾按「目标不存在 → 丢弃预览 clip」处理 |
+| 解析不到 ID（旧文件/异常） | `None` + `trace!`，不 panic、不猜 |
+
+### A.3 时间换算接口冻结
+
+`MeterMap::position(tick) -> MusicalPosition { bar, beat, tick }` **已经有**（`core/time.rs:311`），
+缺的是反向与按点查询：
+
+```rust
+impl MeterMap {
+    pub fn bar_index_at(&self, t: Tick) -> i64;          // = position(t).bar
+    pub fn bar_start(&self, bar: i64) -> Tick;           // 反解，恒定实现用 bar * ticks_per_bar()
+    pub fn ticks_per_bar_at(&self, t: Tick) -> i64;      // 当前段拍号的一小节 tick
+}
+```
+
+新代码一律用这三个 + `position`，**不再新增** `bars * 4` 这类裸换算。
+现存的 `ui/data.rs::bar_ticks`（`ts_at(ZERO).ticks_per_bar()`）与 `main.rs:315` 原地保留，
+但新写的代码（P1 的长度字段、P2 的拖动）不许再调它们。
+
+### A.4 要复查的位置
+
+| 位置 | 要确认的事 |
+|---|---|
+| `selected_track` 34 处 | 渲染/监听/命中处现算下标；写入口只写 ID |
+| `editor_clip` 49 处 | `editor_track()`/`editor_clip_index()` 变成解析函数，返回 `Option` |
+| `record_clip` 14 处 | 录音开始时生成 ID，收尾按 ID 解析；`delete_clip_at` 里的下标前移逻辑（`1233-1241`）整段删除 |
+| `armed_track` 9 处 | 由 `track.armed` 推导的地方保持不变，只改缓存字段 |
+| `audio.project.tracks[index].id`（`568`/`810`/`1655`） | 改读 `session.project()`——这是 ID 化最直接的收益 |
+| `shift_after_remove`（`mod.rs:230`） | 引用迁移后只剩「元数据下标」用途；若无人使用就删掉，别留两套 |
+
+### A.5 测试
+
+- `deleted_selection_falls_back_deterministically`（删当前片段 → 落到相邻块，不是第一块）；
+- `deleting_other_clip_keeps_editor_target`；
+- `undo_after_delete_keeps_editor_on_the_same_clip`（**这阶段的用户可见收益**：现在会漂）；
+- `track_reorder_keeps_editor_target`；
+- `unresolved_ref_is_none_not_panic`；
+- `meter_bar_start_roundtrips_with_position`。
+
+### A.6 实机验收
+
+1. 删掉正在编辑的片段 → 卷帘切到相邻块，不是跳回第一块；
+2. 删掉后按 `Ctrl+Z` → 卷帘回到原片段（现在会漂到别的块）；
+3. 拖轨道排序 → 选中轨、卷帘、arm 都还指着同一轨。
+
+### A.7 风险
+
+- 纯重构，没有功能收益 → **必须先把 A.5 的测试写好再动**，否则改坏了看不出来；
+- `Option<ClipRef>` 替换 `(usize, usize)` 会让「空值」的语义第一次明确，`editor_clip == (0,0)` 这类判断要全部清掉。
+
+---
+
+## B 事务与事实：Session + ChangeSet + 静态编辑入口（3 d）
+
+**目标一句话**：UI 里再也看不到 `push_undo()`、`rebuild_audio()`、以及对 `project` 的可变访问。
+
+### B.1 模块结构（不新增 crate）
+
+```text
+crates/arranger-app/src/
+  session.rs              Project、undo/redo、保存点 state_id、字节预算
+  editor.rs               ProjectEditor：唯一工程写入口
+  audio_controller.rs     Engine 生命周期、音频快照、ChangeSet 同步
+  settings_controller.rs  非工程设置（设备/采样率/主输出/缓冲/节拍器音量）
+  refs.rs                 EditorRefs + repair（A 阶段已建）
+  edit/
+    mod.rs                ChangeSet / EditError / ClipRef 约束
+    notes.rs              音符纯编辑
+    clips.rs              片段纯编辑
+    tracks.rs             轨道纯编辑
+    project.rs            工程长度、循环
+    gesture.rs            手势计算（不含 egui）
+  ui/ ...                 只读状态、产生调用、展示结果
+```
+
+依赖方向：`ui → editor → {session, audio_controller, edit}`，`edit/*` 只依赖 `arranger-core`。
+
+### B.2 `ChangeSet`：描述事实，不描述策略
+
+```rust
+#[derive(Clone, Debug, Default)]
+pub struct ChangeSet {
+    pub notes: Vec<NoteChange>,
+    pub clips: Vec<ClipChange>,
+    pub tracks: Vec<TrackChange>,
+    pub project_length: bool,
+    pub tempo_map: bool,
+    pub meter_map: bool,
+    pub loop_range: bool,
+}
+
+/// 只在音符下标确实失效时才 push —— 不失效就不出现，免得每个编辑函数都要判一次。
+pub struct NoteChange {
+    pub clip: ClipId,
+    pub selection_invalidated: bool,
+}
+
+pub enum ClipChange {
+    Added { at: ClipRef },
+    Removed { from: ClipRef },
+    Resized { at: ClipRef },
+    Moved { clip: ClipId, from: TrackId, to: TrackId },
+    Split { source: ClipRef, left: ClipId, right: ClipId },
+}
+
+pub enum TrackChange {
+    Added { id: TrackId },
+    Removed { id: TrackId },
+    Reordered,
+    MixChanged { id: TrackId },
+}
+```
+
+`ChangeSet` 里**不出现** `ClearSelection`、`RebuildAudio` 这类指令：那是解释，不是事实。
+
+### B.3 纯编辑函数
+
+```rust
+pub fn insert_notes(p: &mut Project, at: ClipRef, notes: &[Note])
+    -> Result<(Range<usize>, ChangeSet), EditError>;
+pub fn delete_notes(p: &mut Project, at: ClipRef, indices: &[usize]) -> Result<ChangeSet, EditError>;
+pub fn finalize_recording_clip(p: &mut Project, at: ClipRef, notes: Vec<Note>) -> Result<ChangeSet, EditError>;
+pub fn move_clip_to_track(p: &mut Project, clip: ClipRef, target: TrackId, new_start: Tick)
+    -> Result<ChangeSet, EditError>;
+pub fn split_clip(p: &mut Project, at: ClipRef, cut: Tick, new_id: ClipId)
+    -> Result<ChangeSet, EditError>;
+pub fn set_project_length(p: &mut Project, length: Tick) -> Result<(LengthReport, ChangeSet), EditError>;
+```
+
+五条硬性要求：
+
+1. 目标不存在 / 重叠 / 越界 → `EditError`，不静默 `false`；
+2. `EditError` 实现 `Display`，**`Display` 就是给用户看的那句话**（UI 不写 match 表）；
+3. 函数不压 undo、不改选择、不碰音频、不写状态栏；
+4. 返回的 `ChangeSet` 必须与实际改动一致（测试里断言）；
+5. 出错不得留下部分修改——由 `Session` 的工作副本兜底（见 B.4），不靠每个函数自觉。
+
+### B.4 `ProjectEditor::apply`：唯一的提交点
+
+```rust
+/// UI 拿到的唯一成果：有没有真的变，以及这次操作的返回值。
+pub struct Commit<T> {
+    pub changed: bool,
+    pub value: T,
+}
+
+pub struct ProjectEditor {
+    session: Session,
+    refs: EditorRefs,
+    audio: AudioController,
+}
+
+impl ProjectEditor {
+    pub fn split_clip(&mut self, at: ClipRef, cut: Tick) -> Result<Commit<()>, EditError> {
+        let new_id = self.session.next_clip_id();
+        self.apply(|p| edit::clips::split_clip(p, at, cut, new_id).map(|c| ((), c)))
+    }
+
+    /// 私有：UI 不能拿它执行任意闭包。
+    fn apply<T>(&mut self, op: impl FnOnce(&mut Project) -> Result<(T, ChangeSet), EditError>)
+        -> Result<Commit<T>, EditError>
+    {
+        let (value, changes) = self.session.apply(op)?;   // 工作副本 + 换入 + 压撤销 + state_id
+        if !changes.is_empty() {
+            self.refs.repair(&changes, self.session.project());
+            self.audio.apply(&changes);                    // 同一帧多次变化合并成一次
+        }
+        Ok(Commit { changed: !changes.is_empty(), value })
+    }
+}
+```
+
+`Session::apply` 固定做这几步（顺序不能改）：
+
+1. `let mut work = self.project.clone();`
+2. `let (value, changes) = op(&mut work)?;` — 出错直接 `?`，`self.project` 从未被碰过；
+3. `work == self.project` → `changed = false`：不占历史、不动 `state_id`、不同步音频；
+4. 否则 `std::mem::replace(&mut self.project, work)`，**旧值进 undo 栈**（不多克隆一份），分配新 `state_id`；
+5. `redo_stack.clear()`；按字节预算裁剪；
+6. 更新 `dirty`（比较 `state_id`，见 B.6）。
+
+撤销/重做走同一条路：`Session::undo()` 换入旧工程，并用**反向 `ChangeSet`**（`Added↔Removed`、`Split` 展开成两个 `Removed/Added`）
+走 `refs.repair` + `audio.apply`——**撤销也要报事实**，否则卷帘里的音符选择会指向另一批音符。
+简化做法：`undo/redo` 一律发 `notes: [{clip: 当前编辑片段, selection_invalidated: true}]`，
+因为整份快照换入后下标不可信。这条比逐个反向更稳，先这么办。
+
+### B.5 撤销、保存点、内存预算
+
+- 粒度：一次 `apply` = 一层；一次手势 = 一层（C 阶段）；
+- 空操作、失败不占历史；
+- 新手势/新编辑清空 redo；
+- 层数上限 200，估算总量目标 256 MB，任一超限从最老裁剪，**至少保留最近一层**（单层可以超预算）；
+- 裁剪发生时才置 `undo_trimmed`，状态栏提示一次，直到下次保存/打开/再次裁剪；
+- **保存点被裁掉后 `dirty` 永久为真**，直到再次保存（不能因为"回到差不多的状态"就清星号）；
+- `Project::undo_weight()` 按嵌套容器 `capacity()` + 字符串/路径堆容量估算，只做预算，不假装精确；
+  只在提交时算一次，不进每帧路径；
+- 差分压缩不做，直到有性能数据证明快照本身是瓶颈。
+
+### B.6 dirty 用状态编号
+
+```rust
+current_state: u64,
+saved_state: Option<u64>,
+next_state: u64,
+```
+
+新提交分配新 id；undo/redo 恢复对应 id；保存成功 `saved_state = Some(current_state)`；
+`dirty = saved_state != Some(current_state)`；新建/打开工程重置历史与编号。
+
+这样「编辑 → 保存 → 撤销 → 重做回到保存点」能正确清掉 `*`，不必每帧和 `saved_project` 做全工程比较。
+
+### B.7 `AudioController`：只在这里解释 `ChangeSet`
+
+持有 `Engine` + 音频快照（**引擎实际加载了什么**），外部不能直接改。映射表：
+
+| `ChangeSet` 内容 | 现在 | 以后可换 |
+|---|---|---|
+| `notes` 非空 | 重建 | 替换单轨 timeline |
+| `clips` 非空 | 重建 | 热替换片段调度 |
+| `tracks` 含增删/排序 | 重建 | 增量调整 |
+| `project_length` | 重建 | 原子更新 length |
+| `TrackChange::MixChanged` | `set_track_mix` | 不变 |
+| `loop_range` | `set_loop_range` | 不变 |
+| `tempo_map` / `meter_map` 恒定时 | 现有实时 setter | TempoMap 控制消息 |
+
+关键点：
+
+- 编辑函数**不返回**「要不要重建」，那是音频层按事实决定；
+- 同一帧多次结构变化先合并，`flush()` 最多重建一次；
+- 录音期间结构变化只置 `stale`，停止录音后统一补齐；
+- 重建成功后才换快照；实时参数变化只更新快照对应字段；
+- UI 不再持有 `audio.project`（`AudioState` 结构体删掉 `project` 字段，快照归 controller）。
+
+### B.8 `SettingsController`
+
+设备、缓冲、主输出、限幅、节拍器音量、采样率——**不进工程 undo**，也不进 `ChangeSet`。
+唯一职责：调引擎 API + 失败回退（P5 的采样率靠它），写入 `storage::Settings`。
+
+### B.9 先迁这四个操作
+
+按「风险低、覆盖全」选：**轨道改名、删除音符、粘贴音符、删除片段**。
+迁完这四条，`apply` 的四类路径（结构不变 / 下标失效 / 片段增删 / 纯标量）都被走了一遍。
+
+### B.10 测试
+
+`Session` / `ProjectEditor`：
+
+- `noop_does_not_push_undo_or_change_state`；
+- `failed_edit_does_not_push_undo_and_leaves_project_unchanged`；
+- `one_apply_produces_exactly_one_undo_entry`；
+- `dirty_returns_false_when_redo_reaches_savepoint`；
+- `dirty_stays_true_after_savepoint_is_trimmed`；
+- `undo_trimmed_is_reported_once`；
+- `undo_emits_changeset_that_invalidates_note_selection`；
+- `deleted_selection_falls_back_deterministically`（A 阶段的，回归）。
+
+`edit/*`：
+
+- `invalid_edit_leaves_project_unchanged`；
+- `changeset_matches_actual_mutation`（每个函数一条：改了什么就报什么）。
+
+音频：
+
+- `structural_changes_coalesce_into_one_rebuild`；
+- `recording_defers_rebuild_until_stop`；
+- `audio_snapshot_updates_only_after_successful_sync`。
+
+### B.11 风险
+
+- **迁移期两套并存**：漏改一条路径没有编译错误。缓解：debug 断言（音频快照与工程的 `(TrackId, ClipId)` 集合一致，不一致 `trace!` + 状态栏）+ 把 §2 的三条 grep 写进 `AGENTS.md`，每阶段跑一次；
+- **`ProjectEditor` 变成新上帝对象**：字段上限 3，方法只能是「一行转调 `apply`」；
+- **`Session::apply` 每次编辑克隆一份工程**：这是有意的（换掉"出错不留部分修改"的纪律负担），代价已由 undo 快照摊掉——成功时旧值直接进栈，不多克隆。
+
+---
+
+## C 手势事务（1.5 d）
+
+### C.1 三个接口
+
+```rust
+pub struct GestureTransaction {
+    base: Project,
+    base_state: u64,
+    kind: GestureKind,   // 各手势自己的原始值与吸附参数
+}
+
+Session::begin_gesture() -> GestureTransaction;
+Session::commit_gesture(tx, changes: ChangeSet) -> Commit<()>;
+Session::cancel_gesture(tx);          // 不返回 ChangeSet：直接换回 base
+```
+
+规则：
+
+- `begin`：**一次**工程快照（不是每帧）；
+- `update`：直接改当前工程的受影响对象，不压 undo、不提 `state_id`；
+- `commit`：`base == current` → 无操作（不占历史）；否则一层 undo；
+- `cancel`：换回 `base`，不占历史；实时参数由 `AudioController::restore_from(&tx.base)` 恢复；
+- **手势未提交时，撤销/重做/打开/新建一律先 `cancel_gesture` 再执行**——否则 base 与当前工程的关系说不清；
+- 手势期间目标被删（比如快捷键删掉了正在拖的片段）→ 立即 cancel，之后不再解析旧 ID。
+
+### C.2 片段拖动的每帧规则
+
+```rust
+struct ClipGesture {
+    clip: ClipRef,
+    original_start: Tick,
+    original_length: Tick,
+    original_project_length: Tick,
+    pointer_start: Pos2,
+    last_valid_start: Tick,
+    last_valid_length: Tick,
+}
+```
+
+每帧：
+
+1. 由 `original_* + delta` 算候选值（**不在当前值上累加**）；
+2. 用目标轨其它片段检查重叠；
+3. 合法 → 写入并更新 `last_valid_*`；
+4. 非法 → 工程保留最后合法值，只在 UI 画红色候选框；
+5. 自动延长由 `original_project_length` 与候选结尾算，不累加；
+6. 松手提交最后合法值。
+
+**统一规则：松手停在最后合法位置，只有 Esc 回 base。**（第一版在这一点上自相矛盾过。）
+
+### C.3 迁移顺序
+
+片段拖动（`arrange.rs:771`）→ 音符拖动（`2113`）→ 画音符（`2246`）→ 段落（`393`）/和弦（`583`）→ 循环括号/推子（实时参数组）。
+
+每个手势四个接口都要有，不接受只实现 `commit` 的半成品。
+
+### C.4 实时参数手势
+
+音量/声像/循环是另一类：preview **可以**实时下发到引擎（不重建），撤销只在松手产生一层；
+取消时必须按 base 把参数推回引擎——这条要有测试，否则会出现「界面回原位、声音没回」。
+
+### C.5 测试与性能验收
+
+- `one_gesture_produces_exactly_one_undo_entry`；
+- `sub_snap_movement_produces_no_history`；
+- `cancel_gesture_restores_base_without_history`；
+- `overlapping_move_keeps_last_valid_preview`；
+- `preview_is_idempotent`（同一 base + 同一 delta 连算两次结果相同）；
+- `cancel_live_gesture_restores_engine_params`；
+- 性能：构造 30 轨 / 2 万音符工程，连续 preview 100 帧——**未受影响的片段不被重写**，且每帧分配次数不随全工程音符数线性增长；实测帧时间写进 `DEVLOG`。
+
+### C.6 实机验收
+
+1. 连拖 100 次可逐次撤销，撤销层数正好 100；
+2. 挪 2 像素松开 → 不产生历史；
+3. 拖动中按 Esc → 回原位、无历史；
+4. 播放中拖片段：不卡，松手听到新位置；
+5. 拖音量推子时听得到变化，拖动中按 Esc → 声音回到原值。
+
+---
+
+# 第二部分：功能阶段
+
+## P1 工程长度可编辑（2 d，非破坏语义）
+
+### 1.1 规则
+
+`Project::length` **只决定走带范围与默认循环范围**，不是数据边界：
+
+1. 缩短长度：**不移动、不删除、不改短**任何片段/段落/和弦；
+2. 工程结尾之外的内容保留，标记为「范围外」；
+3. 范围外内容**不参与走带与离线渲染**——在 `schedule` 层按 `project.length` 裁（与 P2 的片段窗口裁剪一起做）；
+4. 重新延长时，范围外内容自然恢复；
+5. 整首循环 `(0, old)` 跟随新长度；自定义循环与新长度求交，交集为空 → 关闭循环并提示；
+6. 长度下限一小节；上限 2048 小节；
+7. **改长度不再调用 `retime_sections()`**：它会把段落起点夹进 `total - 1` 并按工程长度重算段长，
+   等于搬数据。段落/和弦是有自己 `start`/`length` 的显式块（`project.rs:135-151`，且**不参与调度**），
+   改长度时一律不动，越界的照 1.3 画成范围外；增删段落、拖动段落时仍按现在的规则重排。
+
+> **为什么不夹短**（推翻第一版）：夹短是静默改用户数据；把越界片段挪到最后一小节还会制造重叠，
+> 直接和 P2 的「禁止重叠」打架。非破坏的代价是要画「范围外」，见 1.3。
+>
+> **退路**：若「范围外」的视觉来不及，改成**拒绝缩短并报告数量**（「有 3 块片段在第 4 小节之后，先删掉或移走」）。
+> 两条都比静默搬动好；**不许**既不提示又改数据。
+
+### 1.2 实现
+
+```rust
+impl Project {
+    /// 改长度并把段落重排；不碰片段数据。返回被"解放"或"收回"的范围。
+    pub fn set_length(&mut self, length: Tick) -> LengthReport;
+}
+pub struct LengthReport { pub out_of_range_clips: usize, pub out_of_range_chords: usize }
+```
+
+UI：`edit::project::set_length(&mut Project, bars) -> Result<(LengthReport, ChangeSet), EditError>`，
+`ChangeSet { project_length: true, .. }`；文案由调用点用 `LengthReport` 拼。
+
+### 1.3 UI
+
+- **入口**：工具栏「调性」右边一个字段（宽 78），显示 `16 小节`，点击就地输入；
+  复用 `ValueEdit`，加 `kind: ValueField { Bpm, Bars }`，`commit_value` 按 kind 分派；
+  解析 `trim` → 去尾部「小节」→ `parse::<i64>()`，范围 `1..=2048`，非法时提示且不改数据。
+- **范围外可见**：片段画 `TEXT_FAINT` 虚线边 + 40% 填充；卷帘里对应音符同样 40% 透明度；
+- **状态栏**：`工程长度 → 4 小节 · 3 块片段在范围外，不参与走带`；
+- **自动延长**：走手势事务（C.2 第 5 步），一次手势一层撤销，拖回原位长度自然恢复。
+
+### 1.4 要复查的读取点
+
+| 位置 | 要确认的事 |
+|---|---|
+| `core/schedule.rs::flatten_track` | 签名要加长度参数：现在是 `flatten_track(track: &Track)`（`schedule.rs:37`），改成 `(track, length: Tick)`；调用点 4 处：`engine.rs:1470`、`schedule.rs:70`、3 个测试。否则 `render_offline` 会渲染范围外内容 |
+| `ui/data.rs::project_bars` | 长度 0 时返回 1，不除零 |
+| `ui/arrange.rs` 的 `bars` / `scroll_x` 上限 / 缩放 | 缩短后 `scroll_x` 夹回，否则编排区一片空白 |
+| `ui/mod.rs::place_clip` | 已有夹取逻辑（`1187-1210`：起点夹到 `bars-1`、长度夹到 `max_len`），语义不变，只把 `data::bar_ticks` 换成 meter-aware 接口 |
+| `Project::retime_sections`（`278-291`） | 只在段落增删/拖动时调用，**改长度时不许调**（否则会把段落搬进范围） |
+| `Project::add_section` / `add_chord` | 越界仍返回 `None` |
+| `recording_clip_from_events` | 录音仍按 `project_bars` 截断 |
+| `set_loop_range` | 循环与新长度求交 |
+| `AudioState.engine` | 引擎 `length` 是建引擎时的快照，靠 `ChangeSet{project_length}` 重建 |
+
+### 1.5 测试
+
+core：
+
+- `shrinking_length_does_not_relocate_clips`（8→2 小节，片段位置与长度一个 tick 都不变）；
+- `extending_restores_out_of_range_clips`；
+- `out_of_range_notes_are_not_scheduled`；
+- `loop_intersects_new_length`、`loop_turns_off_when_disjoint`；
+- `chords_and_sections_never_move_on_shrink`。
+
+app：
+
+- `length_field_rejects_illegal_input`（`abc` / `0` / `9999`）；
+- `auto_extend_on_drag_is_single_undo_layer`。
+
+### 1.6 实机验收
+
+1. 新建 → 改 16 小节 → 第 12 小节拖一块片段 → 保存重开：16 小节、片段在原处；
+2. 改回 4 小节 → 片段**不动**、变成虚线灰显、不发声、状态栏报数量；
+3. 再改回 16 → 灰显消失、发声恢复；
+4. 拖片段尾巴出末尾：工程自动变长；拖回原处：长度恢复；
+5. `Ctrl+Z` 一次回到拖动之前。
+
+### 1.7 风险
+
+- 「范围外」不画，P1 就会亲手制造 P2 要消灭的「看得到不响」——这一条不可省；
+- `schedule` 加 `length` 上限会影响离线渲染测试的期望值，改之前先跑一遍现有测试确定基线。
+
+---
+
+## P2 片段边界 = 播放边界；禁止重叠（2 d）
+
+### 2.1 播放裁剪
+
+`arranger-core/src/schedule.rs::flatten_track`（约 15 行，签名加一个长度参数）：
+
+```rust
+// P1 之前：pub fn flatten_track(track: &Track) -> Vec<TimedEvent>
+pub fn flatten_track(track: &Track, length: Tick) -> Vec<TimedEvent> {
+    for clip in &track.clips {
+        let clip_end = clip.start + clip.length;
+        for note in &clip.notes {
+            let at = clip.start + Tick(note.at.0.max(0));
+            if at >= clip_end || at >= length { continue; }
+            let end = (at + Tick(note.length.0.max(1))).min(clip_end).min(length);
+            if end <= at { continue; }
+            // push NoteOn(at) / NoteOff(end)
+        }
+    }
+}
+```
+
+| 情况 | 行为 |
+|---|---|
+| 音符整只在片段内 | 照常发声 |
+| 尾巴越过片段末尾 | 裁到片段末尾 |
+| 起点在片段末尾或之后 | 不发声，数据保留 |
+| 片段拖回原长度 | 立刻恢复——数据从来没被删 |
+
+### 2.2 重叠检测
+
+```rust
+impl Track {
+    /// 与 `[start, end)` 重叠的片段。`ignore` 排除拖动中的自己。半开区间：首尾相接不算。
+    pub fn clip_overlapping(&self, start: Tick, end: Tick, ignore: Option<ClipId>) -> Option<ClipId>;
+}
+```
+
+会产出片段的入口都要过这道检查：`place_clip`（粘贴/再制，冲突返回 `EditError`）、片段拖动 `Move`、
+`ResizeStart/End`、录音开始（arm 轨播放头所在小节被占 → 拒绝并提示）、跨轨拖（目标轨）。
+拆分天然不重叠，不查。
+
+**录音为什么选「拒绝」**：覆盖要定义「旧片段被削掉哪段、撤销怎么合并」，MVP 阶段边界太多；
+状态栏给可操作提示（「第 5 小节已有「Bass 1」，先删除或换一轨」）。take/overdub 留给正式录音。
+
+### 2.2.1 挡住，还是挤开邻居（本阶段只做挡住）
+
+| 方案 | 行为 | 代价 |
+|---|---|---|
+| A 挡住（本阶段出口） | 不写入，片段停在最后合法位置，描边变红 | 单实体：每帧只从 `ClipGesture` 的原始值重算，邻居只读 |
+| B 挤开/裁短邻居 | 邻居被顶开或裁短，像 Logic | 多实体：邻居原始长度得进手势结构，规则写进 `edit::gesture` |
+
+P2 以 A 为出口；B 紧跟一版，写成 `edit::gesture::squeeze_neighbors(&mut Project, &ClipGesture) -> ChangeSet`
++ 单测（`squeezing_trims_the_neighbor`、`squeeze_keeps_at_least_one_bar`），排期不够就砍。
+
+**A 的已知短板**（免得当 bug 报）：两块片段首尾相接时，后一块往前挪不动——得先把它拖短。
+
+### 2.3 UI 反馈
+
+- 拖动冲突：描边 `REC` 红、光标 `NotAllowed`、不写入、停在最后合法位置；松手无变化 → 不占撤销层；
+- 粘贴冲突：`EditError` 的 `Display` 直接进状态栏（写明是谁占了）；
+- 打开工程时若发现旧重叠：状态栏提示「有 N 处片段重叠，会同时发声」。
+
+### 2.4 让裁剪可见
+
+- 卷帘里越界音符 40% 透明度；
+- 卷帘顶部或状态栏「N 个音符在片段外，不发声」。
+
+### 2.5 测试
+
+core：`notes_outside_clip_are_silent`、`note_tail_is_cut_at_clip_end`、`note_at_exact_clip_end_is_silent`、
+`overlap_detection_ignores_touching_edges`、`overlap_detection_skips_the_ignored_clip`、
+`out_of_range_clip_is_not_scheduled`。
+
+app：`place_clip_rejects_overlap`、`overlapping_move_keeps_last_valid_preview`、`overlapping_move_produces_no_history`。
+
+### 2.6 实机验收
+
+1. 8 小节片段拖成 2 小节：只有前 2 小节响；拖回 8 小节：后 6 小节恢复；
+2. 拖到别人身上：红框、停在最后合法位置、状态栏说明；
+3. 打开有重叠的旧工程：不崩，能播，提示数量。
+
+### 2.7 风险
+
+- 裁剪后旧数据会突然少音 → 靠 2.4 兜住；
+- 重叠检查别把「反拖」逻辑搞坏：冲突时**不更新** `last_valid_*`，否则一点一点挪会卡死。
+
+---
+
+## P3 拆分 / 跨轨 / 轨道排序（4 d）
+
+这一阶段吃 A/B 的红利：**三处操作都不再手写下标修正**。
+
+### 3.1 拆分片段
+
+入口：编辑菜单「拆分片段」、片段右键、`Ctrl+E`（避开电脑键盘演奏的 `A–;` 与录音 `R`）。
+
+规则：
+
+1. `cut` 按 `snap_beats` 取整，必须严格落在 `(start, end)` 内，否则 `EditError`；
+2. 左块：`length = cut - start`，`id` 不变；右块：`start = cut`、`length = end - cut`、`id = new_id`；
+3. 音符三分类（`cut_rel = cut - clip.start`）：`note.end <= cut_rel` 留左；`note.at >= cut_rel` 进右（`at -= cut_rel`）；跨界两边各留一段，各至少 1 tick；
+4. 返回 `ChangeSet { clips: [Split { source, left, right }], .. }`；
+5. `refs.repair` 按 `Split` 把编辑目标切到 `right`（用户通常在播放头处切、然后编后半）。
+
+实现提示：先按 `at` 排序再一次遍历分拣进两个 `Vec`，不要 `retain` + 二次遍历。
+
+测试：`split_moves_whole_notes_to_the_right_half`、`split_cuts_crossing_note_into_two`、
+`split_rejects_tick_outside_clip`、`split_ids_are_unique`、`split_reports_left_and_right_ids`。
+
+### 3.2 跨轨拖片段
+
+- `ClipGesture` 加 `target_track: TrackId`；
+- 每帧：指针 y → 轨道行号 → 解析成 `TrackId`（**存 ID，不存行号**）；
+- 目标轨与当前拖动区间重叠 → 保持上一个合法轨、画红；
+- 松手且目标轨不同：`edit::clips::move_clip_to_track` 返回 `Moved { clip, from, to }`；
+  `refs.repair` 通过 `ClipId` 重新解析位置，编辑目标跟着过去。
+
+测试：`moving_a_clip_to_another_track_keeps_its_notes_and_id`、`cross_track_move_reports_source_and_target`、
+`cross_track_drop_rejects_overlap`。
+
+### 3.3 轨道排序
+
+- 手势：轨道头名称行纵向拖动超过 `TRACK_H / 2`；拖动中画 2px `ACCENT` 插入线，原头半透明；
+- 落位：`edit::tracks::move_track(from, to)` → `TrackChange::Reordered`；
+- **ID 化之后，引用一个都不用改**：选中轨、编辑片段、arm、录音目标全是 ID；
+  只剩两件事要跟着重排：`meters.tracks`（按新顺序重建）和音频重建（混音顺序变了）；
+- 测试：`track_reorder_keeps_all_id_refs`、`reorder_updates_meters_order`。
+
+### 3.4 实机验收
+
+1. 播放头处拆一块：两块音符加起来与拆前一致，接缝听不出来；
+2. 把 Bass 的片段拖到 Drums 轨：播放正常、卷帘跟着切过去；
+3. 把 Bass 拖到 Drums 上方：顺序变了，选中态/卷帘/arm 都还指着同一轨（这是 A 阶段的验收单，在这里复测）。
+
+### 3.5 风险
+
+- 拆分跨界音符会产生短于吸附步长的音符 → 统一 `max(1 tick)`，不额外吸附；
+- 跨轨拖动时若目标轨在拖动期间被删（快捷键）→ 按 C.1 直接 cancel。
+
+---
+
+## P4 卷帘手感：试听 / 全选 / 量化选区（1.5 d）
+
+### 4.1 试听（音频负责结束）
+
+```rust
+impl Engine {
+    /// 控制线程把 duration 换算成帧数，音频线程到点发 Note Off。
+    pub fn audition(&self, track: TrackId, key: u8, velocity: u8, duration: std::time::Duration);
+}
+```
+
+- 固定容量的 audition 表；满了先结束最老的一条，规则固定；
+- 音频线程按 sample 计数结束，**UI 卡顿也不会挂音**；
+- 同轨同键做来源计数（真实按住 vs 试听），避免试听的 Note Off 掐掉真实演奏；
+- stop / 切轨 / 换引擎仍走统一的 all-sound-off；
+- 触发点：卷帘单击音符、左侧键列点击、落笔画完一个音；
+- 时长：`min(音符长度换算成秒, 0.5s)`，用 `TempoMap::secs_per_tick_at`。
+
+这一条不需要通用音频命令框架，只是一个明确的引擎 API + 内部调度状态。
+
+### 4.2 全选
+
+`Ctrl+A`：`selected_notes = (0..clip.notes.len()).collect()`，条件是「卷帘打开 + 没有文本焦点」；
+菜单「编辑 → 全选音符」同步；顺手核对 `Ctrl+C/V/Delete` 的让位逻辑用同一套判据。
+
+### 4.3 量化选区
+
+- core：`quantize_selected(notes: &mut [Note], selected: &BTreeSet<usize>, grid: Tick)`；
+- 量化后 `at` 夹进 `[0, clip.length - 1 tick]`、`length` 夹到不越界（P2 之后越界即静音）；
+- 编辑函数返回 `ChangeSet { notes: [] }`——**音符下标不失效，选择保留**（这正是 `NoteChange` 只在失效时出现的价值）；
+- 入口：编辑菜单「量化选中音符」+ `Ctrl+Q`；无选中时量化整块；
+- 状态栏「已量化 N 个音符到 1/16」。
+
+### 4.4 测试
+
+- `quantize_selected_only_touches_selected_indices`；
+- `quantized_notes_stay_inside_the_clip`；
+- `quantize_keeps_note_selection`；
+- `audition_note_off_is_driven_by_audio_frames`（`--offline` 渲染，断言 NoteOff 落在预期帧）；
+- `audition_does_not_stop_held_notes`（来源计数）。
+
+### 4.5 验收
+
+点音符：响、自动停、`Space` 停止后不挂音；UI 卡 0.5 秒（用 debug 断点模拟）回来不挂音；
+`Ctrl+A` 后拖任意一只整组动；量化后整齐且没跑出片段，选择还在。
+
+---
+
+## P5 音源与设置（4 d）
+
+### 5.1 浏览器搜索
+
+`EditorRefs` 之外加 `App.browser_query: String`；侧栏顶部输入框（撑满、高 24），`Esc` 清空、`Ctrl+F` 聚焦；
+过滤「名字或路径 `to_lowercase().contains()`」，输入即时过滤；空结果画一行「没有匹配的音源」。
+
+### 5.2 拖拽分配
+
+egui drag-and-drop payload：拖起时 `data_mut(|d| d.insert_temp(Id::new("sfz_drag"), path))`；
+落点：轨道头（`app.track_heads`）、检查器音色槽；命中调 `editor.assign_instrument(track_id, instrument)`；
+拖动中落点高亮 `ACCENT`；失败说明原因。
+
+### 5.3 检查器替换音源
+
+音色槽右侧「替换」按钮 → `dialogs::pick_instrument()`；取消不做任何事；
+选中后走 `editor.assign_instrument` → `ChangeSet { tracks: [MixChanged] }` → 重建。
+缺文件的音源条目标红（浏览器已有此逻辑，复用同一判断）。
+
+### 5.4 采样率
+
+- `storage::Settings` 加 `sample_rate: Option<u32>`；
+- 选项：默认 / 44100 / 48000 / 96000，复用「缓冲」那排 chip（`settings.rs:223-251`）；
+- 切换走 `SettingsController::set_sample_rate`：成功即保存，**`UnsupportedConfig` 时回退到上一个可用值**并提示
+  （本机 `一个虚拟/板载声卡输出端点` 就是失败样例，正好拿来测）；
+- 采样率不在 `Project` 里，所以不产生撤销层——这也是它必须独立于工程事务的原因。
+
+### 5.5 MIDI 输入归位 + 节拍器音量
+
+- 把底部键盘区的设备枚举抽成 `chrome::midi_device_list(app, ui, rect)`，设置面板复用；底部保留；
+- `Settings.metro_gain: f32`（0..=1，默认 0.5）→ `Engine::set_metronome_gain`；
+- 节拍器音量做成设置面板里一行小推子，与主输出同款；改动走 `SettingsController`，不进 undo。
+
+### 5.6 验收
+
+导入 10 个以上音源后搜索能过滤；拖到轨道头能挂上；切 96 kHz 失败能回退并说明；
+节拍器音量可听得出变化；改这些设置后 `Ctrl+Z` 不会撤销它们（工程没变）。
+
+---
+
+## P6 速度与拍号变化点（5 d，可砍）
+
+### 6.1 数据
+
+- `TempoMap::insert(at, bpm)` 已有（`core/time.rs:232`），`bpm_at`/`secs_per_tick_at`/`tick_to_sec` 都有；
+- `MeterMap` 已有 `segs: Vec<MeterSeg>`（含 `start`/`start_bar`/`ts`）和 `position`，但只有 `constant()` 构造；
+  需要 `insert(at, ts)` 并维护后续段的 `start_bar` 连续性（前缀和思路照 `TempoMap` 抄）。
+
+### 6.2 音频线程
+
+- `Transport` 目前只有标量 BPM（`arranger-audio/src/timeline.rs::set_tempo`）→ 改成持有 `TempoMap` 副本 + `set_tempo_map(map)`；
+- 每块开头取 `bpm_at(current_tick)`，块内视为常量（512 帧 ≈ 10.7 ms，渐变速度听不出来）；
+- 循环回跳后按 `bpm_at(loop_start)` 重新算，不沿用上一段；
+- 传参走命令队列（和 mute/solo 同一条路），**不重建引擎**；`ChangeSet { tempo_map: true }` 由 `AudioController` 解释成这条命令。
+
+### 6.3 UI
+
+- 标尺右键「在此设置速度…」→ 小输入框 → `tempo.insert(bar_tick, bpm)`；
+- 速度点在标尺下沿画 3px `ACCENT` 竖标，悬停显示 BPM；
+- 设置面板或检查器列出所有速度点（可删）；
+- 拍号先只做全局编辑（现状），变化点等速度点跑顺了再加。
+
+### 6.4 因为 A 阶段冻结了接口
+
+新编辑逻辑（P1 长度字段、P2 拖动）已经走 `MeterMap::bar_index_at` / `bar_start` / `ticks_per_bar_at`，
+P6 只扩 `MeterMap` 实现与 `Transport`，**不回改编辑函数**。
+
+### 6.5 测试与验收
+
+- core：`tick_to_sec` 在 120→60 分段上正确；`meter_insert_renumbers_following_bars`；
+- 音频：`--offline` 渲染 4 秒，断言第 2 秒后按新速度推进；
+- 实机：第 5 小节设 60 BPM，播放头经过明显变慢；循环跨速度点回跳不卡。
+
+---
+
+## 附录 A：明确不做（本轮）
+
+- 音频轨 / 音频录制 / 音频导出 / 波形显示；
+- 自动化包络、MPE、MIDI CC 录制；
+- VST3 宿主、多输出 Rack、Kontakt；
+- pattern 引用（「改一处全变」的共享片段）；
+- 编排区多选/框选（P3 按单选设计，多选另开一轮）；
+- **命令注册表、反射、插件发现、通用序列化命令、宏回放、事件溯源**；
+- 巨型 `Command` 枚举或 dispatcher；
+- 反向命令式撤销、差分压缩、复杂 COW 结构——没有性能数据之前不做；
+- 允许 UI 通过 `project_mut()` 绕过事务；
+- macOS / Linux。
+
+---
+
+## 附录 B：排期与依赖
+
+```
+P0 ──▶ A ──▶ B ──┬──▶ C ──▶ P1 ──▶ P2 ──▶ P3
+                 ├──▶ P4
+                 └──▶ P5
+P6 依赖 A + P1（时间接口与长度语义先到位）
+```
+
+| 阶段 | 估时 | 建议顺序 |
+|---|---|---|
+| P0 | 0.5 d | 立刻 |
+| A | 2 d | 第一个动代码（纯重构，先写测试） |
+| B | 3 d | A 之后 |
+| C | 1.5 d | B 之后 |
+| P1 | 2 d | C 之后 |
+| P2 | 2 d | P1 之后 |
+| P3 | 4 d | P2 之后 |
+| P4 | 1.5 d | B 之后任意时候 |
+| P5 | 4 d | B 之后任意时候 |
+| P6 | 5 d | 最后，可砍 |
+
+砍的时候从后往前：P6 → P5 的采样率/MIDI 归位 → P4 → P2 的「挤开邻居」（B 方案）。
+**A/B 不砍**：砍了它们，后面每加一个功能都要重付一次"抄一遍规则"的税。
+
+---
+
+## 附录 C：本方案会改到的文件
+
+| 文件 | 阶段 | 改动 |
+|---|---|---|
+| `crates/arranger-app/src/refs.rs`（**新增**） | A | `ClipRef`、`EditorRefs`、`repair` |
+| `crates/arranger-app/src/session.rs`（**新增**） | B | 工程、undo/redo、`state_id`、字节预算、`apply` |
+| `crates/arranger-app/src/editor.rs`（**新增**） | B | `ProjectEditor`、`Commit<T>`、私有 `apply` |
+| `crates/arranger-app/src/audio_controller.rs`（**新增**） | B | `Engine` 生命周期、音频快照、`ChangeSet` 解释 |
+| `crates/arranger-app/src/settings_controller.rs`（**新增**） | B | 设备/采样率/主输出/节拍器音量 |
+| `crates/arranger-app/src/edit/{mod,notes,clips,tracks,project,gesture}.rs`（**新增**） | B C | `ChangeSet`、`EditError`、纯编辑函数、手势计算 |
+| `crates/arranger-app/src/ui/mod.rs` | A B C P1 P3 P4 | 删 `push_undo`/`rebuild_audio`/`pub project`；`ValueField::Bars`；试听入口 |
+| `crates/arranger-app/src/ui/arrange.rs` | C P1 P2 P3 | 5 个手势改 begin/update/commit/cancel；重叠判定；插入线；拆分入口 |
+| `crates/arranger-app/src/storage.rs` | P0 P5 | 从 `ui/storage.rs` 移出；`Settings.sample_rate`、`metro_gain` |
+| `crates/arranger-app/src/ui/data.rs` | A P1 | `bar_ticks` 改走 meter-aware 接口；越界可见性 |
+| `crates/arranger-core/src/project.rs` | A P1 P2 | `track_index`/`clip_index`/`clip_ref`；`set_length`+`LengthReport`；`clip_overlapping`；`undo_weight` |
+| `crates/arranger-core/src/time.rs` | A P6 | `bar_index_at`/`bar_start`/`ticks_per_bar_at`；`MeterMap::insert` |
+| `crates/arranger-core/src/schedule.rs` | P1 P2 | 按片段窗口 + 工程长度裁剪 |
+| `crates/arranger-core/src/quantize.rs` | P4 | `quantize_selected` |
+| `crates/arranger-audio/src/engine.rs` / `timeline.rs` | P4 P6 | `audition` 表；`set_tempo_map`；`set_metronome_gain` |
+| `crates/arranger-app/src/ui/chrome/{toolbar,dialogs,panels,settings}.rs` | P1 P4 P5 | 长度字段、`ValueEdit` 分派、搜索/拖拽/试听、采样率与节拍器音量 |
+| `AGENTS.md` | P0 A B | 两条规范 + 三条 grep 指标 |
+| `README.md` / `docs/MVP_PLAN.md` / `DEVLOG.md` | 每阶段 | 状态同步 |
+
+---
+
+## 附录 D：阶段状态
+
+| 阶段 | 状态 | 完成日期 | 备注 |
+|---|---|---|---|
+| P0 文档校准 | ✅ 已完成 | 2026-11-02 | 含 `storage.rs` 移出 `ui/`、新增 `gain.rs` |
+| A 引用 ID 化 | ⬜ 未开始 | | 先写测试 |
+| B Session/ChangeSet | ⬜ 未开始 | | 四条路径先迁 |
+| C 手势事务 | ⬜ 未开始 | | 5 个手势 |
+| P1 工程长度 | ⬜ 未开始 | | 非破坏 |
+| P2 片段边界/重叠 | ⬜ 未开始 | | 挤开邻居可砍 |
+| P3 拆分/跨轨/排序 | ⬜ 未开始 | | |
+| P4 卷帘手感 | ⬜ 未开始 | | 试听在音频侧 |
+| P5 音源与设置 | ⬜ 未开始 | | |
+| P6 速度/拍号 | ⬜ 未开始 | | 可砍 |
+
+---
+
+## 附录 E：每阶段收尾自查
+
+跑这三条，数字不对就是没做完：
+
+```bash
+rg -n "push_undo\(" crates/arranger-app/src          # B 之后：只应命中 session.rs
+rg -n "rebuild_audio|Engine::new" crates/arranger-app/src   # B 之后：只应命中 audio_controller.rs
+rg -n "notes\.push|clips\.push" crates/arranger-app/src/ui  # B 之后：0 命中
+```
+
+再加两条语义自查：
+
+- 新编辑操作是否有对应的 `ChangeSet` 断言测试（`changeset_matches_actual_mutation` 家族）；
+- 新跨帧状态是否用了 `TrackId`/`ClipId`（`rg "Option<usize>" crates/arranger-app/src` 不该出现新的选中态）。
