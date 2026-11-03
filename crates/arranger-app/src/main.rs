@@ -12,6 +12,7 @@ mod library;
 mod midi;
 mod refs;
 mod session;
+mod settings_controller;
 mod storage;
 mod ui;
 

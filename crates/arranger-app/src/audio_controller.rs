@@ -13,7 +13,100 @@
 //!
 //! 重建由调用方攒到帧末再执行一次：同一帧里连做几次结构编辑只重建一次。
 
+use arranger_audio::Engine;
+use arranger_core::project::Project;
+use arranger_core::time::Tick;
+
 use crate::edit::{ChangeSet, TrackChange};
+
+/// 引擎 + **它实际加载了什么**。
+///
+/// 快照只读：UI 改了它等于对引擎撒谎（下一帧就分不清「工程里有、引擎里没有」）。
+/// 换引擎或改快照只走 `App::rebuild_audio` 和 [`AudioController::apply_realtime`]。
+pub struct AudioController {
+    /// 引擎命令入口（播放、定位、下发混音）。
+    pub engine: Engine,
+    snapshot: Project,
+}
+
+impl AudioController {
+    pub fn new(engine: Engine, project: Project) -> Self {
+        Self {
+            engine,
+            snapshot: project,
+        }
+    }
+
+    /// 引擎里现在装着的工程。只读。
+    pub fn snapshot(&self) -> &Project {
+        &self.snapshot
+    }
+
+    /// 改循环区间：快照和引擎一起动，别让两边分叉。
+    pub fn set_loop_range(&mut self, range: Option<(Tick, Tick)>) {
+        self.snapshot.loop_range = range;
+        self.engine.set_loop_range(range);
+    }
+
+    /// 改一条轨的音量/声像（含音源校准增益）：快照和引擎一起改。
+    pub fn set_track_mix(
+        &mut self,
+        index: usize,
+        id: arranger_core::project::TrackId,
+        volume: f32,
+        gain: f32,
+        pan: f32,
+    ) {
+        if let Some(track) = self.snapshot.tracks.get_mut(index) {
+            track.volume = volume;
+            track.pan = pan;
+        }
+        self.engine.set_track_mix(id, volume, gain, pan);
+    }
+
+    /// 改一条轨的静音：快照和引擎一起改。
+    pub fn set_track_muted(&mut self, index: usize, muted: bool) {
+        if let Some(track) = self.snapshot.tracks.get_mut(index) {
+            track.muted = muted;
+            self.engine.set_track_muted(track.id, muted);
+        }
+    }
+
+    /// 改一条轨的独奏。
+    pub fn set_track_solo(&mut self, index: usize, solo: bool) {
+        if let Some(track) = self.snapshot.tracks.get_mut(index) {
+            track.solo = solo;
+            self.engine.set_track_solo(track.id, solo);
+        }
+    }
+
+    /// 只改实时字段（速度/拍号/循环/轨道名），不重载采样器。
+    pub fn apply_realtime(&mut self, changes: &ChangeSet, project: &Project) {
+        if changes.tempo_map {
+            self.snapshot.tempo = project.tempo.clone();
+            self.engine.set_tempo(project.tempo.bpm_at(Tick::ZERO));
+        }
+        if changes.meter_map {
+            self.snapshot.meter = project.meter.clone();
+            self.engine
+                .set_time_signature(project.meter.ts_at(Tick::ZERO));
+        }
+        if changes.loop_range {
+            self.snapshot.loop_range = project.loop_range;
+            self.engine.set_loop_range(project.loop_range);
+        }
+        for change in &changes.tracks {
+            if let TrackChange::Renamed { id } = change
+                && let Some(track) = self.snapshot.track_mut(*id)
+            {
+                track.name = project
+                    .track(*id)
+                    .map(|track| track.name.clone())
+                    .unwrap_or_default();
+            }
+        }
+    }
+}
 
 /// 音频侧该做多大的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

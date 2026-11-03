@@ -132,7 +132,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 .audio
                 .as_ref()
                 .map(|audio| audio.engine.device_name().to_owned())
-                .or_else(|| app.settings.device.clone());
+                .or_else(|| app.settings.device().map(str::to_owned));
             if app.out_devices.is_empty() {
                 text_elided(
                     &p,
@@ -241,7 +241,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 };
                 let w = if choice.is_none() { 44.0 } else { 48.0 };
                 let chip = Rect::from_min_size(pos2(cx, y), Vec2::new(w, CHIP_H));
-                let active = app.settings.buffer_size == choice;
+                let active = app.settings.buffer_size() == choice;
                 if widgets::mini(ui, chip, ("settings_buf", choice), &label, active, ACCENT)
                     .clicked()
                 {
@@ -258,7 +258,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                     audio.engine.sample_rate() as f32 / 1000.0,
                     audio.engine.channels(),
                     audio.engine.active_voices(),
-                    match app.settings.buffer_size {
+                    match app.settings.buffer_size() {
                         Some(frames) => format!("{frames} 帧"),
                         None => "设备默认".to_owned(),
                     }
@@ -351,7 +351,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 ui,
                 fader,
                 "settings_master",
-                &mut app.settings.master_gain,
+                app.settings.master_gain_mut(),
                 storage::MASTER_MIN,
                 storage::MASTER_MAX,
             );
@@ -360,7 +360,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             let released = resp.drag_stopped();
             let reset = resp.double_clicked();
             if dragged || clicked {
-                let gain = app.settings.master_gain;
+                let gain = app.settings.master_gain();
                 app.set_master_gain(gain);
             }
             if reset {
@@ -374,7 +374,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 &p,
                 pos2(right, y + ROW_H * 0.5),
                 Align2::RIGHT_CENTER,
-                data::db_text(app.settings.master_gain),
+                data::db_text(app.settings.master_gain()),
                 fmono(10.5),
                 TEXT,
                 0.0,
@@ -388,7 +388,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 ui.scope_id().with("settings_limiter"),
                 Sense::click(),
             );
-            let on = app.settings.limiter;
+            let on = app.settings.limiter();
             let fill = if on { alpha(ACCENT, 0.85) } else { BG3 };
             p.rect_filled(switch, CornerRadius::same(8), fill);
             let knob_x = if on {

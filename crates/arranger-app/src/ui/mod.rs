@@ -20,9 +20,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::audio_controller::{AudioController, AudioSync};
 use crate::edit;
 use crate::refs::EditorRefs;
 use crate::session::Session;
+use crate::settings_controller::SettingsController;
 use crate::storage;
 
 use arranger_audio::{
@@ -35,11 +37,6 @@ use eframe::egui::{self, Frame, Ui};
 use crate::midi::{LiveRelay, MidiState};
 
 /// 已加载的音频会话。工程和引擎一起保存，UI 只通过这里的原子量读播放头。
-pub struct AudioState {
-    pub engine: Engine,
-    pub project: arranger_core::project::Project,
-}
-
 /// 钢琴卷帘里正在拖的音符。拖动开始只压一次 undo，松开时才重建音频。
 #[derive(Clone, Debug)]
 pub struct NoteDrag {
@@ -230,7 +227,7 @@ pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
 
 pub struct App {
     /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
-    pub audio: Option<AudioState>,
+    pub audio: Option<AudioController>,
     pub audio_error: Option<String>,
 
     /// 当前工程文件；`None` 表示还没保存过。
@@ -317,7 +314,7 @@ pub struct App {
     /// 左下角齿轮打开的设置面板。
     pub settings_open: bool,
     /// 应用级设置（输出设备 / 缓冲 / 主输出 / 限幅），存在配置目录里。
-    pub settings: storage::Settings,
+    pub settings: SettingsController,
     /// 最近一次枚举到的输出设备，设置面板直接用。
     pub out_devices: Vec<OutputDeviceInfo>,
     /// 设置面板里设备列表的滚动偏移（设备多到放不下时用滚轮）。
@@ -435,7 +432,7 @@ pub const MARKER_DOUBLE_CLICK_WINDOW: f64 = 0.6;
 
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
-    fn update(&mut self, audio: Option<&AudioState>, now: f64) -> bool {
+    fn update(&mut self, audio: Option<&AudioController>, now: f64) -> bool {
         let dt = if self.last > 0.0 {
             ((now - self.last) as f32).clamp(0.0, 0.1)
         } else {
@@ -450,7 +447,9 @@ impl Meters {
         busy |= self.clip;
         busy |= step_meter(&mut self.master_l, pl, dt);
         busy |= step_meter(&mut self.master_r, pr, dt);
-        let count = audio.map(|audio| audio.project.tracks.len()).unwrap_or(0);
+        let count = audio
+            .map(|audio| audio.snapshot().tracks.len())
+            .unwrap_or(0);
         self.tracks.resize(count, TrackMeter::default());
         self.tracks.truncate(count);
         for (index, meter) in self.tracks.iter_mut().enumerate() {
@@ -523,32 +522,27 @@ impl App {
 
         // 设置从配置目录读。输出设备存名字，启动时按名字找回下标：
         // 设备列表的顺序在插拔/换驱动后会变，存下标下次可能开到另一个设备。
-        let settings = storage::Settings::load();
+        let settings = SettingsController::load();
         let out_devices = Engine::output_devices().unwrap_or_default();
         let resolved = settings
-            .device
-            .as_ref()
-            .and_then(|wanted| out_devices.iter().find(|device| &device.name == wanted));
-        let missing_device = settings.device.clone().filter(|_| resolved.is_none());
+            .device()
+            .and_then(|wanted| out_devices.iter().find(|device| device.name == wanted));
+        let missing_device = settings
+            .device()
+            .filter(|_| resolved.is_none())
+            .map(str::to_owned);
         let audio_options = EngineOptions {
             device_index: resolved.map(|device| device.index),
             sample_rate: None,
-            buffer_size: settings.buffer_size,
+            buffer_size: settings.buffer_size(),
         };
         let start_gains = instruments.engine_gains();
         let (audio, audio_error) = match Engine::new(&project, audio_options.clone(), &start_gains)
         {
             Ok(engine) => {
                 // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
-                engine.set_master_gain(settings.master_gain);
-                engine.set_limiter(settings.limiter);
-                (
-                    Some(AudioState {
-                        engine,
-                        project: project.clone(),
-                    }),
-                    None,
-                )
+                settings.apply_to(&engine);
+                (Some(AudioController::new(engine, project.clone())), None)
             }
             Err(err) => (None, Some(err.to_string())),
         };
@@ -704,7 +698,7 @@ impl App {
         if let Some(audio) = &self.audio {
             self.playing = audio.engine.is_playing();
             let tick = audio.engine.position();
-            let bar_ticks = audio.project.meter.ts_at(tick).ticks_per_bar().max(1) as f32;
+            let bar_ticks = audio.snapshot().meter.ts_at(tick).ticks_per_bar().max(1) as f32;
             self.playhead = tick.0 as f32 / bar_ticks;
             // 验收用：声部数只在变化时记一行，用来判断「没声音」到底是引擎没发声，
             // 还是引擎在发声而耳朵听不到（设备/路由问题）。
@@ -1462,7 +1456,7 @@ impl App {
             Some(audio) => (
                 audio.engine.position(),
                 audio
-                    .project
+                    .snapshot()
                     .meter
                     .ts_at(self.record_start)
                     .ticks_per_bar()
@@ -1504,7 +1498,7 @@ impl App {
     pub fn position_text(&self) -> String {
         if let Some(audio) = &self.audio {
             return audio
-                .project
+                .snapshot()
                 .meter
                 .position(audio.engine.position())
                 .to_string();
@@ -1566,7 +1560,7 @@ impl App {
             return;
         };
         let ticks = (bars.max(0.0) as f64
-            * audio.project.meter.ts_at(Tick::ZERO).ticks_per_bar() as f64)
+            * audio.snapshot().meter.ts_at(Tick::ZERO).ticks_per_bar() as f64)
             .round() as i64;
         audio.engine.seek(Tick(ticks));
         self.playhead = bars.max(0.0);
@@ -1578,7 +1572,7 @@ impl App {
         }
         if let Some(audio) = &self.audio {
             audio.engine.pause();
-            audio.engine.seek_unwrapped(audio.project.length);
+            audio.engine.seek_unwrapped(audio.snapshot().length);
         }
         self.playing = false;
         self.playhead = data::project_bars(self.project()) as f32;
@@ -1605,8 +1599,7 @@ impl App {
         }
         self.project_mut().loop_range = Some((start, end));
         if let Some(audio) = &mut self.audio {
-            audio.project.loop_range = Some((start, end));
-            audio.engine.set_loop_range(Some((start, end)));
+            audio.set_loop_range(Some((start, end)));
         }
         let (a, b) = (start.0 / bar_ticks + 1, end.0 / bar_ticks);
         self.status_hint = format!("循环区间：第 {a}–{b} 小节");
@@ -1678,9 +1671,14 @@ impl App {
             };
             let position = audio.engine.position();
             (
-                audio.project.tracks[index].id,
+                audio.snapshot().tracks[index].id,
                 position,
-                audio.project.meter.ts_at(position).ticks_per_bar().max(1),
+                audio
+                    .snapshot()
+                    .meter
+                    .ts_at(position)
+                    .ticks_per_bar()
+                    .max(1),
             )
         };
         if !self.project().tracks[index].armed {
@@ -1776,7 +1774,13 @@ impl App {
         let bar_ticks = self
             .audio
             .as_ref()
-            .map(|audio| audio.project.meter.ts_at(self.record_start).ticks_per_bar())
+            .map(|audio| {
+                audio
+                    .snapshot()
+                    .meter
+                    .ts_at(self.record_start)
+                    .ticks_per_bar()
+            })
             .unwrap_or(4 * PPQ)
             .max(1);
         let clip_id = preview_index
@@ -1861,9 +1865,9 @@ impl App {
     /// 重建只排队、不立刻做——同一帧里连做几次结构编辑，帧末只重建一次。
     fn after_edit(&mut self, changes: &edit::ChangeSet) {
         match crate::audio_controller::plan(changes) {
-            crate::audio_controller::AudioSync::Nothing => {}
-            crate::audio_controller::AudioSync::Realtime => self.sync_audio_realtime(changes),
-            crate::audio_controller::AudioSync::Rebuild => self.request_audio_rebuild(),
+            AudioSync::Nothing => {}
+            AudioSync::Realtime => self.sync_audio_realtime(changes),
+            AudioSync::Rebuild => self.request_audio_rebuild(),
         }
     }
 
@@ -1872,31 +1876,7 @@ impl App {
         let Some(audio) = &mut self.audio else {
             return;
         };
-        let project = self.session.project();
-        if changes.tempo_map {
-            audio.project.tempo = project.tempo.clone();
-            audio.engine.set_tempo(project.tempo.bpm_at(Tick::ZERO));
-        }
-        if changes.meter_map {
-            audio.project.meter = project.meter.clone();
-            audio
-                .engine
-                .set_time_signature(project.meter.ts_at(Tick::ZERO));
-        }
-        if changes.loop_range {
-            audio.project.loop_range = project.loop_range;
-            audio.engine.set_loop_range(project.loop_range);
-        }
-        for change in &changes.tracks {
-            if let edit::TrackChange::Renamed { id } = change
-                && let Some(track) = audio.project.track_mut(*id)
-            {
-                track.name = project
-                    .track(*id)
-                    .map(|track| track.name.clone())
-                    .unwrap_or_default();
-            }
-        }
+        audio.apply_realtime(changes, self.session.project());
     }
 
     /// 开始一次手势（拖动）：只在这里拍一份工程快照。
@@ -1944,8 +1924,7 @@ impl App {
         }
         let loop_range = self.session.project().loop_range;
         if let Some(audio) = &mut self.audio {
-            audio.project.loop_range = loop_range;
-            audio.engine.set_loop_range(loop_range);
+            audio.set_loop_range(loop_range);
         }
     }
 
@@ -2283,15 +2262,15 @@ impl App {
             audio.engine.stop();
         }
         let core_project = self.project().clone();
-        // 监听轨本来就存 ID，不用再绕 `audio.project` 的下标。
+        // 监听轨本来就存 ID，不用再绕 `audio.snapshot()` 的下标。
         let monitor = self.selected_track_id();
         let gains = self.instruments.engine_gains();
         match Engine::new(&core_project, self.audio_options.clone(), &gains) {
             Ok(engine) => {
                 engine.set_loop_enabled(self.loop_on);
                 engine.set_metronome(self.metro_on);
-                engine.set_master_gain(self.settings.master_gain);
-                engine.set_limiter(self.settings.limiter);
+                engine.set_master_gain(self.settings.master_gain());
+                engine.set_limiter(self.settings.limiter());
                 engine.set_monitor_track(monitor);
                 engine.seek(position);
                 if was_playing {
@@ -2304,10 +2283,7 @@ impl App {
                     "rebuild: OK · monitor={monitor:?} · {:?}",
                     engine.track_statuses()
                 ));
-                self.audio = Some(AudioState {
-                    engine,
-                    project: core_project,
-                });
+                self.audio = Some(AudioController::new(engine, core_project));
                 self.audio_error = None;
             }
             Err(err) => {
@@ -2470,12 +2446,7 @@ impl App {
         let (name, muted) = (track.name.clone(), track.muted);
 
         if let Some(audio) = &mut self.audio {
-            if let Some(core_track) = audio.project.tracks.get_mut(index) {
-                core_track.muted = muted;
-            }
-            if let Some(core_track) = audio.project.tracks.get(index) {
-                audio.engine.set_track_muted(core_track.id, muted);
-            }
+            audio.set_track_muted(index, muted);
         }
         self.status_hint = if muted {
             format!("已静音：{name}")
@@ -2492,12 +2463,7 @@ impl App {
         let (name, solo) = (track.name.clone(), track.solo);
 
         if let Some(audio) = &mut self.audio {
-            if let Some(core_track) = audio.project.tracks.get_mut(index) {
-                core_track.solo = solo;
-            }
-            if let Some(core_track) = audio.project.tracks.get(index) {
-                audio.engine.set_track_solo(core_track.id, solo);
-            }
+            audio.set_track_solo(index, solo);
         }
         self.status_hint = if solo {
             format!("独奏：{name}")
@@ -2916,7 +2882,7 @@ impl App {
         );
     }
 
-    /// 把音量/声像和**音源增益**同步到音频线程和 `audio.project`。
+    /// 把音量/声像和**音源增益**同步到音频线程和 `audio.snapshot()`。
     fn sync_track_mix(&mut self, index: usize) {
         let Some(track) = self.project().tracks.get(index) else {
             return;
@@ -2924,11 +2890,7 @@ impl App {
         let (id, volume, pan) = (track.id, track.volume, track.pan);
         let gain = self.instruments.gain_of_track(track);
         if let Some(audio) = &mut self.audio {
-            if let Some(core_track) = audio.project.tracks.get_mut(index) {
-                core_track.volume = volume;
-                core_track.pan = pan;
-            }
-            audio.engine.set_track_mix(id, volume, gain, pan);
+            audio.set_track_mix(index, id, volume, gain, pan);
         }
     }
 
@@ -2959,7 +2921,7 @@ impl App {
             return;
         }
         let gain = gain.clamp(storage::MASTER_MIN, storage::MASTER_MAX);
-        self.settings.master_gain = gain;
+        self.settings.set_master_gain(gain);
         if let Some(audio) = &self.audio {
             audio.engine.set_master_gain(gain);
         }
@@ -2967,7 +2929,7 @@ impl App {
 
     /// 开关主总线限幅。调用方负责落盘。
     pub fn set_limiter(&mut self, on: bool) {
-        self.settings.limiter = on;
+        self.settings.set_limiter(on);
         if let Some(audio) = &self.audio {
             audio.engine.set_limiter(on);
         }
@@ -2994,13 +2956,13 @@ impl App {
         {
             return;
         }
-        let previous_device = self.settings.device.clone();
+        let previous_device = self.settings.device().map(str::to_owned);
         let previous_index = self.audio_options.device_index;
-        self.settings.device = Some(device.name.clone());
+        self.settings.set_device(Some(device.name.clone()));
         self.audio_options.device_index = Some(device.index);
         self.rebuild_audio();
         if let Some(err) = self.audio_error.clone() {
-            self.settings.device = previous_device;
+            self.settings.set_device(previous_device);
             self.audio_options.device_index = previous_index;
             self.status_hint = format!("切到「{}」失败：{err}", device.name);
             return;
@@ -3011,15 +2973,15 @@ impl App {
 
     /// 切缓冲。`None` = 设备默认。
     pub fn select_buffer_size(&mut self, size: Option<u32>) {
-        if self.settings.buffer_size == size {
+        if self.settings.buffer_size() == size {
             return;
         }
-        let previous = self.settings.buffer_size;
-        self.settings.buffer_size = size;
+        let previous = self.settings.buffer_size();
+        self.settings.set_buffer_size(size);
         self.audio_options.buffer_size = size;
         self.rebuild_audio();
         if let Some(err) = self.audio_error.clone() {
-            self.settings.buffer_size = previous;
+            self.settings.set_buffer_size(previous);
             self.audio_options.buffer_size = previous;
             self.status_hint = format!("切缓冲失败：{err}");
             return;

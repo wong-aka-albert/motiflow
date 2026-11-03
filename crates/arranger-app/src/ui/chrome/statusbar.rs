@@ -124,7 +124,7 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 ui,
                 fader,
                 "master_gain",
-                &mut app.settings.master_gain,
+                app.settings.master_gain_mut(),
                 storage::MASTER_MIN,
                 storage::MASTER_MAX,
             );
@@ -133,7 +133,7 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
             let released = resp.drag_stopped();
             let reset = resp.double_clicked();
             if dragged || clicked {
-                let gain = app.settings.master_gain;
+                let gain = app.settings.master_gain();
                 app.set_master_gain(gain);
             }
             if reset {
@@ -145,11 +145,11 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 );
             } else if released || clicked {
                 app.save_settings();
-                app.status_hint = format!("主输出：{}", data::db_text(app.settings.master_gain));
+                app.status_hint = format!("主输出：{}", data::db_text(app.settings.master_gain()));
             }
             resp.on_hover_text(format!(
                 "主输出音量 {}\n拖动调整 · 双击复位",
-                data::db_text(app.settings.master_gain)
+                data::db_text(app.settings.master_gain())
             ));
 
             let meter = Rect::from_center_size(
@@ -170,7 +170,7 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 Sense::hover(),
             );
             let (pl, pr) = (app.meters.master_l, app.meters.master_r);
-            let limiter = app.settings.limiter;
+            let limiter = app.settings.limiter();
             let gr = app
                 .audio
                 .as_ref()
