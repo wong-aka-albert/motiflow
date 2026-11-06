@@ -350,14 +350,21 @@ impl MeterMap {
     /// 小节序号 → 该小节起点的 tick。
     ///
     /// 段表里每段自带 `start_bar`，所以拍号变化后编号仍然连续。
-    pub fn bar_start(&self, bar: i64) -> Tick {
+    ///
+    /// **返回 `None` 只表示「这个 tick 装不下」**：`bar` 太靠后（或太靠前），
+    /// `(bar - start_bar) * ticks_per_bar` 出了 `i64`。以往这里是裸乘加，
+    /// debug 下 panic、release 下环绕出一个错得离谱的 Tick，
+    /// 而调用方还会以为 `bar_index_at(bar_start(b)) == b` 永远成立。
+    pub fn bar_start(&self, bar: i64) -> Option<Tick> {
         let seg = self
             .segs
             .iter()
             .rev()
             .find(|seg| seg.start_bar <= bar)
             .unwrap_or(&self.segs[0]);
-        Tick(seg.start.0 + (bar - seg.start_bar) * seg.ts.ticks_per_bar())
+        let bars = bar.checked_sub(seg.start_bar)?;
+        let offset = bars.checked_mul(seg.ts.ticks_per_bar())?;
+        Some(Tick(seg.start.0.checked_add(offset)?))
     }
 
     /// 该 tick 所在小节有多少 tick（拍号变化后与全局 `ts_at(0)` 不同）。
@@ -495,12 +502,28 @@ mod tests {
         let map = MeterMap::constant(TimeSignature::new(6, 8));
         assert_eq!(map.ticks_per_bar_at(Tick::ZERO), 2880);
         for bar in 0..8 {
-            let start = map.bar_start(bar);
+            let start = map.bar_start(bar).unwrap();
             assert_eq!(map.bar_index_at(start), bar, "bar {bar} 起点反解不回去");
             assert_eq!(start, Tick(bar * 2880));
         }
         // 小节中间：还是同一小节，但位置换算要知道偏移。
         assert_eq!(map.bar_index_at(Tick(2880 + 500)), 1);
         assert_eq!(map.position(Tick(2880 + 500)).beat, 1);
+    }
+
+    /// 极端小节号不许 panic，也不许环绕出一个假 Tick。
+    #[test]
+    fn bar_start_rejects_overflowing_bars() {
+        let map = MeterMap::constant(TimeSignature::new(4, 4));
+        let per_bar = TimeSignature::new(4, 4).ticks_per_bar();
+        let last = i64::MAX / per_bar;
+
+        assert_eq!(map.bar_start(last), Some(Tick(last * per_bar)));
+        assert_eq!(map.bar_start(last + 1), None, "越界必须明说，不能环绕");
+        assert_eq!(map.bar_start(i64::MAX), None);
+        assert_eq!(map.bar_start(i64::MIN), None);
+
+        // 段表从第 0 小节起，负小节号是「段前」：能算就照算，算不了就是 None。
+        assert_eq!(map.bar_start(-1), Some(Tick(-per_bar)));
     }
 }
