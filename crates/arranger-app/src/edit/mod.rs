@@ -116,6 +116,14 @@ pub enum TrackChange {
     InstrumentChanged {
         id: TrackId,
     },
+    /// 音量/声像/静音/独奏变了：实时下发，不重载采样器。
+    MixChanged {
+        id: TrackId,
+    },
+    /// 录音准备变了。只影响监听和存盘。
+    ArmedChanged {
+        id: TrackId,
+    },
 }
 
 /// 编辑失败。`Display` 直接是状态栏里那句话。
@@ -142,6 +150,11 @@ pub enum EditError {
     AddChordRejected,
     SectionMissing(usize),
     ChordMissing(usize),
+    /// 拖动 / 录音还没收尾，一次性编辑被拒。
+    ///
+    /// 这不是「程序写错了」而是「用户现在不能这么做」：发布版也必须有这句话，
+    /// 否则拖动中按 Delete 会把手势劈成两段，撤销顺序从此对不上。
+    Busy,
 }
 
 impl fmt::Display for EditError {
@@ -162,6 +175,7 @@ impl fmt::Display for EditError {
             Self::AddChordRejected => write!(f, "这个位置放不下和弦（越界或已有一块）"),
             Self::SectionMissing(index) => write!(f, "段落标记已不存在（第 {index} 个）"),
             Self::ChordMissing(index) => write!(f, "和弦标记已不存在（第 {index} 个）"),
+            Self::Busy => write!(f, "正在拖动或录音，先收尾再操作"),
         }
     }
 }

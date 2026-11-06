@@ -330,8 +330,9 @@ pub struct App {
     pub audio_stale: bool,
     /// 本帧有待重建的音频（同一帧多次结构编辑只重建一次，帧末执行）。
     audio_pending_rebuild: bool,
-    /// 当前手势属于哪一类：结构类提交/取消要重建，实时类只把参数推回引擎。
-    gesture_kind: GestureKind,
+    /// 当前手势属于哪一类：结构类提交/取消要重建，实时类只把参数推回引擎，
+    /// 标记类什么也不用做。`None` = 没有用户手势在跑（录音事务不算手势）。
+    gesture_kind: Option<GestureKind>,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -382,13 +383,19 @@ pub struct App {
     pub meters: Meters,
 }
 
-/// 手势分两类，落地时音频侧的代价不一样。
+/// 手势收尾时音频侧该做多大的动作。
+///
+/// 这个分类**只对手势**成立：一次性编辑由 `ChangeSet` 决定（见
+/// `audio_controller::plan`），拖动没有 `ChangeSet` 可看，只能由发起方声明。
+/// 声明错了的代价是「什么都没改也要重装全部采样器」，所以宁可就低不就高。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureKind {
-    /// 改了结构（片段/音符/标记位置）：要重建引擎。
+    /// 改了结构（片段/音符位置）：要重建引擎。
     Structure,
     /// 只动实时参数（推子、声像、循环括号）：把参数推回引擎就够，别重载采样器。
     Realtime,
+    /// 音频侧完全不用动（段落/和弦标记：只影响显示和存盘）。
+    ProjectOnly,
 }
 
 /// 电平表的显示状态。音频线程只发布峰值，时间常数全在这里。
@@ -665,7 +672,7 @@ impl App {
             time_sig_text: String::new(),
             audio_stale: false,
             audio_pending_rebuild: false,
-            gesture_kind: GestureKind::Structure,
+            gesture_kind: None,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -822,7 +829,7 @@ impl App {
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
         // 拖动中按 Esc / Ctrl+Z：取消这次拖动，回起点、不占历史。
         // 这一条必须排在最前面：拖动期间按撤销如果去动历史，工程会在拖动状态底下被换掉。
-        if self.session.in_gesture()
+        if self.in_gesture()
             && ctx.input(|i| {
                 i.key_pressed(egui::Key::Escape)
                     || (i.modifiers.command && i.key_pressed(egui::Key::Z))
@@ -1483,16 +1490,22 @@ impl App {
             id,
             self.record_quantize_grid(),
         );
-        let Some(clip) = self
-            .project_mut()
-            .tracks
-            .get_mut(ti)
-            .and_then(|track| track.clips.get_mut(ci))
-        else {
+        let written = self
+            .write_project(|project| {
+                let Some(clip) = project
+                    .tracks
+                    .get_mut(ti)
+                    .and_then(|track| track.clips.get_mut(ci))
+                else {
+                    return false;
+                };
+                *clip = preview;
+                true
+            })
+            .unwrap_or(false);
+        if !written {
             self.refs.record_clip = None;
-            return;
-        };
-        *clip = preview;
+        }
     }
 
     pub fn position_text(&self) -> String {
@@ -1597,7 +1610,13 @@ impl App {
         if end.0 <= start.0 || self.project().loop_range == Some((start, end)) {
             return;
         }
-        self.project_mut().loop_range = Some((start, end));
+        // 只在循环括号拖动的事务里写；没有事务就什么也不改（见 `write_project`）。
+        if self
+            .write_project(|project| project.loop_range = Some((start, end)))
+            .is_none()
+        {
+            return;
+        }
         if let Some(audio) = &mut self.audio {
             audio.set_loop_range(Some((start, end)));
         }
@@ -1621,16 +1640,26 @@ impl App {
     }
 
     /// 录音准备：同一时间只有一轨 armed。再次点同一轨取消。
-    /// 只改 `Track::armed`，不再维护一份下标副本。
+    ///
+    /// `armed` 存在工程里（跟着文件走），所以它是一次真编辑：走 `apply`，
+    /// 占一层撤销、会标脏。
     pub fn toggle_track_arm(&mut self, index: usize) {
         let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        let new_state = !track.armed;
-        for (i, track) in self.project_mut().tracks.iter_mut().enumerate() {
-            track.armed = i == index && new_state;
+        let (id, new_state, name) = (track.id, !track.armed, track.name.clone());
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_armed(project, id, new_state).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if commit.changed {
+            self.after_edit(&commit.changes);
         }
-        let name = self.project().tracks[index].name.clone();
         self.status_hint = if new_state {
             format!("录音准备：{name}")
         } else {
@@ -1684,33 +1713,46 @@ impl App {
         if !self.project().tracks[index].armed {
             self.toggle_track_arm(index);
         }
-        // 先把空 clip 放进 UI 工程。录音期间不重建引擎，所以它不会回放，
-        // 但编排区和钢琴卷帘能立刻看到它，并随着音符输入实时变长。
+        // 录音从按下到停止是一整个事务：中途不压撤销，停止时才有结论。
+        // 空录音直接在停止时取消掉——工程回到原点，标题里的星号也不会闪。
+        if !self.session.begin(&self.refs) {
+            self.status_hint = "上一段拖动还没收尾，稍后再录".to_owned();
+            trace::trace("record: start 被拒（已有事务开着）");
+            return;
+        }
+        // 先把空 clip 放进工程（事务内的写，不进历史）。录音期间不重建引擎，
+        // 所以它不会回放，但编排区和钢琴卷帘能立刻看到它，并随音符输入实时变长。
         let clip_start_tick = position.0.div_euclid(bar_ticks) * bar_ticks;
+        let clip_id = data::next_clip_id(self.project());
         let clip = core::Clip {
-            id: data::next_clip_id(self.project()),
+            id: clip_id,
             name: "录音".to_owned(),
             start: Tick(clip_start_tick),
             length: Tick(bar_ticks),
             notes: Vec::new(),
         };
-        let commit = match self.session.apply(&mut self.refs, |project| {
-            edit::clips::add_clip(project, track_id, clip)
-        }) {
-            Ok(commit) => commit,
-            Err(err) => {
-                self.status_hint = err.to_string();
-                return;
-            }
+        let placed = self
+            .write_project(move |project| {
+                let track = project.track_mut(track_id)?;
+                track.clips.push(clip);
+                Some(core::ClipRef {
+                    track: track_id,
+                    clip: clip_id,
+                })
+            })
+            .flatten();
+        let Some(clip_ref) = placed else {
+            // 目标轨在 armed 之后消失：整段事务作废，别留下半套状态。
+            self.session.cancel(&mut self.refs);
+            self.status_hint = "录音目标轨已不存在".to_owned();
+            return;
         };
-        // 录音期间 `after_edit` 只把音频标成待同步，不会真重建（见 `rebuild_audio`）。
-        self.after_edit(&commit.changes);
         let clip_index = self
             .project()
-            .clip_index(commit.value)
+            .clip_index(clip_ref)
             .map(|(_, clip)| clip)
             .unwrap_or(0);
-        self.refs.record_clip = Some(commit.value);
+        self.refs.record_clip = Some(clip_ref);
         self.set_editor_clip(index, clip_index);
         self.editor_open = true;
         self.editor_scroll_x = 0.0;
@@ -1762,12 +1804,16 @@ impl App {
             .or_else(|| self.armed_track_index())
             .or_else(|| self.selected_track_index())
         else {
+            self.session.cancel(&mut self.refs);
+            self.repair_refs();
             self.status_hint = "录音停止：没有录音目标轨".to_owned();
             // 录音期间被压住的改动要在这里补回音频，否则引擎永远停在旧快照。
             self.rebuild_audio();
             return;
         };
         if index >= self.project().tracks.len() {
+            self.session.cancel(&mut self.refs);
+            self.repair_refs();
             self.rebuild_audio();
             return;
         }
@@ -1808,15 +1854,14 @@ impl App {
             self.record_start
         ));
         if clip.notes.is_empty() {
-            if let Some((ti, ci)) = preview_index
-                && let Some(track) = self.project_mut().tracks.get_mut(ti)
-                && ci < track.clips.len()
-            {
-                track.clips.remove(ci);
-            }
+            // 空录音：整段事务作废。工程回到按下录音之前，一次历史都不占，
+            // 标题也不会因为「录了个寂寞」出现星号。
+            self.session.cancel(&mut self.refs);
             self.repair_refs();
             self.status_hint = "录音停止：没有收到音符".to_owned();
-            self.rebuild_audio();
+            if self.audio_stale {
+                self.rebuild_audio();
+            }
             return;
         }
         let len_bars = (clip.length.0 / bar_ticks).max(1);
@@ -1829,21 +1874,30 @@ impl App {
                 .get(*ti)
                 .is_some_and(|track| *ci < track.clips.len())
         });
-        let (ti, ci) = if let Some((ti, ci)) = existing_target {
-            if let Some(existing) = self
-                .project_mut()
-                .tracks
-                .get_mut(ti)
-                .and_then(|track| track.clips.get_mut(ci))
-            {
-                *existing = clip;
-            }
-            (ti, ci)
-        } else {
-            let track = &mut self.project_mut().tracks[index];
-            track.clips.push(clip);
-            (index, track.clips.len() - 1)
+        let placed = self
+            .write_project(move |project| {
+                if let Some((ti, ci)) = existing_target
+                    && let Some(existing) = project
+                        .tracks
+                        .get_mut(ti)
+                        .and_then(|track| track.clips.get_mut(ci))
+                {
+                    *existing = clip;
+                    return Some((ti, ci));
+                }
+                let track = project.tracks.get_mut(index)?;
+                track.clips.push(clip);
+                Some((index, track.clips.len() - 1))
+            })
+            .flatten();
+        let Some((ti, ci)) = placed else {
+            self.session.cancel(&mut self.refs);
+            self.repair_refs();
+            self.status_hint = "录音停止：目标轨不见了，这段录音没留下".to_owned();
+            return;
         };
+        // 一段录音 = 一层撤销（预览里的空 clip 和录进来的音符一起进、一起出）。
+        self.session.commit();
         self.set_selected_track(ti);
         self.set_editor_clip(ti, ci);
         self.editor_open = true;
@@ -1880,37 +1934,53 @@ impl App {
     }
 
     /// 开始一次手势（拖动）：只在这里拍一份工程快照。
+    ///
+    /// 已经有事务开着（前一次拖动没收尾、正在录音）就**不生效**：起点只能有一份，
+    /// 后开的那个必须让路，否则撤销会回不到真正的起点。
     pub fn begin_gesture(&mut self, kind: GestureKind) {
-        self.gesture_kind = kind;
-        self.session.begin_gesture(&self.refs);
+        if self.session.begin(&self.refs) {
+            self.gesture_kind = Some(kind);
+        }
+    }
+
+    /// 有没有用户手势在跑（录音不算）。
+    pub fn in_gesture(&self) -> bool {
+        self.gesture_kind.is_some()
     }
 
     /// 手势收尾：真改了才记一层，没改什么都不留。返回是否产生了历史层。
     pub fn commit_gesture(&mut self) -> bool {
-        if !self.session.commit_gesture() {
+        let Some(kind) = self.gesture_kind.take() else {
             return false;
+        };
+        let changed = self.session.commit();
+        if changed {
+            self.sync_after_gesture(kind);
         }
-        self.sync_after_gesture();
-        true
+        changed
     }
 
     /// 手势取消（Esc / 拖动中按撤销）：工程和编辑目标回起点，不占历史。
     pub fn cancel_gesture(&mut self) -> bool {
-        if !self.session.cancel_gesture(&mut self.refs) {
+        let Some(kind) = self.gesture_kind.take() else {
+            return false;
+        };
+        if !self.session.cancel(&mut self.refs) {
             return false;
         }
         self.repair_refs();
         self.clear_note_selection();
-        self.sync_after_gesture();
+        self.sync_after_gesture(kind);
         true
     }
 
     /// 手势落地/回退之后同步音频：结构类重建；实时类只把参数推回引擎
     /// （推子撤销不能重载采样器，否则会「界面回原位、声音卡一下」）。
-    fn sync_after_gesture(&mut self) {
-        match self.gesture_kind {
+    fn sync_after_gesture(&mut self, kind: GestureKind) {
+        match kind {
             GestureKind::Structure => self.request_audio_rebuild(),
             GestureKind::Realtime => self.push_realtime_params(),
+            GestureKind::ProjectOnly => {}
         }
     }
 
@@ -1937,6 +2007,27 @@ impl App {
         self.loop_drag = None;
     }
 
+    /// 帧末兜底：指针一松，还开着的手势必须收尾。
+    ///
+    /// 各控件的 `drag_stopped` 分支只覆盖「控件这一帧还画得出来」的情况。
+    /// 拖到视口外、滚动走、拖的过程中那个控件被删掉，`Response` 就不存在了，
+    /// 那些分支永远不会执行——事务会一直挂着，下一次编辑撞上 `Busy`，
+    /// 而用户看到的是「点啥都没反应」。这里只看指针，不看控件，收得住。
+    fn settle_open_transaction(&mut self, ctx: &egui::Context) {
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if !settle_due(self.recording, self.session.is_open(), pointer_down) {
+            return;
+        }
+        if self.gesture_kind.is_none() {
+            // 开着事务却没有手势类型：只可能是某处漏了 begin。
+            // 按取消处理，别让工程卡在「谁也改不动」的状态里。
+            self.session.cancel(&mut self.refs);
+            return;
+        }
+        self.drop_gesture_ui();
+        self.commit_gesture();
+    }
+
     /// 排队一次音频重建；真正执行在帧末的 [`App::flush_audio`]。
     fn request_audio_rebuild(&mut self) {
         self.audio_pending_rebuild = true;
@@ -1951,7 +2042,11 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if self.session.in_gesture() {
+        if self.recording {
+            self.status_hint = "录音中不能撤销，先停止录音".to_owned();
+            return;
+        }
+        if self.in_gesture() {
             self.cancel_gesture();
             self.drop_gesture_ui();
             self.status_hint = "已取消拖动".to_owned();
@@ -1966,7 +2061,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
-        if self.session.in_gesture() {
+        if self.recording || self.in_gesture() {
             return;
         }
         let Some(changes) = self.session.redo(&mut self.refs) else {
@@ -1993,15 +2088,19 @@ impl App {
 
     /// 工程只读视图：UI 里所有读都走这里。
     ///
-    /// 写只有两条路：已经迁好的编辑走 `session.apply`（`edit::*` 纯函数），
-    /// 手势/拖动还在用 `project_mut()`——那是过渡期的出口，C 阶段一起收掉。
+    /// 写只有两条路，都在 `Session` 里：一次性编辑走 `session.apply`（`edit::*`
+    /// 纯函数），连续改动走 [`App::write_project`]。**没有** `&mut Project` 出口。
     pub fn project(&self) -> &core::Project {
         self.session.project()
     }
 
-    /// 过渡期出口：还没迁到 `Session::apply` 的手势 / 拖动路径。
-    pub fn project_mut(&mut self) -> &mut core::Project {
-        self.session.project_mut()
+    /// 事务里改工程：拖动、录音的每一帧都从这里写。
+    ///
+    /// 没有事务开着就返回 `None`、什么也不改——Esc 取消之后指针还按着，
+    /// 后续帧的 `Response::dragged()` 仍然成立，但事务已经收掉了，
+    /// 于是这些写入自然被丢掉，不会「取消完又照样改回去」。
+    pub fn write_project<R>(&mut self, f: impl FnOnce(&mut core::Project) -> R) -> Option<R> {
+        self.session.write(f)
     }
 
     // ---------------------------------------------------------------- 工程存盘
@@ -2107,14 +2206,16 @@ impl App {
     }
 
     fn perform_action(&mut self, action: PendingAction) {
+        // 录音先收尾（它会提交自己那份事务），再收手势——顺序反了会把
+        // 录音的预览片段当成「拖到一半」取消掉。
+        if self.recording {
+            self.stop_recording();
+        }
         // 手势没结束就换工程，base 和当前工程的关系会说不清。
         self.cancel_gesture();
         self.drop_gesture_ui();
         match action {
             PendingAction::NewProject => {
-                if self.recording {
-                    self.stop_recording();
-                }
                 self.session.reset(data::new_project());
                 self.replace_project(None);
                 // rebuild 失败时 status_hint 里是「音频重建失败：…」，别用这句把它盖掉——
@@ -2157,6 +2258,12 @@ impl App {
     }
 
     pub fn save_project_to(&mut self, path: &std::path::Path) -> bool {
+        // 事务没收尾就存，会把「拖动到一半的内容」写进文件，然后把保存点记在
+        // 拖动前那个状态号上——之后松手提交、撤销，星号全对不上。
+        if self.session.is_open() {
+            self.status_hint = "正在拖动或录音，先收尾再保存".to_owned();
+            return false;
+        }
         match storage::save(self.project(), path) {
             Ok(()) => {
                 let path = storage::absolute(&storage::with_extension(path));
@@ -2439,13 +2546,22 @@ impl App {
     }
 
     pub fn toggle_track_mute(&mut self, index: usize) {
-        let Some(track) = self.project_mut().tracks.get_mut(index) else {
+        let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        track.muted = !track.muted;
-        let (name, muted) = (track.name.clone(), track.muted);
-
-        if let Some(audio) = &mut self.audio {
+        let (id, name, muted) = (track.id, track.name.clone(), !track.muted);
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_muted(project, id, muted).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if commit.changed
+            && let Some(audio) = &mut self.audio
+        {
             audio.set_track_muted(index, muted);
         }
         self.status_hint = if muted {
@@ -2456,13 +2572,22 @@ impl App {
     }
 
     pub fn toggle_track_solo(&mut self, index: usize) {
-        let Some(track) = self.project_mut().tracks.get_mut(index) else {
+        let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        track.solo = !track.solo;
-        let (name, solo) = (track.name.clone(), track.solo);
-
-        if let Some(audio) = &mut self.audio {
+        let (id, name, solo) = (track.id, track.name.clone(), !track.solo);
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_solo(project, id, solo).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_hint = err.to_string();
+                return;
+            }
+        };
+        if commit.changed
+            && let Some(audio) = &mut self.audio
+        {
             audio.set_track_solo(index, solo);
         }
         self.status_hint = if solo {
@@ -2825,18 +2950,30 @@ impl App {
     }
 
     /// 改一轨音量（0..=1）。直接写引擎的运行时增益，不重建音源。
+    ///
+    /// 只在事务里写（拖动推子 / 双击复位都会先开一次），所以它占一层撤销；
+    /// 事务外调用什么也不做。
     pub fn set_track_volume(&mut self, index: usize, volume: f32) {
         let volume = volume.clamp(0.0, 1.0);
-        let Some(track) = self.project_mut().tracks.get_mut(index) else {
+        let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        track.volume = volume;
+        if track.volume == volume {
+            return;
+        }
+        let name = track.name.clone();
+        if self
+            .write_project(|project| {
+                if let Some(track) = project.tracks.get_mut(index) {
+                    track.volume = volume;
+                }
+            })
+            .is_none()
+        {
+            return;
+        }
         self.sync_track_mix(index);
-        self.status_hint = format!(
-            "{} 音量：{}%",
-            self.project().tracks[index].name,
-            data::volume_percent(volume)
-        );
+        self.status_hint = format!("{name} 音量：{}%", data::volume_percent(volume));
     }
 
     /// 改**当前音源**的校准增益（dB）。
@@ -2867,19 +3004,28 @@ impl App {
         );
     }
 
-    /// 改一轨声像（-1 = 全左，0 = 居中，1 = 全右）。
+    /// 改一轨声像（-1 = 全左，0 = 居中，1 = 全右）。只在事务里写。
     pub fn set_track_pan(&mut self, index: usize, pan: f32) {
         let pan = pan.clamp(-1.0, 1.0);
-        let Some(track) = self.project_mut().tracks.get_mut(index) else {
+        let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        track.pan = pan;
+        if track.pan == pan {
+            return;
+        }
+        let name = track.name.clone();
+        if self
+            .write_project(|project| {
+                if let Some(track) = project.tracks.get_mut(index) {
+                    track.pan = pan;
+                }
+            })
+            .is_none()
+        {
+            return;
+        }
         self.sync_track_mix(index);
-        self.status_hint = format!(
-            "{} 声像：{}",
-            self.project().tracks[index].name,
-            data::pan_text(pan)
-        );
+        self.status_hint = format!("{name} 声像：{}", data::pan_text(pan));
     }
 
     /// 把音量/声像和**音源增益**同步到音频线程和 `audio.snapshot()`。
@@ -3347,6 +3493,14 @@ fn is_marker_double_click(last: Option<(Marker, f64)>, marker: Marker, now: f64)
     )
 }
 
+/// 帧末该不该把一个还开着的事务收尾。纯判定，方便单测。
+///
+/// 三条：录音不看指针（它由「停止录音」收尾）、没有事务就没事可做、
+/// 指针还按着就说明这次拖动还在继续。
+fn settle_due(recording: bool, open: bool, pointer_down: bool) -> bool {
+    !recording && open && !pointer_down
+}
+
 fn note_name(midi: u8) -> String {
     const N: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -3484,6 +3638,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.window_resize(&ctx);
+        // 指针已松手却没控件来收尾（拖出视口/控件被删）的兜底。
+        self.settle_open_transaction(&ctx);
         // 帧末统一处理这一帧攒下的结构编辑：引擎只重装一次。
         self.flush_audio();
     }
@@ -3515,6 +3671,15 @@ mod tests {
             !is_marker_double_click(None, section, 1.0),
             "第一次单击没有历史"
         );
+    }
+
+    /// 帧末兜底的判定：只有「不是录音 + 事务开着 + 指针已松」才收尾。
+    #[test]
+    fn a_transaction_is_settled_only_after_the_pointer_is_released() {
+        assert!(!settle_due(false, false, false), "没有事务就没事可做");
+        assert!(!settle_due(false, true, true), "指针还按着，拖动没结束");
+        assert!(settle_due(false, true, false), "松手就该收尾");
+        assert!(!settle_due(true, true, false), "录音由停止录音收尾");
     }
 
     /// 过载灯必须锁存：削顶常常只有一两个样本，不锁存根本看不见。

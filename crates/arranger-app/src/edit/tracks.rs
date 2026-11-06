@@ -38,10 +38,72 @@ pub fn set_instrument(
     })
 }
 
-/// 追加一条轨道。ID 必须没用过。
+/// 静音。值没变就是空改动。
+pub fn set_muted(p: &mut Project, id: TrackId, muted: bool) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.muted == muted {
+        return Ok(ChangeSet::default());
+    }
+    track.muted = muted;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::MixChanged { id }],
+        ..Default::default()
+    })
+}
+
+/// 独奏。
+pub fn set_solo(p: &mut Project, id: TrackId, solo: bool) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.solo == solo {
+        return Ok(ChangeSet::default());
+    }
+    track.solo = solo;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::MixChanged { id }],
+        ..Default::default()
+    })
+}
+
+/// 录音准备。同一时间只有一条轨 armed：`arm` 时其它轨一律取消。
+///
+/// `armed` 存在工程里（跟着文件走），所以它也是一次真编辑，要进撤销、要标脏。
+pub fn set_armed(p: &mut Project, id: TrackId, arm: bool) -> Result<ChangeSet, EditError> {
+    if p.track(id).is_none() {
+        return Err(EditError::TrackMissing(id));
+    }
+    let mut changes = ChangeSet::default();
+    for track in &mut p.tracks {
+        let want = arm && track.id == id;
+        if track.armed != want {
+            track.armed = want;
+            changes
+                .tracks
+                .push(TrackChange::ArmedChanged { id: track.id });
+        }
+    }
+    Ok(changes)
+}
+
+/// 追加一条轨道。ID 必须没用过，**轨道里的片段 ID 也不行**。
 pub fn add_track(p: &mut Project, track: Track) -> Result<(TrackId, ChangeSet), EditError> {
     if p.track(track.id).is_some() {
         return Err(EditError::DuplicateTrackId(track.id));
+    }
+    // 片段 ID 跨轨唯一：`ClipRef` / `Project::clip()` 都只认 ID，
+    // 放一条重复的进来，那两个本来指向别人的引用会静默改指。
+    for (index, clip) in track.clips.iter().enumerate() {
+        let repeated_inside = track.clips[..index].iter().any(|other| other.id == clip.id);
+        let taken = p
+            .tracks
+            .iter()
+            .any(|existing| existing.clips.iter().any(|c| c.id == clip.id));
+        if repeated_inside || taken {
+            return Err(EditError::DuplicateClipId(clip.id));
+        }
     }
     let id = track.id;
     p.tracks.push(track);
@@ -197,5 +259,94 @@ mod tests {
             set_instrument(&mut project, TrackId(9), Instrument::Unloaded).unwrap_err(),
             EditError::TrackMissing(TrackId(9))
         );
+    }
+
+    // ---------------------------------------------------------- 静音 / 独奏 / arm
+
+    #[test]
+    fn set_muted_reports_a_mix_change_and_is_idempotent() {
+        let mut project = project_with(TrackId(1), &[]);
+
+        let changes = set_muted(&mut project, TrackId(1), true).unwrap();
+        assert_eq!(
+            changes.tracks,
+            vec![TrackChange::MixChanged { id: TrackId(1) }]
+        );
+        assert!(project.track(TrackId(1)).unwrap().muted);
+
+        let again = set_muted(&mut project, TrackId(1), true).unwrap();
+        assert!(again.is_empty(), "已经是这个值就不该占一层撤销");
+    }
+
+    #[test]
+    fn set_armed_leaves_only_one_track_armed() {
+        let mut project = project_with(TrackId(1), &[]);
+        project.tracks.push(another_track(2, "Pad"));
+        project.track_mut(TrackId(1)).unwrap().armed = true;
+
+        let changes = set_armed(&mut project, TrackId(2), true).unwrap();
+
+        assert!(project.track(TrackId(2)).unwrap().armed);
+        assert!(
+            !project.track(TrackId(1)).unwrap().armed,
+            "同时只有一轨 armed"
+        );
+        assert_eq!(
+            changes.tracks,
+            vec![
+                TrackChange::ArmedChanged { id: TrackId(1) },
+                TrackChange::ArmedChanged { id: TrackId(2) },
+            ],
+            "两条轨的状态都变了，都要报"
+        );
+    }
+
+    #[test]
+    fn set_armed_on_missing_track_errors() {
+        let mut project = project_with(TrackId(1), &[]);
+        assert_eq!(
+            set_armed(&mut project, TrackId(9), true).unwrap_err(),
+            EditError::TrackMissing(TrackId(9))
+        );
+    }
+
+    // ---------------------------------------------------------- 片段 ID 唯一性
+
+    fn track_with_clips(id: u64, clips: &[u64]) -> Track {
+        let mut track = another_track(id, "Extra");
+        for (index, clip) in clips.iter().enumerate() {
+            track.clips.push(arranger_core::project::Clip::new(
+                ClipId(*clip),
+                "c",
+                arranger_core::time::Tick(index as i64 * 3840),
+                arranger_core::time::Tick(3840),
+            ));
+        }
+        track
+    }
+
+    #[test]
+    fn add_track_rejects_a_clip_id_used_on_another_track() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let before = project.clone();
+
+        assert_eq!(
+            add_track(&mut project, track_with_clips(2, &[10])).unwrap_err(),
+            EditError::DuplicateClipId(ClipId(10)),
+            "跨轨重复的 ClipId 会让 ClipRef 静默改指"
+        );
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn add_track_rejects_a_clip_id_repeated_inside_the_new_track() {
+        let mut project = project_with(TrackId(1), &[]);
+        let before = project.clone();
+
+        assert_eq!(
+            add_track(&mut project, track_with_clips(2, &[7, 7])).unwrap_err(),
+            EditError::DuplicateClipId(ClipId(7))
+        );
+        assert_eq!(project, before);
     }
 }

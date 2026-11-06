@@ -390,7 +390,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
             // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
             app.marker_click = None;
-            app.begin_gesture(super::GestureKind::Structure);
+            // 段落/和弦只影响显示和存盘，音频侧完全不用动。
+            app.begin_gesture(super::GestureKind::ProjectOnly);
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Section(i),
                 start_pointer_x: ptr.x,
@@ -582,7 +583,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         {
             super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
             app.marker_click = None;
-            app.begin_gesture(super::GestureKind::Structure);
+            // 段落/和弦只影响显示和存盘，音频侧完全不用动。
+            app.begin_gesture(super::GestureKind::ProjectOnly);
             app.marker_drag = Some(super::MarkerDrag {
                 marker: super::Marker::Chord(i),
                 start_pointer_x: ptr.x,
@@ -795,12 +797,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
                 let total_bars = bars as i64;
-                if let Some(clip) = app
-                    .project_mut()
-                    .tracks
-                    .get_mut(ti)
-                    .and_then(|track| track.clips.get_mut(ci))
-                {
+                let mut outcome = None;
+                app.write_project(|project| {
+                    let Some(clip) = project
+                        .tracks
+                        .get_mut(ti)
+                        .and_then(|track| track.clips.get_mut(ci))
+                    else {
+                        return;
+                    };
                     let current_start_bar = (clip.start.0 / bar_ticks).max(0);
                     let current_len = (clip.length.0 / bar_ticks).max(1);
                     let (new_start_bar, new_len, rebase);
@@ -833,13 +838,16 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     clip.start = Tick(new_start_bar * bar_ticks);
                     clip.length = Tick(new_len * bar_ticks);
-                    if (new_start_bar != drag.start_bar as i64 || new_len != drag.start_len as i64)
-                        && let Some(current) = &mut app.clip_drag
-                    {
+                    outcome = Some((new_start_bar, new_len, rebase));
+                });
+                if let Some((new_start_bar, new_len, rebase)) = outcome
+                    && let Some(current) = &mut app.clip_drag
+                {
+                    if new_start_bar != drag.start_bar as i64 || new_len != drag.start_len as i64 {
                         current.changed = true;
                     }
                     // 边界反拖立即可动，不积累不可见位移。
-                    if rebase && let Some(current) = &mut app.clip_drag {
+                    if rebase {
                         current.start_pointer = ptr;
                         current.start_bar = new_start_bar.max(0) as usize;
                         current.start_len = new_len.max(1) as usize;
@@ -1249,10 +1257,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    if !ui.input(|i| i.pointer.primary_down())
-        && let Some(drag) = app.clip_drag.take()
-    {
-        clip_rebuild |= drag.changed;
+    if !ui.input(|i| i.pointer.primary_down()) && app.clip_drag.take().is_some() {
+        // 控件被拖出视口/删掉，`drag_stopped` 分支不会执行。这里只收拾 UI 状态，
+        // 事务由帧末兜底统一提交（`settle_open_transaction`），重建也在那里排队。
+        ui.ctx().request_repaint();
     }
     // ---- 段落/和弦的指针交互 ----
     //
@@ -1417,7 +1425,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let (editor_ti, editor_ci) = app.editor_index();
     let recording_clip = app.is_recording_clip(editor_ti, editor_ci);
-    let mut header_rebuild = false;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
     border_top(&p, rect, BORDER_HI);
@@ -1574,26 +1581,29 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
             app.begin_gesture(super::GestureKind::Structure);
         }
-        if value != notes[index].velocity
-            && let Some(clip) = app
-                .project_mut()
-                .tracks
-                .get_mut(editor_ti)
-                .and_then(|track| track.clips.get_mut(editor_ci))
-        {
-            // 多选时一起改：选中一批音符调力度，是画鼓和改和弦时最常做的动作。
-            for index in &selected_notes {
-                if let Some(note) = clip.notes.get_mut(*index) {
-                    note.velocity = value;
+        if value != notes[index].velocity {
+            let _ = app.write_project(|project| {
+                let Some(clip) = project
+                    .tracks
+                    .get_mut(editor_ti)
+                    .and_then(|track| track.clips.get_mut(editor_ci))
+                else {
+                    return;
+                };
+                // 多选时一起改：选中一批音符调力度，是画鼓和改和弦时最常做的动作。
+                for index in &selected_notes {
+                    if let Some(note) = clip.notes.get_mut(*index) {
+                        note.velocity = value;
+                    }
                 }
-            }
+            });
         }
         if resp.drag_stopped_by(egui::PointerButton::Primary)
             || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary))
         {
-            // 拖力度也走手势：松手才决定记不记一层。
+            // 拖力度也走手势：松手才决定记不记一层。重建由手势收尾统一排队
+            // （`sync_after_gesture` → 帧末 flush），这里不再单独重建一次。
             app.commit_gesture();
-            header_rebuild = true;
         }
         text(
             &p,
@@ -2126,7 +2136,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             }
         }
         if resp.drag_stopped_by(egui::PointerButton::Primary) && app.note_drag.take().is_some() {
-            rebuild |= app.commit_gesture();
+            app.commit_gesture();
         }
         if hot {
             // 两端都能改长，所以两端都亮横拉光标；中间是「整条挪」。
@@ -2140,7 +2150,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
     // 指针在音符外松开也要收尾，避免 drag 状态卡住。
     if !ui.input(|i| i.pointer.primary_down()) && app.note_drag.take().is_some() {
-        rebuild |= app.commit_gesture();
+        app.commit_gesture();
     }
 
     // ---- 框选：Shift+空白拖动起框，松手时按矩形选中音符 ----
@@ -2211,7 +2221,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 松开的那一帧收尾画笔；长度已经写进工程，再重建一次音频。
     if !ui.input(|i| i.pointer.primary_down()) && app.note_draw.take().is_some() {
         // 画笔也是手势：起笔时拍快照，松笔时提交（真正加了音符才记层）。
-        rebuild |= app.commit_gesture();
+        app.commit_gesture();
     }
 
     if !shift_held
@@ -2232,21 +2242,21 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
             app.begin_gesture(super::GestureKind::Structure);
-            let mut created = None;
-            if let Some(clip) = app
-                .project_mut()
-                .tracks
-                .get_mut(editor_ti)
-                .and_then(|track| track.clips.get_mut(editor_ci))
-            {
-                clip.notes.push(core::Note {
-                    at: data::beats_to_ticks(beat),
-                    key: pitch.clamp(0, 127) as u8,
-                    velocity,
-                    length: data::beats_to_ticks(step).max(Tick(1)),
-                });
-                created = Some(clip.notes.len() - 1);
-            }
+            let created = app
+                .write_project(|project| {
+                    let clip = project
+                        .tracks
+                        .get_mut(editor_ti)
+                        .and_then(|track| track.clips.get_mut(editor_ci))?;
+                    clip.notes.push(core::Note {
+                        at: data::beats_to_ticks(beat),
+                        key: pitch.clamp(0, 127) as u8,
+                        velocity,
+                        length: data::beats_to_ticks(step).max(Tick(1)),
+                    });
+                    Some(clip.notes.len() - 1)
+                })
+                .flatten();
             if let Some(index) = created {
                 app.select_note(index);
                 app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
@@ -2257,10 +2267,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                         note: index,
                         start_beat: beat,
                     });
-                } else {
-                    // 单击落一个吸附步长的音符。
-                    rebuild = true;
                 }
+                // 单击（不是拖动）落一个吸附步长的音符，由帧末兜底提交这次手势；
+                // 重建也在收尾时排队，这里只管把音符画出来。
                 ui.ctx().request_repaint();
             }
         }
@@ -2273,17 +2282,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     {
         let raw_end = ((ptr.x - grid.left() + scroll_x) / zoom_x).clamp(0.0, clip_beats);
         let end = snap(raw_end, step);
-        if let Some(note) = app
-            .project_mut()
-            .tracks
-            .get_mut(draw.track)
-            .and_then(|track| track.clips.get_mut(draw.clip))
-            .and_then(|clip| clip.notes.get_mut(draw.note))
-        {
-            let max_len = (clip_beats - draw.start_beat).max(step);
-            let len = (end - draw.start_beat).max(step).min(max_len);
-            note.length = data::beats_to_ticks(len).max(Tick(1));
-        }
+        let max_len = (clip_beats - draw.start_beat).max(step);
+        let len = (end - draw.start_beat).max(step).min(max_len);
+        let _ = app.write_project(|project| {
+            if let Some(note) = project
+                .tracks
+                .get_mut(draw.track)
+                .and_then(|track| track.clips.get_mut(draw.clip))
+                .and_then(|clip| clip.notes.get_mut(draw.note))
+            {
+                note.length = data::beats_to_ticks(len).max(Tick(1));
+            }
+        });
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         ui.ctx().request_repaint();
     }
@@ -2301,7 +2311,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
 
-    if rebuild || header_rebuild {
+    if rebuild {
         app.rebuild_audio();
     }
 
@@ -2411,13 +2421,16 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
         return;
     }
     let target_bar = want.clamp(first_bar, last_bar);
-    let moved = if is_section {
-        app.project_mut()
-            .move_section(index, Tick(target_bar * ticks_per_bar))
-    } else {
-        app.project_mut()
-            .move_chord(index, Tick(target_bar * ticks_per_bar))
-    };
+    let target = Tick(target_bar * ticks_per_bar);
+    let moved = app
+        .write_project(|project| {
+            if is_section {
+                project.move_section(index, target)
+            } else {
+                project.move_chord(index, target)
+            }
+        })
+        .unwrap_or(false);
     if !moved {
         return;
     }
@@ -2646,61 +2659,63 @@ fn drag_notes(
         return false;
     }
     let clip_ticks = (clip_beats as f64 * PPQ as f64).round() as i64;
-    let Some(clip) = app
-        .project_mut()
-        .tracks
-        .get_mut(drag.track)
-        .and_then(|track| track.clips.get_mut(drag.clip))
-    else {
-        return false;
-    };
-    match drag.mode {
-        super::NoteDragMode::Move => {
-            let delta_ticks = group_delta_ticks(
-                group,
-                (delta_beats as f64 * PPQ as f64).round() as i64,
-                clip_ticks,
-            );
-            let pitch = group_delta_pitch(group, delta_pitch);
-            for item in group {
-                if let Some(note) = clip.notes.get_mut(item.index) {
-                    note.at = Tick(item.at_ticks + delta_ticks);
-                    note.key = (item.key + pitch).clamp(0, 127) as u8;
+    app.write_project(|project| {
+        let Some(clip) = project
+            .tracks
+            .get_mut(drag.track)
+            .and_then(|track| track.clips.get_mut(drag.clip))
+        else {
+            return false;
+        };
+        match drag.mode {
+            super::NoteDragMode::Move => {
+                let delta_ticks = group_delta_ticks(
+                    group,
+                    (delta_beats as f64 * PPQ as f64).round() as i64,
+                    clip_ticks,
+                );
+                let pitch = group_delta_pitch(group, delta_pitch);
+                for item in group {
+                    if let Some(note) = clip.notes.get_mut(item.index) {
+                        note.at = Tick(item.at_ticks + delta_ticks);
+                        note.key = (item.key + pitch).clamp(0, 127) as u8;
+                    }
                 }
+                delta_ticks != 0 || pitch != 0
             }
-            delta_ticks != 0 || pitch != 0
-        }
-        super::NoteDragMode::ResizeStart => {
-            // 左端：起点跟指针走，尾巴钉在原处 —— 长度是反着算出来的。
-            let Some(item) = group.first() else {
-                return false;
-            };
-            let (at, length) =
-                resize_start_ticks(item.at_ticks, item.length_ticks, delta_beats, step);
-            if let Some(note) = clip.notes.get_mut(item.index) {
-                note.at = at;
-                note.length = length;
+            super::NoteDragMode::ResizeStart => {
+                // 左端：起点跟指针走，尾巴钉在原处 —— 长度是反着算出来的。
+                let Some(item) = group.first() else {
+                    return false;
+                };
+                let (at, length) =
+                    resize_start_ticks(item.at_ticks, item.length_ticks, delta_beats, step);
+                if let Some(note) = clip.notes.get_mut(item.index) {
+                    note.at = at;
+                    note.length = length;
+                }
+                at.0 != item.at_ticks || length.0 != item.length_ticks
             }
-            at.0 != item.at_ticks || length.0 != item.length_ticks
-        }
-        super::NoteDragMode::ResizeEnd => {
-            // 改长只作用于抓住的那一只，其余选中的音符不动。
-            let Some(item) = group.first() else {
-                return false;
-            };
-            let start_beat = data::ticks_to_beats(Tick(item.at_ticks));
-            let desired = snap(
-                data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats,
-                step,
-            );
-            let max_len = (clip_beats - start_beat).max(step);
-            let length = data::beats_to_ticks(desired.clamp(step, max_len)).max(Tick(1));
-            if let Some(note) = clip.notes.get_mut(item.index) {
-                note.length = length;
+            super::NoteDragMode::ResizeEnd => {
+                // 改长只作用于抓住的那一只，其余选中的音符不动。
+                let Some(item) = group.first() else {
+                    return false;
+                };
+                let start_beat = data::ticks_to_beats(Tick(item.at_ticks));
+                let desired = snap(
+                    data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats,
+                    step,
+                );
+                let max_len = (clip_beats - start_beat).max(step);
+                let length = data::beats_to_ticks(desired.clamp(step, max_len)).max(Tick(1));
+                if let Some(note) = clip.notes.get_mut(item.index) {
+                    note.length = length;
+                }
+                length.0 != item.length_ticks
             }
-            length.0 != item.length_ticks
         }
-    }
+    })
+    .unwrap_or(false)
 }
 
 /// 左端改长（音符）：尾巴钉在原处，返回新的 `(起点, 长度)`。
@@ -2819,7 +2834,8 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
-            app.begin_gesture(super::GestureKind::Structure);
+            // 循环区间每帧已经通过 `set_loop_range` 实时下发，收尾只推参数，不重建。
+            app.begin_gesture(super::GestureKind::Realtime);
             app.loop_drag = Some(super::LoopDrag {
                 mode,
                 anchor_bar: bar_at(ptr.x),
