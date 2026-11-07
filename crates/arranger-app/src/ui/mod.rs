@@ -1309,29 +1309,34 @@ impl App {
             data::bars_to_ticks(self.project(), self.playhead),
             data::beats_to_ticks(self.snap_beats),
         );
-        self.place_clip(source, at, "已粘贴片段")
+        let at = paste_target(at, data::bar_ticks(self.project()), self.project().length);
+        self.place_clip(source, at, "粘贴")
     }
 
-    /// 再制当前片段：落在它后面那块之前（没有下一块就落在它末尾）。
+    /// 再制当前片段：紧挨着它往后排，位置被占就跳到占位者末尾继续找。
     pub fn duplicate_clip(&mut self) -> bool {
         let (track_index, clip_index) = self.editor_index();
         let Some(track) = self.project().tracks.get(track_index) else {
             self.status_hint = "没有可再制的片段".to_owned();
             return false;
         };
-        let Some(at) = duplicate_target(&track.clips, clip_index) else {
+        let Some(source) = track.clips.get(clip_index).cloned() else {
             self.status_hint = "没有可再制的片段".to_owned();
             return false;
         };
-        let source = track.clips[clip_index].clone();
-        self.place_clip(source, at, "已再制片段")
+        let Some(at) = duplicate_target(&track.clips, clip_index, source.length) else {
+            self.status_hint = "没有可再制的片段".to_owned();
+            return false;
+        };
+        self.place_clip(source, at, "再制")
     }
 
     /// 复制/粘贴/再制共用的落位逻辑。
     ///
-    /// `at` 是**精确 tick**（粘贴那边已经吸到网格上），长度原样保留：
-    /// 拆分出来的半小节/1/16 块粘回去还是那么大（review 2.2）。
-    fn place_clip(&mut self, mut clip: core::Clip, at: Tick, hint: &str) -> bool {
+    /// `at` 是**精确 tick**（调用方已经算好落点），长度原样保留：拆分出来的
+    /// 半小节/1/16 块粘回去还是那么大（review 2.2）。放不下就明说——
+    /// 不截长度、不挪起点。
+    fn place_clip(&mut self, mut clip: core::Clip, at: Tick, verb: &str) -> bool {
         if self.recording {
             self.status_hint = "录音中不能编辑片段".to_owned();
             return false;
@@ -1340,16 +1345,17 @@ impl App {
             self.status_hint = "没有轨道".to_owned();
             return false;
         }
+        let start = Tick(at.0.max(0));
+        let length = Tick(clip.length.0.max(1));
+        if !clip_fits_at(start, length, self.project().length) {
+            let bars = data::project_bars(self.project());
+            self.refuse(format!("{verb}不了：工程只有 {bars} 小节，末尾没有空位"));
+            return false;
+        }
         let track_index = self
             .editor_index()
             .0
             .min(self.project().tracks.len().saturating_sub(1));
-        let (start, length) = placed_clip_range(
-            at,
-            clip.length,
-            data::bar_ticks(self.project()),
-            self.project().length,
-        );
         // 片段 ID 必须重新生成，复制/粘贴不能出现重复 ID。
         clip.id = data::next_clip_id(self.project());
         clip.start = start;
@@ -1374,7 +1380,7 @@ impl App {
         self.set_editor_clip(track_index, index);
         self.set_selected_track(track_index);
         self.after_edit(&commit.changes);
-        self.status_hint = hint.to_owned();
+        self.status_hint = format!("已{verb}片段");
         true
     }
 
@@ -3979,22 +3985,48 @@ fn settle_due(recording: bool, open: bool, primary_down: bool) -> bool {
     !recording && open && !primary_down
 }
 
-/// 再制的落点：紧挨着源块的下一块起点；后面没有块就落在源块末尾。
+/// 再制的落点：从源块末尾起，找第一个放得下它的空位。
 ///
-/// 全程精确 tick，不先截成整小节——半小节的块被截成整小节再落地，就会压到
-/// 后面那块身上，本来能再制的变成「已有片段」（review 2.2）。
-fn duplicate_target(clips: &[core::Clip], index: usize) -> Option<Tick> {
+/// 早先是「下一块的起点」，没有下一块才落到源块末尾。拆分出来的两半首尾相接，
+/// 「下一块的起点」上正站着右半块，再制必然被 `add_clip` 以重叠拒绝
+/// （review 第五轮 2.2）。规则现在一句话说得清：**紧挨着源块，被占就跳到
+/// 占位者末尾继续找**，也就是排到同一轨上这串相邻片段的后面。
+///
+/// 返回的落点可能已经超出工程末尾，由调用方按「放不下」处理（`clip_fits_at`）。
+fn duplicate_target(clips: &[core::Clip], index: usize, length: Tick) -> Option<Tick> {
     let source = clips.get(index)?;
-    Some(clips.get(index + 1).map_or(source.end(), |next| next.start))
+    let len = length.0.max(1);
+    let mut at = source.end();
+    // 每被挡一次就把 `at` 推到那块末尾：严格单调，最多推进片段数那么多轮。
+    for _ in 0..=clips.len() {
+        let blocker = clips
+            .iter()
+            .filter(|clip| clip.id != source.id)
+            .find(|clip| clip.start < at + Tick(len) && at < clip.end());
+        match blocker {
+            Some(clip) => at = clip.end(),
+            None => return Some(at),
+        }
+    }
+    None
 }
 
-/// 粘贴/再制的落位：起点夹进工程的小节范围，**长度一个 tick 都不量化**。
+/// 粘贴的落点：吸到网格之后**拉回工程里**（起点最远到最后一小节开头）。
 ///
-/// 起点最远到最后一小节开头（`length - bar`）——再往右整块落在范围外、全都不发声，
-/// 那不像「粘上了」。超出工程末尾的部分按 P1 的规矩虚线灰显，拖长工程就听得见。
-fn placed_clip_range(at: Tick, length: Tick, bar_ticks: i64, project_length: Tick) -> (Tick, Tick) {
+/// 只有粘贴用这条：落点是用户自己指的（播放头），拉回工程里比「粘到范围外、
+/// 一点声音都没有」好懂。再制不用它——再制的落点已经按空位算过，
+/// 往回拉只会正好压到邻居身上。
+fn paste_target(at: Tick, bar_ticks: i64, project_length: Tick) -> Tick {
     let max_start = (project_length.0 - bar_ticks.max(1)).max(0);
-    (Tick(at.0.clamp(0, max_start)), Tick(length.0.max(1)))
+    Tick(at.0.clamp(0, max_start))
+}
+
+/// 落位前的校验：起点不早于 0、长度至少 1 tick、整块落在工程里。
+///
+/// 放不下就直说，不截长度、也不偷偷挪起点：那两种都会让人以为「弄好了」，
+/// 事后才发现少了半块。
+fn clip_fits_at(start: Tick, length: Tick, project_length: Tick) -> bool {
+    start.0 >= 0 && length.0 >= 1 && start.0 + length.0 <= project_length.0
 }
 
 fn note_name(midi: u8) -> String {
@@ -4184,54 +4216,129 @@ mod tests {
         assert_eq!(arrange::track_drop_target(&project, drag(0, 2)), None);
     }
 
-    /// 再制的落点不肯量化：紧挨着源块的下一块起点，没有下一块就是源块末尾。
+    /// 再制落点：从源块末尾往后找第一个空位，占着的邻居要跳过去。
+    ///
+    /// 早先取「下一块的起点」，拆分出来的两半首尾相接时那个点上正站着右半块，
+    /// 再制必然被拒绝（review 第五轮 2.2）。
     #[test]
-    fn duplicate_target_is_exact_ticks() {
-        let mut clips = vec![
-            core::Clip::new(core::ClipId(1), "a", Tick::ZERO, Tick(1920)),
-            core::Clip::new(core::ClipId(2), "b", Tick(1920), Tick(1920)),
+    fn duplicate_target_skips_occupied_neighbours() {
+        // 拆分后首尾相接的两半。
+        let halves = vec![
+            core::Clip::new(core::ClipId(1), "left", Tick::ZERO, Tick(1920)),
+            core::Clip::new(core::ClipId(2), "right", Tick(1920), Tick(1920)),
         ];
-
-        // 左半块后面紧跟着右半块：落点就是 1920（早先按整小节截成 0，压回自己身上）。
-        assert_eq!(duplicate_target(&clips, 0), Some(Tick(1920)));
-        // 最后一块后面没有东西：落在它末尾。
-        assert_eq!(duplicate_target(&clips, 1), Some(Tick(3840)));
         assert_eq!(
-            duplicate_target(&clips, 9),
+            duplicate_target(&halves, 0, Tick(1920)),
+            Some(Tick(3840)),
+            "右半挡着，得排到它后面"
+        );
+        assert_eq!(
+            duplicate_target(&halves, 1, Tick(1920)),
+            Some(Tick(3840)),
+            "最后一块后面没有东西"
+        );
+        assert_eq!(
+            duplicate_target(&halves, 9, Tick(1920)),
             None,
             "下标越界就是没有可再制的"
         );
 
-        clips.push(core::Clip::new(core::ClipId(3), "c", Tick(4200), Tick(240)));
-        assert_eq!(duplicate_target(&clips, 2), Some(Tick(4440)));
+        // 中间有缝：左边那块后面就放得下，不用往后跳。
+        let gapped = vec![
+            core::Clip::new(core::ClipId(1), "a", Tick::ZERO, Tick(1920)),
+            core::Clip::new(core::ClipId(2), "b", Tick(4800), Tick(1920)),
+        ];
+        assert_eq!(duplicate_target(&gapped, 0, Tick(1920)), Some(Tick(1920)));
+
+        // 一串首尾相接：跳过整串。
+        let run = vec![
+            core::Clip::new(core::ClipId(1), "a", Tick::ZERO, Tick(1920)),
+            core::Clip::new(core::ClipId(2), "b", Tick(1920), Tick(1920)),
+            core::Clip::new(core::ClipId(3), "c", Tick(3840), Tick(240)),
+        ];
+        assert_eq!(duplicate_target(&run, 0, Tick(1920)), Some(Tick(4080)));
     }
 
-    /// 粘贴/再制只夹起点，长度一个 tick 都不量化（review 2.2）。
+    /// 全路径：相邻半块再制 → 找落点 → 真的进得去工程。
+    /// 这是 review 第五轮 2.2 的复现路径，只断言落点数值是抓不到问题的。
     #[test]
-    fn placed_clip_range_keeps_the_exact_length() {
+    fn duplicating_a_neighbouring_half_actually_lands() {
+        let bar = 4 * PPQ;
+        let mut project =
+            core::Project::new(120.0, arranger_core::time::TimeSignature::new(4, 4), 8);
+        let track = core::Track::new(core::TrackId(1), "T", core::Instrument::Unloaded);
+        project.tracks.push(track);
+        for (id, start, len) in [(1, 0, 1920), (2, 1920, 1920)] {
+            edit::clips::add_clip(
+                &mut project,
+                core::TrackId(1),
+                core::Clip::new(core::ClipId(id), "c", Tick(start), Tick(len)),
+            )
+            .expect("两半互不重叠");
+        }
+
+        let clips = project.track(core::TrackId(1)).unwrap().clips.clone();
+        let source = clips[0].clone();
+        let at = duplicate_target(&clips, 0, source.length).expect("有落点");
+        assert!(
+            clip_fits_at(at, source.length, project.length),
+            "落点 {at:?} 得在工程里"
+        );
+
+        let mut copy = source;
+        copy.id = core::ClipId(9);
+        copy.start = at;
+        edit::clips::add_clip(&mut project, core::TrackId(1), copy)
+            .expect("左半块的再制必须真的落得下");
+
+        let starts: Vec<i64> = project
+            .track(core::TrackId(1))
+            .unwrap()
+            .clips
+            .iter()
+            .map(|clip| clip.start.0)
+            .collect();
+        assert_eq!(starts, vec![0, 1920, 3840]);
+        assert!(bar > 0);
+    }
+
+    /// 落位前的校验：整块必须落在工程里，不截长度也不挪起点。
+    #[test]
+    fn clip_fits_at_is_strict_about_the_project_end() {
         let bar = 4 * PPQ;
         let project_length = Tick(8 * bar);
 
-        // 半小节块：位置和长度原样保留。
-        assert_eq!(
-            placed_clip_range(Tick(1920), Tick(1920), bar, project_length),
-            (Tick(1920), Tick(1920))
+        assert!(clip_fits_at(Tick(1920), Tick(1920), project_length));
+        assert!(
+            clip_fits_at(Tick(7 * bar), Tick(bar), project_length),
+            "正好顶到末尾也算放得下"
         );
-        // 1/16 的块也一样。
-        assert_eq!(
-            placed_clip_range(Tick(240), Tick(240), bar, project_length),
-            (Tick(240), Tick(240))
+        assert!(
+            !clip_fits_at(Tick(7 * bar), Tick(bar + 1), project_length),
+            "多一个 tick 也不行"
         );
-        // 落点跑到工程末尾之外：起点夹到最后一小节开头，长度不变。
-        assert_eq!(
-            placed_clip_range(Tick(99 * bar), Tick(1920), bar, project_length),
-            (Tick(7 * bar), Tick(1920))
+        assert!(
+            !clip_fits_at(Tick(-1), Tick(240), project_length),
+            "起点不能为负"
         );
-        // 负起点夹到 0；零长度补到 1 tick（`Clip::end` 得大于起点）。
-        assert_eq!(
-            placed_clip_range(Tick(-500), Tick(0), bar, project_length),
-            (Tick::ZERO, Tick(1))
+        assert!(
+            !clip_fits_at(Tick(0), Tick(0), project_length),
+            "长度至少 1 tick"
         );
+    }
+
+    /// 粘贴落点才会被拉回工程里：播放头跑到末尾之外也粘得进去。
+    #[test]
+    fn paste_target_pulls_the_playhead_back_inside() {
+        let bar = 4 * PPQ;
+        let project_length = Tick(8 * bar);
+        assert_eq!(paste_target(Tick(1920), bar, project_length), Tick(1920));
+        assert_eq!(
+            paste_target(Tick(99 * bar), bar, project_length),
+            Tick(7 * bar),
+            "最多挪到最后一小节开头"
+        );
+        assert_eq!(paste_target(Tick(-500), bar, project_length), Tick::ZERO);
     }
 
     /// 双击窗口要能容忍 Windows 默认的双击速度（500 ms 上下）。
