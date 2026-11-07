@@ -1654,8 +1654,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         track_name,
         track_color,
         clip_name,
-        clip_start,
-        clip_len,
         clip_beats,
         clip_start_ticks,
         clip_ticks,
@@ -1672,12 +1670,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             track.name.clone(),
             data::color32(track.color),
             clip.name.clone(),
-            data::tick_to_bars(app.project(), clip.start)
-                .round()
-                .max(0.0) as usize,
-            data::tick_to_bars(app.project(), clip.length)
-                .round()
-                .max(1.0) as usize,
             data::ticks_to_beats(clip.length),
             clip.start,
             clip.length,
@@ -1686,6 +1678,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         )
     };
     let note_count = notes.len();
+    // 片段起点在**工程小节**里的位置：P3 之后片段可以停在任意吸附点上，
+    // 所以卷帘的网格、标号、播放头都得按绝对小节算，不能把片段起点当小节线。
+    let bar_ticks = data::bar_ticks(app.project()).max(1);
+    let clip_start_bar = clip_start_ticks.0.div_euclid(bar_ticks);
+    let phase_ticks = clip_start_ticks.0.rem_euclid(bar_ticks);
+    let clip_start_beats = data::ticks_to_beats(clip_start_ticks);
 
     p.rect_filled(
         Rect::from_min_size(
@@ -1752,13 +1750,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     } else {
         String::new()
     };
+    // 小节范围：落在小节线上时显示整数，偏了就显示两位小数——
+    // 不然「第 4-9 小节」这种整数会把半个格子的偏移藏起来。
+    let start_bars = clip_start_ticks.0 as f64 / bar_ticks as f64 + 1.0;
+    let end_bars = start_bars + clip_ticks.0 as f64 / bar_ticks as f64;
+    let bar_span = if phase_ticks == 0 {
+        format!("{start_bars:.0}-{end_bars:.0}")
+    } else {
+        format!("{start_bars:.2}-{end_bars:.2}")
+    };
     let meta = format!(
-        "{} · 第 {}-{} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
-        track_name,
-        clip_start + 1,
-        clip_start + clip_len,
-        clip_beats,
-        note_count
+        "{} · 第 {bar_span} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
+        track_name, clip_beats, note_count
     );
     text_elided(
         &p,
@@ -2006,19 +2009,26 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     {
         let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
             .clamp(0.0, clip_beats);
-        let bars =
-            (clip_start as f32 + beat / 4.0).clamp(0.0, data::project_bars(app.project()) as f32);
+        let bar = (clip_start_beats + beat) / 4.0;
+        let bars = bar.clamp(0.0, data::project_bars(app.project()) as f32);
         app.seek_bars(bars);
         ui.ctx().request_repaint();
     }
     let scroll_x = app.editor_scroll_x;
     let bar_px = 4.0 * app.editor_zoom_x;
+    // 片段起点在小节里的相位，换成像素：所有小节线整体右移这么多。
+    let phase_px = clip_phase_beats(clip_start_ticks, bar_ticks) * app.editor_zoom_x;
+    let first_bar = if bar_px > 0.5 {
+        ((scroll_x + phase_px) / bar_px).floor() as i32 - 1
+    } else {
+        0
+    };
+    let last_bar = (first_bar as f32 + grid.width() / bar_px.max(1.0) + 2.0).ceil() as i32;
     if bar_px > 0.5 {
-        let first_bar = ((scroll_x / bar_px).floor() as i32 - 1).max(0);
-        let last_bar = (first_bar as f32 + grid.width() / bar_px + 2.0).ceil() as i32;
-        let total_bars = (clip_beats / 4.0).ceil() as i32;
-        for local_bar in first_bar..=last_bar.min(total_bars) {
-            let x = grid.left() + local_bar as f32 * bar_px - scroll_x;
+        for local_bar in first_bar..=last_bar {
+            let x = grid.left()
+                + bar_line_beats(clip_start_ticks, bar_ticks, local_bar) * app.editor_zoom_x
+                - scroll_x;
             if x < grid.left() - 1.0 || x > grid.right() {
                 continue;
             }
@@ -2026,15 +2036,19 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 [pos2(x, timeline.top()), pos2(x, timeline.bottom())],
                 Stroke::new(1.0, BORDER_HI),
             );
-            text(
-                &timeline_p,
-                pos2(x + 4.0, timeline.top() + 4.0),
-                Align2::LEFT_TOP,
-                (clip_start + local_bar as usize + 1).to_string(),
-                fsb(8.5),
-                TEXT_DIM,
-                0.0,
-            );
+            // 标号是**工程里**的小节号：片段起点不在小节线上时，第一条线可能是上一小节。
+            let label = clip_start_bar + local_bar as i64 + 1;
+            if label >= 1 {
+                text(
+                    &timeline_p,
+                    pos2(x + 4.0, timeline.top() + 4.0),
+                    Align2::LEFT_TOP,
+                    label.to_string(),
+                    fsb(8.5),
+                    TEXT_DIM,
+                    0.0,
+                );
+            }
             // 小节内的拍线。
             for beat in 1..4 {
                 let bx = x + beat as f32 * app.editor_zoom_x;
@@ -2140,24 +2154,43 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    // 竖线
-    let total_eighths = (clip_beats * 2.0).round() as i32;
-    for e in 0..=total_eighths {
-        let x = grid.left() + e as f32 * (app.editor_zoom_x / 2.0) - scroll_x;
-        if x > grid.right() {
-            break;
+    // 竖线：按**工程的绝对小节**画。片段起点可能落在小节中间（P3 之后能停在
+    // 任意吸附点上），所以整个网格右移 `phase_px`；小节线用亮色单独画一遍，
+    // 位置和上面时间轴的标号一一对应。
+    let eighth_px = app.editor_zoom_x / 2.0;
+    if eighth_px > 0.5 {
+        let first_eighth = ((scroll_x + phase_px) / eighth_px).floor() as i32 - 8;
+        let last_eighth = first_eighth + (grid.width() / eighth_px).ceil() as i32 + 16;
+        for e in first_eighth..=last_eighth {
+            let x = grid.left() + e as f32 * eighth_px - phase_px - scroll_x;
+            if x < grid.left() {
+                continue;
+            }
+            if x > grid.right() {
+                break;
+            }
+            let color = if e % 2 == 0 {
+                rgba(0xffffff, 0.08)
+            } else {
+                rgba(0xffffff, 0.04)
+            };
+            grid_p.line_segment(
+                [pos2(x, grid.top()), pos2(x, grid.bottom())],
+                Stroke::new(1.0, color),
+            );
         }
-        let color = if e % 8 == 0 {
-            BORDER_HI
-        } else if e % 2 == 0 {
-            rgba(0xffffff, 0.08)
-        } else {
-            rgba(0xffffff, 0.04)
-        };
-        grid_p.line_segment(
-            [pos2(x, grid.top()), pos2(x, grid.bottom())],
-            Stroke::new(1.0, color),
-        );
+        for local_bar in first_bar..=last_bar {
+            let x = grid.left()
+                + bar_line_beats(clip_start_ticks, bar_ticks, local_bar) * app.editor_zoom_x
+                - scroll_x;
+            if x < grid.left() || x > grid.right() {
+                continue;
+            }
+            grid_p.line_segment(
+                [pos2(x, grid.top()), pos2(x, grid.bottom())],
+                Stroke::new(1.0, BORDER_HI),
+            );
+        }
     }
 
     // 网格空白处只负责双击建音符；拖动保留给框选/画笔，
@@ -2456,8 +2489,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             .filter(|pos| grid.contains(*pos))
             .unwrap_or(ptr);
         if !note_hit(anchor) {
-            let raw_beat = (anchor.x - grid.left() + scroll_x) / zoom_x;
-            let beat = snap(raw_beat, step).clamp(0.0, (clip_beats - step).max(0.0));
+            // 落点先换算到**工程绝对时间**再吸附：网格线是对着工程小节画的，
+            // 片段起点偏了半个格子时，按相对拍吸附会落到线的旁边。
+            let raw_abs = clip_start_beats + (anchor.x - grid.left() + scroll_x) / zoom_x;
+            let beat =
+                (snap(raw_abs, step) - clip_start_beats).clamp(0.0, (clip_beats - step).max(0.0));
             let row = ((grid.bottom() - anchor.y) / zoom_y).floor() as i32;
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
@@ -2530,8 +2566,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
 
-    // 卷帘内的播放头
-    let local = (app.playhead - clip_start as f32) * 4.0 * app.editor_zoom_x;
+    // 卷帘内的播放头：相对片段起点的拍数（片段起点可能不在小节线上）。
+    let local = (app.playhead * 4.0 - clip_start_beats) * app.editor_zoom_x;
     if local >= 0.0 && local <= clip_beats * app.editor_zoom_x {
         let x = grid.left() + local - scroll_x;
         grid_p.line_segment(
@@ -2948,6 +2984,24 @@ fn resize_start_ticks(
     let desired = snap(data::ticks_to_beats(Tick(at_ticks)) + delta_beats, step);
     let at = data::beats_to_ticks(desired.clamp(0.0, (end_beat - step).max(0.0)));
     (at, Tick((end.0 - at.0).max(1)))
+}
+
+/// 片段起点在它所在小节里的偏移，单位「拍」。
+///
+/// 卷帘的时间轴按**工程的绝对小节**画：片段停在 1/16 上时，最近的小节线离
+/// 片段起点还差这么几拍，网格和标号整体按它右移。早先把片段起点直接当小节线，
+/// 拖动之后卷帘的小节就和音轨上的小节对不上了。
+fn clip_phase_beats(clip_start: Tick, bar_ticks: i64) -> f32 {
+    let bar_ticks = bar_ticks.max(1);
+    data::ticks_to_beats(Tick(clip_start.0.rem_euclid(bar_ticks)))
+}
+
+/// 卷帘里第 `local_bar` 条小节线相对**片段起点**的拍数（可能是负数：
+/// 片段起点右边那段也有小节的左半截露出来）。
+fn bar_line_beats(clip_start: Tick, bar_ticks: i64, local_bar: i32) -> f32 {
+    let bar_ticks = bar_ticks.max(1);
+    local_bar as f32 * data::ticks_to_beats(Tick(bar_ticks))
+        - clip_phase_beats(clip_start, bar_ticks)
 }
 
 /// 片段小视图里音符的横坐标（相对时间轴原点）和宽度。
@@ -3460,6 +3514,30 @@ mod tests {
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.length, Tick(12 * bar));
+    }
+
+    // ------------------------------------------------- 卷帘的时间轴（小节相位）
+
+    /// 片段不在小节线上时，卷帘的网格必须跟着**工程小节**走，而不是把片段起点
+    /// 当小节线。实机：片段拖到 1/16 的偏移后，卷帘的小节线和音轨对不上。
+    #[test]
+    fn the_roll_grid_stays_on_project_bars_when_a_clip_is_off_grid() {
+        let bar = 4 * PPQ;
+        // 片段起点 = 第 4 小节（下标 3）再往右一格 1/16（240 tick = 0.25 拍）。
+        let start = Tick(3 * bar + PPQ / 4);
+        assert!((clip_phase_beats(start, bar) - 0.25).abs() < 1e-6);
+
+        // 下一条小节线（第 4 小节）在片段起点之后 3.75 拍；
+        // 上一条（第 3 小节）在片段起点之前 0.25 拍。
+        assert!((bar_line_beats(start, bar, 1) - 3.75).abs() < 1e-4);
+        assert!((bar_line_beats(start, bar, 0) + 0.25).abs() < 1e-4);
+        assert!((bar_line_beats(start, bar, 2) - 7.75).abs() < 1e-4);
+
+        // 起点正好在小节上时相位为 0，第一条线就在片段起点。
+        let aligned = Tick(2 * bar);
+        assert_eq!(clip_phase_beats(aligned, bar), 0.0);
+        assert_eq!(bar_line_beats(aligned, bar, 0), 0.0);
+        assert_eq!(bar_line_beats(aligned, bar, 3), 12.0);
     }
 
     /// 小视图里音符按时间轴比例摆：片段长短变了，音符位置和宽度一个像素都不动。
