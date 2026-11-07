@@ -355,9 +355,11 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 storage::MASTER_MIN,
                 storage::MASTER_MAX,
             );
-            let dragged = resp.dragged();
+            // 只认左键：egui 的 `dragged()`/`drag_stopped()` 不区分按键，
+            // 中键在滑杆上按一下就会被当成「拖完了」，把设置提前落盘。
+            let dragged = resp.dragged_by(egui::PointerButton::Primary);
             let clicked = resp.clicked();
-            let released = resp.drag_stopped();
+            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
             let reset = resp.double_clicked();
             if dragged || clicked {
                 let gain = app.settings.master_gain();

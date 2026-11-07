@@ -465,23 +465,23 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         ACCENT,
         Some((0.0, volume)),
     );
-    if volume_resp.hovered() || volume_resp.dragged() {
+    if volume_resp.hovered() || volume_resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if volume_resp.double_clicked() {
         app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_volume(ti, 1.0);
         app.commit_gesture();
-    } else if (volume_resp.dragged() || volume_resp.clicked())
+    } else if (volume_resp.dragged_by(egui::PointerButton::Primary) || volume_resp.clicked())
         && let Some(ptr) = volume_resp.interact_pointer_pos()
     {
-        if volume_resp.drag_started() || volume_resp.clicked() {
+        if volume_resp.drag_started_by(egui::PointerButton::Primary) || volume_resp.clicked() {
             app.begin_gesture(crate::ui::GestureKind::Realtime);
         }
         let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_volume(ti, t);
     }
-    if volume_resp.drag_stopped() {
+    if volume_resp.drag_stopped_by(egui::PointerButton::Primary) {
         // 松手提交：音量没变就不占历史。
         app.commit_gesture();
     }
@@ -502,23 +502,23 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         TEXT,
         Some((0.5, (pan + 1.0) * 0.5)),
     );
-    if pan_resp.hovered() || pan_resp.dragged() {
+    if pan_resp.hovered() || pan_resp.dragged_by(egui::PointerButton::Primary) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if pan_resp.double_clicked() {
         app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_pan(ti, 0.0);
         app.commit_gesture();
-    } else if (pan_resp.dragged() || pan_resp.clicked())
+    } else if (pan_resp.dragged_by(egui::PointerButton::Primary) || pan_resp.clicked())
         && let Some(ptr) = pan_resp.interact_pointer_pos()
     {
-        if pan_resp.drag_started() || pan_resp.clicked() {
+        if pan_resp.drag_started_by(egui::PointerButton::Primary) || pan_resp.clicked() {
             app.begin_gesture(crate::ui::GestureKind::Realtime);
         }
         let t = ((ptr.x - pan_rect.left()) / pan_rect.width().max(1.0)).clamp(0.0, 1.0);
         app.set_track_pan(ti, t * 2.0 - 1.0);
     }
-    if pan_resp.drag_stopped() {
+    if pan_resp.drag_stopped_by(egui::PointerButton::Primary) {
         app.commit_gesture();
     }
     y += 25.0;
@@ -604,4 +604,93 @@ fn mix_row(
         color,
         0.0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 检查器的拖动收尾必须按 primary 限定（复核 5.1）。
+    ///
+    /// 这条锁的是 **egui 的约定**，不是我们自己的逻辑：`interaction.rs` 处理
+    /// `PointerEvent::Released { button: _ }` 时根本不看键种，任一键松开都会
+    /// 结束当前拖动。所以「primary 按着拖音量、中键点一下」会让 `drag_stopped()`
+    /// 提前成立：检查器当场提交，之后指针再怎么移都写不进去（拖动已经没了，
+    /// `drag_started()` 也不会重新触发），最终值停在提前提交的位置。
+    ///
+    /// `drag_stopped_by(Primary)` 不会提前成立——检查器现在用的就是它。
+    /// 哪天升级 egui 改了这条语义，先炸的是这里；炸了再回来看收尾条件。
+    #[test]
+    fn a_secondary_release_ends_the_drag_while_primary_is_still_down() {
+        let ctx = egui::Context::default();
+        let center = pos2(100.0, 100.0);
+
+        probe(&ctx, vec![egui::Event::PointerMoved(center)]);
+        probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Primary, true)],
+        );
+        // 移出点击容差（默认 6px）才算真拖起来。
+        let dragging = probe(
+            &ctx,
+            vec![egui::Event::PointerMoved(center + Vec2::new(40.0, 0.0))],
+        );
+        assert!(dragging.0 && dragging.1, "左键拖动应当开始");
+        assert!(!dragging.2, "还没松手，不该有收尾");
+
+        probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Secondary, true)],
+        );
+        // 中键松开，左键还按着。
+        let other_released = probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Secondary, false)],
+        );
+
+        assert!(
+            other_released.2,
+            "egui 对任一键释放都会报 drag_stopped()，所以检查器不能只看它"
+        );
+        assert!(
+            !other_released.3,
+            "按 primary 限定之后，中键松开不算这次拖动收尾"
+        );
+        assert!(
+            !other_released.1,
+            "拖动已被 egui 清掉：后续移动不会再有写入，这正是提前提交的后果"
+        );
+    }
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// 跑一帧：在固定矩形上做一个可拖控件，返回这一帧的四个判定。
+    fn probe(ctx: &egui::Context, events: Vec<egui::Event>) -> (bool, bool, bool, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut seen = (false, false, false, false);
+        let mut out = ctx.run_ui(input, |ui| {
+            let rect = Rect::from_min_size(pos2(50.0, 50.0), Vec2::splat(100.0));
+            let resp = ui.interact(rect, egui::Id::new("probe"), Sense::click_and_drag());
+            seen = (
+                resp.dragged(),
+                resp.dragged_by(egui::PointerButton::Primary),
+                resp.drag_stopped(),
+                resp.drag_stopped_by(egui::PointerButton::Primary),
+            );
+        });
+        // 没有渲染器接手纹理，得自己清掉，否则 drop 时 panic。
+        out.textures_delta.clear();
+        seen
+    }
 }

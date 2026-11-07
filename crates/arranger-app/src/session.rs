@@ -336,11 +336,17 @@ impl Session {
     }
 
     /// 换工程（新建 / 打开）：历史、状态编号、裁剪提示全部重置。
-    pub fn reset(&mut self, project: Project) {
-        debug_assert!(
-            self.open.is_none(),
-            "事务没收尾就换工程：起点快照会指向另一份工程"
-        );
+    ///
+    /// 事务没收尾就不换：起点快照指的是**旧工程**，换掉之后它既撤不回去也
+    /// 回滚不了，而句柄持有者还以为自己握着一整段事务。App 在调用前会先
+    /// 收录音、取消手势；这里是 API 自己的防线，release 版同样生效。
+    ///
+    /// 返回是否真的换了工程。
+    #[must_use]
+    pub fn reset(&mut self, project: Project) -> bool {
+        if self.open.is_some() {
+            return false;
+        }
         self.project = project;
         self.undo.clear();
         self.redo.clear();
@@ -348,7 +354,7 @@ impl Session {
         self.trimmed = false;
         self.state = self.next();
         self.saved = Some(self.state);
-        self.open = None;
+        true
     }
 
     /// 取走「撤销被裁剪过」的提示（读一次就清）。
@@ -600,10 +606,35 @@ mod tests {
         let mut refs = EditorRefs::default();
         session.apply(&mut refs, rename("Kick")).unwrap();
 
-        session.reset(project());
+        assert!(session.reset(project()), "没有事务时换工程要成功");
 
         assert!(!session.can_undo() && !session.can_redo());
         assert!(!session.is_dirty());
+    }
+
+    /// 复核 5.2：事务没收尾时 `reset` 必须拒绝，**release 版也一样**。
+    ///
+    /// 这里以前只有 `debug_assert`：调试版崩，发布版把起点快照连同工程一起丢掉，
+    /// 句柄持有者还握着一份说不清属于谁的事务。现在两条路径行为一致。
+    #[test]
+    fn reset_is_refused_while_a_transaction_is_open() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks[0].volume = 0.3).unwrap();
+
+        assert!(!session.reset(project()), "事务没收尾不许换工程");
+        assert!(session.is_open(), "事务还开着");
+        assert_eq!(
+            session.project().tracks[0].volume,
+            0.3,
+            "拒绝就要一点都不改，工程还是事务里那个"
+        );
+
+        assert!(session.cancel(txn, &mut refs));
+        assert_eq!(session.project().tracks[0].volume, 0.8, "取消回起点");
+        assert!(session.reset(project()), "收尾之后才允许换");
+        assert!(!session.is_open());
     }
 
     #[test]
@@ -1060,7 +1091,16 @@ mod tests {
 
         // 旧句柄也不许把别人的事务提交/取消掉。
         assert!(!session.commit(fader), "旧句柄不能提交录音事务");
+        assert!(
+            !session.cancel(fader, &mut refs),
+            "旧句柄也不能取消录音事务"
+        );
         assert!(session.is_open(), "录音事务还开着");
+        assert_eq!(
+            session.project().tracks[0].volume,
+            0.8,
+            "旧句柄的取消没生效，工程没被它拖回上一段起点"
+        );
         session
             .write(record, |p| p.tracks[0].clips[0].start = Tick(3840))
             .unwrap();
@@ -1069,19 +1109,32 @@ mod tests {
     }
 
     /// 复核 2.1：事务开着时 Session 自己的 undo/redo 也不能动历史。
+    ///
+    /// 撤销和重做各有栈，两条防线分开试：先造出「撤销栈一层 + 重做栈一层」，
+    /// 否则 redo 那条永远是空栈返回 `None`，测不出防线在不在。
     #[test]
     fn undo_and_redo_are_refused_while_a_transaction_is_open() {
         let mut session = Session::new(project());
         let mut refs = EditorRefs::default();
         session.apply(&mut refs, rename("Kick")).unwrap();
+        session.apply(&mut refs, rename("Snare")).unwrap();
+        session.undo(&mut refs).expect("撤销回 Kick");
+        assert!(session.can_redo(), "重做栈里有一层供后面试");
 
         let txn = begin(&mut session, &refs);
         session
-            .write(txn, |p| p.tracks[0].name = "Snare".to_owned())
+            .write(txn, |p| p.tracks[0].name = "Lead".to_owned())
             .unwrap();
+
         assert!(session.undo(&mut refs).is_none(), "事务中撤销要落空");
-        assert_eq!(session.undo_depth(), 1, "历史没被动过");
-        assert_eq!(session.project().track(TrackId(1)).unwrap().name, "Snare");
+        assert!(session.redo(&mut refs).is_none(), "事务中重做也要落空");
+        assert_eq!(session.undo_depth(), 1, "撤销栈没被动过");
+        assert!(session.can_redo(), "重做栈没被动过");
+        assert_eq!(
+            session.project().track(TrackId(1)).unwrap().name,
+            "Lead",
+            "工程还是事务里那个状态"
+        );
 
         assert!(session.commit(txn));
         assert!(session.undo(&mut refs).is_some(), "收尾之后才允许撤销");

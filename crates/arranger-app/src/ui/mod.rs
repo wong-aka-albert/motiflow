@@ -2351,7 +2351,12 @@ impl App {
         self.drop_gesture_ui();
         match action {
             PendingAction::NewProject => {
-                self.session.reset(data::new_project());
+                // 上面已经收掉了录音和手势，这里拒绝只可能是内部漏了收尾；
+                // 宁可什么都不做，也不能把「事务起点指向旧工程」留着。
+                if !self.session.reset(data::new_project()) {
+                    self.status_hint = "还有操作没收尾，没有新建".to_owned();
+                    return;
+                }
                 self.replace_project(None);
                 // rebuild 失败时 status_hint 里是「音频重建失败：…」，别用这句把它盖掉——
                 // 盖掉的后果是用户看到一切正常、却怎么按都没声音。
@@ -2427,7 +2432,10 @@ impl App {
                 if self.recording {
                     self.stop_recording();
                 }
-                self.session.reset(project);
+                if !self.session.reset(project) {
+                    self.status_hint = "还有操作没收尾，没有打开".to_owned();
+                    return false;
+                }
                 let path = storage::absolute(path);
                 self.replace_project(Some(path.clone()));
                 self.recent = storage::remember_recent(&path);
@@ -3810,12 +3818,45 @@ mod tests {
     }
 
     /// 帧末兜底的判定：只有「不是录音 + 事务开着 + 指针已松」才收尾。
+    ///
+    /// 只断言布尔值不够——真出事的是「该收尾时没提交」或「提交了两次」。
+    /// 这里把帧末真正做的事走一遍：按下 → 写 → 还按着不收 → 松开才 commit，
+    /// 整段拖动只占一层历史，撤销能回到拖动之前。
     #[test]
     fn a_transaction_is_settled_only_after_the_pointer_is_released() {
         assert!(!settle_due(false, false, false), "没有事务就没事可做");
         assert!(!settle_due(false, true, true), "指针还按着，拖动没结束");
         assert!(settle_due(false, true, false), "松手就该收尾");
         assert!(!settle_due(true, true, false), "录音由停止录音收尾");
+
+        let mut session = Session::new(data::new_project());
+        let mut refs = EditorRefs::default();
+        let before = session.project().tracks[0].volume;
+        let txn = session.begin(&refs).expect("事务应当能打开");
+
+        // 拖动中的两帧：每帧都在写，事务一直开着。
+        session.write(txn, |p| p.tracks[0].volume = 0.3).unwrap();
+        assert!(
+            !settle_due(false, session.is_open(), true),
+            "手指还按着，不收尾"
+        );
+        session.write(txn, |p| p.tracks[0].volume = 0.45).unwrap();
+        assert!(session.is_open(), "拖动中事务必须开着");
+
+        // 帧末：primary 松开，判定成立就走 commit。
+        if settle_due(false, session.is_open(), false) {
+            assert!(session.commit(txn), "整段拖动落地一层");
+        }
+        assert!(!session.is_open(), "收尾之后事务不在了");
+        assert_eq!(session.undo_depth(), 1, "一次拖动只占一层历史");
+        assert!(session.is_dirty(), "改过就不是保存点了");
+
+        session.undo(&mut refs).expect("撤销这一步");
+        assert_eq!(
+            session.project().tracks[0].volume,
+            before,
+            "撤销回到拖动之前"
+        );
     }
 
     /// 过载灯必须锁存：削顶常常只有一两个样本，不锁存根本看不见。

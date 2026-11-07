@@ -1,6 +1,6 @@
 //! 状态栏：就绪 / 录音状态、提示文本、主输出推子 + 电平、设备与播放位置。
 
-use eframe::egui::{Align2, CornerRadius, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Ui, Vec2};
 
 use crate::storage;
 use crate::ui::theme::*;
@@ -128,9 +128,10 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 storage::MASTER_MIN,
                 storage::MASTER_MAX,
             );
-            let dragged = resp.dragged();
+            // 同设置面板：只认左键，别的键释放不算拖完。
+            let dragged = resp.dragged_by(egui::PointerButton::Primary);
             let clicked = resp.clicked();
-            let released = resp.drag_stopped();
+            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
             let reset = resp.double_clicked();
             if dragged || clicked {
                 let gain = app.settings.master_gain();
