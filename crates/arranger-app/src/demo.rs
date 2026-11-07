@@ -2,7 +2,8 @@
 //!
 //! 这里只构造 `arranger-core` 的工程数据，不接触音频线程。真实音色由
 //! `arranger-audio` 按每轨 `Instrument` 加载；headless 用 Headroom，
-//! UI 的 pad 用仓库内 `assets/pads/warm_pad/`。音色缺失时轨道离线，内置轨仍能跑。
+//! UI 的 pad 用仓库内 `assets/pads/warm_pad/`。音色缺失时轨道离线
+//! （`Instrument::Unloaded`），不会退回任何内置音源。
 
 use std::path::{Path, PathBuf};
 
@@ -76,8 +77,8 @@ fn resolve_sfz_path(path: PathBuf) -> PathBuf {
 
 /// 构造 8 小节、4 轨的演示工程。
 ///
-/// 两轨用 SFZ（同一架 Headroom Piano，便于验证多实例），两轨用内置合成器，
-/// 这样即使本机没有音色库，headless 也有一条能出声的兜底链路。
+/// 两轨用 Headroom Piano（同一音色，便于验证多实例），两轨用项目自带的
+/// `assets/pads/warm_pad/`；音色缺失时对应轨道离线，不再有内置兜底音源。
 pub fn build(sfz_path: Option<PathBuf>) -> Demo {
     let ts = TimeSignature::new(4, 4);
     let bar = ts.ticks_per_bar();
@@ -133,7 +134,7 @@ pub fn build(sfz_path: Option<PathBuf>) -> Demo {
             length: beats_to_ticks(1.8),
         });
 
-        // 铺底：高八度的和弦长音，走内置合成器。
+        // 铺底：高八度的和弦长音，落在 Pad 轨（warm_pad）。
         for key in chord {
             pad.notes.push(Note {
                 at: beats_to_ticks(base),

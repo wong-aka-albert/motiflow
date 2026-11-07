@@ -1,7 +1,7 @@
 # Arranger MVP 方案
 
 > 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.arranger` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
-> 更新：2026-11-01
+> 更新：2026-11-07（基础补齐的 P0/A/C 已完成、B 主体完成，P1–P6 待执行，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
 
 ## 1. 目标
@@ -246,7 +246,7 @@ enum Instrument {
 
 - [x] 未保存关闭提示 / 放弃确认、最近工程列表（`App::handle_close_request`、`storage::load_recent`、文件菜单「最近打开」）；
 - [x] 实机声卡听音确认（默认设备出声，4 轨 warm_pad 同时播放不爆音）；
-- [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM）。
+- [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM；归到 `BASELINE_PLAN.md` 的 P6）。
 
 **出口**：`cargo run -p arranger-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
 
@@ -357,5 +357,5 @@ enum Instrument {
    调性（12 根音 × 大小调）走弹层；播放中改速度/拍号在音频线程块边界生效。
 4. 浏览器补搜索/拖拽分配/工程轨道树；`sfizz` 音色换轨现在走整引擎重建（实测约 0.4s），
    用真实听感评估要不要做热替换。
-5. M2 收尾：✅ 录音量化、✅ 卷帘框选/复制粘贴；⬜ 实机 MIDI 键盘验收（4 小节）。
+5. ✅ M2 收尾：录音量化、卷帘框选/复制粘贴、实机 MIDI 键盘验收（2026-11-01 通过，见 §3.2 与 `devlog.md`「M2 出口验收」）。
 6. 调性接卷帘：音阶高亮 / 只显示音阶内音符（调性目前只是注释，不参与调度）。
