@@ -248,6 +248,20 @@ pub struct Project {
     pub key: String,
 }
 
+/// 工程长度下限：一小节。
+pub const MIN_PROJECT_BARS: i64 = 1;
+/// 工程长度上限。再长没有实际意义，也挡住手滑输入。
+pub const MAX_PROJECT_BARS: i64 = 2048;
+
+/// 改工程长度之后，有多少内容落在范围外。
+///
+/// 只统计、不移动——非破坏语义见 `docs/BASELINE_PLAN.md` P1。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LengthReport {
+    pub out_of_range_clips: usize,
+    pub out_of_range_chords: usize,
+}
+
 impl Project {
     pub fn new(bpm: f64, ts: TimeSignature, bars: i64) -> Self {
         let meter = MeterMap::constant(ts);
@@ -293,6 +307,48 @@ impl Project {
 
     pub fn is_looping(&self) -> bool {
         self.loop_range.is_some_and(|(start, end)| end > start)
+    }
+
+    /// 改工程长度：**只改边界，不搬数据**（`docs/BASELINE_PLAN.md` P1）。
+    ///
+    /// - 长度夹在 `[MIN_PROJECT_BARS, MAX_PROJECT_BARS]` 小节；
+    /// - 片段 / 段落 / 和弦一律不动，越界的只计数（UI 画成「范围外」）；
+    /// - 整首循环 `(0, old)` 跟着新长度走；自定义循环与新长度求交，
+    ///   交集为空就关掉循环；
+    /// - **不调 [`Self::retime_sections`]**：那会把段落起点夹进新长度，等于搬数据。
+    pub fn set_length(&mut self, length: Tick) -> LengthReport {
+        let bar = self.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+        let min = Tick(MIN_PROJECT_BARS * bar);
+        let max = Tick(MAX_PROJECT_BARS * bar);
+        let length = Tick(length.0.clamp(min.0, max.0));
+        let old = self.length;
+        if let Some((start, end)) = self.loop_range {
+            if start == Tick::ZERO && end == old {
+                // 整首循环：跟着新长度。
+                self.loop_range = Some((Tick::ZERO, length));
+            } else {
+                let start = start.clamp(Tick::ZERO, length);
+                let end = end.clamp(Tick::ZERO, length);
+                self.loop_range = (end > start).then_some((start, end));
+            }
+        }
+        self.length = length;
+
+        let out_of_range_clips = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.start + clip.length > length)
+            .count();
+        let out_of_range_chords = self
+            .chords
+            .iter()
+            .filter(|chord| chord.at + chord.length > length)
+            .count();
+        LengthReport {
+            out_of_range_clips,
+            out_of_range_chords,
+        }
     }
 
     /// 估算一份快照占的堆内存，给撤销栈做预算用。
@@ -816,6 +872,122 @@ mod tests {
             assert_eq!(Key::parse(text), None, "{text:?} 不该被解析成调性");
         }
         assert_eq!(Key::new(12, false), None);
+    }
+
+    fn project_with_clip(start_bars: i64, len_bars: i64) -> Project {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Unloaded);
+        track.clips.push(Clip::new(
+            ClipId(1),
+            "clip",
+            Tick(start_bars * bar),
+            Tick(len_bars * bar),
+        ));
+        project.tracks.push(track);
+        project
+    }
+
+    #[test]
+    fn shrinking_length_does_not_relocate_clips() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(4, 2);
+        let before = project.tracks[0].clips[0].clone();
+
+        let report = project.set_length(Tick(2 * bar));
+
+        assert_eq!(project.length, Tick(2 * bar));
+        assert_eq!(
+            project.tracks[0].clips[0], before,
+            "缩短长度不许动片段一个 tick"
+        );
+        assert_eq!(report.out_of_range_clips, 1);
+    }
+
+    #[test]
+    fn extending_restores_out_of_range_clips() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(4, 2);
+        project.set_length(Tick(2 * bar));
+
+        let report = project.set_length(Tick(8 * bar));
+
+        assert_eq!(report.out_of_range_clips, 0);
+        assert_eq!(project.tracks[0].clips[0].start, Tick(4 * bar));
+        assert_eq!(project.tracks[0].clips[0].length, Tick(2 * bar));
+    }
+
+    #[test]
+    fn chords_and_sections_never_move_on_shrink() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+        project.chords.push(Chord {
+            at: Tick(6 * bar),
+            length: Tick(bar),
+            symbol: "C".to_owned(),
+        });
+        project.sections.push(Section {
+            start: Tick(6 * bar),
+            length: Tick(2 * bar),
+            name: "尾奏".to_owned(),
+        });
+
+        let report = project.set_length(Tick(2 * bar));
+
+        assert_eq!(project.chords[0].at, Tick(6 * bar));
+        assert_eq!(project.sections[0].start, Tick(6 * bar));
+        assert_eq!(
+            project.sections[0].length,
+            Tick(2 * bar),
+            "改长度不许 retime 段落"
+        );
+        assert_eq!(report.out_of_range_chords, 1);
+    }
+
+    #[test]
+    fn whole_song_loop_follows_the_new_length() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+        assert_eq!(project.loop_range, Some((Tick::ZERO, Tick(8 * bar))));
+
+        project.set_length(Tick(16 * bar));
+
+        assert_eq!(project.loop_range, Some((Tick::ZERO, Tick(16 * bar))));
+    }
+
+    #[test]
+    fn custom_loop_intersects_the_new_length() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+        project.loop_range = Some((Tick(2 * bar), Tick(6 * bar)));
+
+        project.set_length(Tick(4 * bar));
+
+        assert_eq!(project.loop_range, Some((Tick(2 * bar), Tick(4 * bar))));
+    }
+
+    #[test]
+    fn disjoint_loop_turns_off() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+        project.loop_range = Some((Tick(6 * bar), Tick(8 * bar)));
+
+        project.set_length(Tick(4 * bar));
+
+        assert_eq!(project.loop_range, None);
+        assert!(!project.is_looping());
+    }
+
+    #[test]
+    fn set_length_clamps_to_the_supported_range() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+
+        project.set_length(Tick::ZERO);
+        assert_eq!(project.length, Tick(bar));
+
+        project.set_length(Tick(9999 * bar));
+        assert_eq!(project.length, Tick(MAX_PROJECT_BARS * bar));
     }
 
     #[test]

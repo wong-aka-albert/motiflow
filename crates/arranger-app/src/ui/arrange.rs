@@ -79,7 +79,7 @@ fn track_name_band(head: Rect) -> Rect {
 
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
-    let bars = data::project_bars(app.project());
+    let bars = data::view_bars(app.project());
     let bar_ticks = data::bar_ticks(app.project());
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut rename_track: Option<usize> = None;
@@ -186,6 +186,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
 
     let bar = app.bar_w;
+    let project_length = app.project().length;
+    let project_end_x =
+        lane_left + data::tick_to_bars(app.project(), project_length) * bar - app.scroll_x;
     // 轨道空白处只做「单击定位」；平移两个方向都归中键。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
     let lane_resp = ui.interact(lane_hit, ui.scope_id().with("arrange_lane"), Sense::click());
@@ -785,6 +788,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     start_pointer: ptr,
                     start_bar: (clip.start.0 / bar_ticks).max(0) as usize,
                     start_len: (clip.length.0 / bar_ticks).max(1) as usize,
+                    start_project_len: data::project_bars(app.project()),
                     changed: false,
                 });
             }
@@ -796,7 +800,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
-                let total_bars = bars as i64;
                 let mut outcome = None;
                 app.write_project(|project| {
                     let Some(clip) = project
@@ -811,9 +814,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     let (new_start_bar, new_len, rebase);
                     match drag.mode {
                         super::NoteDragMode::Move => {
-                            let max_bar = (total_bars - current_len).max(0);
+                            // 不再夹在工程长度里：拖出末尾就自动延长工程。
+                            let max_start = (core::MAX_PROJECT_BARS - current_len).max(0);
                             let desired = drag.start_bar as i64 + delta;
-                            new_start_bar = desired.clamp(0, max_bar);
+                            new_start_bar = desired.clamp(0, max_start);
                             new_len = current_len;
                             rebase = new_start_bar != desired;
                         }
@@ -829,7 +833,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                             rebase = start != drag.start_bar as i64 + delta;
                         }
                         super::NoteDragMode::ResizeEnd => {
-                            let max_len = (total_bars - current_start_bar).max(1);
+                            let max_len = (core::MAX_PROJECT_BARS - current_start_bar).max(1);
                             let desired = drag.start_len as i64 + delta;
                             new_len = desired.clamp(1, max_len);
                             new_start_bar = current_start_bar;
@@ -838,6 +842,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     clip.start = Tick(new_start_bar * bar_ticks);
                     clip.length = Tick(new_len * bar_ticks);
+                    // 自动延长：候选结尾超出工程长度就撑到结尾（按小节取整）。
+                    // 以按下时的长度为基准，所以拖回原位长度自然恢复；
+                    // 整段都在手势事务里，松手只记一层撤销。
+                    let needed = (new_start_bar + new_len)
+                        .max(drag.start_project_len as i64)
+                        .clamp(1, core::MAX_PROJECT_BARS);
+                    project.length = Tick(needed * bar_ticks);
                     outcome = Some((new_start_bar, new_len, rebase));
                 });
                 if let Some((new_start_bar, new_len, rebase)) = outcome
@@ -920,6 +931,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                         alpha(clip_color, 0.78),
                     );
                 }
+            }
+            // 范围外：虚线边（整块压暗由轨道画完后的全局遮罩负责）。
+            if clip.start + clip.length > project_length {
+                lane_p.add(egui::Shape::dashed_line(
+                    &[
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ],
+                    Stroke::new(1.0, alpha(TEXT_FAINT, 0.9)),
+                    4.0,
+                    3.0,
+                ));
             }
         }
 
@@ -1137,6 +1163,31 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         CornerRadius::ZERO,
         BG2,
     );
+
+    // ---- 工程结尾之外（P1 非破坏语义）：压暗 + 一条虚线边界
+    //
+    // 缩小长度不搬数据，所以越界内容仍然画在这里；不压暗的话，P1 会亲手制造
+    // 「看得到但不响」，正是 P2 要消灭的那类错觉。
+    if project_end_x < lane_right {
+        let shade = Rect::from_min_max(
+            pos2(project_end_x.max(lane_left), rect.top() + RULER_H),
+            pos2(lane_right, track_bottom),
+        );
+        if shade.width() > 0.0 && shade.height() > 0.0 {
+            lane_p.rect_filled(shade, CornerRadius::ZERO, rgba(0x000000, 0.42));
+        }
+    }
+    if project_end_x >= lane_left && project_end_x <= lane_right {
+        lane_p.add(egui::Shape::dashed_line(
+            &[
+                pos2(project_end_x, rect.top() + RULER_H),
+                pos2(project_end_x, track_bottom),
+            ],
+            Stroke::new(1.0, alpha(ACCENT, 0.7)),
+            5.0,
+            4.0,
+        ));
+    }
 
     // ---- 播放头 ----
     let grid_bottom = add.bottom().clamp(track_area.top(), track_area.bottom());
@@ -1458,7 +1509,17 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     p.rect_filled(head, CornerRadius::ZERO, BG1);
     border_bottom(&p, head, BORDER);
 
-    let (track_name, track_color, clip_name, clip_start, clip_len, clip_beats, clip_id, notes) = {
+    let (
+        track_name,
+        track_color,
+        clip_name,
+        clip_start,
+        clip_len,
+        clip_beats,
+        clip_start_ticks,
+        clip_id,
+        notes,
+    ) = {
         let Some(track) = app.editor_track() else {
             return;
         };
@@ -1476,6 +1537,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .round()
                 .max(1.0) as usize,
             data::ticks_to_beats(clip.length),
+            clip.start,
             clip.id.0,
             clip.notes.clone(),
         )
@@ -2002,6 +2064,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     };
 
     // 音符
+    let project_length = app.project().length;
     for (index, n) in notes.iter().enumerate() {
         let note_beat = data::ticks_to_beats(n.at);
         let note_len = data::ticks_to_beats(n.length);
@@ -2027,6 +2090,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             track_color.gamma_multiply(1.22)
         } else {
             track_color
+        };
+        // 工程长度之外的音符不发声（schedule 层裁掉），这里压到 40% 提醒。
+        let color = if clip_start_ticks + n.at >= project_length {
+            alpha(color, 0.40)
+        } else {
+            color
         };
         grid_p.rect_filled(r, CornerRadius::same(2), color);
         grid_p.line_segment(

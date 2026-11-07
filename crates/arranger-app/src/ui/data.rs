@@ -18,8 +18,49 @@ pub fn bar_ticks(project: &core::Project) -> i64 {
     project.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1)
 }
 
+/// 工程长度折成小节（向上取整：留了半小节也要显示成一整格）。
 pub fn project_bars(project: &core::Project) -> usize {
-    (project.length.0.div_euclid(bar_ticks(project)).max(1)) as usize
+    bars_for_ticks(project, project.length).max(1)
+}
+
+/// 工程里最靠右的内容在第几小节结束（片段 / 段落 / 和弦都算）。
+///
+/// 缩小工程长度之后，越界内容仍然要画出来——编排区的时间轴按
+/// `project_bars.max(content_bars)` 铺，才能看见「范围外」那块。
+pub fn content_bars(project: &core::Project) -> usize {
+    let mut end = 0i64;
+    for track in &project.tracks {
+        for clip in &track.clips {
+            end = end.max(clip.start.0 + clip.length.0);
+        }
+    }
+    for section in &project.sections {
+        end = end.max(section.start.0 + section.length.0);
+    }
+    for chord in &project.chords {
+        end = end.max(chord.at.0 + chord.length.0);
+    }
+    bars_for_ticks(project, Tick(end))
+}
+
+/// 编排区实际铺开的时间轴宽度：工程长度和内容末尾取大。
+pub fn view_bars(project: &core::Project) -> usize {
+    project_bars(project).max(content_bars(project))
+}
+
+fn bars_for_ticks(project: &core::Project, ticks: Tick) -> usize {
+    let bar = bar_ticks(project);
+    let ticks = ticks.0.max(0);
+    (ticks.div_euclid(bar) + i64::from(ticks.rem_euclid(bar) > 0)) as usize
+}
+
+/// 解析工程长度输入：`16`、`16 小节`、前后空白都接受。
+///
+/// 范围校验在 `edit::project::set_length` 里（只有一份规则）；这里只负责
+/// 把文字变成数字，失败返回 `None`。
+pub fn parse_bars(text: &str) -> Option<i64> {
+    let text = text.trim().trim_end_matches("小节").trim();
+    text.parse::<i64>().ok()
 }
 
 pub fn tick_to_bars(project: &core::Project, tick: Tick) -> f32 {
@@ -394,5 +435,28 @@ mod tests {
 
         let full = arranger_audio::Engine::render_offline(&project, 48_000, 12.0).unwrap();
         assert!(full.peak < 0.99, "四轨混音削顶，peak={}", full.peak);
+    }
+
+    #[test]
+    fn bars_input_accepts_digits_and_optional_unit() {
+        assert_eq!(parse_bars("16"), Some(16));
+        assert_eq!(parse_bars(" 16 "), Some(16));
+        assert_eq!(parse_bars("4 小节"), Some(4));
+        assert_eq!(parse_bars(" 4小节 "), Some(4));
+        assert_eq!(parse_bars("abc"), None);
+        assert_eq!(parse_bars(""), None);
+        // 范围不是解析的事：0 能解析出来，交给 edit::project 拒绝。
+        assert_eq!(parse_bars("0"), Some(0));
+    }
+
+    #[test]
+    fn view_bars_covers_content_beyond_the_project_length() {
+        let mut project = demo_project(None);
+        project.set_length(Tick(2 * 4 * PPQ));
+        assert_eq!(project_bars(&project), 2);
+        assert!(
+            view_bars(&project) >= 8,
+            "缩小长度后，编排区仍要铺到内容末尾"
+        );
     }
 }

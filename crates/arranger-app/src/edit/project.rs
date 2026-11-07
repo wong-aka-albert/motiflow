@@ -2,8 +2,8 @@
 //!
 //! 和 `notes` / `clips` / `tracks` 一样：只改工程、先校验后动手、返回事实。
 
-use arranger_core::project::Project;
-use arranger_core::time::{BPM_MAX, BPM_MIN, MeterMap, TimeSignature};
+use arranger_core::project::{LengthReport, MAX_PROJECT_BARS, MIN_PROJECT_BARS, Project};
+use arranger_core::time::{BPM_MAX, BPM_MIN, MeterMap, Tick, TimeSignature};
 
 use super::{ChangeSet, EditError};
 
@@ -41,6 +41,27 @@ pub fn set_time_signature(p: &mut Project, ts: TimeSignature) -> Result<ChangeSe
     })
 }
 
+/// 改工程长度（小节）。**非破坏**：只动边界，越界内容原样保留并在报告里计数。
+///
+/// 范围夹取的规则只在这里写一份（UI 只负责把文字解析成数字）。
+pub fn set_length(p: &mut Project, bars: i64) -> Result<(LengthReport, ChangeSet), EditError> {
+    if !(MIN_PROJECT_BARS..=MAX_PROJECT_BARS).contains(&bars) {
+        return Err(EditError::InvalidProjectLength(bars));
+    }
+    let bar = p.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+    let before = p.length;
+    let report = p.set_length(Tick(bars * bar));
+    let changes = if p.length != before {
+        ChangeSet {
+            project_length: true,
+            ..Default::default()
+        }
+    } else {
+        ChangeSet::default()
+    };
+    Ok((report, changes))
+}
+
 /// 改调性。工程里存的是显示文本（`A 小调`），空串 = 未设置。
 pub fn set_key(p: &mut Project, key: &str) -> Result<ChangeSet, EditError> {
     if p.key == key {
@@ -56,11 +77,58 @@ pub fn set_key(p: &mut Project, key: &str) -> Result<ChangeSet, EditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arranger_core::project::Project;
+    use arranger_core::project::{Clip, ClipId, Instrument, Project, Track, TrackId};
     use arranger_core::time::Tick;
 
     fn project() -> Project {
         Project::new(120.0, TimeSignature::new(4, 4), 8)
+    }
+
+    fn project_with_clip_at(bar: i64) -> Project {
+        let mut project = project();
+        let mut track = Track::new(TrackId(1), "T", Instrument::Unloaded);
+        track
+            .clips
+            .push(Clip::new(ClipId(1), "c", Tick(bar * 3840), Tick(3840)));
+        project.tracks.push(track);
+        project
+    }
+
+    #[test]
+    fn set_length_reports_out_of_range_and_flags_project_length() {
+        let mut project = project_with_clip_at(6);
+
+        let (report, changes) = set_length(&mut project, 4).unwrap();
+
+        assert!(changes.project_length);
+        assert_eq!(project.length, Tick(4 * 3840));
+        assert_eq!(report.out_of_range_clips, 1);
+        assert_eq!(
+            project.tracks[0].clips[0].start,
+            Tick(6 * 3840),
+            "缩短长度不许搬片段"
+        );
+    }
+
+    #[test]
+    fn set_length_rejects_out_of_range_bars() {
+        for bars in [0, -1, MAX_PROJECT_BARS + 1] {
+            let mut project = project();
+            let before = project.length;
+            assert_eq!(
+                set_length(&mut project, bars).unwrap_err(),
+                EditError::InvalidProjectLength(bars)
+            );
+            assert_eq!(project.length, before, "拒绝时工程不变");
+        }
+    }
+
+    #[test]
+    fn setting_the_same_length_reports_no_change() {
+        let mut project = project();
+        let (report, changes) = set_length(&mut project, 8).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(report.out_of_range_clips, 0);
     }
 
     #[test]

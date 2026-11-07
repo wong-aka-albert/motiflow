@@ -5,6 +5,7 @@ use eframe::egui::{Align2, Color32, CornerRadius, Rect, Stroke, Ui, Vec2};
 use arranger_core::project::Key;
 
 use crate::ui::App;
+use crate::ui::data;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 use crate::ui::widgets::{self, FieldKind};
@@ -84,6 +85,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         app.key_popup = None;
         app.time_sig_popup = None;
         app.value_edit = Some(crate::ui::ValueEdit {
+            kind: crate::ui::ValueField::Bpm,
             text: bpm.clone(),
             rect: r,
             focused: false,
@@ -118,6 +120,24 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         };
     }
     x += 82.0 + 5.0;
+
+    // 工程长度：自由整数（小节），点一下就地输入。非破坏语义见 BASELINE_PLAN P1。
+    let bars_now = data::project_bars(app.project());
+    let bars_text = format!("{bars_now} 小节");
+    let r = Rect::from_min_size(pos2(x, fy), Vec2::new(78.0, fh));
+    if widgets::field(ui, r, "bars", "长度", &bars_text, FieldKind::Filled).clicked() {
+        app.menu_open = None;
+        app.key_popup = None;
+        app.time_sig_popup = None;
+        app.value_edit = Some(crate::ui::ValueEdit {
+            kind: crate::ui::ValueField::Bars,
+            // 只把数字放进输入框：单位是字段标签的一部分，不该让用户删。
+            text: bars_now.to_string(),
+            rect: r,
+            focused: false,
+        });
+    }
+    x += 78.0 + 5.0;
 
     p.line_segment(
         [pos2(x + 0.5, cy - 10.0), pos2(x + 0.5, cy + 10.0)],

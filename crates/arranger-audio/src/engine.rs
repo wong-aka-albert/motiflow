@@ -1467,7 +1467,7 @@ fn build_tracks(
 
     for track in &project.tracks {
         let audible = track.is_audible(any_solo);
-        let timeline = TrackTimeline::new(flatten_track(track));
+        let timeline = TrackTimeline::new(flatten_track(track, project.length));
         let (source, status) = match &track.instrument {
             Instrument::Unloaded => (Source::Unloaded, SourceStatus::Unloaded),
             Instrument::Sfizz { sfz_path } => match &sfizz_library {

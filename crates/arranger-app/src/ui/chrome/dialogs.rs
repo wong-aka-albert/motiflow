@@ -10,7 +10,7 @@ use arranger_core::time::{Tick, TimeSignature};
 use crate::ui::App;
 use crate::ui::theme::*;
 
-/// 顶栏 BPM 的内联编辑器。
+/// 顶栏数值（BPM / 工程长度）的内联编辑器。
 ///
 /// 外框还是自绘的：egui `TextEdit` 只负责文字、光标、IME 和剪贴板这一层，
 /// 叠在原字段上，看着还是原字段。Enter/失焦提交，Esc 取消。
@@ -18,6 +18,7 @@ pub fn value_editor(app: &mut App, ctx: &egui::Context) {
     let Some(edit) = app.value_edit.clone() else {
         return;
     };
+    let kind = edit.kind;
     let id = egui::Id::new("value_edit_text");
     let rect = edit.rect;
     let mut text = edit.text.clone();
@@ -52,6 +53,14 @@ pub fn value_editor(app: &mut App, ctx: &egui::Context) {
                     .font(egui::FontId::proportional(11.5))
                     .text_color(TEXT),
             );
+            if first_frame {
+                // 第一次打开时全选：和轨道改名一致，点一下就能直接打字覆盖。
+                let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::select_all_str(&text)));
+                state.store(ctx, id);
+            }
             if out.lost_focus() {
                 commit = true;
             }
@@ -66,9 +75,15 @@ pub fn value_editor(app: &mut App, ctx: &egui::Context) {
     }
     if cancel {
         app.value_edit = None;
-        app.status_hint = "BPM：已取消".to_owned();
+        app.status_hint = match kind {
+            crate::ui::ValueField::Bpm => "BPM：已取消".to_owned(),
+            crate::ui::ValueField::Bars => "工程长度：已取消".to_owned(),
+        };
     } else if commit {
-        app.commit_bpm_edit();
+        match kind {
+            crate::ui::ValueField::Bpm => app.commit_bpm_edit(),
+            crate::ui::ValueField::Bars => app.commit_length_edit(),
+        }
     }
 }
 

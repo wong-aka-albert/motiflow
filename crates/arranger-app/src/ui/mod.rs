@@ -124,6 +124,8 @@ pub struct ClipDrag {
     pub start_pointer: egui::Pos2,
     pub start_bar: usize,
     pub start_len: usize,
+    /// 按下时的工程长度（小节）。自动延长以它为基准，拖回原位就恢复。
+    pub start_project_len: usize,
     pub changed: bool,
 }
 
@@ -195,13 +197,21 @@ pub struct MarkerDrag {
     pub start_bar: i64,
 }
 
-/// 顶栏 BPM 的内联编辑器状态。
+/// 顶栏就地输入框现在编辑哪一个值。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ValueField {
+    Bpm,
+    Bars,
+}
+
+/// 顶栏数值的内联编辑器状态（BPM / 工程长度）。
 ///
-/// 只有 BPM 用「就地输入」：它是个连续量，没法给全。拍号是「分子 × 分母」
-/// 两个有限维度（见 [`crate::ui::chrome::time_signature_menu`]），调性是
-/// 12 根音 × 大小调，两者都做成弹层选择，不让人手打格式。
+/// 只有连续量或自由整数用「就地输入」；拍号是「分子 × 分母」两个有限维度
+/// （见 [`crate::ui::chrome::time_signature_menu`]），调性是 12 根音 × 大小调，
+/// 两者都做成弹层选择，不让人手打格式。
 #[derive(Clone, Debug)]
 pub struct ValueEdit {
+    pub kind: ValueField,
     pub text: String,
     /// 字段在屏幕上的矩形：输入框直接盖在原位。
     pub rect: egui::Rect,
@@ -3291,6 +3301,40 @@ impl App {
 
     // ---------------------------------------------------------------- 顶栏数值
 
+    /// 改工程长度（小节）。**非破坏**：越界内容原样保留，只在状态栏报数量。
+    pub fn set_project_length(&mut self, bars: i64) {
+        let was_looping = self.project().is_looping();
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_length(project, bars)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            self.status_hint = format!("工程长度：{} 小节", data::project_bars(self.project()));
+            return;
+        }
+        let report = commit.value;
+        self.after_edit(&commit.changes);
+        let mut hint = format!("工程长度 → {bars} 小节");
+        if report.out_of_range_clips > 0 {
+            hint.push_str(&format!(
+                " · {} 块片段在范围外，不参与走带",
+                report.out_of_range_clips
+            ));
+        }
+        if report.out_of_range_chords > 0 {
+            hint.push_str(&format!(" · {} 个和弦在范围外", report.out_of_range_chords));
+        }
+        if was_looping && !self.project().is_looping() {
+            hint.push_str(" · 循环已关闭");
+        }
+        self.status_hint = hint;
+    }
+
     /// 改速度。工程只改第一段（MVP 没有速度轨），播放中的引擎下一块生效。
     pub fn set_tempo(&mut self, bpm: f64) {
         let commit = match self.session.apply(&mut self.refs, |project| {
@@ -3361,6 +3405,19 @@ impl App {
             Some(bpm) => self.set_tempo(bpm),
             None => {
                 self.status_hint = format!("BPM 输入无效：{}（20–400，可带小数）", edit.text.trim())
+            }
+        }
+    }
+
+    /// 工程长度输入框提交。解析失败只提示，不往工程里写坏数据。
+    pub fn commit_length_edit(&mut self) {
+        let Some(edit) = self.value_edit.take() else {
+            return;
+        };
+        match data::parse_bars(&edit.text) {
+            Some(bars) => self.set_project_length(bars),
+            None => {
+                self.status_hint = format!("工程长度输入无效：{}（1–2048 小节）", edit.text.trim())
             }
         }
     }

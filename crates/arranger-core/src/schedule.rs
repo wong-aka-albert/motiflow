@@ -29,17 +29,27 @@ pub struct TrackEvents {
     pub events: Vec<TimedEvent>,
 }
 
-/// 把一轨的所有片段摊平成绝对时间事件。
+/// 把一轨的所有片段摊平成绝对时间事件，**按工程长度裁剪**。
 ///
 /// - 音符号/力度做 MIDI 范围限制；
 /// - 零长度音符至少保留 1 tick；
-/// - 片段外的音符不在这里裁剪，留给调度器按循环区间处理。
-pub fn flatten_track(track: &Track) -> Vec<TimedEvent> {
+/// - 起点在工程长度之外的音符整只丢掉；跨过结尾的音符在结尾处 note-off；
+/// - 片段边界（`clip.length`）不在这里裁——那是 P2 的事。
+pub fn flatten_track(track: &Track, length: Tick) -> Vec<TimedEvent> {
     let mut events = Vec::new();
+    if length <= Tick::ZERO {
+        return events;
+    }
     for clip in &track.clips {
+        if clip.start >= length {
+            continue;
+        }
         for note in &clip.notes {
             let at = clip.start + note.at;
-            let end = at + Tick(note.length.0.max(1));
+            if at >= length {
+                continue;
+            }
+            let end = (at + Tick(note.length.0.max(1))).min(length);
             let key = note.key;
             let velocity = note.velocity.clamp(1, 127);
             events.push(TimedEvent {
@@ -67,7 +77,7 @@ pub fn flatten_project(project: &Project) -> Vec<TrackEvents> {
         .iter()
         .map(|track| TrackEvents {
             track_id: track.id,
-            events: flatten_track(track),
+            events: flatten_track(track, project.length),
         })
         .collect()
 }
@@ -98,7 +108,7 @@ mod tests {
             velocity: 200,
             length: Tick(480),
         }]);
-        let events = flatten_track(&track);
+        let events = flatten_track(&track, Tick(8 * 3840));
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].at, Tick(4800));
         assert_eq!(events[0].kind, EventKind::NoteOn);
@@ -123,7 +133,7 @@ mod tests {
                 length: Tick(960),
             },
         ]);
-        let events = flatten_track(&track);
+        let events = flatten_track(&track, Tick(8 * 3840));
         let at_4800: Vec<_> = events.iter().filter(|e| e.at == Tick(4800)).collect();
         assert_eq!(at_4800.len(), 2);
         assert_eq!(at_4800[0].kind, EventKind::NoteOff);
@@ -138,10 +148,38 @@ mod tests {
             velocity: 0,
             length: Tick(0),
         }]);
-        let events = flatten_track(&track);
+        let events = flatten_track(&track, Tick(8 * 3840));
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].velocity, 1);
         assert_eq!(events[1].at, Tick(3851));
+    }
+
+    #[test]
+    fn out_of_range_notes_are_not_scheduled() {
+        let track = track_with_notes(vec![
+            // 绝对位置 3840 + 7680 = 11520：整只在 2 小节之外。
+            Note {
+                at: Tick(2 * 3840),
+                key: 60,
+                velocity: 100,
+                length: Tick(960),
+            },
+            // 绝对位置 3840 + 2880 = 6720，结尾 8640：跨过 2 小节线，要在 7680 收尾。
+            Note {
+                at: Tick(2880),
+                key: 64,
+                velocity: 100,
+                length: Tick(1920),
+            },
+        ]);
+
+        let events = flatten_track(&track, Tick(2 * 3840));
+
+        assert_eq!(events.len(), 2, "范围外的音符不该出声");
+        assert_eq!(events[0].at, Tick(6720));
+        assert_eq!(events[0].kind, EventKind::NoteOn);
+        assert_eq!(events[1].at, Tick(7680), "跨过结尾的音符在结尾 note-off");
+        assert_eq!(events[1].kind, EventKind::NoteOff);
     }
 
     #[test]
