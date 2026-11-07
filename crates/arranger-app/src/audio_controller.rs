@@ -80,7 +80,12 @@ impl AudioController {
         }
     }
 
-    /// 只改实时字段（速度/拍号/循环/轨道名），不重载采样器。
+    /// 只改实时字段（速度/拍号/循环/轨道名/混音/录音准备），不重载采样器。
+    ///
+    /// **快照必须跟着项目走**：README 里那条「快照 = 引擎实际加载了什么」的约定，
+    /// 一旦漏掉某个字段，下一帧就分不清「工程里有、引擎里没有」。
+    /// 混音和 `armed` 不进引擎命令（它们由 `set_track_mix` / `set_track_muted`
+    /// 这些专用入口下发），但快照里那份得同步，否则它会停在旧值上。
     pub fn apply_realtime(&mut self, changes: &ChangeSet, project: &Project) {
         if changes.tempo_map {
             self.snapshot.tempo = project.tempo.clone();
@@ -96,13 +101,28 @@ impl AudioController {
             self.engine.set_loop_range(project.loop_range);
         }
         for change in &changes.tracks {
-            if let TrackChange::Renamed { id } = change
-                && let Some(track) = self.snapshot.track_mut(*id)
-            {
-                track.name = project
-                    .track(*id)
-                    .map(|track| track.name.clone())
-                    .unwrap_or_default();
+            let id = match change {
+                TrackChange::Renamed { id }
+                | TrackChange::MixChanged { id }
+                | TrackChange::ArmedChanged { id } => *id,
+                _ => continue,
+            };
+            let Some(source) = project.track(id) else {
+                continue;
+            };
+            let Some(track) = self.snapshot.track_mut(id) else {
+                continue;
+            };
+            match change {
+                TrackChange::Renamed { .. } => track.name = source.name.clone(),
+                TrackChange::MixChanged { .. } => {
+                    track.volume = source.volume;
+                    track.pan = source.pan;
+                    track.muted = source.muted;
+                    track.solo = source.solo;
+                }
+                TrackChange::ArmedChanged { .. } => track.armed = source.armed,
+                _ => {}
             }
         }
     }

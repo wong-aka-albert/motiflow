@@ -2299,7 +2299,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 
     // Delete/Backspace 删除选中音符；正在输入文字时不拦截。
+    // 拖动中也不删：那会把一层历史劈成两半（快捷键层同样会拦，这里双保险）。
     if !ui.ctx().text_edit_focused()
+        && !app.in_gesture()
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {
         delete_selected = true;
@@ -2446,7 +2448,7 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     }
     .unwrap_or_default();
     let kind = if is_section { "段落" } else { "和弦" };
-    app.status_hint = format!("{kind}「{label}」→ 第 {} 小节", target_bar + 1);
+    app.transient_hint(format!("{kind}「{label}」→ 第 {} 小节", target_bar + 1));
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     ui.ctx().request_repaint();
 }

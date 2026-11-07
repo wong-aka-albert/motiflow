@@ -48,8 +48,19 @@ struct Revision {
     bytes: usize,
 }
 
+/// 一次事务的句柄。**谁拿到它，谁才是这段事务的写入者。**
+///
+/// 只判「有没有开放事务」是不够的：Esc 取消掉一次推子拖动之后指针还按着，
+/// 这时按 R 开了录音事务，那个旧推子的后续帧就会把音量和进录音里——
+/// 它们俩本来毫无关系。带上句柄之后，旧持有者只能对着已经不存在的事务写，
+/// 一律落空。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Txn(u64);
+
 /// 进行中的事务：只存一份起点，过程中不动历史。
 struct Open {
+    /// 只发给 `begin` 的调用方。
+    id: Txn,
     project: Project,
     refs: EditorRefs,
     state: u64,
@@ -71,6 +82,8 @@ pub struct Session {
     trimmed: bool,
     /// 进行中的事务（拖动 / 录音）。`Some` 期间只有 [`Session::write`] 能改工程。
     open: Option<Open>,
+    /// 下一个事务句柄。只增不减，绝不会复用。
+    next_txn: u64,
 }
 
 impl Session {
@@ -85,6 +98,7 @@ impl Session {
             undo_bytes: 0,
             trimmed: false,
             open: None,
+            next_txn: 1,
         }
     }
 
@@ -173,41 +187,54 @@ impl Session {
 
     /// 开一次事务：**只在这里**拍一份工程快照，过程中不再压栈。
     ///
-    /// 已经有事务开着时返回 `false` 并保留最早那份起点：宁可多记一点，
+    /// 已经有事务开着时返回 `None` 并保留最早那份起点：宁可多记一点，
     /// 也不能把起点冲掉（那会让撤销回不到拖动之前）。
-    pub fn begin(&mut self, refs: &EditorRefs) -> bool {
+    pub fn begin(&mut self, refs: &EditorRefs) -> Option<Txn> {
         if self.open.is_some() {
-            return false;
+            return None;
         }
+        let id = Txn(self.next_txn);
+        self.next_txn += 1;
         self.open = Some(Open {
+            id,
             project: self.project.clone(),
             refs: refs.clone(),
             state: self.state,
             touched: false,
         });
-        true
+        Some(id)
     }
 
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
-    /// 事务里改工程的**唯一**入口。
+    /// 事务里改工程的**唯一**入口，且必须拿对句柄。
     ///
-    /// 没有事务开着就返回 `None`、什么也不改——这条是「Esc 取消之后指针还按着」
-    /// 不再往回写工程的根本保证（取消时事务已经收掉了）。
+    /// 句柄不对（事务已经取消/提交，或者当前开放的是另一个事务）就返回 `None`、
+    /// 什么也不改。两条实际故障都靠这个挡住：
+    /// - Esc 取消之后指针还按着，后续帧的 `dragged()` 写入落空；
+    /// - 取消之后又开了录音事务，那只旧推子的写入同样落空——
+    ///   它属于上一段事务，不能把值混进录音里。
     ///
     /// 返回被闭包包着的返回值，调用方据此更新自己的拖动状态。
-    pub fn write<R>(&mut self, f: impl FnOnce(&mut Project) -> R) -> Option<R> {
+    pub fn write<R>(&mut self, txn: Txn, f: impl FnOnce(&mut Project) -> R) -> Option<R> {
         let open = self.open.as_mut()?;
+        if open.id != txn {
+            return None;
+        }
         open.touched = true;
         Some(f(&mut self.project))
     }
 
     /// 收尾：真改了才记一层，没改就什么都不留（空拖动不该出现「撤销没反应」）。
     ///
+    /// 句柄不对就什么都不做、也不关掉别人的事务。
     /// 返回是否产生了历史层。
-    pub fn commit(&mut self) -> bool {
+    pub fn commit(&mut self, txn: Txn) -> bool {
+        if !self.owns(txn) {
+            return false;
+        }
         let Some(open) = self.open.take() else {
             return false;
         };
@@ -231,7 +258,10 @@ impl Session {
     /// 取消：工程和编辑目标都回起点，**不占历史**。
     ///
     /// 返回是否真的回退了（没改过就是 `false`，调用方不用刷界面）。
-    pub fn cancel(&mut self, refs: &mut EditorRefs) -> bool {
+    pub fn cancel(&mut self, txn: Txn, refs: &mut EditorRefs) -> bool {
+        if !self.owns(txn) {
+            return false;
+        }
         let Some(open) = self.open.take() else {
             return false;
         };
@@ -244,8 +274,19 @@ impl Session {
         true
     }
 
+    /// 句柄是不是当前这次事务的。
+    fn owns(&self, txn: Txn) -> bool {
+        self.open.as_ref().is_some_and(|open| open.id == txn)
+    }
+
     /// 撤销一步。成功时返回「整份工程换了」的 `ChangeSet`。
+    ///
+    /// 事务开着时直接拒绝：那会把工程在手势底下换掉，拖动状态里存的值
+    /// 立刻指向另一份内容。App 层也会拦，这里是 API 自己的防线。
     pub fn undo(&mut self, refs: &mut EditorRefs) -> Option<ChangeSet> {
+        if self.open.is_some() {
+            return None;
+        }
         let revision = self.undo.pop()?;
         let previous = std::mem::replace(&mut self.project, revision.project);
         let previous_refs = std::mem::replace(refs, revision.refs);
@@ -262,8 +303,11 @@ impl Session {
         Some(ChangeSet::replaced_everything(refs.editor_clip))
     }
 
-    /// 重做一步。
+    /// 重做一步。事务开着时同样拒绝（理由见 [`Session::undo`]）。
     pub fn redo(&mut self, refs: &mut EditorRefs) -> Option<ChangeSet> {
+        if self.open.is_some() {
+            return None;
+        }
         let revision = self.redo.pop()?;
         let previous = std::mem::replace(&mut self.project, revision.project);
         let previous_refs = std::mem::replace(refs, revision.refs);
@@ -280,11 +324,14 @@ impl Session {
     }
 
     /// 记下当前状态就是保存点。
+    ///
+    /// 事务没收尾就不许动：保存点会记在拖动**之前**那个状态号上，而磁盘上写的
+    /// 却是拖动中的内容，之后撤销/星号全对不上。App 层会先拒；这里是 API 自己
+    /// 的防线，release 版也生效。
     pub fn mark_saved(&mut self) {
-        debug_assert!(
-            self.open.is_none(),
-            "事务没收尾就保存：保存点会记在拖动前，磁盘上却是拖动中的内容"
-        );
+        if self.open.is_some() {
+            return;
+        }
         self.saved = Some(self.state);
     }
 
@@ -374,11 +421,16 @@ mod tests {
         }
     }
 
+    /// 开一次事务并拿到句柄（拿不到就是测试自己的前提错了）。
+    fn begin(session: &mut Session, refs: &EditorRefs) -> Txn {
+        session.begin(refs).expect("事务应当能打开")
+    }
+
     /// 模拟一次「改了再提交」的事务：只记一层。
     fn gesture(session: &mut Session, refs: &EditorRefs, edit: impl FnOnce(&mut Project)) {
-        assert!(session.begin(refs));
-        session.write(edit).unwrap();
-        session.commit();
+        let txn = begin(session, refs);
+        session.write(txn, edit).unwrap();
+        session.commit(txn);
     }
 
     fn rename(to: &'static str) -> impl FnOnce(&mut Project) -> Result<((), ChangeSet), EditError> {
@@ -606,9 +658,9 @@ mod tests {
         refs.refresh(session.project());
 
         // 删除 = 一次手势：起点快照里还带着那块。
-        assert!(session.begin(&refs));
-        session.write(|p| p.tracks[0].clips.clear()).unwrap();
-        session.commit();
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks[0].clips.clear()).unwrap();
+        session.commit(txn);
         refs.repair(session.project());
         assert_eq!(refs.editor_clip, Some(lead), "删完先退到别的轨");
 
@@ -630,9 +682,9 @@ mod tests {
         refs.selected_track = Some(TrackId(1));
         refs.refresh(session.project());
 
-        assert!(session.begin(&refs));
-        session.write(|p| p.tracks[0].clips.clear()).unwrap();
-        session.commit();
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks[0].clips.clear()).unwrap();
+        session.commit(txn);
         refs.repair(session.project());
 
         for round in 0..4 {
@@ -659,11 +711,11 @@ mod tests {
 
             assert!(session.undo(&mut refs).is_some());
             refs.repair(session.project());
-            assert!(session.begin(&refs));
+            let txn = begin(&mut session, &refs);
             session
-                .write(|p| p.tracks[0].name = format!("改名{round}"))
+                .write(txn, |p| p.tracks[0].name = format!("改名{round}"))
                 .unwrap();
-            session.commit();
+            session.commit(txn);
         }
     }
 
@@ -675,9 +727,9 @@ mod tests {
         refs.selected_track = Some(TrackId(2));
         refs.refresh(session.project());
 
-        assert!(session.begin(&refs));
-        session.write(|p| p.tracks.remove(1)).unwrap();
-        session.commit();
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks.remove(1)).unwrap();
+        session.commit(txn);
         refs.repair(session.project());
         assert_eq!(refs.selected_track, Some(TrackId(1)), "删完先落到邻居");
 
@@ -694,9 +746,9 @@ mod tests {
         let mut refs = EditorRefs::with_editor_clip(Some(clip()));
         refs.refresh(session.project());
 
-        assert!(session.begin(&refs));
-        session.write(|p| p.tracks.clear()).unwrap();
-        session.commit();
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks.clear()).unwrap();
+        session.commit(txn);
         refs.repair(session.project());
         let after_delete = refs.clone();
 
@@ -728,16 +780,20 @@ mod tests {
         let mut session = Session::new(project());
         let before = session.project().clone();
 
-        assert!(session.write(|p| p.tracks[0].armed = true).is_none());
+        assert!(
+            session
+                .write(Txn(999), |p| p.tracks[0].armed = true)
+                .is_none()
+        );
         assert_eq!(session.project(), &before, "没有事务就该一点都没改");
         assert!(!session.is_dirty());
 
         // 取消之后再写（指针还按着的后续帧）同样写不进去。
         let mut refs = EditorRefs::default();
-        assert!(session.begin(&refs));
-        session.write(|p| p.tracks[0].armed = true).unwrap();
-        assert!(session.cancel(&mut refs));
-        assert!(session.write(|p| p.tracks[0].armed = true).is_none());
+        let txn = begin(&mut session, &refs);
+        session.write(txn, |p| p.tracks[0].armed = true).unwrap();
+        assert!(session.cancel(txn, &mut refs));
+        assert!(session.write(txn, |p| p.tracks[0].armed = true).is_none());
         assert_eq!(session.project(), &before);
         assert!(!session.is_dirty(), "取消之后必须还是干净的");
     }
@@ -749,9 +805,9 @@ mod tests {
         let mut refs = EditorRefs::default();
         let before = session.project().clone();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         session
-            .write(|p| {
+            .write(txn, |p| {
                 p.tracks[0]
                     .clips
                     .push(Clip::new(ClipId(99), "录音", Tick::ZERO, Tick(3840)));
@@ -759,7 +815,7 @@ mod tests {
             .unwrap();
         assert!(session.is_dirty(), "事务里写过东西，标题该有星号");
 
-        assert!(session.cancel(&mut refs));
+        assert!(session.cancel(txn, &mut refs));
 
         assert_eq!(session.project(), &before);
         assert_eq!(session.undo_depth(), 0, "空录音不许占历史");
@@ -774,10 +830,10 @@ mod tests {
         session.apply(&mut refs, rename("Kick")).unwrap();
         session.mark_saved();
 
-        assert!(session.begin(&refs));
-        session.commit();
-        assert!(session.begin(&refs));
-        session.commit();
+        let txn = begin(&mut session, &refs);
+        session.commit(txn);
+        let txn = begin(&mut session, &refs);
+        session.commit(txn);
 
         assert!(!session.is_dirty());
     }
@@ -791,14 +847,14 @@ mod tests {
         let mut refs = EditorRefs::default();
         let before = session.project().clone();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         for bar in 1..=5 {
             session
-                .write(|p| p.tracks[0].clips[0].start = Tick(bar * 3840))
+                .write(txn, |p| p.tracks[0].clips[0].start = Tick(bar * 3840))
                 .unwrap();
         }
         assert_eq!(session.undo_depth(), 0, "拖动过程中不许进历史");
-        assert!(session.commit());
+        assert!(session.commit(txn));
 
         assert_eq!(session.undo_depth(), 1);
         session.undo(&mut refs).unwrap();
@@ -811,14 +867,14 @@ mod tests {
         let mut session = Session::new(project());
         let refs = EditorRefs::default();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         session
-            .write(|p| p.tracks[0].clips[0].start = Tick(3840))
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(3840))
             .unwrap();
         session
-            .write(|p| p.tracks[0].clips[0].start = Tick(0))
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(0))
             .unwrap();
-        assert!(!session.commit());
+        assert!(!session.commit(txn));
 
         assert_eq!(session.undo_depth(), 0);
         assert!(!session.can_undo());
@@ -833,12 +889,12 @@ mod tests {
         let before = session.project().clone();
         let refs_before = refs.clone();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         session
-            .write(|p| p.tracks[0].clips[0].start = Tick(7680))
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(7680))
             .unwrap();
         refs.selected_track = Some(TrackId(2));
-        assert!(session.cancel(&mut refs));
+        assert!(session.cancel(txn, &mut refs));
 
         assert_eq!(session.project(), &before);
         assert_eq!(refs, refs_before, "取消也要把编辑目标送回起点");
@@ -852,8 +908,8 @@ mod tests {
         let mut session = Session::new(project());
         let mut refs = EditorRefs::default();
 
-        assert!(session.begin(&refs));
-        assert!(!session.cancel(&mut refs));
+        let txn = begin(&mut session, &refs);
+        assert!(!session.cancel(txn, &mut refs));
         assert!(!session.can_undo());
     }
 
@@ -863,13 +919,13 @@ mod tests {
         let mut session = Session::new(project());
         let mut refs = EditorRefs::default();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         session
-            .write(|p| p.tracks[0].name = "Kick".to_owned())
+            .write(txn, |p| p.tracks[0].name = "Kick".to_owned())
             .unwrap();
-        assert!(session.commit());
-        assert!(!session.commit());
-        assert!(!session.cancel(&mut refs));
+        assert!(session.commit(txn));
+        assert!(!session.commit(txn));
+        assert!(!session.cancel(txn, &mut refs));
         assert_eq!(session.undo_depth(), 1);
     }
 
@@ -880,16 +936,19 @@ mod tests {
         let mut refs = EditorRefs::default();
         let before = session.project().clone();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         session
-            .write(|p| p.tracks[0].clips[0].start = Tick(3840))
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(3840))
             .unwrap();
         // 第二次 begin（比如拖动中途又触发了一次 hit）不该把起点冲掉。
-        assert!(!session.begin(&refs), "已经有事务开着，后开的必须让路");
+        assert!(
+            session.begin(&refs).is_none(),
+            "已经有事务开着，后开的必须让路"
+        );
         session
-            .write(|p| p.tracks[0].clips[0].start = Tick(7680))
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(7680))
             .unwrap();
-        assert!(session.commit());
+        assert!(session.commit(txn));
 
         session.undo(&mut refs).unwrap();
         assert_eq!(session.project(), &before);
@@ -933,7 +992,7 @@ mod tests {
         let mut refs = EditorRefs::default();
         let before = session.project().clone();
 
-        assert!(session.begin(&refs));
+        let txn = begin(&mut session, &refs);
         assert_eq!(
             session.apply(&mut refs, rename("Kick")).unwrap_err(),
             EditError::Busy
@@ -941,7 +1000,7 @@ mod tests {
         assert_eq!(session.undo_depth(), 0, "被拒的编辑不许占历史");
         assert_eq!(session.project(), &before);
 
-        assert!(!session.commit(), "什么都没改，收尾也不该记一层");
+        assert!(!session.commit(txn), "什么都没改，收尾也不该记一层");
     }
 
     /// 回归（review 3.3）：undo/redo 来回按，计费必须回到原值。
@@ -973,5 +1032,80 @@ mod tests {
         while session.undo(&mut refs).is_some() {}
 
         assert_eq!(session.undo_bytes(), 0, "栈空了就不该再记着字节");
+    }
+
+    // ------------------------------------------------------------ 事务所有权
+
+    /// 复核 2.4 的复合路径：Esc 取消掉推子拖动 → 按 R 开录音 →
+    /// 那只旧推子还在按着，后续帧继续写。它手里的句柄属于上一段事务，
+    /// 必须一个字节也写不进录音。
+    #[test]
+    fn a_stale_transaction_cannot_write_into_the_next_one() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+
+        let fader = begin(&mut session, &refs);
+        session.write(fader, |p| p.tracks[0].volume = 0.3).unwrap();
+        assert!(session.cancel(fader, &mut refs), "Esc 取消这次拖动");
+
+        // 同一帧之后用户按 R：录音开了新事务。
+        let record = begin(&mut session, &refs);
+        assert_ne!(fader, record);
+
+        assert!(
+            session.write(fader, |p| p.tracks[0].volume = 0.9).is_none(),
+            "旧推子的写入必须落空"
+        );
+        assert_eq!(session.project().tracks[0].volume, 0.8, "音量保持原值");
+
+        // 旧句柄也不许把别人的事务提交/取消掉。
+        assert!(!session.commit(fader), "旧句柄不能提交录音事务");
+        assert!(session.is_open(), "录音事务还开着");
+        session
+            .write(record, |p| p.tracks[0].clips[0].start = Tick(3840))
+            .unwrap();
+        assert!(session.commit(record));
+        assert_eq!(session.undo_depth(), 1, "只该有录音那一层");
+    }
+
+    /// 复核 2.1：事务开着时 Session 自己的 undo/redo 也不能动历史。
+    #[test]
+    fn undo_and_redo_are_refused_while_a_transaction_is_open() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        session.apply(&mut refs, rename("Kick")).unwrap();
+
+        let txn = begin(&mut session, &refs);
+        session
+            .write(txn, |p| p.tracks[0].name = "Snare".to_owned())
+            .unwrap();
+        assert!(session.undo(&mut refs).is_none(), "事务中撤销要落空");
+        assert_eq!(session.undo_depth(), 1, "历史没被动过");
+        assert_eq!(session.project().track(TrackId(1)).unwrap().name, "Snare");
+
+        assert!(session.commit(txn));
+        assert!(session.undo(&mut refs).is_some(), "收尾之后才允许撤销");
+    }
+
+    /// 复核 2.1：事务开着时不许把保存点挪到「拖动之前那个状态号」。
+    #[test]
+    fn mark_saved_is_refused_while_a_transaction_is_open() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        session.apply(&mut refs, rename("Kick")).unwrap();
+        let saved_before = session.saved;
+
+        let txn = begin(&mut session, &refs);
+        session
+            .write(txn, |p| p.tracks[0].name = "Snare".to_owned())
+            .unwrap();
+        session.mark_saved();
+
+        assert_eq!(session.saved, saved_before, "保存点不许被事务中的保存挪走");
+        assert!(session.is_dirty(), "工程还是没保存过的样子");
+
+        assert!(session.commit(txn));
+        session.mark_saved();
+        assert!(!session.is_dirty(), "收尾之后保存才算数");
     }
 }
