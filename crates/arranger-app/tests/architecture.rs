@@ -5,9 +5,30 @@
 //!
 //! 维护方式：允许出现的地方只有一处，加新文件不需要改这里；
 //! 如果某条断言开始失败，先想清楚是不是真的又开了第二个入口。
+//!
+//! 扫哪个目录由**运行时**决定（见 [`crate_dir`]），不用 `CARGO_MANIFEST_DIR`：
+//! 那是编译期常量，而这个测试文件不依赖任何 crate，`src/` 改了它也不会重编。
+//! 共享 `target/` 的临时 worktree 编过一次之后，二进制里的路径就指着那个
+//! 已经删掉的目录，扫描结果永远是 0 个文件——报出来的是「`Engine::new`
+//! 一个调用点都没有」，跟真正想查的东西毫无关系。
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// 工程根：`cargo test` 会把工作目录设成**包根**（`crates/arranger-app`）。
+///
+/// 用它而不是编译期路径：同一个 `target/` 被别处的 worktree 用过后，
+/// `CARGO_MANIFEST_DIR` 可能指向一个已经不存在的目录。
+fn crate_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.join("Cargo.toml").is_file()
+        && cwd.join("src").is_dir()
+    {
+        return cwd;
+    }
+    // 兜底：正常 `cargo test` 不会走到这里（工作目录不是包根时）。
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
 
 fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -24,7 +45,7 @@ fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn sources() -> Vec<(PathBuf, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = crate_dir().join("src");
     let mut files = Vec::new();
     source_files(&root, &mut files);
     files.sort();
@@ -38,7 +59,7 @@ fn sources() -> Vec<(PathBuf, String)> {
 }
 
 fn rel(path: &Path) -> String {
-    path.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+    path.strip_prefix(&crate_dir())
         .unwrap_or(path)
         .display()
         .to_string()
@@ -116,7 +137,7 @@ fn ui_never_writes_the_project_directly() {
 /// `BASELINE_PLAN.md` 的历史基线段和 `devlog.md` 是记录，不在检查范围内。
 #[test]
 fn current_docs_do_not_name_deleted_entries() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = crate_dir().join("../..");
     for doc in ["README.md", "AGENTS.md"] {
         let path = root.join(doc);
         let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("读 {doc}: {err}"));
