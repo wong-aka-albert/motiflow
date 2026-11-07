@@ -50,16 +50,35 @@ pub fn set_length(p: &mut Project, bars: i64) -> Result<(LengthReport, ChangeSet
     }
     let bar = p.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
     let before = p.length;
+    let before_loop = p.loop_range;
     let report = p.set_length(Tick(bars * bar));
-    let changes = if p.length != before {
-        ChangeSet {
-            project_length: true,
-            ..Default::default()
-        }
-    } else {
-        ChangeSet::default()
-    };
+    // `set_length` 同时管长度和循环区间：只按长度报事实会漏掉「长度没变、
+    // 循环被夹」那种提交（载入的越界循环遇到同一个长度），`Session::apply`
+    // 就会在调试版炸「工程变了但 ChangeSet 是空的」、发布版漏同步音频。
+    let mut changes = ChangeSet::default();
+    if p.length != before {
+        changes.project_length = true;
+    }
+    if p.loop_range != before_loop {
+        changes.loop_range = true;
+    }
     Ok((report, changes))
+}
+
+/// 给没有循环区间的工程补一个整首循环（工具栏循环键用）。
+///
+/// `loop_range` 是 `Option`：载入一份 `null` 的存盘（旧版本缩小长度会把区间
+/// 清成 `None`）之后，光点循环键只会把按钮点亮——引擎的 `has_loop` 来自区间，
+/// 没有区间就没有循环可开。所以先补区间，再谈开关。
+pub fn ensure_loop_range(p: &mut Project) -> Result<ChangeSet, EditError> {
+    if p.is_looping() {
+        return Ok(ChangeSet::default());
+    }
+    p.loop_range = Some((Tick::ZERO, p.length));
+    Ok(ChangeSet {
+        loop_range: true,
+        ..Default::default()
+    })
 }
 
 /// 改调性。工程里存的是显示文本（`A 小调`），空串 = 未设置。
@@ -129,6 +148,33 @@ mod tests {
         let (report, changes) = set_length(&mut project, 8).unwrap();
         assert!(changes.is_empty());
         assert_eq!(report.out_of_range_clips, 0);
+    }
+
+    #[test]
+    fn trimming_a_stale_loop_reports_loop_range_even_if_the_length_is_unchanged() {
+        // 载入的工程允许循环越界（`validate` 只要求 end > start）。
+        let mut project = project();
+        project.loop_range = Some((Tick(6 * 3840), Tick(10 * 3840)));
+
+        let (_, changes) = set_length(&mut project, 8).unwrap();
+
+        assert!(!changes.project_length, "长度没变");
+        assert!(changes.loop_range, "循环被夹回来了，得报出来");
+        assert_eq!(project.loop_range, Some((Tick(6 * 3840), Tick(8 * 3840))));
+    }
+
+    #[test]
+    fn ensure_loop_range_rebuilds_a_missing_loop() {
+        let mut project = project();
+        project.loop_range = None;
+
+        let changes = ensure_loop_range(&mut project).unwrap();
+
+        assert!(changes.loop_range);
+        assert_eq!(project.loop_range, Some((Tick::ZERO, Tick(8 * 3840))));
+
+        // 已经有区间：什么都不改，也不占撤销层。
+        assert!(ensure_loop_range(&mut project).unwrap().is_empty());
     }
 
     #[test]

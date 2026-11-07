@@ -486,6 +486,31 @@ mod tests {
         assert!(!session.is_dirty());
     }
 
+    /// 长度没变、循环被夹回来：工程确实变了，`ChangeSet` 不能是空的
+    /// （否则 `apply` 里的 `debug_assert` 直接炸，发布版还会漏同步音频）。
+    #[test]
+    fn trimming_the_loop_without_changing_the_length_still_counts_as_a_change() {
+        // 载入的工程允许循环越界（`validate` 只要求 end > start）。
+        let mut loaded = project();
+        loaded.loop_range = Some((Tick(6 * 3840), Tick(10 * 3840)));
+        let mut session = Session::new(loaded);
+        let mut refs = EditorRefs::default();
+
+        let commit = session
+            .apply(&mut refs, |project| {
+                edit::project::set_length(project, 8).map(|(_, changes)| ((), changes))
+            })
+            .unwrap();
+
+        assert!(commit.changed);
+        assert!(commit.changes.loop_range);
+        assert_eq!(
+            session.project().loop_range,
+            Some((Tick(6 * 3840), Tick(8 * 3840)))
+        );
+        assert_eq!(session.undo_depth(), 1);
+    }
+
     #[test]
     fn apply_clears_redo() {
         let mut session = Session::new(project());

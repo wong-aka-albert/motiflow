@@ -2880,13 +2880,20 @@ fn apply_clip_drag(
     // - 拖回来的内容不往回缩（要缩短改长度字段）——缩回去等于替用户改一个
     //   他已经看见变过的数字；
     // - 别的片段落在范围外是用户手动缩短的结果，不该被一次无关的拖动撑回来。
-    let length_bars = data::drag_length_bars(
-        data::project_bars(project),
-        (new_start_bar + new_len).max(1) as usize,
-    ) as i64;
-    // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会停在旧循环上
-    // （实机：延长到 12 小节，播放还在 10 小节回绕）。
-    project.set_length(Tick(length_bars * bar_ticks));
+    //
+    // 自动延长只在**真的越界**时发生，判断看片段实际终点 tick：拿
+    // `project_bars`（向上取整的显示值）无条件回写，等于「拍号改成 6/8、
+    // 长度 10.67 小节」之后，一次没越界的拖动就把工程偷偷撑到 11 小节。
+    let end = start + Tick(new_len * bar_ticks);
+    if end > project.length {
+        let length_bars = data::drag_length_bars(
+            data::project_bars(project),
+            (new_start_bar + new_len).max(1) as usize,
+        ) as i64;
+        // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会停在旧循环上
+        // （实机：延长到 12 小节，播放还在 10 小节回绕）。
+        project.set_length(Tick(length_bars * bar_ticks));
+    }
     DragOutcome::Applied {
         start_bar: new_start_bar,
         len: new_len,
@@ -3116,6 +3123,35 @@ mod tests {
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.tracks[0].clips[0].start, Tick(2 * bar));
+    }
+
+    /// 拍号不是 4/4 时，工程长度往往不是整数小节：显示用的整格数（向上取整）
+    /// 不能当成真实长度写回去，否则一次**没越界**的拖动会把工程悄悄撑大半格。
+    #[test]
+    fn a_drag_that_stays_inside_does_not_normalize_a_non_integer_bar_length() {
+        let mut project = project_with_clips(&[(1, 0, 1)]);
+        project.meter =
+            arranger_core::time::MeterMap::constant(arranger_core::time::TimeSignature::new(6, 8));
+        // 8 小节 4/4 = 30720 tick，在 6/8 里是 10.67 小节。
+        let before = project.length;
+        assert_eq!(before, Tick(30720));
+        assert_eq!(data::project_bars(&project), 11, "显示上是 11 个整格");
+
+        let bar = data::bar_ticks(&project);
+        let drag = clip_drag(0, super::super::NoteDragMode::Move, 0, 1);
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 1, bar),
+            DragOutcome::Applied { .. }
+        ));
+
+        assert_eq!(project.length, before, "没拖出末尾，长度一个 tick 都不许动");
+
+        // 真的拖出末尾才延长：11 格 → 12 格。
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 11, bar),
+            DragOutcome::Applied { .. }
+        ));
+        assert_eq!(project.length, Tick(12 * bar));
     }
 
     /// 小视图里音符按时间轴比例摆：片段长短变了，音符位置和宽度一个像素都不动。

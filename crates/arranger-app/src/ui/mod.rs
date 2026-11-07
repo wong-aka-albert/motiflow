@@ -1644,7 +1644,24 @@ impl App {
         self.playhead = data::project_bars(self.project()) as f32;
     }
 
+    /// 循环开关。开关本身是用户偏好（不进工程、不占撤销），但**区间**在工程里：
+    /// 没有区间时先补一个整首循环——引擎的 `has_loop` 来自区间，缺了它，
+    /// 按钮亮着却什么也不循环（旧版本缩小长度会把区间清成 `None` 并存盘）。
     pub fn toggle_loop(&mut self) {
+        if !self.session.project().is_looping() {
+            let commit = match self.session.apply(&mut self.refs, |project| {
+                edit::project::ensure_loop_range(project).map(|changes| ((), changes))
+            }) {
+                Ok(commit) => commit,
+                Err(err) => {
+                    self.note_edit_error(&err);
+                    return;
+                }
+            };
+            if commit.changed {
+                self.after_edit(&commit.changes);
+            }
+        }
         self.loop_on = !self.loop_on;
         if let Some(audio) = &self.audio {
             audio.engine.set_loop_enabled(self.loop_on);
@@ -3342,7 +3359,7 @@ impl App {
     /// 改工程长度（小节）。**非破坏**：越界内容原样保留，只在状态栏报数量。
     pub fn set_project_length(&mut self, bars: i64) {
         // 这是唯一能显式给长度的路：别的路径（拖动）只增不减。
-        let was_looping = self.project().is_looping();
+        let loop_before = self.project().loop_range;
         let commit = match self.session.apply(&mut self.refs, |project| {
             edit::project::set_length(project, bars)
         }) {
@@ -3368,8 +3385,9 @@ impl App {
         if report.out_of_range_chords > 0 {
             hint.push_str(&format!(" · {} 个和弦在范围外", report.out_of_range_chords));
         }
-        if was_looping && !self.project().is_looping() {
-            hint.push_str(" · 循环已关闭");
+        if self.project().loop_range != loop_before {
+            // 循环不再被删（见 `Project::set_length`），只会被夹到新长度。
+            hint.push_str(" · 循环区间跟到新长度");
         }
         self.status_hint = hint;
     }

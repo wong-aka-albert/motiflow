@@ -336,8 +336,10 @@ impl Project {
     ///
     /// - 长度夹在 `[MIN_PROJECT_BARS, MAX_PROJECT_BARS]` 小节；
     /// - 片段 / 段落 / 和弦一律不动，越界的只计数（UI 画成「范围外」）；
-    /// - 整首循环 `(0, old)` 跟着新长度走；自定义循环与新长度求交，
-    ///   交集为空就关掉循环；
+    /// - 整首循环 `(0, old)` 跟着新长度走；自定义循环夹进新长度，
+    ///   夹成空档（区间整个落在新长度之外）就退回整首循环——**循环区间不会
+    ///   因为改长度消失**：区间丢了 `loop_range` 就是 `None`，循环括号不再绘制、
+    ///   UI 也没有重建区间的入口，而工具栏的循环开关是独立偏好、照样亮着；
     /// - **不调 [`Self::retime_sections`]**：那会把段落起点夹进新长度，等于搬数据。
     pub fn set_length(&mut self, length: Tick) -> LengthReport {
         let bar = self.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
@@ -352,7 +354,14 @@ impl Project {
             } else {
                 let start = start.clamp(Tick::ZERO, length);
                 let end = end.clamp(Tick::ZERO, length);
-                self.loop_range = (end > start).then_some((start, end));
+                // 夹成空档（区间整个落在新长度之外）：退回整首循环。
+                // 宁可换一个区间，也不留 `None` —— 循环区间是用户建出来的东西，
+                // 改长度不该把它永久抹掉，而且 `None` 在 UI 上等于没有入口。
+                self.loop_range = Some(if end > start {
+                    (start, end)
+                } else {
+                    (Tick::ZERO, length)
+                });
             }
         }
         self.length = length;
@@ -1038,15 +1047,28 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_loop_turns_off() {
+    fn disjoint_loop_falls_back_to_the_whole_project() {
         let bar = 4 * crate::time::PPQ;
         let mut project = project_with_clip(0, 1);
         project.loop_range = Some((Tick(6 * bar), Tick(8 * bar)));
 
         project.set_length(Tick(4 * bar));
 
-        assert_eq!(project.loop_range, None);
-        assert!(!project.is_looping());
+        // 循环不能因为改长度消失：`None` 之后括号不画、宫格也没有重建入口。
+        assert_eq!(project.loop_range, Some((Tick::ZERO, Tick(4 * bar))));
+        assert!(project.is_looping());
+    }
+
+    #[test]
+    fn loop_clipped_to_the_new_length_keeps_its_remainder() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 1);
+        // 区间跨过新末尾：只把终点夹回来，剩下的那截照样能循环。
+        project.loop_range = Some((Tick(3 * bar), Tick(6 * bar)));
+
+        project.set_length(Tick(4 * bar));
+
+        assert_eq!(project.loop_range, Some((Tick(3 * bar), Tick(4 * bar))));
     }
 
     #[test]
