@@ -350,6 +350,7 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         MenuItem::row("粘贴片段", "Ctrl+V").enabled_if(app.clip_clipboard.is_some()),
         MenuItem::row("再制片段", "Ctrl+D"),
         MenuItem::row("删除片段", "Delete"),
+        MenuItem::row("拆分片段", "Ctrl+E").enabled_if(app.editor_clip().is_some()),
         // 音符剪贴板和片段剪贴板是两回事：卷帘里有选中音符时 Ctrl+C/V 走这两个。
         MenuItem::row("复制音符", "Ctrl+C")
             .after_sep()
@@ -376,6 +377,9 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             app.delete_clip_at(track, clip);
         }
         6 => {
+            app.split_editor_clip();
+        }
+        7 => {
             app.copy_notes();
         }
         _ => {

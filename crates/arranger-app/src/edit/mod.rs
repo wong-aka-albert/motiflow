@@ -97,8 +97,19 @@ pub struct NoteChange {
 /// 免得读代码的人以为早就有增量同步了。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipChange {
-    Added { at: ClipRef },
-    Removed { from: ClipRef },
+    Added {
+        at: ClipRef,
+    },
+    Removed {
+        from: ClipRef,
+    },
+    /// 拆成左右两块。`left` 和 `source` 是同一块（ID 不变），分开列出是为了
+    /// 让「谁变成了谁」在报告里读得出来，不用去翻拆分规则。
+    Split {
+        source: ClipRef,
+        left: ClipRef,
+        right: ClipRef,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +135,11 @@ pub enum TrackChange {
     ArmedChanged {
         id: TrackId,
     },
+    /// 换了 `Vec` 里的位置。ID 不变、内容不变，但混音顺序变了，
+    /// 所以音频侧要按新顺序重排调度表。
+    Reordered {
+        id: TrackId,
+    },
 }
 
 /// 编辑失败。`Display` 直接是状态栏里那句话。
@@ -143,6 +159,11 @@ pub enum EditError {
     ClipOverlap {
         bar: i64,
         name: String,
+    },
+    /// 拆分点不在片段内部：`start < cut < end` 不成立（切在边上等于没切）。
+    SplitOutsideClip {
+        at: ClipRef,
+        cut: arranger_core::time::Tick,
     },
     DuplicateTrackId(TrackId),
     /// 速度不是有限数（NaN / inf）。
@@ -177,6 +198,9 @@ impl fmt::Display for EditError {
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
             Self::ClipOverlap { bar, name } => {
                 write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")
+            }
+            Self::SplitOutsideClip { .. } => {
+                write!(f, "拆分点不在片段内部：先把播放头放进片段里")
             }
             Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
             Self::InvalidTempo => write!(f, "速度必须是有限数"),

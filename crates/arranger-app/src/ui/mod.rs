@@ -116,18 +116,37 @@ pub struct LoopDrag {
 }
 
 /// 编排区正在拖的片段。片段仍以整小节表示，MVP 先做整小节移动/改长。
+///
+/// 存的是 **`ClipId` + 当前所在轨的 `TrackId`**，不是行/列下标：跨轨拖动会
+/// 把片段挪进另一个 `Vec`，存下标的话松手那一帧就找不回自己了。
 #[derive(Clone, Debug)]
 pub struct ClipDrag {
-    pub track: usize,
-    pub clip: usize,
+    pub id: core::ClipId,
+    /// 片段现在在哪条轨。跨轨落地之后跟着更新，下一帧按它解析位置。
+    pub track: TrackId,
+    /// 拖动开始时它在哪条轨。松手时靠它说「移到了哪」。
+    pub origin: TrackId,
     pub mode: NoteDragMode,
     pub start_pointer: egui::Pos2,
     pub start_bar: usize,
     pub start_len: usize,
     pub changed: bool,
-    /// 这一帧的候选位置跟同轨别的片段叠上了：没写入，片段停在最后合法位置。
+    /// 这一帧的候选位置跟目标轨上别的片段叠上了：没写入，片段停在最后合法位置。
     /// 绘制用它把描边画红（P2 的「挡住」反馈）。
     pub conflict: bool,
+}
+
+/// 正在拖轨道头重排顺序。
+///
+/// 拖动中**只画插入线、不动工程**：顺序在松手时一次落地，撤销就是一层，
+/// 也不会出现「拖到一半每帧都在重排、`Vec` 顺序抖个不停」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackDrag {
+    pub id: TrackId,
+    /// 按下时它在第几行。
+    pub from: usize,
+    /// 现在指针在第几行（松手后插到这个位置）。
+    pub target: usize,
 }
 
 /// 会丢弃当前未保存改动的操作。执行前先问「保存 / 放弃 / 取消」。
@@ -385,6 +404,8 @@ pub struct App {
     pub note_draw: Option<NoteDraw>,
     pub note_marquee: Option<NoteMarquee>,
     pub clip_drag: Option<ClipDrag>,
+    /// 正在拖轨道头重排顺序（拖动中只画插入线，松手才改工程）。
+    pub track_drag: Option<TrackDrag>,
     pub loop_drag: Option<LoopDrag>,
     pub clip_clipboard: Option<core::Clip>,
     /// 音符剪贴板。和 `clip_clipboard` 互斥：同一时刻只有一个剪贴板，
@@ -500,6 +521,19 @@ impl Meters {
     /// 这条轨刚才有没有削顶。
     pub fn track_clipped(&self, index: usize) -> bool {
         self.tracks.get(index).is_some_and(|meter| meter.clip)
+    }
+
+    /// 轨道重排：电平表跟着换位置。
+    ///
+    /// `tracks` 和工程里的轨道按同一个下标对齐（`update` 每帧按快照长度对齐），
+    /// 所以重排必须用同一个置换，否则重排后的那一两帧里电平条会挂到邻居身上。
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tracks.len() {
+            return;
+        }
+        let meter = self.tracks.remove(from);
+        let to = to.min(self.tracks.len());
+        self.tracks.insert(to, meter);
     }
 }
 
@@ -711,6 +745,7 @@ impl App {
             note_draw: None,
             note_marquee: None,
             clip_drag: None,
+            track_drag: None,
             loop_drag: None,
             clip_clipboard: None,
             note_clipboard: Vec::new(),
@@ -886,6 +921,7 @@ impl App {
                     egui::Key::C,
                     egui::Key::V,
                     egui::Key::D,
+                    egui::Key::E,
                     egui::Key::N,
                     egui::Key::O,
                     egui::Key::S,
@@ -898,32 +934,34 @@ impl App {
             }
             return;
         }
-        let (copy, paste, duplicate, undo, redo, cancel, play, record, delete) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(egui::Key::C),
-                i.modifiers.command && i.key_pressed(egui::Key::V),
-                i.modifiers.command && i.key_pressed(egui::Key::D),
-                i.modifiers.command && i.key_pressed(egui::Key::Z),
-                i.modifiers.command && i.key_pressed(egui::Key::Y),
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::Space),
-                !i.modifiers.command
-                    && !i.modifiers.ctrl
-                    && !i.modifiers.alt
-                    && i.key_pressed(egui::Key::R),
-                i.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Delete | egui::Key::Backspace,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                }),
-            )
-        });
+        let (copy, paste, duplicate, split, undo, redo, cancel, play, record, delete) =
+            ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::C),
+                    i.modifiers.command && i.key_pressed(egui::Key::V),
+                    i.modifiers.command && i.key_pressed(egui::Key::D),
+                    i.modifiers.command && i.key_pressed(egui::Key::E),
+                    i.modifiers.command && i.key_pressed(egui::Key::Z),
+                    i.modifiers.command && i.key_pressed(egui::Key::Y),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Space),
+                    !i.modifiers.command
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::R),
+                    i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Delete | egui::Key::Backspace,
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    }),
+                )
+            });
         // 工程文件快捷键：保存 / 另存为 / 打开 / 新建。
         let (save, save_as, open, new) = ctx.input(|i| {
             (
@@ -956,6 +994,7 @@ impl App {
             self.note_draw = None;
             self.note_marquee = None;
             self.clip_drag = None;
+            self.track_drag = None;
             self.clear_note_selection();
         }
         if play {
@@ -1003,6 +1042,10 @@ impl App {
         }
         if duplicate && !self.recording && !ctx.text_edit_focused() {
             self.duplicate_clip();
+        }
+        // Ctrl+E：在播放头处拆分当前片段（避开电脑键盘演奏的 A–; 与录音 R）。
+        if split && !self.recording && !ctx.text_edit_focused() {
+            self.split_editor_clip();
         }
     }
 
@@ -1327,6 +1370,81 @@ impl App {
         self.after_edit(&commit.changes);
         self.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
         true
+    }
+
+    /// 在播放头处把当前编辑片段拆成两块。返回是否真的拆了。
+    ///
+    /// 切点按吸附档位取整（`snapped_cut`），且必须严格落在片段内部：播放头停在
+    /// 片段外面时什么都不写，只把原因说出来。
+    ///
+    /// 拆完编辑目标切到**右块**：用户通常在播放头处切、接着编后半段。
+    pub fn split_editor_clip(&mut self) -> bool {
+        let (track_index, clip_index) = self.editor_index();
+        let Some(at) = self.project().clip_ref(track_index, clip_index) else {
+            self.status_hint = "没有可拆分的片段".to_owned();
+            return false;
+        };
+        let bar_ticks = data::bar_ticks(self.project());
+        let desired = Tick((self.playhead * bar_ticks as f32).round() as i64);
+        let grid = data::beats_to_ticks(self.snap_beats);
+        let Some(clip) = self.project().clip(at) else {
+            self.status_hint = "没有可拆分的片段".to_owned();
+            return false;
+        };
+        // 吸附之后还切在边上/外面：跟「按 Ctrl+E 时播放头在哪儿」说清楚。
+        let Some(cut) = edit::clips::snapped_cut(clip, desired, grid) else {
+            trace::trace(format!(
+                "split: 拒绝——播放头 {} tick 吸附后不在片段 {} 内",
+                desired.0, at.clip.0
+            ));
+            self.note_edit_error(&edit::EditError::SplitOutsideClip { at, cut: desired });
+            return false;
+        };
+        let right_id = data::next_clip_id(self.project());
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::clips::split_clip(project, at, cut, right_id).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return false;
+            }
+        };
+        if !commit.changed {
+            return false;
+        }
+        trace::trace(format!(
+            "split: 片段 {} 在第 {} tick 拆成 {} + {}",
+            at.clip.0, cut.0, at.clip.0, right_id.0
+        ));
+        // 两块的内容都变了：旧选择的下标对哪一块都不成立。
+        self.clear_note_selection();
+        self.note_draw = None;
+        if let Some((ti, ci)) = self.project().clip_index(core::ClipRef {
+            track: at.track,
+            clip: right_id,
+        }) {
+            self.set_editor_clip(ti, ci);
+            self.set_selected_track(ti);
+        }
+        self.after_edit(&commit.changes);
+        self.status_hint = format!(
+            "已在第 {} 小节拆分片段（Ctrl+Z 可撤销）",
+            cut.0.div_euclid(bar_ticks.max(1)) + 1
+        );
+        true
+    }
+
+    /// 跨轨拖动落地之后：编辑目标和选中轨都跟到片段的新位置上。
+    ///
+    /// 不跟着走的话，下一次 `repair_refs` 会认为编辑目标失效，按「同轨相邻块」
+    /// 回退——用户刚把一块拖到别的轨，卷帘里却换成了另一块。
+    pub fn retarget_after_clip_move(&mut self, at: core::ClipRef) {
+        let Some((ti, ci)) = self.project().clip_index(at) else {
+            return;
+        };
+        self.set_editor_clip(ti, ci);
+        self.set_selected_track(ti);
     }
 
     fn handle_computer_keyboard(&mut self, ctx: &egui::Context) {
@@ -2105,6 +2223,7 @@ impl App {
     /// 把所有进行中的手势状态清掉（取消时用）。
     fn drop_gesture_ui(&mut self) {
         self.clip_drag = None;
+        self.track_drag = None;
         self.note_drag = None;
         self.note_draw = None;
         self.marker_drag = None;
@@ -3159,6 +3278,40 @@ impl App {
         self.clear_note_selection();
         self.after_edit(&commit.changes);
         self.status_hint = format!("已删除轨道：{name}（Ctrl+Z 可撤销）");
+        true
+    }
+
+    /// 轨道重排：`from` / `to` 都是**当前顺序**下的行号。返回是否真的挪了。
+    ///
+    /// 拖动中不写工程（只画插入线），松手时调这里——所以它就是一层撤销。
+    /// 引用层不用改：选中轨、编辑片段、录音目标、arm 全是 ID。
+    pub fn move_track(&mut self, from: usize, to: usize) -> bool {
+        let Some(id) = self.project().tracks.get(from).map(|track| track.id) else {
+            return false;
+        };
+        let Some(name) = self.project().track(id).map(|track| track.name.clone()) else {
+            return false;
+        };
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::move_track(project, id, to).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return false;
+            }
+        };
+        if !commit.changed {
+            return false;
+        }
+        let Some(now) = self.project().track_index(id) else {
+            return false;
+        };
+        // 电平表按同一个置换换位置，否则重排后的那一帧条子会挂到邻居身上。
+        self.meters.reorder(from, now);
+        self.repair_refs();
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("「{name}」挪到第 {} 轨（Ctrl+Z 可撤销）", now + 1);
         true
     }
 
@@ -4245,5 +4398,38 @@ mod tests {
         assert_eq!(PendingAction::Quit.label(), "退出 arranger");
         let label = PendingAction::Open(PathBuf::from("projects/demo.arranger")).label();
         assert_eq!(label, "打开「demo」");
+    }
+
+    /// 电平表按行号和工程里的轨道对齐：重排必须用同一个置换，
+    /// 否则重排后的那一两帧里条子会挂到邻居身上。
+    #[test]
+    fn meters_follow_a_track_reorder() {
+        let mut meters = Meters::default();
+        for level in [0.1, 0.2, 0.3] {
+            meters.tracks.push(TrackMeter {
+                level,
+                ..Default::default()
+            });
+        }
+
+        meters.reorder(0, 2);
+        assert_eq!(
+            meters.tracks.iter().map(|m| m.level).collect::<Vec<_>>(),
+            vec![0.2, 0.3, 0.1]
+        );
+
+        meters.reorder(2, 0);
+        assert_eq!(
+            meters.tracks.iter().map(|m| m.level).collect::<Vec<_>>(),
+            vec![0.1, 0.2, 0.3]
+        );
+
+        // 位置没变 / 越界都不该 panic，也不该动顺序。
+        meters.reorder(1, 1);
+        meters.reorder(9, 0);
+        assert_eq!(
+            meters.tracks.iter().map(|m| m.level).collect::<Vec<_>>(),
+            vec![0.1, 0.2, 0.3]
+        );
     }
 }

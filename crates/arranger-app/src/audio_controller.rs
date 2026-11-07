@@ -172,12 +172,14 @@ pub fn plan(changes: &ChangeSet) -> AudioSync {
         return AudioSync::Rebuild;
     }
     // 轨道的增删要重排调度表；改名只影响快照里的字符串。
+    // 重排（`Reordered`）同样要重建：调度表按轨道顺序生成，混音顺序变了。
     if changes.tracks.iter().any(|change| {
         matches!(
             change,
             TrackChange::Added { .. }
                 | TrackChange::Removed { .. }
                 | TrackChange::InstrumentChanged { .. }
+                | TrackChange::Reordered { .. }
         )
     }) {
         return AudioSync::Rebuild;
@@ -259,6 +261,16 @@ mod tests {
         assert_eq!(plan(&added), AudioSync::Rebuild);
         assert_eq!(plan(&removed), AudioSync::Rebuild);
         assert_eq!(plan(&renamed), AudioSync::Realtime);
+    }
+
+    #[test]
+    fn track_reorder_rebuilds() {
+        // 重排不改任何片段，但调度表和混音顺序按轨道位置生成，必须重建。
+        let changes = ChangeSet {
+            tracks: vec![TrackChange::Reordered { id: TrackId(1) }],
+            ..Default::default()
+        };
+        assert_eq!(plan(&changes), AudioSync::Rebuild);
     }
 
     #[test]

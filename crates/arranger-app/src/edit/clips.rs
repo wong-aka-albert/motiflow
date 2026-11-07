@@ -101,6 +101,129 @@ pub fn find_clip_id(p: &Project, id: ClipId) -> Option<ClipRef> {
     })
 }
 
+/// 把想要的拆分点吸附到网格上，并要求结果严格落在片段内部。
+///
+/// 吸附**相对片段起点**算，不是相对时间轴原点：片段不是从网格线上起手时
+/// （改过长度、从别的工程打开），按绝对时间轴吸附会把切点推到片段外面去，
+/// 而用户想切的是「这块里的第 n 格」。
+///
+/// 返回 `None` = 吸附后仍然切在边上或外面，调用方拿 [`EditError::SplitOutsideClip`]
+/// 或者自己那句提示；这里不返回 `Result`，因为它不碰工程。
+pub fn snapped_cut(clip: &Clip, desired: Tick, grid: Tick) -> Option<Tick> {
+    let grid = grid.0.max(1);
+    let rel = desired.0 - clip.start.0;
+    // `round()` 对负数是四舍五入；播放头在片段左边时结果会 <= 0，下面自然被拒。
+    let snapped = (rel as f64 / grid as f64).round() as i64 * grid;
+    let cut = clip.start + Tick(snapped);
+    (clip.start < cut && cut < clip.end()).then_some(cut)
+}
+
+/// 按切点把一段音符分到两半（片段内坐标）。
+///
+/// 三分类，一次遍历：
+/// - `end <= cut`：整只留左；
+/// - `at >= cut`：整只进右，`at` 减去切点；
+/// - 其余 = 跨界：两边各留一段。切点严格落在片段内部，所以两段都至少 1 tick，
+///   不用再补 `max(1)`；也**不**把跨界音符吸附到网格——那会把音符变短或变长。
+fn split_notes(notes: &[Note], cut: Tick) -> (Vec<Note>, Vec<Note>) {
+    let mut left = Vec::with_capacity(notes.len());
+    let mut right = Vec::new();
+    for note in notes {
+        if note.end() <= cut {
+            left.push(*note);
+        } else if note.at >= cut {
+            right.push(Note {
+                at: note.at - cut,
+                ..*note
+            });
+        } else {
+            left.push(Note {
+                length: cut - note.at,
+                ..*note
+            });
+            right.push(Note {
+                at: Tick::ZERO,
+                length: note.end() - cut,
+                ..*note
+            });
+        }
+    }
+    (left, right)
+}
+
+/// 在 `cut` 处把片段拆成两块。
+///
+/// 规则（`docs/BASELINE_PLAN.md` 3.1）：
+/// 1. 左块 ID、起点、名字都不变，只把长度收到切点；右块 `start = cut`，
+///    长度 = 原终点 - 切点，ID 用调用方给的 `right_id`（新 ID 只能由调用方
+///    从整个工程里算，编辑函数不许自己发明）；
+/// 2. 音符见 [`split_notes`]；
+/// 3. 拆出来的右块紧跟在左块后面，同一轨仍按起点有序。
+///
+/// 拆不改变片段占用的总区间，所以**不需要**再查一遍重叠：拆之前不叠，拆之后也不会叠。
+/// 贴边（`cut <= start || cut >= end`）会被拒——切在边上等于没切，只是白占一层撤销。
+pub fn split_clip(
+    p: &mut Project,
+    at: ClipRef,
+    cut: Tick,
+    right_id: ClipId,
+) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track(at.track) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    let Some(index) = track.clip_index(at.clip) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    let clip = &track.clips[index];
+    if cut <= clip.start || cut >= clip.end() {
+        return Err(EditError::SplitOutsideClip { at, cut });
+    }
+    if find_clip_id(p, right_id).is_some() {
+        return Err(EditError::DuplicateClipId(right_id));
+    }
+    let cut_rel = cut - clip.start;
+    let (left_notes, right_notes) = split_notes(&clip.notes, cut_rel);
+    let right = Clip {
+        id: right_id,
+        name: clip.name.clone(),
+        start: cut,
+        length: clip.end() - cut,
+        notes: right_notes,
+    };
+
+    let track = p.track_mut(at.track).expect("上面刚查过轨道存在");
+    {
+        let clip = &mut track.clips[index];
+        clip.length = cut_rel;
+        clip.notes = left_notes;
+    }
+    track.clips.insert(index + 1, right);
+
+    let right = ClipRef {
+        track: at.track,
+        clip: right_id,
+    };
+    Ok(ChangeSet {
+        clips: vec![ClipChange::Split {
+            source: at,
+            left: at,
+            right,
+        }],
+        // 两块的内容都变了，两块的片段内下标都不可信。
+        notes: vec![
+            NoteChange {
+                clip: at.clip,
+                selection_invalidated: true,
+            },
+            NoteChange {
+                clip: right_id,
+                selection_invalidated: true,
+            },
+        ],
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +397,160 @@ mod tests {
         assert_eq!(changes.clips, vec![ClipChange::Removed { from: target }]);
         assert!(project.has_clip(survivor));
         assert!(!project.has_clip(target));
+    }
+
+    // ---------------------------------------------------------------- 拆分
+
+    /// 一块 1 小节的片段（`[0, 3840)`），塞进去一段音符。
+    fn project_with_notes(notes: &[Note]) -> (Project, ClipRef) {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        project.track_mut(TrackId(1)).expect("刚才造过这条轨").clips[0].notes = notes.to_vec();
+        (project, at(TrackId(1), ClipId(10)))
+    }
+
+    fn note(at: i64, length: i64) -> Note {
+        Note {
+            at: Tick(at),
+            key: 60,
+            velocity: 100,
+            length: Tick(length),
+        }
+    }
+
+    #[test]
+    fn split_moves_whole_notes_to_the_right_half() {
+        let (mut project, clip) =
+            project_with_notes(&[note(0, 480), note(1920, 480), note(2400, 480)]);
+
+        split_clip(&mut project, clip, Tick(1920), ClipId(11)).unwrap();
+
+        let left = project.clip(clip).unwrap();
+        let right = project
+            .clip(ClipRef {
+                track: clip.track,
+                clip: ClipId(11),
+            })
+            .unwrap();
+        assert_eq!(left.notes, vec![note(0, 480)], "切点左边的整只音符不动");
+        assert_eq!(
+            right.notes,
+            vec![note(0, 480), note(480, 480)],
+            "右边的音符位置相对新片段起点重算"
+        );
+    }
+
+    #[test]
+    fn split_cuts_crossing_note_into_two() {
+        let (mut project, clip) = project_with_notes(&[note(1440, 960)]);
+        let whole = 960;
+
+        split_clip(&mut project, clip, Tick(1920), ClipId(11)).unwrap();
+
+        let left = project.clip(clip).unwrap();
+        let right = project
+            .clip(ClipRef {
+                track: clip.track,
+                clip: ClipId(11),
+            })
+            .unwrap();
+        assert_eq!(left.notes, vec![note(1440, 480)], "跨界音符左半收到切点");
+        assert_eq!(right.notes, vec![note(0, 480)], "右半从新片段起点开始");
+        assert_eq!(
+            left.notes[0].length.0 + right.notes[0].length.0,
+            whole,
+            "跨界的音符拆完总长不变，接缝听不出来"
+        );
+    }
+
+    #[test]
+    fn split_rejects_tick_outside_clip() {
+        let (mut project, clip) = project_with_notes(&[note(0, 480)]);
+        let before = project.clone();
+
+        for cut in [Tick(0), Tick(3840), Tick(9999)] {
+            assert_eq!(
+                split_clip(&mut project, clip, cut, ClipId(11)).unwrap_err(),
+                EditError::SplitOutsideClip { at: clip, cut },
+                "切在边上或外面都不行（{cut:?}）"
+            );
+            assert_eq!(project, before, "拒绝时不能改工程");
+        }
+    }
+
+    #[test]
+    fn split_ids_are_unique() {
+        let (mut project, clip) = project_with_notes(&[]);
+        // 右块想用已经存在的 ID：音频层按 ID 索引会撞车。
+        let before = project.clone();
+        assert_eq!(
+            split_clip(&mut project, clip, Tick(1920), ClipId(10)).unwrap_err(),
+            EditError::DuplicateClipId(ClipId(10))
+        );
+        assert_eq!(project, before);
+
+        // 正常拆分之后，工程里每块片段的 ID 仍然唯一。
+        split_clip(&mut project, clip, Tick(1920), ClipId(11)).unwrap();
+        let ids: Vec<ClipId> = project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.id)
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort_by_key(|id| id.0);
+        unique.dedup();
+        assert_eq!(ids.len(), unique.len(), "拆分不能制造重复 ID");
+    }
+
+    #[test]
+    fn split_reports_left_and_right_ids() {
+        let (mut project, clip) = project_with_notes(&[note(0, 480)]);
+        let original = project.clip(clip).unwrap().clone();
+
+        let changes = split_clip(&mut project, clip, Tick(1920), ClipId(11)).unwrap();
+
+        let right = ClipRef {
+            track: clip.track,
+            clip: ClipId(11),
+        };
+        assert_eq!(
+            changes.clips,
+            vec![ClipChange::Split {
+                source: clip,
+                left: clip,
+                right
+            }]
+        );
+        // 报的两块都得真的在工程里，而且首尾相接铺满原来的区间。
+        let left = project.clip(clip).unwrap();
+        let right_clip = project.clip(right).unwrap();
+        assert_eq!(left.id, original.id, "左块保留原 ID：撤销/引用都还指它");
+        assert_eq!(left.start, original.start);
+        assert_eq!(left.length, Tick(1920));
+        assert_eq!(right_clip.start, Tick(1920));
+        assert_eq!(right_clip.end(), original.end());
+        assert_eq!(left.end(), right_clip.start, "两块首尾相接，不留空也不叠");
+        assert_eq!(project.track(clip.track).unwrap().clips.len(), 2);
+    }
+
+    #[test]
+    fn snapped_cut_rounds_to_the_grid_and_stays_inside() {
+        let mut clip = Clip::new(ClipId(10), "c", Tick::ZERO, Tick(3840));
+        let grid = Tick(240); // 1/16
+
+        assert_eq!(snapped_cut(&clip, Tick(1000), grid), Some(Tick(960)));
+        assert_eq!(snapped_cut(&clip, Tick(1100), grid), Some(Tick(1200)));
+        assert_eq!(snapped_cut(&clip, Tick(-500), grid), None, "片段左边不行");
+        assert_eq!(snapped_cut(&clip, Tick(4000), grid), None, "片段右边不行");
+        assert_eq!(
+            snapped_cut(&clip, Tick(3840), grid),
+            None,
+            "正好切在末尾不算"
+        );
+
+        // 片段自己不在网格线上时，按「片段里的第 n 格」吸附，而不是按时间轴原点。
+        clip.start = Tick(100);
+        clip.length = Tick(3840);
+        assert_eq!(snapped_cut(&clip, Tick(350), grid), Some(Tick(340)));
     }
 }

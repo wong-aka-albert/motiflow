@@ -126,6 +126,27 @@ pub fn delete_track(p: &mut Project, id: TrackId) -> Result<ChangeSet, EditError
     })
 }
 
+/// 把一条轨道挪到第 `to` 个位置（按**挪完之后**的顺序算，越界夹到最后一位）。
+///
+/// 引用层一个都不用改：选中轨、编辑片段、arm、录音目标全是 ID，重排只是换了
+/// `Vec` 位置。要跟着动的只有两样——`meters.tracks` 的重排（UI 侧）和音频重建
+/// （混音顺序变了，调度表按新顺序生成）。
+pub fn move_track(p: &mut Project, id: TrackId, to: usize) -> Result<ChangeSet, EditError> {
+    let Some(from) = p.track_index(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    let to = to.min(p.tracks.len().saturating_sub(1));
+    if from == to {
+        return Ok(ChangeSet::default());
+    }
+    let track = p.tracks.remove(from);
+    p.tracks.insert(to, track);
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::Reordered { id }],
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +241,80 @@ mod tests {
             EditError::TrackMissing(TrackId(9))
         );
         assert_eq!(project, before);
+    }
+
+    // ---------------------------------------------------------- 排序
+
+    fn three_tracks() -> Project {
+        let mut project = project_with(TrackId(1), &[ClipId(10), ClipId(11)]);
+        project.tracks.push(track_with_clips(2, &[20]));
+        project.tracks.push(track_with_clips(3, &[30]));
+        project
+    }
+
+    fn order(project: &Project) -> Vec<u64> {
+        project.tracks.iter().map(|track| track.id.0).collect()
+    }
+
+    #[test]
+    fn move_track_reorders_and_reports_the_id() {
+        let mut project = three_tracks();
+
+        let changes = move_track(&mut project, TrackId(1), 2).unwrap();
+
+        assert_eq!(order(&project), vec![2, 3, 1], "挪到最后一位");
+        assert_eq!(
+            changes.tracks,
+            vec![TrackChange::Reordered { id: TrackId(1) }]
+        );
+        assert!(changes.clips.is_empty(), "片段跟着轨道走，不单独报");
+    }
+
+    #[test]
+    fn move_track_clamps_to_the_last_position() {
+        let mut project = three_tracks();
+        move_track(&mut project, TrackId(2), 99).unwrap();
+        assert_eq!(order(&project), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn moving_a_track_to_its_own_position_is_a_noop() {
+        let mut project = three_tracks();
+        let before = project.clone();
+
+        let changes = move_track(&mut project, TrackId(2), 1).unwrap();
+
+        assert!(changes.is_empty(), "位置没变不该占一层撤销");
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn move_track_of_a_missing_track_errors() {
+        let mut project = three_tracks();
+        let before = project.clone();
+        assert_eq!(
+            move_track(&mut project, TrackId(9), 0).unwrap_err(),
+            EditError::TrackMissing(TrackId(9))
+        );
+        assert_eq!(project, before);
+    }
+
+    /// 重排之后每块片段仍然能按 `(track_id, clip_id)` 解析到——引用层不用改，
+    /// 这正是 A 阶段把下标换成 ID 的红利。
+    #[test]
+    fn clips_still_resolve_after_a_reorder() {
+        let mut project = three_tracks();
+
+        move_track(&mut project, TrackId(3), 0).unwrap();
+
+        for id in [ClipId(10), ClipId(20), ClipId(30)] {
+            let at = crate::edit::clips::find_clip_id(&project, id).expect("片段还在");
+            assert_eq!(
+                project.clip_index(at).map(|(track, _)| track),
+                project.track_index(at.track),
+                "解析出来的轨道位置和工程里一致"
+            );
+        }
     }
 
     #[test]
