@@ -23,17 +23,38 @@ pub fn project_bars(project: &core::Project) -> usize {
     bars_for_ticks(project, project.length).max(1)
 }
 
-/// 工程里最靠右的内容在第几小节结束（片段 / 段落 / 和弦都算）。
-///
-/// 缩小工程长度之后，越界内容仍然要画出来——编排区的时间轴按
-/// `project_bars.max(content_bars)` 铺，才能看见「范围外」那块。
-pub fn content_bars(project: &core::Project) -> usize {
+/// 片段内容最靠右在第几小节结束。**不算段落/和弦**：
+/// 段落长度是从工程长度推出来的（缩小后会变陈旧），不能拿它反向撑长度。
+pub fn clip_content_bars(project: &core::Project) -> usize {
     let mut end = 0i64;
     for track in &project.tracks {
         for clip in &track.clips {
             end = end.max(clip.start.0 + clip.length.0);
         }
     }
+    bars_for_ticks(project, Tick(end))
+}
+
+/// 拖动片段时工程长度取多少小节。
+///
+/// - `base_bars` = 本次自动延长之前的长度（`None` = 用户手动设过长度）；
+/// - 有基准：内容缩回基准以内就回到基准，否则跟内容末尾走；
+/// - 没基准：只增不减，免得把用户显式设的 16 小节缩掉。
+pub fn drag_length_bars(current: usize, content: usize, base_bars: Option<usize>) -> usize {
+    let next = match base_bars {
+        Some(base) if content <= base => base,
+        Some(_) => content,
+        None => current.max(content),
+    };
+    next.clamp(1, arranger_core::project::MAX_PROJECT_BARS as usize)
+}
+
+/// 工程里最靠右的内容在第几小节结束（片段 / 段落 / 和弦都算）。
+///
+/// 缩小工程长度之后，越界内容仍然要画出来——编排区的时间轴按
+/// `project_bars.max(content_bars)` 铺，才能看见「范围外」那块。
+pub fn content_bars(project: &core::Project) -> usize {
+    let mut end = clip_content_bars(project) as i64 * bar_ticks(project);
     for section in &project.sections {
         end = end.max(section.start.0 + section.length.0);
     }
@@ -458,5 +479,15 @@ mod tests {
             view_bars(&project) >= 8,
             "缩小长度后，编排区仍要铺到内容末尾"
         );
+    }
+
+    #[test]
+    fn drag_length_returns_to_the_base_but_never_shrinks_explicit_length() {
+        // 自动延长过（基准 10）：拖出去变长，拖回来回到 10。
+        assert_eq!(drag_length_bars(10, 12, Some(10)), 12);
+        assert_eq!(drag_length_bars(12, 6, Some(10)), 10);
+        // 用户手动设的长度没有被自动缩掉的道理。
+        assert_eq!(drag_length_bars(10, 8, None), 10);
+        assert_eq!(drag_length_bars(10, 12, None), 12);
     }
 }

@@ -788,7 +788,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     start_pointer: ptr,
                     start_bar: (clip.start.0 / bar_ticks).max(0) as usize,
                     start_len: (clip.length.0 / bar_ticks).max(1) as usize,
-                    start_project_len: data::project_bars(app.project()),
                     changed: false,
                 });
             }
@@ -800,6 +799,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
+                let base = app.auto_extend_base;
+                let before_len = app.project().length;
                 let mut outcome = None;
                 app.write_project(|project| {
                     let Some(clip) = project
@@ -842,13 +843,18 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     clip.start = Tick(new_start_bar * bar_ticks);
                     clip.length = Tick(new_len * bar_ticks);
-                    // 自动延长：候选结尾超出工程长度就撑到结尾（按小节取整）。
-                    // 以按下时的长度为基准，所以拖回原位长度自然恢复；
-                    // 整段都在手势事务里，松手只记一层撤销。
-                    let needed = (new_start_bar + new_len)
-                        .max(drag.start_project_len as i64)
-                        .clamp(1, core::MAX_PROJECT_BARS);
-                    project.length = Tick(needed * bar_ticks);
+                    // 工程长度 = 片段内容末尾（按小节取整）。自动延长过就记住延长前的
+                    // 长度，拖回范围内自动缩回去；用户手动设的长度（base = None）
+                    // 只增不减。
+                    let content = data::clip_content_bars(project);
+                    let length_bars = data::drag_length_bars(
+                        data::project_bars(project),
+                        content,
+                        base.map(|t| (t.0 / bar_ticks).max(1) as usize),
+                    ) as i64;
+                    // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会
+                    // 停在旧循环上（实机：延长到 12 小节，播放还在 10 小节回绕）。
+                    project.set_length(Tick(length_bars * bar_ticks));
                     outcome = Some((new_start_bar, new_len, rebase));
                 });
                 if let Some((new_start_bar, new_len, rebase)) = outcome
@@ -863,6 +869,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                         current.start_bar = new_start_bar.max(0) as usize;
                         current.start_len = new_len.max(1) as usize;
                     }
+                }
+                // 第一次撑出原长度时记下基准；缩回去之后清掉。
+                if let Some(base) = base {
+                    if app.project().length <= base {
+                        app.auto_extend_base = None;
+                    }
+                } else if app.project().length > before_len {
+                    app.auto_extend_base = Some(before_len);
                 }
             }
             if !recording_clip
