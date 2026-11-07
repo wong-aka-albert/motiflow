@@ -48,7 +48,10 @@
   播放中改速度/拍号走原子量，在音频线程块边界生效，不重载音源。
 - 调性目前只保存/显示，不参与调度；卷帘音阶高亮是后续工作。
 - UI 仍不是完整产品：采样率选择、MIDI 输入并入设置、浏览器搜索/拖拽/轨道树、
-  调性音阶高亮未接；工程长度/拆分/跨轨/轨道排序见 `docs/BASELINE_PLAN.md`。
+  调性音阶高亮未接；片段拆分/跨轨/轨道排序见 `docs/BASELINE_PLAN.md`。
+- 工程长度（P1）与片段边界/重叠（P2）已完成：长度字段非破坏（缩短不动数据，
+  范围外虚线灰显）；拖动自动延长只增不减；**片段边界就是播放边界**，
+  同轨禁止重叠——拖动是「挡住」（停在最后合法位置 + 红框），粘贴/录音落点被占直接拒绝。
 
 ## 1. 分层与硬约束
 
@@ -120,6 +123,9 @@
   UI 只传意图。画音符/录音落 clip 已经走 `edit::notes::insert_notes`、
   `edit::clips::add_clip` / `replace_notes`——别再退回 UI 里手写 `push`
   （`tests/architecture.rs` 会失败）。
+- **片段重叠只有一条判定**：`Track::clip_overlapping(start, end, ignore)`（半开区间，
+  首尾相接不算）。粘贴/再制走 `edit::clips::add_clip`，拖动走 `ui::arrange::apply_clip_drag`，
+  录音落点走 `start_recording` + `clamp_to_next_clip`；不要再各写一份区间比较。
 - 音频设备、SFZ 路径、MIDI 输入必须能在设置/浏览器里选，不能写死。
 
 ## 5. 依赖与许可

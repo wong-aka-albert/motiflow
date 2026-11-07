@@ -17,6 +17,21 @@ pub fn add_clip(
     if find_clip_id(p, clip.id).is_some() {
         return Err(EditError::DuplicateClipId(clip.id));
     }
+    // 同一轨上叠两块片段 = 两套音符同时响，这不是「更热闹」，是坏数据。
+    // 首尾相接不算重叠（半开区间），判定只有 `Track::clip_overlapping` 一份。
+    {
+        let track_ref = p.track(track).expect("上面刚查过轨道存在");
+        if let Some(other) = track_ref.clip_overlapping(clip.start, clip.end(), None) {
+            let bar_ticks = p.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+            return Err(EditError::ClipOverlap {
+                bar: clip.start.0.div_euclid(bar_ticks) + 1,
+                name: track_ref
+                    .clip(other)
+                    .map(|existing| existing.name.clone())
+                    .unwrap_or_default(),
+            });
+        }
+    }
     let at = ClipRef {
         track,
         clip: clip.id,
@@ -102,6 +117,40 @@ mod tests {
         assert_eq!(added, at(TrackId(1), ClipId(11)));
         assert_eq!(changes.clips, vec![ClipChange::Added { at: added }]);
         assert_eq!(project.track(TrackId(1)).unwrap().clips.len(), 2);
+    }
+
+    #[test]
+    fn add_rejects_a_clip_that_overlaps_an_existing_one() {
+        // 已有的那块是 [0, 1) 小节。
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let before = project.clone();
+
+        let err = add_clip(
+            &mut project,
+            TrackId(1),
+            Clip::new(ClipId(11), "new", Tick(960), Tick(3840)),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            EditError::ClipOverlap {
+                bar: 1,
+                name: "c".to_owned()
+            }
+        );
+        assert_eq!(project, before, "拒绝时不能改工程");
+        assert_eq!(err.to_string(), "第 1 小节已有「c」，先删掉它或换个位置");
+
+        // 首尾相接（贴住下一小节）不算重叠。
+        assert!(
+            add_clip(
+                &mut project,
+                TrackId(1),
+                Clip::new(ClipId(11), "new", Tick(3840), Tick(3840)),
+            )
+            .is_ok()
+        );
     }
 
     #[test]

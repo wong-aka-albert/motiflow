@@ -25,6 +25,10 @@
 - 段落/和弦条：双击就地改名（原名全选，Enter 或点外面提交、Esc 取消），右键菜单重命名/删除，按住按小节拖动；拖动后段落长度自动重算、和弦不会压到邻居；
 - 标尺下沿的循环括号可拖：两端把手改端点、中间整体平移，播放中改也立刻生效；
 - 在编排区拖片段/改长、`Ctrl+C/V` 复制粘贴、右键菜单/`Delete` 删除、加轨；
+- **片段边界就是播放边界**：拖短就只响前面那段，拖回来立刻恢复（数据一个 tick 都没删）；
+  拖到同轨别的片段身上会被挡住——停在最后合法位置、描边变红、光标变禁止符号；
+  粘贴和录音落点被占会直接拒绝并说明是哪一块占了；卷帘里不发声的音符压到 40% 透明，
+  标题报「N 个在片段外」；
 - 文件菜单新建/打开/保存/另存为（`.arranger` JSON），`Ctrl+N/O/S/Shift+S`；
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
@@ -48,7 +52,7 @@ cargo run -p arranger-app                          # 开窗口，看 UI demo
 cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p arranger-app -- --headless --device 1 --seconds 5
 cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 247 个测试（246 通过 / 1 ignored：core 37 / audio 41 / app 163 / architecture 5 / sfizz 1）
+cargo test --workspace                             # 273 个测试（272 通过 / 1 ignored：core 51 / audio 40 / app 175 / architecture 5 / sfizz 1）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -77,8 +81,8 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 - **目标不是像素 1:1**：浏览器和 egui 的字形、行高、抗锯齿不同，追求像素级会陷进
   永远调不完的字距。目标是「同款」：远看和 `design/autodemo.html` 一致，近看能认出是 egui 的实现。
 - **未做**：采样率选择（只显示不可选）、MIDI 输入并入设置面板、浏览器搜索/拖拽分配、
-  调性接卷帘音阶高亮、编排区多选/框选。工程长度可编辑、片段拆分、跨轨搬片段、
-  轨道排序也还没有——这些按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
+  调性接卷帘音阶高亮、编排区多选/框选。片段拆分、跨轨搬片段、轨道排序也还没有——
+  这些按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
 
 ## 分层
 

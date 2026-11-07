@@ -29,27 +29,33 @@ pub struct TrackEvents {
     pub events: Vec<TimedEvent>,
 }
 
-/// 把一轨的所有片段摊平成绝对时间事件，**按工程长度裁剪**。
+/// 把一轨的所有片段摊平成绝对时间事件，**按片段边界和工程长度裁剪**。
 ///
 /// - 音符号/力度做 MIDI 范围限制；
 /// - 零长度音符至少保留 1 tick；
-/// - 起点在工程长度之外的音符整只丢掉；跨过结尾的音符在结尾处 note-off；
-/// - 片段边界（`clip.length`）不在这里裁——那是 P2 的事。
+/// - 片段边界就是播放边界：起点在片段末尾（或之后）的音符不发声，尾巴越过
+///   片段末尾的裁到末尾——数据一个 tick 都不改，片段拖长就恢复；
+/// - 再按工程长度裁：起点在长度之外的整只丢掉，跨过结尾的在结尾处 note-off。
 pub fn flatten_track(track: &Track, length: Tick) -> Vec<TimedEvent> {
     let mut events = Vec::new();
     if length <= Tick::ZERO {
         return events;
     }
     for clip in &track.clips {
-        if clip.start >= length {
+        let clip_end = clip.end();
+        if clip.start >= length || clip_end <= clip.start {
             continue;
         }
         for note in &clip.notes {
-            let at = clip.start + note.at;
-            if at >= length {
+            // 负的 `at` 按 0 算（手改工程文件才会出现）。
+            let at = clip.start + Tick(note.at.0.max(0));
+            if at >= clip_end || at >= length {
                 continue;
             }
-            let end = (at + Tick(note.length.0.max(1))).min(length);
+            let end = (at + Tick(note.length.0.max(1))).min(clip_end).min(length);
+            if end <= at {
+                continue;
+            }
             let key = note.key;
             let velocity = note.velocity.clamp(1, 127);
             events.push(TimedEvent {
@@ -180,6 +186,71 @@ mod tests {
         assert_eq!(events[0].kind, EventKind::NoteOn);
         assert_eq!(events[1].at, Tick(7680), "跨过结尾的音符在结尾 note-off");
         assert_eq!(events[1].kind, EventKind::NoteOff);
+    }
+
+    #[test]
+    fn notes_outside_the_clip_are_silent() {
+        // 片段从 3840 起、长 4 小节：片段内坐标 4 小节处正好是片段末尾。
+        let track = track_with_notes(vec![Note {
+            at: Tick(4 * 3840),
+            key: 60,
+            velocity: 100,
+            length: Tick(960),
+        }]);
+        assert!(
+            flatten_track(&track, Tick(8 * 3840)).is_empty(),
+            "片段末尾及其之后的音符不发声（数据保留，拖长片段就回来）"
+        );
+    }
+
+    #[test]
+    fn note_tail_is_cut_at_the_clip_end() {
+        // 片段内坐标 3 小节起、长 2 小节：尾巴越过片段末尾，只能响到末尾。
+        let track = track_with_notes(vec![Note {
+            at: Tick(3 * 3840),
+            key: 60,
+            velocity: 100,
+            length: Tick(2 * 3840),
+        }]);
+        let events = flatten_track(&track, Tick(8 * 3840));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].at, Tick(3840 + 3 * 3840));
+        assert_eq!(events[0].kind, EventKind::NoteOn);
+        assert_eq!(events[1].at, Tick(3840 + 4 * 3840), "在片段末尾收尾");
+        assert_eq!(events[1].kind, EventKind::NoteOff);
+    }
+
+    #[test]
+    fn note_at_exact_clip_end_is_silent() {
+        // 片段内坐标就是 4 小节的那只：起点等于片段末尾 → 不发声。
+        let track = track_with_notes(vec![Note {
+            at: Tick(4 * 3840),
+            key: 64,
+            velocity: 100,
+            length: Tick(1),
+        }]);
+        assert!(flatten_track(&track, Tick(8 * 3840)).is_empty());
+        // 往后挪一个 tick 仍然在片段外，往前一个 tick 就出声。
+        let mut inside = track.clone();
+        inside.clips[0].notes[0].at = Tick(4 * 3840 - 1);
+        assert_eq!(flatten_track(&inside, Tick(8 * 3840)).len(), 2);
+    }
+
+    #[test]
+    fn out_of_range_clip_is_not_scheduled() {
+        // 工程长度 2 小节，片段整块在 4 小节之后。
+        let mut track = Track::new(TrackId(1), "Piano", Instrument::Unloaded);
+        let mut clip = Clip::new(ClipId(1), "later", Tick(4 * 3840), Tick(4 * 3840));
+        clip.notes.push(Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 100,
+            length: Tick(960),
+        });
+        track.clips.push(clip);
+        assert!(flatten_track(&track, Tick(2 * 3840)).is_empty());
+        // 长度改回 8 小节，它自然恢复。
+        assert_eq!(flatten_track(&track, Tick(8 * 3840)).len(), 2);
     }
 
     #[test]

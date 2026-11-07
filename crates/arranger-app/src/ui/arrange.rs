@@ -703,6 +703,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             let recording_clip = app.is_recording_clip(ti, ci);
             let clip_color = if recording_clip { REC } else { tcolor };
+            // 被挡住：描边变红加粗。片段停在最后合法位置，不画幻影——
+            // 幻影会让人以为「松手就能放那儿」。
+            let conflict = app
+                .clip_drag
+                .as_ref()
+                .is_some_and(|drag| drag.track == ti && drag.clip == ci && drag.conflict);
             let resp = ui.interact(
                 r_hit,
                 ui.scope_id().with(("clip", ti, ci)),
@@ -789,6 +795,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     start_bar: (clip.start.0 / bar_ticks).max(0) as usize,
                     start_len: (clip.length.0 / bar_ticks).max(1) as usize,
                     changed: false,
+                    conflict: false,
                 });
             }
             if !recording_clip
@@ -799,73 +806,33 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
-                let mut outcome = None;
-                app.write_project(|project| {
-                    let Some(clip) = project
-                        .tracks
-                        .get_mut(ti)
-                        .and_then(|track| track.clips.get_mut(ci))
-                    else {
-                        return;
-                    };
-                    let current_start_bar = (clip.start.0 / bar_ticks).max(0);
-                    let current_len = (clip.length.0 / bar_ticks).max(1);
-                    let (new_start_bar, new_len, rebase);
-                    match drag.mode {
-                        super::NoteDragMode::Move => {
-                            // 不再夹在工程长度里：拖出末尾就自动延长工程。
-                            let max_start = (core::MAX_PROJECT_BARS - current_len).max(0);
-                            let desired = drag.start_bar as i64 + delta;
-                            new_start_bar = desired.clamp(0, max_start);
-                            new_len = current_len;
-                            rebase = new_start_bar != desired;
-                        }
-                        super::NoteDragMode::ResizeStart => {
-                            // 左端：起点跟着走、右沿钉住，长度反着算。
-                            let (start, len) = resize_start_bars(
-                                drag.start_bar as i64,
-                                drag.start_len as i64,
-                                delta,
-                            );
-                            new_start_bar = start;
-                            new_len = len;
-                            rebase = start != drag.start_bar as i64 + delta;
-                        }
-                        super::NoteDragMode::ResizeEnd => {
-                            let max_len = (core::MAX_PROJECT_BARS - current_start_bar).max(1);
-                            let desired = drag.start_len as i64 + delta;
-                            new_len = desired.clamp(1, max_len);
-                            new_start_bar = current_start_bar;
-                            rebase = new_len != desired;
-                        }
-                    }
-                    clip.start = Tick(new_start_bar * bar_ticks);
-                    clip.length = Tick(new_len * bar_ticks);
-                    // 工程长度只由**正在拖的这一块**决定，而且**只增不减**：
-                    // - 拖回来的内容不往回缩（要缩短改长度字段）——缩回去等于替用户
-                    //   改一个他已经看见变过的数字；
-                    // - 别的片段落在范围外是用户手动缩短的结果，不该被一次无关的
-                    //   拖动又撑回来。
-                    let length_bars = data::drag_length_bars(
-                        data::project_bars(project),
-                        (new_start_bar + new_len).max(1) as usize,
-                    ) as i64;
-                    // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会
-                    // 停在旧循环上（实机：延长到 12 小节，播放还在 10 小节回绕）。
-                    project.set_length(Tick(length_bars * bar_ticks));
-                    outcome = Some((new_start_bar, new_len, rebase));
-                });
-                if let Some((new_start_bar, new_len, rebase)) = outcome
+                let outcome =
+                    app.write_project(|project| apply_clip_drag(project, &drag, delta, bar_ticks));
+                if let Some(outcome) = outcome
                     && let Some(current) = &mut app.clip_drag
                 {
-                    if new_start_bar != drag.start_bar as i64 || new_len != drag.start_len as i64 {
-                        current.changed = true;
+                    match outcome {
+                        DragOutcome::Applied {
+                            start_bar,
+                            len,
+                            rebase,
+                        } => {
+                            current.conflict = false;
+                            if start_bar != drag.start_bar as i64 || len != drag.start_len as i64 {
+                                current.changed = true;
+                            }
+                            // 边界反拖立即可动，不积累不可见位移。
+                            if rebase {
+                                current.start_pointer = ptr;
+                                current.start_bar = start_bar.max(0) as usize;
+                                current.start_len = len.max(1) as usize;
+                            }
+                        }
+                        // 挡住：不写、不 rebase（否则一点一点挪就穿过去了）。
+                        DragOutcome::Blocked => current.conflict = true,
                     }
-                    // 边界反拖立即可动，不积累不可见位移。
-                    if rebase {
-                        current.start_pointer = ptr;
-                        current.start_bar = new_start_bar.max(0) as usize;
-                        current.start_len = new_len.max(1) as usize;
+                    if current.conflict {
+                        ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
                     }
                 }
             }
@@ -891,7 +858,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             lane_p.rect_stroke(
                 r,
                 CornerRadius::same(4),
-                Stroke::new(1.0, clip_color),
+                Stroke::new(
+                    if conflict { 2.0 } else { 1.0 },
+                    if conflict { REC } else { clip_color },
+                ),
                 egui::StrokeKind::Inside,
             );
             lane_p.rect_filled(
@@ -1521,6 +1491,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         clip_len,
         clip_beats,
         clip_start_ticks,
+        clip_ticks,
         clip_id,
         notes,
     ) = {
@@ -1542,6 +1513,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .max(1.0) as usize,
             data::ticks_to_beats(clip.length),
             clip.start,
+            clip.length,
             clip.id.0,
             clip.notes.clone(),
         )
@@ -1601,8 +1573,20 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let meta_x = head.left() + 25.0 + title_w + 8.0;
     let velocity_right = xz_left - 12.0;
     let velocity_left = velocity_right - 116.0;
+    // 不发声的音符：起点已经在片段末尾之后，或者在工程长度之外。
+    // 数据都还在（拖长片段/工程就回来），但得说出来，不能静悄悄地哑掉。
+    let project_length = app.project().length;
+    let silent_notes = notes
+        .iter()
+        .filter(|note| note.at >= clip_ticks || clip_start_ticks + note.at >= project_length)
+        .count();
+    let silent_hint = if silent_notes > 0 {
+        format!("（{silent_notes} 个在片段外，不发声）")
+    } else {
+        String::new()
+    };
     let meta = format!(
-        "{} · 第 {}-{} 小节 · {:.0} 拍 · {} 个音符",
+        "{} · 第 {}-{} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
         track_name,
         clip_start + 1,
         clip_start + clip_len,
@@ -2068,7 +2052,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     };
 
     // 音符
-    let project_length = app.project().length;
     for (index, n) in notes.iter().enumerate() {
         let note_beat = data::ticks_to_beats(n.at);
         let note_len = data::ticks_to_beats(n.length);
@@ -2095,8 +2078,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         } else {
             track_color
         };
-        // 工程长度之外的音符不发声（schedule 层裁掉），这里压到 40% 提醒。
-        let color = if clip_start_ticks + n.at >= project_length {
+        // 不发声的音符压到 40%：越出片段边界（拖长片段就回来）或在工程长度之外。
+        let color = if n.at >= clip_ticks || clip_start_ticks + n.at >= project_length {
             alpha(color, 0.40)
         } else {
             color
@@ -2807,6 +2790,89 @@ fn resize_start_bars(start_bar: i64, len_bars: i64, delta: i64) -> (i64, i64) {
     (start, (right - start).max(1))
 }
 
+/// 拖动一帧的结果。`Blocked` = 候选位置跟同轨别的片段叠上了，**没写**。
+enum DragOutcome {
+    Applied {
+        start_bar: i64,
+        len: i64,
+        rebase: bool,
+    },
+    Blocked,
+}
+
+/// 把「手势起点 + 位移」算成候选位置并写进工程；跟同轨别的片段叠上就不写。
+///
+/// 候选值永远从手势快照重算（不在当前值上累加），所以被挡住之后往回拖能立刻出来，
+/// 也不会出现「一点一点挪就穿过去了」那种穿透——挡住的帧**不 rebase**。
+fn apply_clip_drag(
+    project: &mut core::Project,
+    drag: &super::ClipDrag,
+    delta: i64,
+    bar_ticks: i64,
+) -> DragOutcome {
+    let Some(track) = project.tracks.get(drag.track) else {
+        return DragOutcome::Blocked;
+    };
+    let Some(clip) = track.clips.get(drag.clip) else {
+        return DragOutcome::Blocked;
+    };
+    let clip_id = clip.id;
+    let current_start_bar = (clip.start.0 / bar_ticks).max(0);
+    let current_len = (clip.length.0 / bar_ticks).max(1);
+    let (new_start_bar, new_len, rebase) = match drag.mode {
+        super::NoteDragMode::Move => {
+            // 不夹在工程长度里：拖出末尾就自动延长工程。
+            let max_start = (core::MAX_PROJECT_BARS - current_len).max(0);
+            let desired = drag.start_bar as i64 + delta;
+            let start = desired.clamp(0, max_start);
+            (start, current_len, start != desired)
+        }
+        super::NoteDragMode::ResizeStart => {
+            // 左端：起点跟着走、右沿钉住，长度反着算。
+            let (start, len) =
+                resize_start_bars(drag.start_bar as i64, drag.start_len as i64, delta);
+            (start, len, start != drag.start_bar as i64 + delta)
+        }
+        super::NoteDragMode::ResizeEnd => {
+            let max_len = (core::MAX_PROJECT_BARS - current_start_bar).max(1);
+            let desired = drag.start_len as i64 + delta;
+            let len = desired.clamp(1, max_len);
+            (current_start_bar, len, len != desired)
+        }
+    };
+    let start = Tick(new_start_bar * bar_ticks);
+    let end = start + Tick(new_len * bar_ticks);
+    // 同轨禁止重叠：**挡住**而不是挤开邻居（P2 的出口方案 A）。
+    // 不写 = 工程里留着上一个合法位置，绘制和声音都用它。
+    if track.clip_overlapping(start, end, Some(clip_id)).is_some() {
+        return DragOutcome::Blocked;
+    }
+    if let Some(clip) = project
+        .tracks
+        .get_mut(drag.track)
+        .and_then(|track| track.clips.get_mut(drag.clip))
+    {
+        clip.start = start;
+        clip.length = Tick(new_len * bar_ticks);
+    }
+    // 工程长度只由**正在拖的这一块**决定，而且**只增不减**：
+    // - 拖回来的内容不往回缩（要缩短改长度字段）——缩回去等于替用户改一个
+    //   他已经看见变过的数字；
+    // - 别的片段落在范围外是用户手动缩短的结果，不该被一次无关的拖动撑回来。
+    let length_bars = data::drag_length_bars(
+        data::project_bars(project),
+        (new_start_bar + new_len).max(1) as usize,
+    ) as i64;
+    // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会停在旧循环上
+    // （实机：延长到 12 小节，播放还在 10 小节回绕）。
+    project.set_length(Tick(length_bars * bar_ticks));
+    DragOutcome::Applied {
+        start_bar: new_start_bar,
+        len: new_len,
+        rebase,
+    }
+}
+
 /// 横条（音符 / 片段）两端的抓边判定：`Some` 表示抓在端上要改长，
 /// `None` 表示抓在中间、整条挪。
 ///
@@ -2940,6 +3006,116 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一条轨，片段按 `(片段 id, 起始小节, 长度小节)` 摆好；工程长度 8 小节。
+    fn project_with_clips(spec: &[(u64, i64, i64)]) -> core::Project {
+        let mut project =
+            core::Project::new(120.0, arranger_core::time::TimeSignature::new(4, 4), 8);
+        project.tracks.push(core::Track::new(
+            core::TrackId(1),
+            "T",
+            core::Instrument::Unloaded,
+        ));
+        for (id, start_bar, len_bars) in spec {
+            // 片段走真正的入口，不自己 push（架构测试也盯着这一条）。
+            edit::clips::add_clip(
+                &mut project,
+                core::TrackId(1),
+                core::Clip::new(
+                    core::ClipId(*id),
+                    "c",
+                    Tick(start_bar * 4 * PPQ),
+                    Tick(len_bars * 4 * PPQ),
+                ),
+            )
+            .expect("测试用的片段互不重叠");
+        }
+        project
+    }
+
+    fn clip_drag(
+        clip: usize,
+        mode: super::super::NoteDragMode,
+        start_bar: usize,
+        start_len: usize,
+    ) -> super::super::ClipDrag {
+        super::super::ClipDrag {
+            track: 0,
+            clip,
+            mode,
+            start_pointer: pos2(0.0, 0.0),
+            start_bar,
+            start_len,
+            changed: false,
+            conflict: false,
+        }
+    }
+
+    #[test]
+    fn dragging_onto_a_neighbour_is_blocked_and_writes_nothing() {
+        let bar = 4 * PPQ;
+        let mut project = project_with_clips(&[(1, 0, 1), (2, 1, 1)]);
+        let before = project.tracks[0].clips[0].clone();
+        let drag = clip_drag(0, super::super::NoteDragMode::Move, 0, 1);
+
+        // 往右挪一小节：[0,1) → [1,2)，正好压在第二块身上。
+        let outcome = apply_clip_drag(&mut project, &drag, 1, bar);
+
+        assert!(matches!(outcome, DragOutcome::Blocked));
+        assert_eq!(project.tracks[0].clips[0], before, "挡住时一个 tick 都不写");
+        assert_eq!(data::project_bars(&project), 8, "挡住也不该顺手撑长工程");
+    }
+
+    #[test]
+    fn dragging_back_out_of_the_conflict_applies_again() {
+        let bar = 4 * PPQ;
+        let mut project = project_with_clips(&[(1, 0, 1), (2, 1, 1)]);
+        let drag = clip_drag(0, super::super::NoteDragMode::Move, 0, 1);
+
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 1, bar),
+            DragOutcome::Blocked
+        ));
+        // 候选值永远从手势起点重算：往回拖一帧就出来，不会卡死。
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 0, bar),
+            DragOutcome::Applied { .. }
+        ));
+    }
+
+    #[test]
+    fn touching_edges_are_not_a_conflict() {
+        let bar = 4 * PPQ;
+        let mut project = project_with_clips(&[(1, 0, 1), (2, 3, 1)]);
+        let drag = clip_drag(0, super::super::NoteDragMode::Move, 0, 1);
+
+        // [0,1) → [2,3)：右沿正好贴住第二块 [3,4) 的左沿，不算重叠。
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 2, bar),
+            DragOutcome::Applied { .. }
+        ));
+        assert_eq!(project.tracks[0].clips[0].start, Tick(2 * bar));
+    }
+
+    #[test]
+    fn resize_that_grows_into_the_neighbour_is_blocked() {
+        let bar = 4 * PPQ;
+        let mut project = project_with_clips(&[(1, 0, 1), (2, 2, 1)]);
+        let drag = clip_drag(0, super::super::NoteDragMode::ResizeEnd, 0, 1);
+
+        // 右端从 1 小节拉到 3 小节：会吃掉第二块。
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 2, bar),
+            DragOutcome::Blocked
+        ));
+        assert_eq!(project.tracks[0].clips[0].length, Tick(bar));
+        // 拉到 2 小节（正好贴住）可以。
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, 1, bar),
+            DragOutcome::Applied { .. }
+        ));
+        assert_eq!(project.tracks[0].clips[0].length, Tick(2 * bar));
+    }
 
     fn item(
         index: usize,

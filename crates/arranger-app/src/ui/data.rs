@@ -69,6 +69,22 @@ pub fn view_bars(project: &core::Project) -> usize {
     project_bars(project).max(content_bars(project))
 }
 
+/// 同轨互相叠着的片段**对**数。旧工程文件可能带着重叠（P2 之前没有这道检查），
+/// 打开时既不崩也不改数据，只如实报一个数：它们会同时发声。
+pub fn overlapping_clip_pairs(project: &core::Project) -> usize {
+    let mut count = 0;
+    for track in &project.tracks {
+        for (i, clip) in track.clips.iter().enumerate() {
+            for other in &track.clips[i + 1..] {
+                if clip.start < other.end() && other.start < clip.end() {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 fn bars_for_ticks(project: &core::Project, ticks: Tick) -> usize {
     let bar = bar_ticks(project);
     let ticks = ticks.0.max(0);
@@ -479,6 +495,23 @@ mod tests {
             view_bars(&project) >= 8,
             "缩小长度后，编排区仍要铺到内容末尾"
         );
+    }
+
+    #[test]
+    fn overlapping_clip_pairs_counts_pairs_and_ignores_touching_edges() {
+        let bar = 4 * PPQ;
+        let mut project = core::Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = core::Track::new(core::TrackId(1), "T", core::Instrument::Unloaded);
+        // 两块首尾相接：一处都不算。
+        track.clips = vec![
+            core::Clip::new(core::ClipId(1), "a", Tick::ZERO, Tick(bar)),
+            core::Clip::new(core::ClipId(2), "b", Tick(bar), Tick(bar)),
+        ];
+        project.tracks.push(track);
+        assert_eq!(overlapping_clip_pairs(&project), 0);
+        // 第二块往回挪半小节：一处重叠。
+        project.tracks[0].clips[1].start = Tick(bar / 2);
+        assert_eq!(overlapping_clip_pairs(&project), 1);
     }
 
     #[test]

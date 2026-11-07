@@ -125,6 +125,9 @@ pub struct ClipDrag {
     pub start_bar: usize,
     pub start_len: usize,
     pub changed: bool,
+    /// 这一帧的候选位置跟同轨别的片段叠上了：没写入，片段停在最后合法位置。
+    /// 绘制用它把描边画红（P2 的「挡住」反馈）。
+    pub conflict: bool,
 }
 
 /// 会丢弃当前未保存改动的操作。执行前先问「保存 / 放弃 / 取消」。
@@ -1538,6 +1541,8 @@ impl App {
             id,
             self.record_quantize_grid(),
         );
+        // 越录越长时可能撞上后面那块：长度夹住，不制造重叠。
+        let preview = clamp_to_next_clip(self.project(), ti, preview);
         let written = self
             .write_recording(|project| {
                 let Some(clip) = project
@@ -1758,6 +1763,25 @@ impl App {
                     .max(1),
             )
         };
+        // 落点那一小节要是已经被占了，这段录音没地方放：直接拒绝，并说清是谁占的。
+        // 覆盖录音（削掉旧片段一段）要定义削哪段、撤销怎么合并，MVP 不做。
+        {
+            let start = Tick(position.0.div_euclid(bar_ticks) * bar_ticks);
+            if let Some(track) = self.project().tracks.get(index)
+                && let Some(other) = track.clip_overlapping(start, start + Tick(bar_ticks), None)
+            {
+                let bar = start.0.div_euclid(bar_ticks) + 1;
+                let name = track
+                    .clip(other)
+                    .map(|clip| clip.name.clone())
+                    .unwrap_or_default();
+                self.status_hint = format!("第 {bar} 小节已有「{name}」，先删掉它或换一轨");
+                trace::trace(format!(
+                    "record: start 被拒（第 {bar} 小节被「{name}」占用）"
+                ));
+                return;
+            }
+        }
         // 录音从按下到停止是一整个事务：中途不压撤销，停止时才有结论。
         // 空录音直接在停止时取消掉——工程回到原点，标题里的星号也不会闪。
         let Some(txn) = self.session.begin(&self.refs) else {
@@ -1783,18 +1807,22 @@ impl App {
             length: Tick(bar_ticks),
             notes: Vec::new(),
         };
-        let placed = self
-            .write_recording(move |project| {
-                edit::clips::add_clip(project, track_id, clip)
-                    .ok()
-                    .map(|(at, _)| at)
-            })
-            .flatten();
-        let Some(clip_ref) = placed else {
-            // 目标轨在 armed 之后消失：整段事务作废，别留下半套状态。
-            self.finish_recording_txn(false);
-            self.status_hint = "录音目标轨已不存在".to_owned();
-            return;
+        let placed = self.write_recording(move |project| {
+            edit::clips::add_clip(project, track_id, clip).map(|(at, _)| at)
+        });
+        let clip_ref = match placed {
+            Some(Ok(clip_ref)) => clip_ref,
+            // 目标轨在 armed 之后消失 / 位置被占：整段事务作废，别留下半套状态。
+            Some(Err(err)) => {
+                self.finish_recording_txn(false);
+                self.status_hint = err.to_string();
+                return;
+            }
+            None => {
+                self.finish_recording_txn(false);
+                self.status_hint = "录音目标轨已不存在".to_owned();
+                return;
+            }
         };
         let clip_index = self
             .project()
@@ -1896,6 +1924,8 @@ impl App {
             clip_id,
             self.record_quantize_grid(),
         );
+        // 同一轨后面还有一块：录音长度夹到它的起点，别叠上去。
+        let clip = clamp_to_next_clip(self.project(), index, clip);
         trace::trace(format!(
             "record: stop · events={} · notes={} · preview={preview_index:?} · start={:?} · stop_at={stop_at:?}",
             events.len(),
@@ -2458,7 +2488,17 @@ impl App {
                 let path = storage::absolute(path);
                 self.replace_project(Some(path.clone()));
                 self.recent = storage::remember_recent(&path);
-                self.status_hint = format!("已打开：{}", path.display());
+                // 旧工程可能带着同轨重叠（P2 之前随手拖出来的）：
+                // 不崩、不偷偷改数据，如实报数量，让人自己去拆开。
+                let overlaps = data::overlapping_clip_pairs(self.project());
+                self.status_hint = if overlaps > 0 {
+                    format!(
+                        "已打开：{} · 有 {overlaps} 处片段重叠，会同时发声",
+                        path.display()
+                    )
+                } else {
+                    format!("已打开：{}", path.display())
+                };
                 true
             }
             Err(err) => {
@@ -3634,6 +3674,31 @@ fn recording_clip_from_events(
         length: Tick(len_bars as i64 * bar_ticks),
         notes: clip_notes,
     }
+}
+
+/// 录音片段不能盖住同一轨后面的那块：长度夹到它的起点（P2：同轨禁止重叠）。
+///
+/// 被夹掉的音符留在数据里（卷帘里 40% 淡显、不发声），把片段拖长就回来——
+/// 和「音符越出片段边界」是同一条规则，不是另一种裁剪。
+fn clamp_to_next_clip(
+    project: &core::Project,
+    track_index: usize,
+    mut clip: core::Clip,
+) -> core::Clip {
+    let next_start = project.tracks.get(track_index).and_then(|track| {
+        track
+            .clips
+            .iter()
+            .filter(|other| other.id != clip.id && other.start > clip.start)
+            .map(|other| other.start)
+            .min()
+    });
+    if let Some(next_start) = next_start
+        && next_start < clip.start + clip.length
+    {
+        clip.length = (next_start - clip.start).max(Tick(1));
+    }
+    clip
 }
 
 fn pair_recorded_notes(events: &[RecordedEvent], stop_at: Tick) -> Vec<RecordedNote> {

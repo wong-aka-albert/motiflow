@@ -715,6 +715,9 @@ impl Track {
 `ResizeStart/End`、录音开始（arm 轨播放头所在小节被占 → 拒绝并提示）、跨轨拖（目标轨）。
 拆分天然不重叠，不查。
 
+录音还有第二处：录着录着越拉越长会撞上后面那块 → 预览和收尾的长度都**夹到下一块的起点**
+（`clamp_to_next_clip`），不制造重叠；被夹掉的音符留在数据里，把片段拖长就回来。
+
 **录音为什么选「拒绝」**：覆盖要定义「旧片段被削掉哪段、撤销怎么合并」，MVP 阶段边界太多；
 状态栏给可操作提示（「第 5 小节已有「Bass 1」，先删除或换一轨」）。take/overdub 留给正式录音。
 
@@ -747,7 +750,13 @@ core：`notes_outside_clip_are_silent`、`note_tail_is_cut_at_clip_end`、`note_
 `overlap_detection_ignores_touching_edges`、`overlap_detection_skips_the_ignored_clip`、
 `out_of_range_clip_is_not_scheduled`。
 
-app：`place_clip_rejects_overlap`、`overlapping_move_keeps_last_valid_preview`、`overlapping_move_produces_no_history`。
+app：`add_rejects_a_clip_that_overlaps_an_existing_one`（`edit/clips.rs`）、
+`dragging_onto_a_neighbour_is_blocked_and_writes_nothing`、`dragging_back_out_of_the_conflict_applies_again`、
+`touching_edges_are_not_a_conflict`、`resize_that_grows_into_the_neighbour_is_blocked`（`ui/arrange.rs`，
+直接测 `apply_clip_drag` 这个纯函数）。
+
+> 「松手无变化不占撤销层」不在单测里：拖动走 egui 手势，本仓库没有驱动 UI 的测试台。
+> 逻辑上由 `Session::commit` 在没有任何写入时返回 `false` 保证（`commit_gesture` 据此跳过重建）。
 
 ### 2.6 实机验收
 
@@ -1013,8 +1022,8 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | A 引用 ID 化 | ✅ 已完成 | 2026-11-03 | 编辑目标/选中轨/录音目标全部 ID 化；`armed_track` 改为现查 `Track::armed`；撤销连引用一起还原 |
 | B Session/ChangeSet | ✅ 已完成 | 2026-11-07 | `Session` / `ChangeSet` / `Commit` / `edit/*` / `audio_controller::plan` 已落地。**偏差**：没建 `editor.rs` / `ProjectEditor`，写入口是 `Session::apply` + `App` 的手势方法（复核接受）。2026-11-07 收口：`rebuild_audio` 删除、`Engine::new` 单点、UI 写工程归零，由 `tests/architecture.rs` 固定 |
 | C 手势事务 | ✅ 已完成 | 2026-11-07 | 事务 + `Txn` 句柄，手势/录音互斥；`review.md` 5.1 的低优先级残留未修（中键释放会提前结束 egui drag） |
-| P1 工程长度 | ⬜ 未开始 | | 非破坏；`ChangeSet.project_length` 与音频分支已预留，缺编辑函数 + UI 入口 |
-| P2 片段边界/重叠 | ⬜ 未开始 | | 挤开邻居可砍 |
+| P1 工程长度 | ✅ 已完成 | 2026-11-07 | 非破坏：缩短不动数据、范围外虚线灰显、状态栏计数；长度字段 + 循环求交；拖动自动延长**只增不减**（见 devlog 当日修正） |
+| P2 片段边界/重叠 | ✅ 已完成 | 2026-11-07 | 播放按片段窗口裁剪；同轨禁止重叠走「挡住」（方案 A）：拖动停在最后合法位置 + 红框 + `NotAllowed`，粘贴/录音落点被占直接拒绝；录音越录越长夹到下一块起点；卷帘 40% 淡显 + 计数。**未做**：挤开邻居（本来就可砍） |
 | P3 拆分/跨轨/排序 | ⬜ 未开始 | | |
 | P4 卷帘手感 | ⬜ 未开始 | | 试听在音频侧 |
 | P5 音源与设置 | ⬜ 未开始 | | |

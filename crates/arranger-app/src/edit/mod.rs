@@ -139,6 +139,11 @@ pub enum EditError {
     },
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
+    /// 这一小节已经有一块片段了（同一轨同时只该有一块在响）。
+    ClipOverlap {
+        bar: i64,
+        name: String,
+    },
     DuplicateTrackId(TrackId),
     /// 速度不是有限数（NaN / inf）。
     InvalidTempo,
@@ -170,6 +175,9 @@ impl fmt::Display for EditError {
                 at.track.0, at.clip.0
             ),
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
+            Self::ClipOverlap { bar, name } => {
+                write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")
+            }
             Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
             Self::InvalidTempo => write!(f, "速度必须是有限数"),
             Self::InvalidTimeSignature => write!(f, "拍号不合法"),

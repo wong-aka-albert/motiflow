@@ -152,6 +152,29 @@ impl Track {
     pub fn clip_mut(&mut self, id: ClipId) -> Option<&mut Clip> {
         self.clips.iter_mut().find(|clip| clip.id == id)
     }
+
+    /// 与 `[start, end)` 重叠的片段（返回它的 ID）。`ignore` 排除拖动中的自己。
+    ///
+    /// **半开区间**：首尾相接不算重叠——两块片段紧挨着是正常排布，不是冲突。
+    /// 空区间（`end <= start`）不跟任何东西冲突。
+    ///
+    /// 这一条是「同一轨上同时只该有一块片段在响」的唯一判定，
+    /// 粘贴、拖动、录音都问它，不要各自写一遍。
+    pub fn clip_overlapping(
+        &self,
+        start: Tick,
+        end: Tick,
+        ignore: Option<ClipId>,
+    ) -> Option<ClipId> {
+        if end <= start {
+            return None;
+        }
+        self.clips
+            .iter()
+            .filter(|clip| Some(clip.id) != ignore)
+            .find(|clip| clip.start < end && start < clip.end())
+            .map(|clip| clip.id)
+    }
 }
 
 /// 段落标记。只用于编排区，不参与调度。
@@ -886,6 +909,54 @@ mod tests {
         ));
         project.tracks.push(track);
         project
+    }
+
+    #[test]
+    fn overlap_detection_ignores_touching_edges() {
+        let bar = 4 * crate::time::PPQ;
+        let mut project = project_with_clip(0, 2); // [0, 2)
+        project.tracks[0]
+            .clips
+            .push(Clip::new(ClipId(2), "next", Tick(2 * bar), Tick(2 * bar))); // [2, 4)
+        let track = &project.tracks[0];
+
+        assert_eq!(
+            track.clip_overlapping(Tick(2 * bar), Tick(3 * bar), None),
+            Some(ClipId(2)),
+            "首尾相接不算重叠，但确实压到了后面那块"
+        );
+        assert_eq!(
+            track.clip_overlapping(Tick(4 * bar), Tick(5 * bar), None),
+            None,
+            "两块后面 [4, 5) 谁也不碰"
+        );
+        assert_eq!(
+            track.clip_overlapping(Tick(3 * bar), Tick(3 * bar), None),
+            None,
+            "空区间不跟任何东西冲突"
+        );
+        assert_eq!(
+            track.clip_overlapping(Tick::ZERO, Tick(bar / 2), None),
+            Some(ClipId(1))
+        );
+    }
+
+    #[test]
+    fn overlap_detection_skips_the_ignored_clip() {
+        let bar = 4 * crate::time::PPQ;
+        let project = project_with_clip(0, 2);
+        let track = &project.tracks[0];
+
+        // 只在原地改长：忽略自己就谁都不碰。
+        assert_eq!(
+            track.clip_overlapping(Tick::ZERO, Tick(2 * bar), Some(ClipId(1))),
+            None
+        );
+        // 不忽略就是自己。
+        assert_eq!(
+            track.clip_overlapping(Tick::ZERO, Tick(2 * bar), None),
+            Some(ClipId(1))
+        );
     }
 
     #[test]
