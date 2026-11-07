@@ -2018,13 +2018,23 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bar_px = 4.0 * app.editor_zoom_x;
     // 片段起点在小节里的相位，换成像素：所有小节线整体右移这么多。
     let phase_px = clip_phase_beats(clip_start_ticks, bar_ticks) * app.editor_zoom_x;
-    let first_bar = if bar_px > 0.5 {
+    // 缩得很小时线会密到糊成一片：看不清，还白烧 GPU——一帧上万条线段会把
+    // egui 的顶点缓冲顶爆（实机里就这么崩过一次：index count 83622）。
+    // 两条下限：小节线 2px 以下不画，标签 26px 以上才写字。
+    let draw_bars = bar_px >= 2.0;
+    let draw_labels = bar_px >= 26.0;
+    let draw_beats = app.editor_zoom_x >= 4.0;
+    let first_bar = if draw_bars {
         ((scroll_x + phase_px) / bar_px).floor() as i32 - 1
     } else {
         0
     };
-    let last_bar = (first_bar as f32 + grid.width() / bar_px.max(1.0) + 2.0).ceil() as i32;
-    if bar_px > 0.5 {
+    let last_bar = if draw_bars {
+        first_bar + (grid.width() / bar_px + 2.0).ceil() as i32
+    } else {
+        -1
+    };
+    if draw_bars {
         for local_bar in first_bar..=last_bar {
             let x = grid.left()
                 + bar_line_beats(clip_start_ticks, bar_ticks, local_bar) * app.editor_zoom_x
@@ -2038,7 +2048,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             );
             // 标号是**工程里**的小节号：片段起点不在小节线上时，第一条线可能是上一小节。
             let label = clip_start_bar + local_bar as i64 + 1;
-            if label >= 1 {
+            if draw_labels && label >= 1 {
                 text(
                     &timeline_p,
                     pos2(x + 4.0, timeline.top() + 4.0),
@@ -2051,6 +2061,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             }
             // 小节内的拍线。
             for beat in 1..4 {
+                if !draw_beats {
+                    break;
+                }
                 let bx = x + beat as f32 * app.editor_zoom_x;
                 if bx <= grid.left() || bx >= grid.right() {
                     continue;
@@ -2158,7 +2171,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 任意吸附点上），所以整个网格右移 `phase_px`；小节线用亮色单独画一遍，
     // 位置和上面时间轴的标号一一对应。
     let eighth_px = app.editor_zoom_x / 2.0;
-    if eighth_px > 0.5 {
+    if eighth_px >= 4.0 {
         let first_eighth = ((scroll_x + phase_px) / eighth_px).floor() as i32 - 8;
         let last_eighth = first_eighth + (grid.width() / eighth_px).ceil() as i32 + 16;
         for e in first_eighth..=last_eighth {
