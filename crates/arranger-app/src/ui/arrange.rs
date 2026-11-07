@@ -11,6 +11,7 @@ use super::data;
 use super::icons;
 use super::theme::*;
 use super::widgets;
+use crate::edit;
 
 const LOW_PITCH: i32 = 36;
 const HIGH_PITCH: i32 = 84;
@@ -2238,19 +2239,18 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
             app.begin_gesture(super::GestureKind::Structure);
+            let note = core::Note {
+                at: data::beats_to_ticks(beat),
+                key: pitch.clamp(0, 127) as u8,
+                velocity,
+                length: data::beats_to_ticks(step).max(Tick(1)),
+            };
             let created = app
                 .write_project(|project| {
-                    let clip = project
-                        .tracks
-                        .get_mut(editor_ti)
-                        .and_then(|track| track.clips.get_mut(editor_ci))?;
-                    clip.notes.push(core::Note {
-                        at: data::beats_to_ticks(beat),
-                        key: pitch.clamp(0, 127) as u8,
-                        velocity,
-                        length: data::beats_to_ticks(step).max(Tick(1)),
-                    });
-                    Some(clip.notes.len() - 1)
+                    let at = project.clip_ref(editor_ti, editor_ci)?;
+                    edit::notes::insert_notes(project, at, std::slice::from_ref(&note))
+                        .ok()
+                        .map(|(range, _)| range.start)
                 })
                 .flatten();
             if let Some(index) = created {

@@ -1777,12 +1777,9 @@ impl App {
         };
         let placed = self
             .write_recording(move |project| {
-                let track = project.track_mut(track_id)?;
-                track.clips.push(clip);
-                Some(core::ClipRef {
-                    track: track_id,
-                    clip: clip_id,
-                })
+                edit::clips::add_clip(project, track_id, clip)
+                    .ok()
+                    .map(|(at, _)| at)
             })
             .flatten();
         let Some(clip_ref) = placed else {
@@ -1912,32 +1909,31 @@ impl App {
         let note_count = clip.notes.len();
 
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
-        let existing_target = preview_index.filter(|(ti, ci)| {
-            self.project()
-                .tracks
-                .get(*ti)
-                .is_some_and(|track| *ci < track.clips.len())
-        });
+        let existing_at = preview_index.and_then(|(ti, ci)| self.project().clip_ref(ti, ci));
         let placed = self
-            .write_recording(move |project| {
-                if let Some((ti, ci)) = existing_target
-                    && let Some(existing) = project
-                        .tracks
-                        .get_mut(ti)
-                        .and_then(|track| track.clips.get_mut(ci))
-                {
-                    *existing = clip;
-                    return Some((ti, ci));
+            .write_recording(move |project| match existing_at {
+                Some(at) => edit::clips::replace_notes(project, at, clip.notes, clip.length)
+                    .ok()
+                    .map(|_| at),
+                None => {
+                    let track_id = project.tracks.get(index)?.id;
+                    edit::clips::add_clip(project, track_id, clip)
+                        .ok()
+                        .map(|(at, _)| at)
                 }
-                let track = project.tracks.get_mut(index)?;
-                track.clips.push(clip);
-                Some((index, track.clips.len() - 1))
             })
             .flatten();
-        let Some((ti, ci)) = placed else {
+        let Some(at) = placed else {
             self.finish_recording_txn(false);
             self.repair_refs();
             self.status_hint = "录音停止：目标轨不见了，这段录音没留下".to_owned();
+            return;
+        };
+        // 刚写进去的引用还没提交，先解析成下标；解析不到就整段回滚。
+        let Some((ti, ci)) = self.project().clip_index(at) else {
+            self.finish_recording_txn(false);
+            self.repair_refs();
+            self.status_hint = "录音停止：片段落盘后找不到了".to_owned();
             return;
         };
         // 一段录音 = 一层撤销（预览里的空 clip 和录进来的音符一起进、一起出）。

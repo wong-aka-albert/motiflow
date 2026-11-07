@@ -1,8 +1,9 @@
 //! 片段的纯编辑。
 
-use arranger_core::project::{Clip, ClipId, ClipRef, Project, TrackId};
+use arranger_core::project::{Clip, ClipId, ClipRef, Note, Project, TrackId};
+use arranger_core::time::Tick;
 
-use super::{ChangeSet, ClipChange, EditError};
+use super::{ChangeSet, ClipChange, EditError, NoteChange};
 
 /// 往轨道末尾放一块片段。ID 必须没用过，否则音频层按 ID 索引会撞车。
 pub fn add_clip(
@@ -29,6 +30,31 @@ pub fn add_clip(
         ..Default::default()
     };
     Ok((at, changes))
+}
+
+/// 用一份新音符替换片段内容（录音收尾：预览块原地变成成品块）。
+///
+/// 只换音符和长度，ID / 起点 / 名字都不动——撤销之后引用还能指回同一块。
+/// 长度由录音内容决定，所以这里不拿它跟旧值比。
+pub fn replace_notes(
+    p: &mut Project,
+    at: ClipRef,
+    notes: Vec<Note>,
+    length: Tick,
+) -> Result<ChangeSet, EditError> {
+    let Some(clip) = p.clip_mut(at) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    clip.notes = notes;
+    clip.length = length;
+    Ok(ChangeSet {
+        notes: vec![NoteChange {
+            clip: at.clip,
+            // 整块内容换掉，录音前选中的音符下标已经不可信。
+            selection_invalidated: true,
+        }],
+        ..Default::default()
+    })
 }
 
 /// 删掉一块片段。轨道还在、片段没了——只删片段，不碰轨道。
@@ -109,6 +135,47 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, EditError::TrackMissing(TrackId(9)));
+    }
+
+    #[test]
+    fn replace_notes_swaps_content_and_keeps_the_identity() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let at = at(TrackId(1), ClipId(10));
+        let before = project.clip(at).unwrap().clone();
+
+        let notes = vec![Note {
+            at: Tick(0),
+            key: 60,
+            velocity: 100,
+            length: Tick(480),
+        }];
+        let changes = replace_notes(&mut project, at, notes.clone(), Tick(960)).unwrap();
+
+        let after = project.clip(at).unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.start, before.start);
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.notes, notes);
+        assert_eq!(after.length, Tick(960));
+        assert_eq!(
+            changes.notes,
+            vec![NoteChange {
+                clip: ClipId(10),
+                selection_invalidated: true,
+            }]
+        );
+        assert!(
+            changes.clips.is_empty(),
+            "换内容是音符变化，不新增/删除片段"
+        );
+    }
+
+    #[test]
+    fn replace_notes_on_a_missing_clip_errors() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let missing = at(TrackId(1), ClipId(11));
+        let err = replace_notes(&mut project, missing, Vec::new(), Tick(1)).unwrap_err();
+        assert_eq!(err, EditError::ClipMissing(missing));
     }
 
     #[test]

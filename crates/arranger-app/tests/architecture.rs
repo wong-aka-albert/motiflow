@@ -90,6 +90,28 @@ fn audio_rebuild_has_no_ui_entry() {
 }
 
 #[test]
+fn ui_never_writes_the_project_directly() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if !file.starts_with("src/ui/") {
+            continue;
+        }
+        for line in code_lines(&text) {
+            for pattern in ["track.clips.push(", "clip.notes.push("] {
+                if line.contains(pattern) {
+                    hits.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "UI 只能通过 edit/* 改工程，不能自己 push 片段/音符：{hits:#?}"
+    );
+}
+
+#[test]
 fn undo_is_pushed_only_by_session() {
     let mut hits = Vec::new();
     for (path, text) in sources() {
