@@ -931,8 +931,6 @@ impl App {
                     egui::Key::N,
                     egui::Key::O,
                     egui::Key::S,
-                    egui::Key::A,
-                    egui::Key::Q,
                 ]
                 .iter()
                 .any(|key| i.key_pressed(*key))
@@ -1010,7 +1008,12 @@ impl App {
                     )
                 }),
                 i.modifiers.command && i.key_pressed(egui::Key::A),
-                i.modifiers.command && i.key_pressed(egui::Key::Q),
+                // 量化用**裸 Q**：Ctrl+Q 在几乎所有软件里都是「退出」，
+                // 手会先于脑子按下去。Q 不在电脑键盘演奏的 A–; 范围里。
+                !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Q),
             )
         });
         // 工程文件快捷键：保存 / 另存为 / 打开 / 新建。

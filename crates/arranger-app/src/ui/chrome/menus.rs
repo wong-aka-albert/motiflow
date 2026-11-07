@@ -359,7 +359,7 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         MenuItem::row("全选音符", "Ctrl+A")
             .after_sep()
             .enabled_if(app.editor_clip().is_some()),
-        MenuItem::row("量化选中音符", "Ctrl+Q").enabled_if(app.editor_clip().is_some()),
+        MenuItem::row("量化选中音符", "Q").enabled_if(app.editor_clip().is_some()),
     ];
     let Some(index) = menu_popup(app, ctx, anchor, "edit_menu_area", 218.0, &items) else {
         return;
