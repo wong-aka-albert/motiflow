@@ -799,8 +799,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
                 let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
-                let base = app.auto_extend_base;
-                let before_len = app.project().length;
                 let mut outcome = None;
                 app.write_project(|project| {
                     let Some(clip) = project
@@ -843,14 +841,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     clip.start = Tick(new_start_bar * bar_ticks);
                     clip.length = Tick(new_len * bar_ticks);
-                    // 工程长度 = 片段内容末尾（按小节取整）。自动延长过就记住延长前的
-                    // 长度，拖回范围内自动缩回去；用户手动设的长度（base = None）
-                    // 只增不减。
-                    let content = data::clip_content_bars(project);
+                    // 工程长度只由**正在拖的这一块**决定，而且**只增不减**：
+                    // - 拖回来的内容不往回缩（要缩短改长度字段）——缩回去等于替用户
+                    //   改一个他已经看见变过的数字；
+                    // - 别的片段落在范围外是用户手动缩短的结果，不该被一次无关的
+                    //   拖动又撑回来。
                     let length_bars = data::drag_length_bars(
                         data::project_bars(project),
-                        content,
-                        base.map(|t| (t.0 / bar_ticks).max(1) as usize),
+                        (new_start_bar + new_len).max(1) as usize,
                     ) as i64;
                     // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会
                     // 停在旧循环上（实机：延长到 12 小节，播放还在 10 小节回绕）。
@@ -869,14 +867,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                         current.start_bar = new_start_bar.max(0) as usize;
                         current.start_len = new_len.max(1) as usize;
                     }
-                }
-                // 第一次撑出原长度时记下基准；缩回去之后清掉。
-                if let Some(base) = base {
-                    if app.project().length <= base {
-                        app.auto_extend_base = None;
-                    }
-                } else if app.project().length > before_len {
-                    app.auto_extend_base = Some(before_len);
                 }
             }
             if !recording_clip

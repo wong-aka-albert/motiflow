@@ -35,18 +35,18 @@ pub fn clip_content_bars(project: &core::Project) -> usize {
     bars_for_ticks(project, Tick(end))
 }
 
-/// 拖动片段时工程长度取多少小节。
+/// 拖动片段时工程长度取多少小节：**只增不减**，且只认正在拖的那一块。
 ///
-/// - `base_bars` = 本次自动延长之前的长度（`None` = 用户手动设过长度）；
-/// - 有基准：内容缩回基准以内就回到基准，否则跟内容末尾走；
-/// - 没基准：只增不减，免得把用户显式设的 16 小节缩掉。
-pub fn drag_length_bars(current: usize, content: usize, base_bars: Option<usize>) -> usize {
-    let next = match base_bars {
-        Some(base) if content <= base => base,
-        Some(_) => content,
-        None => current.max(content),
-    };
-    next.clamp(1, arranger_core::project::MAX_PROJECT_BARS as usize)
+/// 自动延长是拖动的副产物，不是用户下的决定，所以它只能把长度撑大；
+/// 一旦缩回去，工具栏上的小节数会自己往回跳——用户看到的是数字变过、
+/// 又莫名其妙变回去，等于改了他没要求改的东西。要缩短工程只有长度字段一条路。
+///
+/// `dragged_end_bars` 是拖动中那块片段的右沿（按小节），不是全工程的内容末尾：
+/// 手动缩短后留在范围外的其他片段，不该被一次无关的拖动又把长度撑回去。
+pub fn drag_length_bars(current: usize, dragged_end_bars: usize) -> usize {
+    current
+        .max(dragged_end_bars)
+        .clamp(1, arranger_core::project::MAX_PROJECT_BARS as usize)
 }
 
 /// 工程里最靠右的内容在第几小节结束（片段 / 段落 / 和弦都算）。
@@ -482,12 +482,15 @@ mod tests {
     }
 
     #[test]
-    fn drag_length_returns_to_the_base_but_never_shrinks_explicit_length() {
-        // 自动延长过（基准 10）：拖出去变长，拖回来回到 10。
-        assert_eq!(drag_length_bars(10, 12, Some(10)), 12);
-        assert_eq!(drag_length_bars(12, 6, Some(10)), 10);
-        // 用户手动设的长度没有被自动缩掉的道理。
-        assert_eq!(drag_length_bars(10, 8, None), 10);
-        assert_eq!(drag_length_bars(10, 12, None), 12);
+    fn drag_length_only_grows_and_never_pulls_the_length_back() {
+        // 内容撑出末尾：跟着变长。
+        assert_eq!(drag_length_bars(10, 12), 12);
+        // 拖回来：长度留在 12，不跟着缩——缩回去等于替用户改长度。
+        assert_eq!(drag_length_bars(12, 6), 12);
+        // 内容在范围内：一点不动。
+        assert_eq!(drag_length_bars(10, 8), 10);
+        // 上下限照旧。
+        assert_eq!(drag_length_bars(1, 0), 1);
+        assert_eq!(drag_length_bars(4, 99_999), 2048);
     }
 }

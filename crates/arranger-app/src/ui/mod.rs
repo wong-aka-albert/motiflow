@@ -339,9 +339,6 @@ pub struct App {
     pub time_sig_text: String,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
-    /// 拖动片段自动延长工程之前的长度。有它才能「拖回去自动缩回」；
-    /// 用户手动改长度、撤销、换工程时清掉。
-    auto_extend_base: Option<Tick>,
     /// 本帧有待重建的音频（同一帧多次结构编辑只重建一次，帧末执行）。
     audio_pending_rebuild: bool,
     /// 当前用户手势的事务句柄。`None` = 没有手势在跑。
@@ -691,7 +688,6 @@ impl App {
             time_sig_popup: None,
             time_sig_text: String::new(),
             audio_stale: false,
-            auto_extend_base: None,
             audio_pending_rebuild: false,
             gesture_txn: None,
             gesture_kind: None,
@@ -2029,8 +2025,6 @@ impl App {
         if !self.session.cancel(txn, &mut self.refs) {
             return false;
         }
-        // 工程回到拖动之前，自动延长的基准也不再成立。
-        self.auto_extend_base = None;
         self.repair_refs();
         self.clear_note_selection();
         self.sync_after_gesture(kind);
@@ -2152,8 +2146,6 @@ impl App {
 
     /// 撤销 / 重做之后：整份快照换进来了，片段内下标一律作废。
     fn after_project_change(&mut self, changes: &edit::ChangeSet) {
-        // 整份快照换进来了：拖动自动延长的基准也跟着作废。
-        self.auto_extend_base = None;
         // 整份快照换进来了：音符下标一律不可信，选择无条件清掉。
         self.clear_note_selection();
         self.note_drag = None;
@@ -2496,8 +2488,6 @@ impl App {
         self.recording = false;
         self.recorded_events.clear();
         self.playhead = 0.0;
-        // 换了工程：自动延长的基准属于上一个工程，不能带过来。
-        self.auto_extend_base = None;
         // 换了工程：所有引用都从新工程重新起算，别让它们指向上一个工程的 ID。
         self.refs = EditorRefs::with_editor_clip(self.project().clip_ref(0, 0));
         self.refs.selected_track = self.project().tracks.first().map(|track| track.id);
@@ -3311,8 +3301,7 @@ impl App {
 
     /// 改工程长度（小节）。**非破坏**：越界内容原样保留，只在状态栏报数量。
     pub fn set_project_length(&mut self, bars: i64) {
-        // 手动改长度 = 用户给的明确值，不再受拖动自动延长影响。
-        self.auto_extend_base = None;
+        // 这是唯一能显式给长度的路：别的路径（拖动）只增不减。
         let was_looping = self.project().is_looping();
         let commit = match self.session.apply(&mut self.refs, |project| {
             edit::project::set_length(project, bars)
