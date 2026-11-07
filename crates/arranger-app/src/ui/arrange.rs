@@ -890,8 +890,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(r.right() - 4.0, r.bottom() - 3.0),
             );
             if inner.width() > 0.0 && inner.height() > 0.0 {
+                // 音符只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
+                // 也就不该跑到框外面去——那样看着像「音符飘在时间轴上、跟片段对不上」。
+                // 完整内容在卷帘里看（越界的那批 40% 淡显）。
+                let notes_p = lane_p.with_clip_rect(inner);
                 let clip_beats = data::ticks_to_beats(clip.length).max(0.01);
                 for n in &clip.notes {
+                    if n.at >= clip.length {
+                        continue;
+                    }
                     let nx =
                         inner.left() + (data::ticks_to_beats(n.at) / clip_beats) * inner.width();
                     let nw = (data::ticks_to_beats(n.length) / clip_beats * inner.width()).max(1.0);
@@ -899,7 +906,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
                         continue;
                     }
-                    lane_p.rect_filled(
+                    notes_p.rect_filled(
                         Rect::from_min_size(pos2(nx, ny), Vec2::new(nw, 2.0)),
                         CornerRadius::same(1),
                         alpha(clip_color, 0.78),
@@ -3095,6 +3102,44 @@ mod tests {
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.tracks[0].clips[0].start, Tick(2 * bar));
+    }
+
+    /// 缩短片段只改 `clip.length`：音符一个 tick 都不许动。
+    /// 越界音符变静音是调度层的事，数据必须原样留着（拖长片段就回来）。
+    #[test]
+    fn resizing_a_clip_keeps_every_note_untouched() {
+        let bar = 4 * PPQ;
+        let mut project = project_with_clips(&[(1, 0, 2)]);
+        let at = core::ClipRef {
+            track: core::TrackId(1),
+            clip: core::ClipId(1),
+        };
+        let notes = vec![
+            core::Note {
+                at: Tick::ZERO,
+                key: 60,
+                velocity: 100,
+                length: Tick(3 * bar),
+            },
+            core::Note {
+                at: Tick(6 * bar),
+                key: 62,
+                velocity: 100,
+                length: Tick(bar),
+            },
+        ];
+        edit::clips::replace_notes(&mut project, at, notes.clone(), Tick(2 * bar)).unwrap();
+
+        // 右端往回缩一小节。
+        let drag = clip_drag(0, super::super::NoteDragMode::ResizeEnd, 0, 2);
+        assert!(matches!(
+            apply_clip_drag(&mut project, &drag, -1, bar),
+            DragOutcome::Applied { .. }
+        ));
+
+        let clip = project.clip(at).unwrap();
+        assert_eq!(clip.length, Tick(bar));
+        assert_eq!(clip.notes, notes, "缩短片段不许动音符");
     }
 
     #[test]
