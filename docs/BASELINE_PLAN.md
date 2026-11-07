@@ -1,6 +1,6 @@
 # 基础功能补齐方案（第二版）
 
-> 状态：P0 / A / C 已完成，B 主体完成（音频同步收口见附录 D），P1–P6 待执行（下一项 P1）；逐阶段进度见附录 D
+> 状态：P0 / A / B / C 已完成，P1–P6 待执行（下一项 P1）；逐阶段进度见附录 D
 > 依据：2026-11-01 的代码核对 + 2026-11-02 的两轮评审（`review.md`）
 > 最近同步：2026-11-07（按代码与实测测试数更新附录 D 与 §2 指标）
 > 相关：`docs/MVP_PLAN.md`（产品范围）、`DEVLOG.md`（实际进度）、`AGENTS.md`（开发规范）
@@ -26,8 +26,9 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 
 ### 0.1 现状对照
 
-> 下表是 2026-11-01 的基线，用来说明这些阶段为什么存在；其中「提交入口两套」已在
-> B/C 阶段收掉，「音符插入三条路径」「音频同步三种时机」只收掉一部分（见 §2 实测列）。
+> 下表是 2026-11-01 的基线，用来说明这些阶段为什么存在；其中「提交入口两套」
+> 「音符插入三条路径」「音频同步三种时机」都已在 B/C 与 2026-11-07 的收口里合并
+> （见 §2 实测列）。
 
 | 项 | 现状 | 证据 |
 |---|---|---|
@@ -103,13 +104,17 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 | 指标 | 规划基线（2026-11-02） | B 之后目标 | 2026-11-07 实测 |
 |---|---|---|---|
 | `push_undo()` 调用点 | 31（`mod.rs` 14 / `arrange.rs` 13 / `panels.rs` 4） | 1（`session.rs` 内） | **0**（撤销只在 `Session` 内） |
-| `rebuild_audio()` / `Engine::new` 调用点 | 17 | 1（`audio_controller.rs` 内） | **12 处调用 `rebuild_audio()`**（11 处 UI 直调 + `flush_audio` 1 处）；`Engine::new` **3** 处（`main.rs` headless 1、`ui/mod.rs` 2） |
-| UI 层写 `notes.push` / `clips.push` | 4 | 0（只出现在 `edit/*`） | **11 命中**：示例工程 4（`ui/data.rs`）、`RecordedNote` 3（不同类型）、真正写工程 **4**（画音符 1 + 录音 3） |
-| `clear_note_selection()` 调用点 | 10 | 2（`refs::repair` + 打开工程） | **11** |
+| `rebuild_audio()` / `Engine::new` 调用点 | 17 | 1（`audio_controller.rs` 内） | **0 / 1**：`rebuild_audio` 已删，重建只走 `request_audio_rebuild` → `flush_audio`；`Engine::new` 只在 `audio_controller::open_engine`（headless CLI 也走它） |
+| UI 层写 `track.clips.push` / `clip.notes.push` | 4 | 0（只出现在 `edit/*`） | **0**（`ui/data.rs` 的示例工程与 `RecordedNote` 是局部构造，不算写工程） |
+| `clear_note_selection()` 调用点 | 10 | 2（`refs::repair` + 打开工程） | **11**（不再当硬指标，理由见下） |
 
-B 收掉了写入口与事实层，但**音频同步和 UI 层写工程还没完全收口**：换音色、录音收尾、
-切设备/缓冲、打开工程、片段与音符删除仍直接调 `App::rebuild_audio()`；画音符仍直接
-`clip.notes.push`。这两项归到 P1/P2（它们本来就要改这几条路径），不单独排一轮。
+前三条已经兑现，并由 `crates/arranger-app/tests/architecture.rs` 固定：
+`Engine::new` 单点、`src/ui` 不直接 push 片段/音符、没有 `push_undo`——
+`cargo test -p arranger-app --test architecture` 就是附录 E 的自动版。
+
+第四条**不再是硬指标**：`selected_notes` 按 A.1 的设计不进 `EditorRefs`（换编辑目标就
+没意义），清选择必然散在 App 的入口里。约束改成描述性的——只允许出现在
+「换编辑目标 / 撤销重做 / 删除或替换音符」三类时机。
 
 可见性约束（**这不是风格，是防绕过**）：
 
@@ -1000,7 +1005,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 |---|---|---|---|
 | P0 文档校准 | ✅ 已完成 | 2026-11-02 | 含 `storage.rs` 移出 `ui/`、新增 `gain.rs` |
 | A 引用 ID 化 | ✅ 已完成 | 2026-11-03 | 编辑目标/选中轨/录音目标全部 ID 化；`armed_track` 改为现查 `Track::armed`；撤销连引用一起还原 |
-| B Session/ChangeSet | ✅ 主体完成 | 2026-11-03 | `Session` / `ChangeSet` / `Commit` / `edit/*` / `audio_controller::plan` 已落地。**偏差**：没建 `editor.rs` / `ProjectEditor`，写入口是 `Session::apply` + `App` 的手势方法（复核接受）；两条 grep 指标未达标，见 §2 与下表备注 |
+| B Session/ChangeSet | ✅ 已完成 | 2026-11-07 | `Session` / `ChangeSet` / `Commit` / `edit/*` / `audio_controller::plan` 已落地。**偏差**：没建 `editor.rs` / `ProjectEditor`，写入口是 `Session::apply` + `App` 的手势方法（复核接受）。2026-11-07 收口：`rebuild_audio` 删除、`Engine::new` 单点、UI 写工程归零，由 `tests/architecture.rs` 固定 |
 | C 手势事务 | ✅ 已完成 | 2026-11-07 | 事务 + `Txn` 句柄，手势/录音互斥；`review.md` 5.1 的低优先级残留未修（中键释放会提前结束 egui drag） |
 | P1 工程长度 | ⬜ 未开始 | | 非破坏；`ChangeSet.project_length` 与音频分支已预留，缺编辑函数 + UI 入口 |
 | P2 片段边界/重叠 | ⬜ 未开始 | | 挤开邻居可砍 |
@@ -1009,9 +1014,9 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | P5 音源与设置 | ⬜ 未开始 | | |
 | P6 速度/拍号 | ⬜ 未开始 | | 可砍；`TempoMap::insert` 已在 core，`MeterMap` 还没有 `insert` |
 
-> 备注（2026-11-07）：B 的两条硬指标没兑现——`rebuild_audio()` 仍有 11 处 UI 直调、
-> 画音符/录音仍由 UI 直接写工程（详见 §2 实测列）。这不是 bug，是「唯一决定点」还没做完，
-> 归到 P1/P2 改这几条路径时一起收。
+> 备注（2026-11-07）：B 的两条硬指标已在收口里兑现——`Engine::new` 只在
+> `audio_controller::open_engine`，UI 不再直接 push 片段/音符（见 §2 实测列）。
+> 这三条现在由 `cargo test -p arranger-app --test architecture` 守住。
 > C 的实机验收（连拖 100 次逐次撤销、2 像素不产生历史、拖动中 Esc、播放中拖片段、
 > 推子 Esc 声音回原值）未做：本环境合成拖拽触发不了 egui 的拖动阈值，只有单测。
 > `review.md` 第四轮列的「App 级 RawInput 交错测试」「GUI/声卡验收」同样仍未做。
@@ -1020,15 +1025,26 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 
 ## 附录 E：每阶段收尾自查
 
-跑这三条，数字不对就是没做完：
+**自动化（必须绿）**：
 
 ```bash
-rg -n "push_undo\(" crates/arranger-app/src          # B 之后：只应命中 session.rs
-rg -n "rebuild_audio|Engine::new" crates/arranger-app/src   # B 之后：只应命中 audio_controller.rs
-rg -n "notes\.push|clips\.push" crates/arranger-app/src/ui  # B 之后：0 命中
+cargo test -p arranger-app --test architecture
+```
+
+它扫描源码并固定三条不变量：
+
+- `Engine::new` 只有一个调用点（`audio_controller.rs`）；
+- `src/ui/` 里没有 `track.clips.push` / `clip.notes.push`；
+- 全仓没有 `push_undo`。
+
+手工核对仍然保留（这类语义测试覆盖不了）：
+
+```bash
+rg -n "clear_note_selection\(\)" crates/arranger-app/src  # 只允许换目标/撤销/删音符三类时机
+rg -n "Option<usize>" crates/arranger-app/src             # 不该出现新的跨帧选中态
 ```
 
 再加两条语义自查：
 
 - 新编辑操作是否有对应的 `ChangeSet` 断言测试（`changeset_matches_actual_mutation` 家族）；
-- 新跨帧状态是否用了 `TrackId`/`ClipId`（`rg "Option<usize>" crates/arranger-app/src` 不该出现新的选中态）。
+- 新增的 `edit/*` 函数是否先校验后动手、失败不改工程。
