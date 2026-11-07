@@ -250,9 +250,9 @@ fn run_headless(cli: Cli) {
     let gains = storage::Registry::load().engine_gains();
 
     println!("正在加载音源并打开输出设备…（大钢琴库可能需要几秒）");
-    let engine = match Engine::new(
+    let engine = match audio_controller::open_engine(
         project,
-        EngineOptions {
+        &EngineOptions {
             device_index: cli.device,
             sample_rate: cli.sample_rate,
             buffer_size: cli.buffer,

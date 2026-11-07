@@ -314,7 +314,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 0.0,
             );
             if resp.clicked() {
-                app.rebuild_audio();
+                app.restart_audio();
                 app.status_hint = match &app.audio_error {
                     Some(err) => format!("音频重启失败：{err}"),
                     None => "音频引擎已重启".to_owned(),

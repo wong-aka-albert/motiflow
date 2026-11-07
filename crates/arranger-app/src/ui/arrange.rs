@@ -80,7 +80,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let bars = data::project_bars(app.project());
     let bar_ticks = data::bar_ticks(app.project());
-    let mut clip_rebuild = false;
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut rename_track: Option<usize> = None;
     let mut delete_track: Option<usize> = None;
@@ -859,7 +858,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && app.clip_drag.take().is_some()
             {
                 // 松手提交：真挪动了才记一层；原地抖两下不占历史。
-                clip_rebuild |= app.commit_gesture();
+                // 结构类手势在 `commit_gesture` 里已经排好帧末重建，这里不用再管音频。
+                app.commit_gesture();
             }
 
             vgrad(
@@ -1406,9 +1406,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if let Some(ti) = delete_track {
         app.delete_track(ti);
         ui.ctx().request_repaint();
-    }
-    if clip_rebuild {
-        app.rebuild_audio();
     }
     // 中键平移时指针常常压在某个控件上，控件自己的 Grab / ResizeHorizontal
     // 会盖掉 Grabbing（egui 里后写的人赢）。收尾再写一次，保证「正在平移」看得见。
@@ -1983,7 +1980,6 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let (shift_held, cmd_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
 
     let pointer = ui.input(|i| i.pointer.hover_pos());
-    let mut rebuild = false;
     let mut delete_selected = false;
     let step = app.snap_beats.max(0.0625);
     let zoom_x = app.editor_zoom_x;
@@ -2307,14 +2303,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         delete_selected = true;
     }
     if delete_selected && app.delete_selected_notes() > 0 {
-        // 音频重建统一放到帧末：这里正处在画帧中间。
-        rebuild = true;
         // 音符已经画过了（前面那一轮循环）：不主动要一帧，删完画面不动。
         ui.ctx().request_repaint();
-    }
-
-    if rebuild {
-        app.rebuild_audio();
     }
 
     // 卷帘内的播放头

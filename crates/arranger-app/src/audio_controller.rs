@@ -13,7 +13,7 @@
 //!
 //! 重建由调用方攒到帧末再执行一次：同一帧里连做几次结构编辑只重建一次。
 
-use arranger_audio::Engine;
+use arranger_audio::{Engine, EngineError, EngineOptions, InstrumentGains};
 use arranger_core::project::Project;
 use arranger_core::time::Tick;
 
@@ -22,7 +22,7 @@ use crate::edit::{ChangeSet, TrackChange};
 /// 引擎 + **它实际加载了什么**。
 ///
 /// 快照只读：UI 改了它等于对引擎撒谎（下一帧就分不清「工程里有、引擎里没有」）。
-/// 换引擎或改快照只走 `App::rebuild_audio` 和 [`AudioController::apply_realtime`]。
+/// 换引擎只走 [`AudioController::open`]，改快照只走 [`AudioController::apply_realtime`]。
 pub struct AudioController {
     /// 引擎命令入口（播放、定位、下发混音）。
     pub engine: Engine,
@@ -30,11 +30,19 @@ pub struct AudioController {
 }
 
 impl AudioController {
-    pub fn new(engine: Engine, project: Project) -> Self {
-        Self {
-            engine,
-            snapshot: project,
-        }
+    /// 按工程建一整套「引擎 + 快照」。
+    ///
+    /// **这是 UI 侧唯一创建引擎的地方**：`App::new` 和帧末重建都走这里，
+    /// 保证 `Engine::new` 只有 [`open_engine`] 一个调用点。
+    pub fn open(
+        project: &Project,
+        options: &EngineOptions,
+        gains: &InstrumentGains,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            engine: open_engine(project, options, gains)?,
+            snapshot: project.clone(),
+        })
     }
 
     /// 引擎里现在装着的工程。只读。
@@ -126,6 +134,18 @@ impl AudioController {
             }
         }
     }
+}
+
+/// 建引擎的唯一入口：`App` 和 headless CLI 都从这里进。
+///
+/// 放这里不是为了少写一行，而是让「谁在什么时候打开声卡」只有一个答案；
+/// 测试会断言整个 crate 里 `Engine::new` 只出现一次。
+pub fn open_engine(
+    project: &Project,
+    options: &EngineOptions,
+    gains: &InstrumentGains,
+) -> Result<Engine, EngineError> {
+    Engine::new(project, options.clone(), gains)
 }
 
 /// 音频侧该做多大的动作。

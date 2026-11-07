@@ -552,15 +552,15 @@ impl App {
             buffer_size: settings.buffer_size(),
         };
         let start_gains = instruments.engine_gains();
-        let (audio, audio_error) = match Engine::new(&project, audio_options.clone(), &start_gains)
-        {
-            Ok(engine) => {
-                // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
-                settings.apply_to(&engine);
-                (Some(AudioController::new(engine, project.clone())), None)
-            }
-            Err(err) => (None, Some(err.to_string())),
-        };
+        let (audio, audio_error) =
+            match AudioController::open(&project, &audio_options, &start_gains) {
+                Ok(audio) => {
+                    // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
+                    settings.apply_to(&audio.engine);
+                    (Some(audio), None)
+                }
+                Err(err) => (None, Some(err.to_string())),
+            };
         let live = audio.as_ref().map(|audio| audio.engine.live_sender());
         let midi = MidiState::new(LiveRelay::new(live.clone()), {
             let ctx = cc.egui_ctx.clone();
@@ -1184,6 +1184,8 @@ impl App {
         self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
+        // 和其他编辑入口一样把事实交给音频侧：删除音符要重装调度表。
+        self.after_edit(&commit.changes);
         self.status_hint = format!("已删除 {removed} 个音符（Ctrl+Z 可撤销）");
         removed
     }
@@ -1850,13 +1852,13 @@ impl App {
             self.repair_refs();
             self.status_hint = "录音停止：没有录音目标轨".to_owned();
             // 录音期间被压住的改动要在这里补回音频，否则引擎永远停在旧快照。
-            self.rebuild_audio();
+            self.request_audio_rebuild();
             return;
         };
         if index >= self.project().tracks.len() {
             self.finish_recording_txn(false);
             self.repair_refs();
-            self.rebuild_audio();
+            self.request_audio_rebuild();
             return;
         }
         let bar_ticks = self
@@ -1902,7 +1904,7 @@ impl App {
             self.repair_refs();
             self.status_hint = "录音停止：没有收到音符".to_owned();
             if self.audio_stale {
-                self.rebuild_audio();
+                self.request_audio_rebuild();
             }
             return;
         }
@@ -1945,7 +1947,7 @@ impl App {
         self.editor_open = true;
         self.clear_note_selection();
         self.note_draw = None;
-        self.rebuild_audio();
+        self.request_audio_rebuild();
         self.status_hint = format!(
             "录音完成：{note_count} 个音符 · {len_bars} 小节{}",
             if self.record_quantize {
@@ -2087,11 +2089,24 @@ impl App {
     }
 
     /// 帧末统一重建。同一帧里改了几次结构，引擎只重装一次。
+    ///
+    /// 录音期间不能重建（会打断 transport），只记 `audio_stale`；
+    /// 停止录音的那一帧会重新排队，帧末补上。
     fn flush_audio(&mut self) {
         if !std::mem::take(&mut self.audio_pending_rebuild) {
             return;
         }
-        self.rebuild_audio();
+        if self.recording {
+            self.audio_stale = true;
+            return;
+        }
+        self.rebuild_engine();
+    }
+
+    /// 设置面板的「重启音频引擎」：立刻按当前设置重建一次。
+    pub fn restart_audio(&mut self) {
+        self.request_audio_rebuild();
+        self.flush_audio();
     }
 
     pub fn undo(&mut self) {
@@ -2479,24 +2494,18 @@ impl App {
             .iter()
             .any(|track| !track.clips.is_empty());
         self.loop_on = self.project().is_looping();
-        self.rebuild_audio();
+        // 换工程后引擎要立刻换掉：下面那行 seek 必须落在新引擎上。
+        self.restart_audio();
         if let Some(audio) = &self.audio {
             audio.engine.seek(Tick::ZERO);
         }
     }
 
-    /// 把 UI 工程重新装进音频引擎。结构性编辑后调用；拖动过程中不要调。
-    pub fn rebuild_audio(&mut self) {
-        // 现在正在重建：帧末那次排队就不必再做了。
-        self.audio_pending_rebuild = false;
-        if self.recording {
-            // 录音期间不能重建音频，否则会打断正在录的 transport；
-            // 临时 clip 只是 UI 预览，本来就还没有进引擎。
-            // 但改动是真的落在工程里了，所以要让状态栏显示「音频待同步」——
-            // 否则用户删了片段却还能听见它，只能以为是 bug。
-            self.audio_stale = true;
-            return;
-        }
+    /// 帧末重装引擎：结构性编辑后由 [`App::flush_audio`] 调用。
+    ///
+    /// 这里只做「抓当前播放状态 → 建新引擎 → 装回去」；
+    /// **该不该重建**由 `audio_controller::plan` 和 `flush_audio` 的录音守卫回答。
+    fn rebuild_engine(&mut self) {
         self.audio_stale = false;
         let was_playing = self
             .audio
@@ -2510,29 +2519,28 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.stop();
         }
-        let core_project = self.project().clone();
         // 监听轨本来就存 ID，不用再绕 `audio.snapshot()` 的下标。
         let monitor = self.selected_track_id();
         let gains = self.instruments.engine_gains();
-        match Engine::new(&core_project, self.audio_options.clone(), &gains) {
-            Ok(engine) => {
-                engine.set_loop_enabled(self.loop_on);
-                engine.set_metronome(self.metro_on);
-                engine.set_master_gain(self.settings.master_gain());
-                engine.set_limiter(self.settings.limiter());
-                engine.set_monitor_track(monitor);
-                engine.seek(position);
+        match AudioController::open(self.project(), &self.audio_options, &gains) {
+            Ok(audio) => {
+                audio.engine.set_loop_enabled(self.loop_on);
+                audio.engine.set_metronome(self.metro_on);
+                audio.engine.set_master_gain(self.settings.master_gain());
+                audio.engine.set_limiter(self.settings.limiter());
+                audio.engine.set_monitor_track(monitor);
+                audio.engine.seek(position);
                 if was_playing {
-                    engine.play();
+                    audio.engine.play();
                 }
-                self.live = Some(engine.live_sender());
+                self.live = Some(audio.engine.live_sender());
                 self.midi.set_sender(self.live.clone());
                 self.monitor_track = monitor;
                 trace::trace(format!(
                     "rebuild: OK · monitor={monitor:?} · {:?}",
-                    engine.track_statuses()
+                    audio.engine.track_statuses()
                 ));
-                self.audio = Some(AudioController::new(engine, core_project));
+                self.audio = Some(audio);
                 self.audio_error = None;
             }
             Err(err) => {
@@ -2633,10 +2641,10 @@ impl App {
         true
     }
 
-    /// 双击浏览器里的音色：装到选中轨，重建音频，再按引擎回报写状态栏。
+    /// 双击浏览器里的音色：装到选中轨，帧末重建，再按引擎回报写状态栏。
     ///
-    /// 走 `rebuild_audio`：换音源要重新 `sfizz_load_file`，现在没有热替换，
-    /// 会停一下再回到原位置。加载失败也保留在工程里（离线轨），不静默回滚。
+    /// 换音源要重新 `sfizz_load_file`，现在没有热替换，会停一下再回到原位置。
+    /// 加载失败也保留在工程里（离线轨），不静默回滚。
     pub fn load_patch(&mut self, path: &Path) {
         let name = path
             .file_stem()
@@ -2662,7 +2670,9 @@ impl App {
             self.status_hint = format!("{track_name} 已经在用「{name}」");
             return;
         }
-        self.rebuild_audio();
+        // `assign_instrument` 已经把重建排进队列；这里立刻出队，
+        // 因为下面要读引擎回报的 regions / 离线原因写状态栏。
+        self.flush_audio();
         let source = self.audio.as_ref().and_then(|audio| {
             audio
                 .engine
@@ -3250,7 +3260,7 @@ impl App {
         let previous_index = self.audio_options.device_index;
         self.settings.set_device(Some(device.name.clone()));
         self.audio_options.device_index = Some(device.index);
-        self.rebuild_audio();
+        self.restart_audio();
         if let Some(err) = self.audio_error.clone() {
             self.settings.set_device(previous_device);
             self.audio_options.device_index = previous_index;
@@ -3269,7 +3279,7 @@ impl App {
         let previous = self.settings.buffer_size();
         self.settings.set_buffer_size(size);
         self.audio_options.buffer_size = size;
-        self.rebuild_audio();
+        self.restart_audio();
         if let Some(err) = self.audio_error.clone() {
             self.settings.set_buffer_size(previous);
             self.audio_options.buffer_size = previous;
