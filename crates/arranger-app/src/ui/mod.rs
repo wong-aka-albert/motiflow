@@ -115,10 +115,14 @@ pub struct LoopDrag {
     pub end: Tick,
 }
 
-/// 编排区正在拖的片段。片段仍以整小节表示，MVP 先做整小节移动/改长。
+/// 编排区正在拖的片段。
 ///
 /// 存的是 **`ClipId` + 当前所在轨的 `TrackId`**，不是行/列下标：跨轨拖动会
 /// 把片段挪进另一个 `Vec`，存下标的话松手那一帧就找不回自己了。
+///
+/// 手势起点和长度是**精确 tick**，不是整小节：P3 拆出来的片段可以是半小节甚至
+/// 1/16。按整数小节存的话，一次纯垂直的跨轨拖动会把 `[1920, 3840)` 挪成
+/// `[0, 3840)`——位置和长度一起变，音符的绝对播放时间也跟着变（review 2.1）。
 #[derive(Clone, Debug)]
 pub struct ClipDrag {
     pub id: core::ClipId,
@@ -128,8 +132,10 @@ pub struct ClipDrag {
     pub origin: TrackId,
     pub mode: NoteDragMode,
     pub start_pointer: egui::Pos2,
-    pub start_bar: usize,
-    pub start_len: usize,
+    /// 按下时片段的起点（精确 tick）。
+    pub start_tick: Tick,
+    /// 按下时的长度（精确 tick）。只有两端缩放会改它。
+    pub len_tick: Tick,
     pub changed: bool,
     /// 这一帧的候选位置跟目标轨上别的片段叠上了：没写入，片段停在最后合法位置。
     /// 绘制用它把描边画红（P2 的「挡住」反馈）。
@@ -934,6 +940,35 @@ impl App {
             }
             return;
         }
+        // 轨道重排**不开事务**（松手才改工程），所以 `in_gesture()` 是 false。
+        // 但它照样是「手上有活」：这时候删轨/新建/打开会把拖动的前提换掉，
+        // 松手就会按旧行号去挪一条已经换人的轨（review 2.3）。
+        if self.track_drag.is_some() {
+            let (cancel, touched) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape)
+                        || (i.modifiers.command && i.key_pressed(egui::Key::Z)),
+                    [
+                        egui::Key::Delete,
+                        egui::Key::Backspace,
+                        egui::Key::F2,
+                        egui::Key::N,
+                        egui::Key::O,
+                        egui::Key::S,
+                    ]
+                    .iter()
+                    .any(|key| i.key_pressed(*key)),
+                )
+            });
+            if cancel {
+                self.track_drag = None;
+                self.status_hint = "已取消轨道拖动".to_owned();
+                ctx.request_repaint();
+            } else if touched {
+                self.refuse("正在拖动轨道，先松开鼠标再操作".to_owned());
+            }
+            return;
+        }
         let (copy, paste, duplicate, split, undo, redo, cancel, play, record, delete) =
             ctx.input(|i| {
                 (
@@ -1264,42 +1299,39 @@ impl App {
         true
     }
 
-    /// 粘贴剪贴板里的片段：落在播放头所在小节。返回是否真的粘了。
+    /// 粘贴剪贴板里的片段：落在播放头位置（吸到吸附网格）。返回是否真的粘了。
     pub fn paste_clip(&mut self) -> bool {
         let Some(source) = self.clip_clipboard.clone() else {
             self.status_hint = "剪贴板是空的".to_owned();
             return false;
         };
-        let at_bar = self.playhead.floor().max(0.0) as i64;
-        self.place_clip(source, at_bar, "已粘贴片段")
+        let at = data::snap_tick(
+            data::bars_to_ticks(self.project(), self.playhead),
+            data::beats_to_ticks(self.snap_beats),
+        );
+        self.place_clip(source, at, "已粘贴片段")
     }
 
-    /// 再制当前片段：紧跟在它（或者它后面那个片段）之前。
+    /// 再制当前片段：落在它后面那块之前（没有下一块就落在它末尾）。
     pub fn duplicate_clip(&mut self) -> bool {
         let (track_index, clip_index) = self.editor_index();
-        let Some(source) = self
-            .project()
-            .tracks
-            .get(track_index)
-            .and_then(|track| track.clips.get(clip_index))
-            .cloned()
-        else {
+        let Some(track) = self.project().tracks.get(track_index) else {
             self.status_hint = "没有可再制的片段".to_owned();
             return false;
         };
-        let bar_ticks = data::bar_ticks(self.project());
-        let at_bar = self
-            .project()
-            .tracks
-            .get(track_index)
-            .and_then(|track| track.clips.get(clip_index + 1))
-            .map(|next| next.start.0 / bar_ticks)
-            .unwrap_or((source.start.0 + source.length.0) / bar_ticks);
-        self.place_clip(source, at_bar, "已再制片段")
+        let Some(at) = duplicate_target(&track.clips, clip_index) else {
+            self.status_hint = "没有可再制的片段".to_owned();
+            return false;
+        };
+        let source = track.clips[clip_index].clone();
+        self.place_clip(source, at, "已再制片段")
     }
 
     /// 复制/粘贴/再制共用的落位逻辑。
-    fn place_clip(&mut self, mut clip: core::Clip, at_bar: i64, hint: &str) -> bool {
+    ///
+    /// `at` 是**精确 tick**（粘贴那边已经吸到网格上），长度原样保留：
+    /// 拆分出来的半小节/1/16 块粘回去还是那么大（review 2.2）。
+    fn place_clip(&mut self, mut clip: core::Clip, at: Tick, hint: &str) -> bool {
         if self.recording {
             self.status_hint = "录音中不能编辑片段".to_owned();
             return false;
@@ -1312,15 +1344,16 @@ impl App {
             .editor_index()
             .0
             .min(self.project().tracks.len().saturating_sub(1));
-        let bar_ticks = data::bar_ticks(self.project());
-        let bars = data::project_bars(self.project());
-        let start_bar = at_bar.clamp(0, bars.saturating_sub(1) as i64);
-        let max_len = (bars as i64 - start_bar).max(1);
-        let len_bars = (clip.length.0 / bar_ticks).max(1).min(max_len);
+        let (start, length) = placed_clip_range(
+            at,
+            clip.length,
+            data::bar_ticks(self.project()),
+            self.project().length,
+        );
         // 片段 ID 必须重新生成，复制/粘贴不能出现重复 ID。
         clip.id = data::next_clip_id(self.project());
-        clip.start = Tick(start_bar * bar_ticks);
-        clip.length = Tick(len_bars * bar_ticks);
+        clip.start = start;
+        clip.length = length;
         let Some(track_id) = self.project().tracks.get(track_index).map(|track| track.id) else {
             self.status_hint = "没有轨道".to_owned();
             return false;
@@ -2653,6 +2686,9 @@ impl App {
         self.note_drag = None;
         self.note_draw = None;
         self.clip_drag = None;
+        // 轨道重排没有事务（松手才改工程），换工程时必须显式丢掉这只手：
+        // 新工程通常会复用同一批 TrackId，靠「源位置还是同一个 ID」是区分不出来的。
+        self.track_drag = None;
         self.clip_clipboard = None;
         self.inline_edit = None;
         self.marker_drag = None;
@@ -3943,6 +3979,24 @@ fn settle_due(recording: bool, open: bool, primary_down: bool) -> bool {
     !recording && open && !primary_down
 }
 
+/// 再制的落点：紧挨着源块的下一块起点；后面没有块就落在源块末尾。
+///
+/// 全程精确 tick，不先截成整小节——半小节的块被截成整小节再落地，就会压到
+/// 后面那块身上，本来能再制的变成「已有片段」（review 2.2）。
+fn duplicate_target(clips: &[core::Clip], index: usize) -> Option<Tick> {
+    let source = clips.get(index)?;
+    Some(clips.get(index + 1).map_or(source.end(), |next| next.start))
+}
+
+/// 粘贴/再制的落位：起点夹进工程的小节范围，**长度一个 tick 都不量化**。
+///
+/// 起点最远到最后一小节开头（`length - bar`）——再往右整块落在范围外、全都不发声，
+/// 那不像「粘上了」。超出工程末尾的部分按 P1 的规矩虚线灰显，拖长工程就听得见。
+fn placed_clip_range(at: Tick, length: Tick, bar_ticks: i64, project_length: Tick) -> (Tick, Tick) {
+    let max_start = (project_length.0 - bar_ticks.max(1)).max(0);
+    (Tick(at.0.clamp(0, max_start)), Tick(length.0.max(1)))
+}
+
 fn note_name(midi: u8) -> String {
     const N: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -4090,6 +4144,95 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 松手时该挪到哪一行：前提变了就放弃（review 2.3 的兜底那一层）。
+    #[test]
+    fn track_drop_target_gives_up_when_the_premise_changed() {
+        let mut project =
+            core::Project::new(120.0, arranger_core::time::TimeSignature::new(4, 4), 8);
+        for id in 1..=3 {
+            project.tracks.push(core::Track::new(
+                core::TrackId(id),
+                "T",
+                core::Instrument::Unloaded,
+            ));
+        }
+        let drag = |from: usize, target: usize| TrackDrag {
+            id: core::TrackId(from as u64 + 1),
+            from,
+            target,
+        };
+
+        assert_eq!(
+            arrange::track_drop_target(&project, drag(0, 2)),
+            Some(2),
+            "正常拖动"
+        );
+        assert_eq!(
+            arrange::track_drop_target(&project, drag(1, 1)),
+            None,
+            "位置没变，不用挪"
+        );
+        assert_eq!(
+            arrange::track_drop_target(&project, drag(0, 9)),
+            None,
+            "目标行不存在（拖动期间工程变短了）"
+        );
+
+        // 拖动期间这条轨被删掉：`from` 这一行已经换人了，按 ID 认不出来就放弃。
+        project.tracks.remove(0);
+        assert_eq!(arrange::track_drop_target(&project, drag(0, 2)), None);
+    }
+
+    /// 再制的落点不肯量化：紧挨着源块的下一块起点，没有下一块就是源块末尾。
+    #[test]
+    fn duplicate_target_is_exact_ticks() {
+        let mut clips = vec![
+            core::Clip::new(core::ClipId(1), "a", Tick::ZERO, Tick(1920)),
+            core::Clip::new(core::ClipId(2), "b", Tick(1920), Tick(1920)),
+        ];
+
+        // 左半块后面紧跟着右半块：落点就是 1920（早先按整小节截成 0，压回自己身上）。
+        assert_eq!(duplicate_target(&clips, 0), Some(Tick(1920)));
+        // 最后一块后面没有东西：落在它末尾。
+        assert_eq!(duplicate_target(&clips, 1), Some(Tick(3840)));
+        assert_eq!(
+            duplicate_target(&clips, 9),
+            None,
+            "下标越界就是没有可再制的"
+        );
+
+        clips.push(core::Clip::new(core::ClipId(3), "c", Tick(4200), Tick(240)));
+        assert_eq!(duplicate_target(&clips, 2), Some(Tick(4440)));
+    }
+
+    /// 粘贴/再制只夹起点，长度一个 tick 都不量化（review 2.2）。
+    #[test]
+    fn placed_clip_range_keeps_the_exact_length() {
+        let bar = 4 * PPQ;
+        let project_length = Tick(8 * bar);
+
+        // 半小节块：位置和长度原样保留。
+        assert_eq!(
+            placed_clip_range(Tick(1920), Tick(1920), bar, project_length),
+            (Tick(1920), Tick(1920))
+        );
+        // 1/16 的块也一样。
+        assert_eq!(
+            placed_clip_range(Tick(240), Tick(240), bar, project_length),
+            (Tick(240), Tick(240))
+        );
+        // 落点跑到工程末尾之外：起点夹到最后一小节开头，长度不变。
+        assert_eq!(
+            placed_clip_range(Tick(99 * bar), Tick(1920), bar, project_length),
+            (Tick(7 * bar), Tick(1920))
+        );
+        // 负起点夹到 0；零长度补到 1 tick（`Clip::end` 得大于起点）。
+        assert_eq!(
+            placed_clip_range(Tick(-500), Tick(0), bar, project_length),
+            (Tick::ZERO, Tick(1))
+        );
+    }
 
     /// 双击窗口要能容忍 Windows 默认的双击速度（500 ms 上下）。
     /// 这里锁的是「0.45 s 的两次单击算双击、0.7 s 不算」，防止以后

@@ -824,8 +824,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     origin: tid,
                     mode,
                     start_pointer: ptr,
-                    start_bar: (clip.start.0 / bar_ticks).max(0) as usize,
-                    start_len: (clip.length.0 / bar_ticks).max(1) as usize,
+                    // 精确 tick：拆出来的半小节块拖完还得是半小节。
+                    start_tick: clip.start,
+                    len_tick: clip.length,
                     changed: false,
                     conflict: false,
                 });
@@ -836,12 +837,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 && drag.id == clip.id
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
-                let delta = ((ptr.x - drag.start_pointer.x) / bar).round() as i64;
+                // 位移按 tick 算、吸到吸附网格上：和画音符/拆分用的是同一把尺子。
+                // 片段的起点和长度都从手势快照重算，不从当前值累加。
+                let px_per_tick = (bar / bar_ticks.max(1) as f32).max(1e-6);
+                let grid = data::beats_to_ticks(app.snap_beats).0.max(1);
+                let raw = (ptr.x - drag.start_pointer.x) / px_per_tick;
+                let delta = Tick(((raw / grid as f32).round() as i64) * grid);
                 // 目标轨按**指针所在行**现算，传下去的是 `TrackId`：行号是当帧的，
                 // 拖动期间插入/删除轨道会让它指到别人身上。
                 let target = drop_track_at(app, ptr.y, track_origin).unwrap_or(drag.track);
                 let outcome = app.write_project(|project| {
-                    apply_clip_drag(project, &drag, delta, target, bar_ticks)
+                    apply_clip_drag(project, &drag, delta, target, bar_ticks, Tick(grid))
                 });
                 let mut moved_to = None;
                 if let Some(outcome) = outcome
@@ -849,14 +855,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 {
                     match outcome {
                         DragOutcome::Applied {
-                            start_bar,
+                            start,
                             len,
                             rebase,
                             track,
                         } => {
                             current.conflict = false;
-                            if start_bar != drag.start_bar as i64
-                                || len != drag.start_len as i64
+                            if start != drag.start_tick
+                                || len != drag.len_tick
                                 || track != current.track
                             {
                                 current.changed = true;
@@ -864,8 +870,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                             // 边界反拖立即可动，不积累不可见位移。
                             if rebase {
                                 current.start_pointer = ptr;
-                                current.start_bar = start_bar.max(0) as usize;
-                                current.start_len = len.max(1) as usize;
+                                current.start_tick = start;
+                                current.len_tick = len;
                             }
                             if track != current.track {
                                 current.track = track;
@@ -1227,18 +1233,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         && !ui.input(|i| i.pointer.primary_down())
     {
         app.track_drag = None;
-        // 按 ID 认轨：拖动期间这条轨被删掉的话，`from` 这个行号已经换人了，
-        // 照下标去挪会搬错轨道。
-        if app.project().tracks.get(drag.from).map(|track| track.id) == Some(drag.id)
-            && drag.target != drag.from
-        {
+        if let Some(to) = track_drop_target(app.project(), drag) {
             super::trace::trace(format!(
                 "track drag: 「{}」第 {} 行 → 第 {} 行",
                 drag.id.0,
                 drag.from + 1,
-                drag.target + 1
+                to + 1
             ));
-            app.move_track(drag.from, drag.target);
+            app.move_track(drag.from, to);
         }
         ui.ctx().request_repaint();
     }
@@ -2939,13 +2941,6 @@ fn resize_start_ticks(
     (at, Tick((end.0 - at.0).max(1)))
 }
 
-/// 左端改长（片段，整小节）：右沿钉住，返回新的 `(起始小节, 长度小节)`。
-fn resize_start_bars(start_bar: i64, len_bars: i64, delta: i64) -> (i64, i64) {
-    let right = start_bar + len_bars;
-    let start = (start_bar + delta).clamp(0, (right - 1).max(0));
-    (start, (right - start).max(1))
-}
-
 /// 片段小视图里音符的横坐标（相对时间轴原点）和宽度。
 ///
 /// **参数里没有片段长度**，这是故意的：音符按时间轴自己的比例摆，不跟着片段伸缩。
@@ -2961,8 +2956,10 @@ fn mini_note_px(clip_start: Tick, note: &core::Note, px_per_tick: f32) -> (f32, 
 /// 拖动一帧的结果。`Blocked` = 候选位置跟**目标轨**上别的片段叠上了，**没写**。
 enum DragOutcome {
     Applied {
-        start_bar: i64,
-        len: i64,
+        /// 这一帧落地后的起点（精确 tick）。
+        start: Tick,
+        /// 落地后的长度（精确 tick）。
+        len: Tick,
         rebase: bool,
         /// 这一帧落在哪条轨（可能已经不是拖动开始时那条了）。
         track: core::TrackId,
@@ -2987,55 +2984,75 @@ fn drop_track_at(app: &App, pointer_y: f32, track_origin: f32) -> Option<core::T
     tracks.get(row).map(|track| track.id)
 }
 
+/// 松手时该挪到哪一行：先确认这次拖动的前提还在。
+///
+/// 认三件事：`from` 这一行还是不是当初那条轨（按 ID）、目标行还在不在范围里、
+/// 位置是不是真的变了。拖动期间那条轨被删掉（键盘快捷键）时 `from` 已经换人，
+/// 照下标去挪就会搬错轨道。
+///
+/// 换工程的情况不靠这里兜——新工程通常复用同一批 `TrackId`，ID 检查分不出来；
+/// 那一路由 `App::replace_project` 清掉 `track_drag` 保证。
+pub(super) fn track_drop_target(project: &core::Project, drag: super::TrackDrag) -> Option<usize> {
+    let still_same = project.tracks.get(drag.from).map(|track| track.id) == Some(drag.id);
+    (still_same && drag.target != drag.from && drag.target < project.tracks.len())
+        .then_some(drag.target)
+}
+
 /// 把「手势起点 + 位移 + 指针所在轨」算成候选位置并写进工程；
 /// 跟目标轨上别的片段叠上就不写（片段留在最后合法位置）。
 ///
 /// 候选值永远从手势快照重算（不在当前值上累加），所以被挡住之后往回拖能立刻出来，
 /// 也不会出现「一点一点挪就穿过去了」那种穿透——挡住的帧**不 rebase**。
 ///
+/// **全程按 tick 算**：位移 `delta` 已经吸到网格上，起止位置都是精确 tick。
+/// 早先这里按整数小节重算起点和长度，P3 拆出来的半小节片段一动就会跳回小节线、
+/// 长度也被撑回整小节（review 2.1）。
+///
 /// 跨轨就是在这里做的：从原轨摘下、按起点插进目标轨。同一个事务里的写入，
 /// 所以一次拖动（不管跨了几条轨、改了长短）只占一层撤销。
 fn apply_clip_drag(
     project: &mut core::Project,
     drag: &super::ClipDrag,
-    delta: i64,
+    delta: Tick,
     target_track: core::TrackId,
     bar_ticks: i64,
+    grid: Tick,
 ) -> DragOutcome {
-    let Some((ti, ci)) = project.clip_index(core::ClipRef {
-        track: drag.track,
-        clip: drag.id,
-    }) else {
+    if project
+        .clip_index(core::ClipRef {
+            track: drag.track,
+            clip: drag.id,
+        })
+        .is_none()
+    {
         return DragOutcome::Blocked;
-    };
-    let Some(clip) = project.tracks.get(ti).and_then(|track| track.clips.get(ci)) else {
-        return DragOutcome::Blocked;
-    };
-    let current_start_bar = (clip.start.0 / bar_ticks).max(0);
-    let current_len = (clip.length.0 / bar_ticks).max(1);
-    let (new_start_bar, new_len, rebase) = match drag.mode {
+    }
+    // 两端的缩放下限：一格吸附步长，但不超过它现在的长度——本来就更短的块
+    // 不该被「缩放」反过来撑大。允许缩到 1 tick 的话片段会小到点不中。
+    let min_len = grid.0.max(1).min(drag.len_tick.0.max(1));
+    // 工程上限（`MAX_PROJECT_BARS`）也要按 tick 换，不然拖到尽头时会被切回小节线。
+    let max_tick = core::MAX_PROJECT_BARS * bar_ticks;
+    let (start, length, rebase) = match drag.mode {
         super::NoteDragMode::Move => {
-            // 不夹在工程长度里：拖出末尾就自动延长工程。
-            let max_start = (core::MAX_PROJECT_BARS - current_len).max(0);
-            let desired = drag.start_bar as i64 + delta;
-            let start = desired.clamp(0, max_start);
-            (start, current_len, start != desired)
+            // 长度原样保留，只有起点动；不夹在工程长度里（拖出末尾就自动延长工程）。
+            let desired = drag.start_tick + delta;
+            let start = Tick(desired.0.clamp(0, (max_tick - drag.len_tick.0).max(0)));
+            (start, drag.len_tick, start != desired)
         }
         super::NoteDragMode::ResizeStart => {
-            // 左端：起点跟着走、右沿钉住，长度反着算。
-            let (start, len) =
-                resize_start_bars(drag.start_bar as i64, drag.start_len as i64, delta);
-            (start, len, start != drag.start_bar as i64 + delta)
+            // 左端：右沿钉在**精确位置**上，长度反着算。
+            let end = drag.start_tick + drag.len_tick;
+            let desired = drag.start_tick + delta;
+            let start = Tick(desired.0.clamp(0, (end.0 - min_len).max(0)));
+            (start, end - start, start != desired)
         }
         super::NoteDragMode::ResizeEnd => {
-            let max_len = (core::MAX_PROJECT_BARS - current_start_bar).max(1);
-            let desired = drag.start_len as i64 + delta;
-            let len = desired.clamp(1, max_len);
-            (current_start_bar, len, len != desired)
+            // 右端：左沿钉住，右沿跟着走。
+            let desired = drag.start_tick + drag.len_tick + delta;
+            let end = Tick(desired.0.clamp(drag.start_tick.0 + min_len, max_tick));
+            (drag.start_tick, end - drag.start_tick, end != desired)
         }
     };
-    let start = Tick(new_start_bar * bar_ticks);
-    let length = Tick(new_len * bar_ticks);
     let end = start + length;
     // 同轨禁止重叠：**挡住**而不是挤开邻居（P2 的出口方案 A）。
     // 查的是**目标轨**：跨轨拖动时挡住它的是新轨上的邻居，不是原来那条轨的。
@@ -3048,6 +3065,12 @@ fn apply_clip_drag(
     {
         return DragOutcome::Blocked;
     }
+    let Some((ti, ci)) = project.clip_index(core::ClipRef {
+        track: drag.track,
+        clip: drag.id,
+    }) else {
+        return DragOutcome::Blocked;
+    };
 
     if dest_index != ti {
         // 跨轨：先摘下来、改好起点，再按起点插进目标轨。
@@ -3080,17 +3103,17 @@ fn apply_clip_drag(
     // `project_bars`（向上取整的显示值）无条件回写，等于「拍号改成 6/8、
     // 长度 10.67 小节」之后，一次没越界的拖动就把工程偷偷撑到 11 小节。
     if end > project.length {
-        let length_bars = data::drag_length_bars(
-            data::project_bars(project),
-            (new_start_bar + new_len).max(1) as usize,
-        ) as i64;
+        // 工程长度字段本身是整小节，按 tick 向上取整；只增不减。
+        let end_bars = (end.0 + bar_ticks - 1).div_euclid(bar_ticks).max(1);
+        let length_bars =
+            data::drag_length_bars(data::project_bars(project), end_bars as usize) as i64;
         // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会停在旧循环上
         // （实机：延长到 12 小节，播放还在 10 小节回绕）。
         project.set_length(Tick(length_bars * bar_ticks));
     }
     DragOutcome::Applied {
-        start_bar: new_start_bar,
-        len: new_len,
+        start,
+        len: length,
         rebase,
         track: target_track,
     }
@@ -3259,8 +3282,8 @@ mod tests {
     fn clip_drag(
         clip: core::ClipId,
         mode: super::super::NoteDragMode,
-        start_bar: usize,
-        start_len: usize,
+        start_tick: i64,
+        len_tick: i64,
     ) -> super::super::ClipDrag {
         super::super::ClipDrag {
             id: clip,
@@ -3268,11 +3291,32 @@ mod tests {
             origin: core::TrackId(1),
             mode,
             start_pointer: pos2(0.0, 0.0),
-            start_bar,
-            start_len,
+            start_tick: Tick(start_tick),
+            len_tick: Tick(len_tick),
             changed: false,
             conflict: false,
         }
+    }
+
+    /// 吸附网格：1/16 = 240 tick。
+    const GRID: i64 = PPQ / 4;
+
+    /// 4/4 工程的常规调用：位移按小节给，网格 1/16。
+    fn drag_by(
+        project: &mut core::Project,
+        drag: &super::super::ClipDrag,
+        delta_bars: i64,
+        target: core::TrackId,
+    ) -> DragOutcome {
+        let bar = 4 * PPQ;
+        apply_clip_drag(
+            project,
+            drag,
+            Tick(delta_bars * bar),
+            target,
+            bar,
+            Tick(GRID),
+        )
     }
 
     /// 两条轨、各自一块 1 小节片段（`[(轨 id, 片段 id, 起始小节)]`）。
@@ -3303,13 +3347,17 @@ mod tests {
 
     #[test]
     fn dragging_onto_a_neighbour_is_blocked_and_writes_nothing() {
-        let bar = 4 * PPQ;
         let mut project = project_with_clips(&[(1, 0, 1), (2, 1, 1)]);
         let before = project.tracks[0].clips[0].clone();
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         // 往右挪一小节：[0,1) → [1,2)，正好压在第二块身上。
-        let outcome = apply_clip_drag(&mut project, &drag, 1, core::TrackId(1), bar);
+        let outcome = drag_by(&mut project, &drag, 1, core::TrackId(1));
 
         assert!(matches!(outcome, DragOutcome::Blocked));
         assert_eq!(project.tracks[0].clips[0], before, "挡住时一个 tick 都不写");
@@ -3318,17 +3366,21 @@ mod tests {
 
     #[test]
     fn dragging_back_out_of_the_conflict_applies_again() {
-        let bar = 4 * PPQ;
         let mut project = project_with_clips(&[(1, 0, 1), (2, 1, 1)]);
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 1, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, 1, core::TrackId(1)),
             DragOutcome::Blocked
         ));
         // 候选值永远从手势起点重算：往回拖一帧就出来，不会卡死。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 0, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, 0, core::TrackId(1)),
             DragOutcome::Applied { .. }
         ));
     }
@@ -3337,11 +3389,16 @@ mod tests {
     fn touching_edges_are_not_a_conflict() {
         let bar = 4 * PPQ;
         let mut project = project_with_clips(&[(1, 0, 1), (2, 3, 1)]);
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         // [0,1) → [2,3)：右沿正好贴住第二块 [3,4) 的左沿，不算重叠。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 2, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, 2, core::TrackId(1)),
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.tracks[0].clips[0].start, Tick(2 * bar));
@@ -3360,17 +3417,37 @@ mod tests {
         assert_eq!(data::project_bars(&project), 11, "显示上是 11 个整格");
 
         let bar = data::bar_ticks(&project);
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
+        // 往右挪一小节（6/8 的 2880 tick）：终点 3840 + 2880 还在工程里。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 1, core::TrackId(1), bar),
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(bar),
+                core::TrackId(1),
+                bar,
+                Tick(GRID)
+            ),
             DragOutcome::Applied { .. }
         ));
 
         assert_eq!(project.length, before, "没拖出末尾，长度一个 tick 都不许动");
 
-        // 真的拖出末尾才延长：11 格 → 12 格。
+        // 真的拖出末尾才延长：终点 30720 + 3840 = 34560 = 12 个 6/8 小节。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 11, core::TrackId(1), bar),
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(before.0),
+                core::TrackId(1),
+                bar,
+                Tick(GRID)
+            ),
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.length, Tick(12 * bar));
@@ -3425,9 +3502,14 @@ mod tests {
         edit::clips::replace_notes(&mut project, at, notes.clone(), Tick(2 * bar)).unwrap();
 
         // 右端往回缩一小节。
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::ResizeEnd, 0, 2);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::ResizeEnd,
+            0,
+            8 * PPQ,
+        );
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, -1, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, -1, core::TrackId(1)),
             DragOutcome::Applied { .. }
         ));
 
@@ -3440,20 +3522,187 @@ mod tests {
     fn resize_that_grows_into_the_neighbour_is_blocked() {
         let bar = 4 * PPQ;
         let mut project = project_with_clips(&[(1, 0, 1), (2, 2, 1)]);
-        let drag = clip_drag(core::ClipId(1), super::super::NoteDragMode::ResizeEnd, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::ResizeEnd,
+            0,
+            4 * PPQ,
+        );
 
         // 右端从 1 小节拉到 3 小节：会吃掉第二块。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 2, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, 2, core::TrackId(1)),
             DragOutcome::Blocked
         ));
         assert_eq!(project.tracks[0].clips[0].length, Tick(bar));
         // 拉到 2 小节（正好贴住）可以。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 1, core::TrackId(1), bar),
+            drag_by(&mut project, &drag, 1, core::TrackId(1)),
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.tracks[0].clips[0].length, Tick(2 * bar));
+    }
+
+    // ------------------------------------------------- 非整小节（review 2.1）
+
+    /// 第 1 轨一块 1 小节片段，在 1/2 小节处拆开；返回工程和右半块的引用。
+    /// 第 2 轨上另有一块（第 5 小节起），用来测跨轨。
+    fn project_with_a_split_bar() -> (core::Project, core::ClipRef) {
+        let bar = 4 * PPQ;
+        let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]);
+        let left = core::ClipRef {
+            track: core::TrackId(1),
+            clip: core::ClipId(10),
+        };
+        edit::clips::split_clip(&mut project, left, Tick(bar / 2), core::ClipId(11))
+            .expect("切成两块");
+        (
+            project,
+            core::ClipRef {
+                track: core::TrackId(1),
+                clip: core::ClipId(11),
+            },
+        )
+    }
+
+    /// 拆分出来的半小节块，只做垂直跨轨（水平位移 0）：起点和长度一个 tick 都不许动。
+    /// 早先这里按整数小节重算，`[1920, 3840)` 会被挪成 `[0, 3840)`（review 2.1 的复现）。
+    #[test]
+    fn a_half_bar_clip_keeps_its_position_on_a_vertical_drag() {
+        let bar = 4 * PPQ;
+        let (mut project, right) = project_with_a_split_bar();
+        let drag = clip_drag(
+            core::ClipId(11),
+            super::super::NoteDragMode::Move,
+            bar / 2,
+            bar / 2,
+        );
+
+        let outcome = apply_clip_drag(
+            &mut project,
+            &drag,
+            Tick::ZERO,
+            core::TrackId(2),
+            bar,
+            Tick(GRID),
+        );
+
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let moved = project
+            .track(core::TrackId(2))
+            .and_then(|track| track.clip(right.clip))
+            .expect("换了条轨，ID 不变");
+        assert_eq!(moved.start, Tick(bar / 2), "纯垂直跨轨不能移动起点");
+        assert_eq!(moved.length, Tick(bar / 2), "长度也不能被撑成整小节");
+    }
+
+    /// 半小节块按网格步长挪：位移 = 1/16，起点跟着走一格，长度不变。
+    #[test]
+    fn a_half_bar_clip_moves_by_grid_steps() {
+        let bar = 4 * PPQ;
+        let (mut project, right) = project_with_a_split_bar();
+        let drag = clip_drag(
+            core::ClipId(11),
+            super::super::NoteDragMode::Move,
+            bar / 2,
+            bar / 2,
+        );
+
+        assert!(matches!(
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(GRID),
+                core::TrackId(1),
+                bar,
+                Tick(GRID)
+            ),
+            DragOutcome::Applied { .. }
+        ));
+
+        let clip = project.clip(right).unwrap();
+        assert_eq!(clip.start, Tick(bar / 2 + GRID));
+        assert_eq!(clip.length, Tick(bar / 2));
+    }
+
+    /// 左右两半原本首尾相接：右半原地不动不该被自己另一半挡住。
+    /// 早先把右半撑成整小节之后，这一步会误判成重叠。
+    #[test]
+    fn a_split_half_does_not_conflict_with_its_sibling() {
+        let bar = 4 * PPQ;
+        let (mut project, _) = project_with_a_split_bar();
+        let drag = clip_drag(
+            core::ClipId(11),
+            super::super::NoteDragMode::Move,
+            bar / 2,
+            bar / 2,
+        );
+
+        assert!(
+            matches!(
+                apply_clip_drag(
+                    &mut project,
+                    &drag,
+                    Tick::ZERO,
+                    core::TrackId(1),
+                    bar,
+                    Tick(GRID)
+                ),
+                DragOutcome::Applied { .. }
+            ),
+            "原地不动不该被判成和左半重叠"
+        );
+    }
+
+    /// 两端缩放钉住的那一头是精确 tick，不会被切回小节线。
+    #[test]
+    fn resize_keeps_the_fixed_edge_exact_on_a_split_clip() {
+        let bar = 4 * PPQ;
+        let (mut project, right) = project_with_a_split_bar();
+
+        // 右端往左拖一格：左沿仍在 1920。
+        let drag = clip_drag(
+            core::ClipId(11),
+            super::super::NoteDragMode::ResizeEnd,
+            bar / 2,
+            bar / 2,
+        );
+        assert!(matches!(
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(-GRID),
+                core::TrackId(1),
+                bar,
+                Tick(GRID)
+            ),
+            DragOutcome::Applied { .. }
+        ));
+        let clip = project.clip(right).unwrap();
+        assert_eq!(clip.start, Tick(bar / 2), "左沿钉住");
+        assert_eq!(clip.length, Tick(bar / 2 - GRID));
+
+        // 左端往右拖一格：右沿仍在 3840。
+        let drag = clip_drag(
+            core::ClipId(11),
+            super::super::NoteDragMode::ResizeStart,
+            bar / 2,
+            bar / 2,
+        );
+        assert!(matches!(
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(GRID),
+                core::TrackId(1),
+                bar,
+                Tick(GRID)
+            ),
+            DragOutcome::Applied { .. }
+        ));
+        let clip = project.clip(right).unwrap();
+        assert_eq!(clip.start, Tick(bar / 2 + GRID));
+        assert_eq!(clip.start.0 + clip.length.0, bar, "右沿钉在精确位置");
     }
 
     // ---------------------------------------------------------------- 跨轨拖动
@@ -3489,9 +3738,21 @@ mod tests {
             length: Tick(480),
         }];
         project.clip_mut(at).unwrap().notes = notes.clone();
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
-        let outcome = apply_clip_drag(&mut project, &drag, 0, core::TrackId(2), bar);
+        let outcome = apply_clip_drag(
+            &mut project,
+            &drag,
+            Tick::ZERO,
+            core::TrackId(2),
+            bar,
+            Tick(GRID),
+        );
 
         assert!(matches!(outcome, DragOutcome::Applied { .. }));
         assert_eq!(
@@ -3512,9 +3773,21 @@ mod tests {
     fn cross_track_move_reports_source_and_target() {
         let bar = 4 * PPQ;
         let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]);
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
-        let outcome = apply_clip_drag(&mut project, &drag, 0, core::TrackId(2), bar);
+        let outcome = apply_clip_drag(
+            &mut project,
+            &drag,
+            Tick::ZERO,
+            core::TrackId(2),
+            bar,
+            Tick(GRID),
+        );
 
         // 调用方靠这个字段把 `ClipDrag::track` 和编辑目标一起挪过去；
         // 报错了它们就还指着原轨，下一帧解析不到自己、拖动当场断掉。
@@ -3532,10 +3805,22 @@ mod tests {
         let bar = 4 * PPQ;
         let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 1)]);
         let before = project.clone();
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         // 目标轨第 1 小节上已经有一块：挡住，两条轨都不许动。
-        let outcome = apply_clip_drag(&mut project, &drag, 1, core::TrackId(2), bar);
+        let outcome = apply_clip_drag(
+            &mut project,
+            &drag,
+            Tick(bar),
+            core::TrackId(2),
+            bar,
+            Tick(GRID),
+        );
 
         assert!(matches!(outcome, DragOutcome::Blocked));
         assert_eq!(project, before, "挡住时一个 tick 都不写，也不换轨");
@@ -3545,11 +3830,23 @@ mod tests {
     fn cross_track_move_keeps_the_track_sorted_by_start() {
         let bar = 4 * PPQ;
         let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 0), (2, 21, 4)]);
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         // 拖到第 2 小节：目标轨上 [0,1) 和 [4,5) 都在，插进中间。
         assert!(matches!(
-            apply_clip_drag(&mut project, &drag, 2, core::TrackId(2), bar),
+            apply_clip_drag(
+                &mut project,
+                &drag,
+                Tick(2 * bar),
+                core::TrackId(2),
+                bar,
+                Tick(GRID)
+            ),
             DragOutcome::Applied { .. }
         ));
 
@@ -3575,14 +3872,26 @@ mod tests {
         let mut session =
             crate::session::Session::new(project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]));
         let mut refs = crate::refs::EditorRefs::default();
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         let txn = session.begin(&refs).expect("没有别的事务开着");
         // 拖动的每一帧都从手势快照重算，这里写两帧（模拟指针先停一下再松手）。
         for _ in 0..2 {
             session
                 .write(txn, |project| {
-                    apply_clip_drag(project, &drag, 0, core::TrackId(2), bar)
+                    apply_clip_drag(
+                        project,
+                        &drag,
+                        Tick::ZERO,
+                        core::TrackId(2),
+                        bar,
+                        Tick(GRID),
+                    )
                 })
                 .expect("句柄对得上");
         }
@@ -3617,12 +3926,17 @@ mod tests {
         let mut session =
             crate::session::Session::new(project_with_two_tracks(&[(1, 10, 0), (2, 20, 1)]));
         let refs = crate::refs::EditorRefs::default();
-        let drag = clip_drag(core::ClipId(10), super::super::NoteDragMode::Move, 0, 1);
+        let drag = clip_drag(
+            core::ClipId(10),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
 
         let txn = session.begin(&refs).expect("没有别的事务开着");
         session
             .write(txn, |project| {
-                apply_clip_drag(project, &drag, 1, core::TrackId(2), bar)
+                apply_clip_drag(project, &drag, Tick(bar), core::TrackId(2), bar, Tick(GRID))
             })
             .expect("句柄对得上");
         assert!(!session.commit(txn), "挡住时工程没变，不该占一层撤销");
@@ -3874,10 +4188,38 @@ mod tests {
     /// 片段按整小节改长：左端拖动同样钉住右沿，最短一小节、最左到 0。
     #[test]
     fn left_edge_resize_keeps_the_clip_right_edge_in_place() {
-        assert_eq!(resize_start_bars(2, 4, -1), (1, 5));
-        assert_eq!(resize_start_bars(2, 4, 2), (4, 2));
-        assert_eq!(resize_start_bars(2, 4, 99), (5, 1));
-        assert_eq!(resize_start_bars(2, 4, -99), (0, 6));
+        let bar = 4 * PPQ;
+        let grid = Tick(PPQ / 4);
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::ResizeStart,
+            2 * bar,
+            4 * bar,
+        );
+        let mut project = project_with_clips(&[(1, 2, 4)]);
+
+        // 往左一小节：起点跟着走，右沿仍在第 6 小节。
+        let end = 6 * bar;
+        let outcome = apply_clip_drag(&mut project, &drag, Tick(-bar), core::TrackId(1), bar, grid);
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let clip = project.track(core::TrackId(1)).unwrap().clips[0].clone();
+        assert_eq!(clip.start, Tick(bar));
+        assert_eq!(clip.start.0 + clip.length.0, end, "右沿一个 tick 都不许动");
+
+        // 往右拖到过头：最窄留一格吸附步长，右沿还是不动。
+        let mut project = project_with_clips(&[(1, 2, 4)]);
+        let outcome = apply_clip_drag(
+            &mut project,
+            &drag,
+            Tick(99 * bar),
+            core::TrackId(1),
+            bar,
+            grid,
+        );
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let clip = project.track(core::TrackId(1)).unwrap().clips[0].clone();
+        assert_eq!(clip.length, grid, "最短缩到一格");
+        assert_eq!(clip.start.0 + clip.length.0, end, "右沿仍然不动");
     }
 
     /// 键列上滚轮 = 纵向缩放：指针压着的那一行音高必须留在原地。

@@ -116,6 +116,15 @@ pub fn ticks_to_beats(ticks: Tick) -> f32 {
     ticks.0 as f32 / PPQ as f32
 }
 
+/// 把 tick 吸到网格上（四舍五入到最近的格线）。
+///
+/// 和画音符、拆分切点用的是同一把尺子；半个格子向上取整，保证「往右推一点」
+/// 一定落到右边那一格里，不会停在原处不动。
+pub fn snap_tick(ticks: Tick, grid: Tick) -> Tick {
+    let grid = grid.0.max(1);
+    Tick((ticks.0 as f64 / grid as f64).round() as i64 * grid)
+}
+
 pub fn color32(color: u32) -> Color32 {
     Color32::from_rgb(
         ((color >> 16) & 0xff) as u8,
