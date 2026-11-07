@@ -889,19 +889,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(r.left() + 4.0, r.top() + 10.0),
                 pos2(r.right() - 4.0, r.bottom() - 3.0),
             );
-            if inner.width() > 0.0 && inner.height() > 0.0 {
-                // 音符只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
-                // 也就不该跑到框外面去——那样看着像「音符飘在时间轴上、跟片段对不上」。
-                // 完整内容在卷帘里看（越界的那批 40% 淡显）。
-                let notes_p = lane_p.with_clip_rect(inner);
-                let clip_beats = data::ticks_to_beats(clip.length).max(0.01);
+            if r.width() > 0.0 && inner.height() > 0.0 {
+                // 音符按**时间轴自己的比例**定位（和片段框同一个 `bar`），
+                // 不按片段长度缩放。按长度缩放时，两侧各 4px 内边距会被摊进比例里，
+                // 片段一改长，音符就跟着轻微伸缩、和网格对不上（实机反馈）。
+                //
+                // 同时只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
+                // 也就不该飘到框外面去。完整内容在卷帘里看（越界那批 40% 淡显）。
+                let notes_p = lane_p.with_clip_rect(r.intersect(track_area));
+                let px_per_tick = bar / data::bar_ticks(app.project()).max(1) as f32;
                 for n in &clip.notes {
                     if n.at >= clip.length {
                         continue;
                     }
-                    let nx =
-                        inner.left() + (data::ticks_to_beats(n.at) / clip_beats) * inner.width();
-                    let nw = (data::ticks_to_beats(n.length) / clip_beats * inner.width()).max(1.0);
+                    let (note_x, nw) = mini_note_px(clip.start, n, px_per_tick);
+                    let nx = lane_left + note_x - scroll;
                     let ny = pitch_y(n.key as i32, inner);
                     if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
                         continue;
@@ -2797,6 +2799,18 @@ fn resize_start_bars(start_bar: i64, len_bars: i64, delta: i64) -> (i64, i64) {
     (start, (right - start).max(1))
 }
 
+/// 片段小视图里音符的横坐标（相对时间轴原点）和宽度。
+///
+/// **参数里没有片段长度**，这是故意的：音符按时间轴自己的比例摆，不跟着片段伸缩。
+/// 早先按「音符位置 / 片段长度 × 框宽」算，片段框两侧各 4px 的内边距被摊进比例里，
+/// 于是片段一改长，音符就轻微伸缩、和网格对不上（实机反馈）。
+fn mini_note_px(clip_start: Tick, note: &core::Note, px_per_tick: f32) -> (f32, f32) {
+    (
+        (clip_start.0 + note.at.0) as f32 * px_per_tick,
+        (note.length.0 as f32 * px_per_tick).max(1.0),
+    )
+}
+
 /// 拖动一帧的结果。`Blocked` = 候选位置跟同轨别的片段叠上了，**没写**。
 enum DragOutcome {
     Applied {
@@ -3102,6 +3116,28 @@ mod tests {
             DragOutcome::Applied { .. }
         ));
         assert_eq!(project.tracks[0].clips[0].start, Tick(2 * bar));
+    }
+
+    /// 小视图里音符按时间轴比例摆：片段长短变了，音符位置和宽度一个像素都不动。
+    #[test]
+    fn mini_view_notes_do_not_scale_with_the_clip_length() {
+        let bar_ticks = 4 * PPQ;
+        let px_per_tick = 120.0 / bar_ticks as f32; // 每小节 120px
+        let note = core::Note {
+            at: Tick(2 * bar_ticks),
+            key: 60,
+            velocity: 100,
+            length: Tick(960),
+        };
+
+        let (x, w) = mini_note_px(Tick::ZERO, &note, px_per_tick);
+        assert!((x - 240.0).abs() < 1e-3, "第 2 小节处的音符在 240px");
+        assert!((w - 30.0).abs() < 1e-3, "1/4 小节长的音符就是 30px");
+
+        // 片段整体右移一小节：音符跟着右移一小节，宽度不变（不随片段长度伸缩）。
+        let (x2, w2) = mini_note_px(Tick(bar_ticks), &note, px_per_tick);
+        assert!((x2 - 360.0).abs() < 1e-3);
+        assert_eq!(w, w2);
     }
 
     /// 缩短片段只改 `clip.length`：音符一个 tick 都不许动。
