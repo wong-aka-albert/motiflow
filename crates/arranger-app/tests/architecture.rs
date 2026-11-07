@@ -132,6 +132,35 @@ fn ui_never_writes_the_project_directly() {
     );
 }
 
+/// 画轨道的循环里不许写工程。
+///
+/// 跨轨拖动会把片段从原轨摘走、塞进目标轨。如果这发生在循环里，目标轨的片段
+/// 快照是**之后**才取的，同一块就会在这一帧被画两次；两次都申请 `("clip", id)`
+/// 这个交互 ID，egui 判成 ID 冲突，画一行白底红字的警告（实机：往下拖到空行时闪一下）。
+/// 落位统一放在循环后面的 `pending_clip_drag` 里做。
+#[test]
+fn the_track_loop_does_not_write_the_project() {
+    let path = crate_dir().join("src/ui/arrange.rs");
+    let text = fs::read_to_string(&path).expect("读 arrange.rs");
+    let start = text
+        .find("for ti in 0..app.project().tracks.len()")
+        .expect("找不到轨道循环");
+    let end = text[start..]
+        .find("拖着片段这一帧的落位")
+        .map(|offset| start + offset)
+        .expect("找不到循环之后的落位块");
+    let body = &text[start..end];
+    for banned in ["write_project(", "apply_clip_drag(", "move_track("] {
+        let hit = body
+            .lines()
+            .find(|line| !line.trim_start().starts_with("//") && line.contains(banned));
+        assert!(
+            hit.is_none(),
+            "画轨道的循环里不许改工程（{banned}），该等循环结束再落：{hit:?}"
+        );
+    }
+}
+
 /// 当前状态文档不许再提已删除的入口：维护者会照着文档把入口加回来。
 ///
 /// `BASELINE_PLAN.md` 的历史基线段和 `devlog.md` 是记录，不在检查范围内。

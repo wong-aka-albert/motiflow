@@ -646,6 +646,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             .track_index(drop_track_at(app, y, track_origin)?)?;
         (Some(row) != app.project().track_index(drag.track)).then_some(row)
     });
+    // 这一帧要落的拖动结果。**必须等整段轨道都画完再写工程**：跨轨拖动会把片段
+    // 从原轨摘走塞进目标轨，而目标轨的片段快照是**之后**才取的，于是同一块在
+    // 这一帧被画两次，两次都申请 `("clip", 片段 ID)` 这个交互 ID，egui 判成
+    // ID 冲突并画一行白底红字的警告（实机：往下拖到空行时闪一下）。
+    let mut pending_clip_drag: Option<(super::ClipDrag, egui::Pos2)> = None;
     for ti in 0..app.project().tracks.len() {
         let row = Rect::from_min_size(
             pos2(rect.left(), track_origin + ti as f32 * TRACK_H),
@@ -833,67 +838,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip
                 && resp.dragged_by(egui::PointerButton::Primary)
+                && pending_clip_drag.is_none()
                 && let Some(drag) = app.clip_drag.clone()
                 && drag.id == clip.id
                 && let Some(ptr) = resp.interact_pointer_pos()
             {
-                // 位移按 tick 算、吸到吸附网格上：和画音符/拆分用的是同一把尺子。
-                // 片段的起点和长度都从手势快照重算，不从当前值累加。
-                let px_per_tick = (bar / bar_ticks.max(1) as f32).max(1e-6);
-                let grid = data::beats_to_ticks(app.snap_beats).0.max(1);
-                let raw = (ptr.x - drag.start_pointer.x) / px_per_tick;
-                let delta = Tick(((raw / grid as f32).round() as i64) * grid);
-                // 目标轨按**指针所在行**现算，传下去的是 `TrackId`：行号是当帧的，
-                // 拖动期间插入/删除轨道会让它指到别人身上。
-                let target = drop_track_at(app, ptr.y, track_origin).unwrap_or(drag.track);
-                let outcome = app.write_project(|project| {
-                    apply_clip_drag(project, &drag, delta, target, bar_ticks, Tick(grid))
-                });
-                let mut moved_to = None;
-                if let Some(outcome) = outcome
-                    && let Some(current) = &mut app.clip_drag
-                {
-                    match outcome {
-                        DragOutcome::Applied {
-                            start,
-                            len,
-                            rebase,
-                            track,
-                        } => {
-                            current.conflict = false;
-                            if start != drag.start_tick
-                                || len != drag.len_tick
-                                || track != current.track
-                            {
-                                current.changed = true;
-                            }
-                            // 边界反拖立即可动，不积累不可见位移。
-                            if rebase {
-                                current.start_pointer = ptr;
-                                current.start_tick = start;
-                                current.len_tick = len;
-                            }
-                            if track != current.track {
-                                current.track = track;
-                                moved_to = Some(core::ClipRef {
-                                    track,
-                                    clip: drag.id,
-                                });
-                            }
-                        }
-                        // 挡住：不写、不 rebase（否则一点一点挪就穿过去了）。
-                        DragOutcome::Blocked => current.conflict = true,
-                    }
-                    if current.conflict {
-                        ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
-                    }
-                }
-                if let Some(at) = moved_to {
-                    // 跨轨落地：编辑目标和选中轨跟着过去。不跟的话下一次
-                    // `repair_refs` 会判定编辑目标失效，回退成「同轨相邻那块」——
-                    // 用户刚拖过去，卷帘里却换了片段。
-                    app.retarget_after_clip_move(at);
-                }
+                // 只记下来，等所有轨道都画完再落——原因见 `pending_clip_drag`。
+                pending_clip_drag = Some((drag, ptr));
             }
             if !recording_clip
                 && resp.drag_stopped_by(egui::PointerButton::Primary)
@@ -1224,6 +1175,64 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         if resp.drag_stopped_by(egui::PointerButton::Primary) {
             // 推子松手提交（没开始过手势时是空操作）。
             app.commit_gesture();
+        }
+    }
+
+    // 拖着片段这一帧的落位：整段轨道都画完之后才写工程（原因见 `pending_clip_drag`）。
+    if let Some((drag, ptr)) = pending_clip_drag {
+        // 位移按 tick 算、吸到吸附网格上：和画音符/拆分用的是同一把尺子。
+        // 片段的起点和长度都从手势快照重算，不从当前值累加。
+        let px_per_tick = (bar / bar_ticks.max(1) as f32).max(1e-6);
+        let grid = data::beats_to_ticks(app.snap_beats).0.max(1);
+        let raw = (ptr.x - drag.start_pointer.x) / px_per_tick;
+        let delta = Tick(((raw / grid as f32).round() as i64) * grid);
+        // 目标轨按**指针所在行**现算，传下去的是 `TrackId`：行号是当帧的，
+        // 拖动期间插入/删除轨道会让它指到别人身上。
+        let target = drop_track_at(app, ptr.y, track_origin).unwrap_or(drag.track);
+        let outcome = app.write_project(|project| {
+            apply_clip_drag(project, &drag, delta, target, bar_ticks, Tick(grid))
+        });
+        let mut moved_to = None;
+        if let Some(outcome) = outcome
+            && let Some(current) = &mut app.clip_drag
+        {
+            match outcome {
+                DragOutcome::Applied {
+                    start,
+                    len,
+                    rebase,
+                    track,
+                } => {
+                    current.conflict = false;
+                    if start != drag.start_tick || len != drag.len_tick || track != current.track {
+                        current.changed = true;
+                    }
+                    // 边界反拖立即可动，不积累不可见位移。
+                    if rebase {
+                        current.start_pointer = ptr;
+                        current.start_tick = start;
+                        current.len_tick = len;
+                    }
+                    if track != current.track {
+                        current.track = track;
+                        moved_to = Some(core::ClipRef {
+                            track,
+                            clip: drag.id,
+                        });
+                    }
+                }
+                // 挡住：不写、不 rebase（否则一点一点挪就穿过去了）。
+                DragOutcome::Blocked => current.conflict = true,
+            }
+            if current.conflict {
+                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+            }
+        }
+        if let Some(at) = moved_to {
+            // 跨轨落地：编辑目标和选中轨跟着过去。不跟的话下一次
+            // `repair_refs` 会判定编辑目标失效，回退成「同轨相邻那块」——
+            // 用户刚拖过去，卷帘里却换了片段。
+            app.retarget_after_clip_move(at);
         }
     }
 
