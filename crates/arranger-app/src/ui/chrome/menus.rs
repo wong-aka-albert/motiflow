@@ -356,6 +356,10 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             .after_sep()
             .enabled_if(!app.selected_note_indices().is_empty()),
         MenuItem::row("粘贴音符", "Ctrl+V").enabled_if(!app.note_clipboard.is_empty()),
+        MenuItem::row("全选音符", "Ctrl+A")
+            .after_sep()
+            .enabled_if(app.editor_clip().is_some()),
+        MenuItem::row("量化选中音符", "Ctrl+Q").enabled_if(app.editor_clip().is_some()),
     ];
     let Some(index) = menu_popup(app, ctx, anchor, "edit_menu_area", 218.0, &items) else {
         return;
@@ -382,8 +386,14 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         7 => {
             app.copy_notes();
         }
-        _ => {
+        8 => {
             app.paste_notes();
+        }
+        9 => {
+            app.select_all_notes();
+        }
+        _ => {
+            app.quantize_selected_notes();
         }
     }
     ctx.request_repaint();

@@ -125,6 +125,19 @@ pub fn snap_tick(ticks: Tick, grid: Tick) -> Tick {
     Tick((ticks.0 as f64 / grid as f64).round() as i64 * grid)
 }
 
+/// 吸附步长的显示名（1/16 · 1/8 · 1/4 拍）。
+///
+/// 工具栏的吸附按钮和状态栏提示共用：两处各写一份的话，改档位时一定漏一边。
+pub fn snap_label(beats: f32) -> &'static str {
+    if beats <= 0.25 {
+        "1/16"
+    } else if beats <= 0.5 {
+        "1/8"
+    } else {
+        "1/4"
+    }
+}
+
 pub fn color32(color: u32) -> Color32 {
     Color32::from_rgb(
         ((color >> 16) & 0xff) as u8,

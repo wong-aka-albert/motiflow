@@ -921,13 +921,29 @@ impl Engine {
 - `quantize_selected_only_touches_selected_indices`；
 - `quantized_notes_stay_inside_the_clip`；
 - `quantize_keeps_note_selection`；
-- `audition_note_off_is_driven_by_audio_frames`（`--offline` 渲染，断言 NoteOff 落在预期帧）；
+- `audition_note_off_is_driven_by_audio_frames`；
 - `audition_does_not_stop_held_notes`（来源计数）。
+
+> 实现时落到更贴切的层次（2026-11-07）：前三条在 core / `edit::notes`，
+> 后两条在 `arranger_audio::audition`——`note_off_is_driven_by_frames`（纯帧数表，
+> 不碰声卡就能断言「到第几帧收尾」）和 `held_keys_are_remembered_separately`。
+> 走 `--offline` 渲染断言 NoteOff 帧号需要把试听注入离线路径，收益不大：
+> 试听的收尾逻辑全在表里，离线和实时共用同一张表。
 
 ### 4.5 验收
 
 点音符：响、自动停、`Space` 停止后不挂音；UI 卡 0.5 秒（用 debug 断点模拟）回来不挂音；
 `Ctrl+A` 后拖任意一只整组动；量化后整齐且没跑出片段，选择还在。
+
+**验收状态（2026-11-07，GUI）**
+
+- **试听**：卷帘里点一只音符 → 轨迹 `audition: track=TrackId(3) key=55 vel=72 ticks=3696 → 0.500s`
+  + `voices=1`；半秒后下一次画帧读到 `voices=0`，说明 Note Off 是**音频线程按帧数**发的，不是 UI 收的。
+- **全选**：编辑菜单「全选音符」→ 状态栏「已全选 30 个音符」，重开菜单选择还在。
+- **量化**：编辑菜单「量化选中音符」→「已量化选中 30 个音符到 1/16（Ctrl+Z 可撤销）」。
+- **待真机（要人手）**：`Space` 停止后不挂音、UI 卡 0.5 秒回来不挂音、`Ctrl+A` / `Ctrl+Q`
+  快捷键本身（本环境的合成按键进不了 egui）、量化后拖任意一只整组动。
+  「量化后跑不出片段」由 `quantized_notes_stay_inside_the_clip` 兜。
 
 ---
 

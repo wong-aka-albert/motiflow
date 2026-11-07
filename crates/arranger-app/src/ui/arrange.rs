@@ -2196,8 +2196,20 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 网格空白处只负责双击建音符；拖动保留给框选/画笔，
     // 卷帘平移只走顶部时间轴和左侧键列。
     let grid_resp = ui.interact(grid, ui.scope_id().with("ce_grid"), Sense::click_and_drag());
-    let keys_resp = ui.interact(keys, ui.scope_id().with("ce_keys"), Sense::drag());
+    let keys_resp = ui.interact(keys, ui.scope_id().with("ce_keys"), Sense::click_and_drag());
     piano_pan_vertical(app, ui, &keys_resp, (min_offset, max_offset), sem_h);
+    // 点键列：按这个音高试听一下（拖动仍然是纵向平移，两者靠 egui 区分）。
+    if keys_resp.clicked()
+        && let Some(ptr) = keys_resp.interact_pointer_pos()
+    {
+        let row = ((grid.bottom() - ptr.y) / sem_h).floor() as i32;
+        let pitch = (bottom_pitch + row).clamp(0, 127) as u8;
+        let track_id = app.editor_track().map(|track| track.id);
+        if let Some(track_id) = track_id {
+            let length = data::beats_to_ticks(app.snap_beats.max(0.25));
+            app.audition_note(track_id, pitch, app.note_velocity, length);
+        }
+    }
 
     if let Some(drag) = &app.note_drag
         && (drag.track != editor_ti || drag.clip != editor_ci || drag.note >= notes.len())
@@ -2320,6 +2332,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 app.toggle_note_selection(index);
             } else if !app.note_is_selected(index) {
                 app.select_note(index);
+            }
+            // 试听：点了就响一下；长度按音符自己的（0.5 秒上限在 `audition_note` 里夹）。
+            let track_id = app.editor_track().map(|track| track.id);
+            if let Some(track_id) = track_id {
+                app.audition_note(track_id, n.key, n.velocity, n.length);
             }
         }
         if resp.clicked() || resp.secondary_clicked() {
@@ -2515,6 +2532,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             if let Some(index) = created {
                 app.select_note(index);
                 app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
+                // 画完一个音也响一下：不然画上去的是不是想要的那个音全靠猜。
+                let track_id = app.editor_track().map(|track| track.id);
+                if let Some(track_id) = track_id {
+                    app.audition_note(track_id, pitch as u8, velocity, data::beats_to_ticks(step));
+                }
                 if grid_resp.drag_started_by(egui::PointerButton::Primary) {
                     app.note_draw = Some(super::NoteDraw {
                         track: editor_ti,

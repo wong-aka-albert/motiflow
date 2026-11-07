@@ -931,6 +931,8 @@ impl App {
                     egui::Key::N,
                     egui::Key::O,
                     egui::Key::S,
+                    egui::Key::A,
+                    egui::Key::Q,
                 ]
                 .iter()
                 .any(|key| i.key_pressed(*key))
@@ -969,34 +971,48 @@ impl App {
             }
             return;
         }
-        let (copy, paste, duplicate, split, undo, redo, cancel, play, record, delete) =
-            ctx.input(|i| {
-                (
-                    i.modifiers.command && i.key_pressed(egui::Key::C),
-                    i.modifiers.command && i.key_pressed(egui::Key::V),
-                    i.modifiers.command && i.key_pressed(egui::Key::D),
-                    i.modifiers.command && i.key_pressed(egui::Key::E),
-                    i.modifiers.command && i.key_pressed(egui::Key::Z),
-                    i.modifiers.command && i.key_pressed(egui::Key::Y),
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Space),
-                    !i.modifiers.command
-                        && !i.modifiers.ctrl
-                        && !i.modifiers.alt
-                        && i.key_pressed(egui::Key::R),
-                    i.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key {
-                                key: egui::Key::Delete | egui::Key::Backspace,
-                                pressed: true,
-                                repeat: false,
-                                ..
-                            }
-                        )
-                    }),
-                )
-            });
+        let (
+            copy,
+            paste,
+            duplicate,
+            split,
+            undo,
+            redo,
+            cancel,
+            play,
+            record,
+            delete,
+            select_all,
+            quantize,
+        ) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::C),
+                i.modifiers.command && i.key_pressed(egui::Key::V),
+                i.modifiers.command && i.key_pressed(egui::Key::D),
+                i.modifiers.command && i.key_pressed(egui::Key::E),
+                i.modifiers.command && i.key_pressed(egui::Key::Z),
+                i.modifiers.command && i.key_pressed(egui::Key::Y),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Space),
+                !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::R),
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Delete | egui::Key::Backspace,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }),
+                i.modifiers.command && i.key_pressed(egui::Key::A),
+                i.modifiers.command && i.key_pressed(egui::Key::Q),
+            )
+        });
         // 工程文件快捷键：保存 / 另存为 / 打开 / 新建。
         let (save, save_as, open, new) = ctx.input(|i| {
             (
@@ -1081,6 +1097,14 @@ impl App {
         // Ctrl+E：在播放头处拆分当前片段（避开电脑键盘演奏的 A–; 与录音 R）。
         if split && !self.recording && !ctx.text_edit_focused() {
             self.split_editor_clip();
+        }
+        // Ctrl+A 全选音符 / Ctrl+Q 量化：和 Ctrl+C/V 同一套判据——
+        // 卷帘开着（且没有文本焦点）才归音符，否则不动。
+        if select_all && !self.recording && !ctx.text_edit_focused() {
+            self.select_all_notes();
+        }
+        if quantize && !self.recording && !ctx.text_edit_focused() {
+            self.quantize_selected_notes();
         }
     }
 
@@ -1277,6 +1301,90 @@ impl App {
         self.after_edit(&commit.changes);
         self.status_hint = format!("已删除 {removed} 个音符（Ctrl+Z 可撤销）");
         removed
+    }
+
+    /// 试听一个音：卷帘里点音符、点左侧键列、画完一个音都走这里。
+    ///
+    /// 时长取 `min(音符自己的长度, 0.5 秒)`：长音符全响会盖住下一次点击，
+    /// 短音符按自己的长度走，听感才和谱面一致。换算成秒要用**音符所在位置**
+    /// 的速度（P6 之后可以有速度变化点）。
+    pub fn audition_note(&self, track: core::TrackId, key: u8, velocity: u8, length: Tick) {
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        let tick = self
+            .project()
+            .track(track)
+            .and_then(|track| track.clips.first())
+            .map_or(Tick::ZERO, |clip| clip.start);
+        let secs = self.project().tempo.secs_per_tick_at(tick) * length.0.max(1) as f64;
+        let secs = secs.clamp(0.02, 0.5);
+        // 轨迹里留一行：试听是「听得见、看不见」的东西，验收时只靠耳朵不够。
+        trace::trace(format!(
+            "audition: track={track:?} key={key} vel={velocity} ticks={} → {secs:.3}s",
+            length.0.max(1)
+        ));
+        audio.engine.audition(
+            track,
+            key,
+            velocity,
+            std::time::Duration::from_secs_f64(secs),
+        );
+    }
+
+    /// Ctrl+A：把当前片段的音符全选上，返回选中的个数。
+    ///
+    /// 只对「卷帘开着」有意义；没有音符时明说，不静默什么都不做。
+    pub fn select_all_notes(&mut self) -> usize {
+        let count = self.editor_note_count();
+        if count == 0 {
+            self.refuse("这个片段还没有音符".to_owned());
+            return 0;
+        }
+        self.selected_notes = (0..count).collect();
+        self.status_hint = format!("已全选 {count} 个音符");
+        count
+    }
+
+    /// 量化音符：有选中就只量化选中的，没选中就整块。返回真被改动的个数。
+    ///
+    /// 下标不重排，所以量化完选择还在（可以接着拖动微调）。
+    pub fn quantize_selected_notes(&mut self) -> usize {
+        let Some(at) = self.refs.editor_clip else {
+            self.refuse("没有打开的片段".to_owned());
+            return 0;
+        };
+        let mut indices = self.selected_note_indices();
+        let whole = indices.is_empty();
+        if whole {
+            indices = (0..self.editor_note_count()).collect();
+        }
+        if indices.is_empty() {
+            self.refuse("这个片段还没有音符".to_owned());
+            return 0;
+        }
+        let grid = data::beats_to_ticks(self.snap_beats);
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::notes::quantize(project, at, &indices, grid)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return 0;
+            }
+        };
+        if !commit.changed {
+            self.status_hint = format!("已经在 {} 网格上了", data::snap_label(self.snap_beats));
+            return 0;
+        }
+        let changed = commit.value;
+        self.after_edit(&commit.changes);
+        let scope = if whole { "整块" } else { "选中" };
+        self.status_hint = format!(
+            "已量化{scope} {changed} 个音符到 {}（Ctrl+Z 可撤销）",
+            data::snap_label(self.snap_beats)
+        );
+        changed
     }
 
     /// 复制当前编辑的片段。返回是否真的复制了。

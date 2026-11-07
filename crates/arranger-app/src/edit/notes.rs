@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use arranger_core::project::{ClipRef, Note, Project};
+use arranger_core::time::Tick;
 
 use super::{ChangeSet, EditError, NoteChange};
 
@@ -66,6 +67,39 @@ pub fn delete_notes(
     Ok((count, changes))
 }
 
+/// 把选中的音符量化到网格上，返回真被改动的个数。
+///
+/// **下标不重排**，所以调用方的选择原样有效——`notes_changed` 不带
+/// `selection_invalidated` 正是这个场景（P4 的量化要在原地看结果，量化完还得
+/// 继续拖着同一批音符微调）。
+///
+/// `indices` 为空时由调用方决定是「整块」还是「什么都不做」：这里只认具体下标，
+/// 越界的忽略。
+pub fn quantize(
+    p: &mut Project,
+    at: ClipRef,
+    indices: &[usize],
+    grid: Tick,
+) -> Result<(usize, ChangeSet), EditError> {
+    let Some(clip) = p.clip_mut(at) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    if grid.0 <= 0 {
+        return Ok((0, ChangeSet::default()));
+    }
+    let selected: std::collections::BTreeSet<usize> = indices
+        .iter()
+        .copied()
+        .filter(|index| *index < clip.notes.len())
+        .collect();
+    let changed =
+        arranger_core::quantize::quantize_selected(&mut clip.notes, &selected, grid, clip.length);
+    if changed == 0 {
+        return Ok((0, ChangeSet::default()));
+    }
+    Ok((changed, ChangeSet::notes_changed(at.clip)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +114,47 @@ mod tests {
             velocity: 100,
             length: Tick(240),
         }
+    }
+
+    /// P4 量化：只动选中的，**下标不重排**，所以选择保持有效。
+    #[test]
+    fn quantize_keeps_note_selection() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let clip = at(TrackId(1), ClipId(10));
+        {
+            let notes = &mut project.clip_mut(clip).unwrap().notes;
+            notes.push(note(10, 60));
+            notes.push(note(361, 62));
+        }
+
+        let (changed, changes) = quantize(&mut project, clip, &[0], Tick(240)).unwrap();
+
+        assert_eq!(changed, 1);
+        assert_eq!(
+            changes.notes,
+            vec![NoteChange {
+                clip: ClipId(10),
+                selection_invalidated: false
+            }],
+            "量化不改下标，选择必须留着"
+        );
+        let notes = &project.clip(clip).unwrap().notes;
+        assert_eq!(notes.len(), 2, "一个音符都不许少");
+        assert_eq!(notes[0].at, Tick(0), "第 0 个被量化");
+        assert_eq!(notes[1].at, Tick(361), "没选中的不动");
+    }
+
+    #[test]
+    fn quantize_with_no_selection_changes_nothing() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let clip = at(TrackId(1), ClipId(10));
+        project.clip_mut(clip).unwrap().notes.push(note(10, 60));
+
+        // 空下标 = 什么都不量化（「整块」由 App 层决定，编辑函数不猜）。
+        let (changed, changes) = quantize(&mut project, clip, &[], Tick(240)).unwrap();
+        assert_eq!(changed, 0);
+        assert!(changes.is_empty());
+        assert_eq!(project.clip(clip).unwrap().notes[0].at, Tick(10));
     }
 
     #[test]

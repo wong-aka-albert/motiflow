@@ -59,7 +59,7 @@ fn sources() -> Vec<(PathBuf, String)> {
 }
 
 fn rel(path: &Path) -> String {
-    path.strip_prefix(&crate_dir())
+    path.strip_prefix(crate_dir())
         .unwrap_or(path)
         .display()
         .to_string()

@@ -24,6 +24,8 @@ pub enum LiveEventKind {
     NoteOff,
     AllSoundOff,
     ControlChange,
+    /// 试听：响一下就走，长度由 `LiveEvent::frames` 决定（音频线程按帧数收尾）。
+    Audition,
 }
 
 /// 一条实时演奏事件。`track = None` 表示“当前监听轨”，由音频线程解析；
@@ -34,6 +36,8 @@ pub struct LiveEvent {
     pub kind: LiveEventKind,
     pub key: u8,
     pub velocity: u8,
+    /// 只对 [`LiveEventKind::Audition`] 有意义：还要响多少帧（0 = 立刻收）。
+    pub frames: u32,
 }
 
 impl LiveEvent {
@@ -43,6 +47,7 @@ impl LiveEvent {
             kind: LiveEventKind::NoteOn,
             key,
             velocity: velocity.clamp(1, 127),
+            frames: 0,
         }
     }
 
@@ -52,6 +57,7 @@ impl LiveEvent {
             kind: LiveEventKind::NoteOff,
             key,
             velocity: 0,
+            frames: 0,
         }
     }
 
@@ -61,6 +67,7 @@ impl LiveEvent {
             kind: LiveEventKind::AllSoundOff,
             key: 0,
             velocity: 0,
+            frames: 0,
         }
     }
 
@@ -70,6 +77,18 @@ impl LiveEvent {
             kind: LiveEventKind::ControlChange,
             key: controller,
             velocity: value,
+            frames: 0,
+        }
+    }
+
+    /// 试听：`frames` 是「还要响多少帧」，由调用方按采样率换算。
+    pub fn audition(track: TrackId, key: u8, velocity: u8, frames: u32) -> Self {
+        Self {
+            track: Some(track),
+            kind: LiveEventKind::Audition,
+            key,
+            velocity: velocity.clamp(1, 127),
+            frames: frames.max(1),
         }
     }
 }

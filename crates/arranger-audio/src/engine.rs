@@ -22,8 +22,9 @@ use arranger_sfizz::{SfizzLibrary, SfizzSynth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 
+use crate::audition::{Auditions, HeldKeys, SLOTS as AUDITION_SLOTS};
 use crate::limiter::Limiter;
-use crate::live::{LiveEventKind, LiveReceiver, LiveSender};
+use crate::live::{LiveEvent, LiveEventKind, LiveReceiver, LiveSender};
 use crate::metronome::Metronome;
 use crate::record::{RecordReceiver, RecordSender, RecordedEvent};
 use crate::timeline::{Segment, TrackTimeline, Transport};
@@ -523,6 +524,10 @@ struct Renderer {
     /// 自上次 publish 以来的主输出峰值。
     peak_l: f32,
     peak_r: f32,
+    /// 试听：UI 点一下音符响一下，由这里的帧数收尾。
+    auditions: Auditions,
+    /// 真实按住的键：试听到点时若这个键还按着，就不许发 Note Off。
+    held: HeldKeys,
 }
 
 impl Renderer {
@@ -623,6 +628,9 @@ impl Renderer {
             for track in &mut self.tracks {
                 track.all_sound_off();
             }
+            // 全部静音 = 试听也该作废，别留着帧数表到期后又发 Note Off。
+            self.auditions.clear();
+            self.held.clear();
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
         }
@@ -641,6 +649,9 @@ impl Renderer {
         let Some(live) = &self.live else {
             return;
         };
+        // 表满被踢掉的试听：记下来，等这一轮事件处理完再收尾。
+        let mut evicted_list = [(TrackId(0), 0u8); AUDITION_SLOTS];
+        let mut evicted = 0usize;
         let monitor = self.monitor_track();
         let record_target = self.record_track();
         let playing = self.shared.playing.load(Ordering::Relaxed);
@@ -679,16 +690,68 @@ impl Renderer {
                 }
             }
 
-            if let Some(track) = self.tracks.iter_mut().find(|track| track.id == target) {
-                match event.kind {
-                    LiveEventKind::NoteOn => track.source.note_on(0, event.key, event.velocity),
-                    LiveEventKind::NoteOff => track.source.note_off(0, event.key),
-                    LiveEventKind::AllSoundOff => track.source.all_sound_off(),
-                    LiveEventKind::ControlChange => {
-                        track.source.control_change(0, event.key, event.velocity);
+            let Some(index) = self.tracks.iter().position(|track| track.id == target) else {
+                continue;
+            };
+            match event.kind {
+                LiveEventKind::NoteOn => {
+                    self.held.press(target, event.key);
+                    self.tracks[index]
+                        .source
+                        .note_on(0, event.key, event.velocity);
+                }
+                LiveEventKind::NoteOff => {
+                    self.held.release(target, event.key);
+                    self.tracks[index].source.note_off(0, event.key);
+                }
+                LiveEventKind::AllSoundOff => self.tracks[index].source.all_sound_off(),
+                LiveEventKind::ControlChange => {
+                    self.tracks[index]
+                        .source
+                        .control_change(0, event.key, event.velocity);
+                }
+                // 试听：响一下，收尾交给帧数表（见 `auditions`）。
+                LiveEventKind::Audition => {
+                    self.tracks[index]
+                        .source
+                        .note_on(0, event.key, event.velocity);
+                    if let Some((track_id, key)) =
+                        self.auditions.start(target, event.key, event.frames as u64)
+                    {
+                        // 表满了：踢掉最老的那条，等这一轮事件处理完再收尾
+                        // （`live` 还借着 `self`，不能在这儿回头改音源）。
+                        if evicted < AUDITION_SLOTS {
+                            evicted_list[evicted] = (track_id, key);
+                            evicted += 1;
+                        }
                     }
                 }
             }
+        }
+        for (track, key) in evicted_list[..evicted].iter().copied() {
+            self.release_audition(track, key);
+        }
+    }
+
+    /// 试听到点：还按着就不发 Note Off（那是用户在弹，不是我们的尾巴）。
+    fn release_audition(&mut self, track: TrackId, key: u8) {
+        if self.held.contains(track, key) {
+            return;
+        }
+        if let Some(node) = self.tracks.iter_mut().find(|node| node.id == track) {
+            node.source.note_off(0, key);
+        }
+    }
+
+    /// 试听表按块推进，到点的收尾。
+    fn advance_auditions(&mut self, frames: usize) {
+        if self.auditions.is_empty() {
+            return;
+        }
+        let mut expired = [(TrackId(0), 0u8); AUDITION_SLOTS];
+        let count = self.auditions.advance(frames as u32, &mut expired);
+        for (track, key) in expired[..count].iter().copied() {
+            self.release_audition(track, key);
         }
     }
 
@@ -699,6 +762,8 @@ impl Renderer {
         self.apply_track_state();
         self.handle_live();
         self.handle_silence();
+        // 试听按帧数收尾：放在 handle_live 之后，本块新登记的也能一起算。
+        self.advance_auditions(frames);
         self.mix_l[..frames].fill(0.0);
         self.mix_r[..frames].fill(0.0);
 
@@ -945,6 +1010,8 @@ impl Engine {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         let mut left = vec![0.0f32; frames];
@@ -1047,6 +1114,8 @@ impl Engine {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         let stream = match sample_format {
@@ -1154,6 +1223,17 @@ impl Engine {
         self.shared.playing.store(false, Ordering::Release);
         // 只停 transport 会留下 release 尾巴；暂停必须立即静音。
         self.shared.silence_pending.store(true, Ordering::Release);
+    }
+
+    /// 试听一个音：响 `duration` 之后由音频线程收尾。
+    ///
+    /// 时长换算成帧数在这里做（这个 crate 是唯一知道采样率的地方）；收尾在音频
+    /// 线程按帧数走，UI 卡住也不会挂音。仍在真实按住的键不会被这次试听掐掉。
+    pub fn audition(&self, track: TrackId, key: u8, velocity: u8, duration: std::time::Duration) {
+        let frames = (duration.as_secs_f64() * self.sample_rate as f64).round();
+        let frames = frames.clamp(1.0, u32::MAX as f64) as u32;
+        self.live
+            .send(LiveEvent::audition(track, key, velocity, frames));
     }
 
     /// 停止并回到循环起点，同时让所有音源立即静音。
@@ -1659,6 +1739,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         let mut peak = 0.0f32;
@@ -1713,6 +1795,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         for _ in 0..8 {
@@ -1759,6 +1843,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
         (shared, renderer)
     }
@@ -1914,6 +2000,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         live_tx.note_on(None, 60, 100);
@@ -1970,6 +2058,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         renderer.apply_track_state();
@@ -2019,6 +2109,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         renderer.apply_track_state();
@@ -2175,6 +2267,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
 
         let mut peak = 0.0f32;
@@ -2218,6 +2312,8 @@ mod tests {
             level_acc: 0.0,
             peak_l: 0.0,
             peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
         };
         renderer.render_chunk(512);
         let peak = renderer.mix_l[..512]

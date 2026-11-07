@@ -3,6 +3,7 @@
 //! 这个 crate 是唯一允许知道「采样率」和「秒」的地方。
 //! 上层所有位置都是 [`arranger_core::time::Tick`]。
 
+pub mod audition;
 pub mod engine;
 mod limiter;
 pub mod live;

@@ -185,13 +185,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         };
         app.status_hint = format!("吸附：{} 拍", app.snap_beats);
     }
-    let snap_text = if app.snap_beats <= 0.25 {
-        "1/16"
-    } else if app.snap_beats <= 0.5 {
-        "1/8"
-    } else {
-        "1/4"
-    };
+    let snap_text = data::snap_label(app.snap_beats);
     let r = Rect::from_min_size(pos2(x + 2.0, fy), Vec2::new(52.0, fh));
     if widgets::plain_field(ui, r, "snap", snap_text).clicked() {
         app.snap_beats = match app.snap_beats {
