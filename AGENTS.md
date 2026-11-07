@@ -36,7 +36,8 @@
   实机声卡已确认出声（UI 默认设备）。
 - 打开/另存为/导入音源用系统原生文件对话框（`src/dialogs.rs` + `rfd`），不再自绘路径输入框。
 - 音源走**导入登记**：浏览器只列已导入的 `.sfz`（配置目录 `instruments.json`），
-  入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（走 `rebuild_audio`）；
+  入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（换音源会重建引擎：
+  `assign_instrument` → `after_edit` → `flush_audio` → `AudioController::open`）；
   首次启动自动登记随程序自带的 `assets/pads/warm_pad/`。新轨道默认不带音源。
 - 设置面板（左下角齿轮）：输出设备、缓冲、主输出推子、限幅器；存在
   `%APPDATA%/arranger/settings.json`（设备存名字不存下标，找不到回落系统默认）。
@@ -103,11 +104,12 @@
   替我们做的，自绘一套追不上。不要再自绘文件浏览器。
 - **每个可见控件必须对应真实行为**；做不到就隐藏/删除，不能留假按钮、假数据、点了没反应的菜单。
 - **编辑入口只有一个**：编辑走 `Session::apply`（纯函数放 `edit/*`，返回 `ChangeSet`），
-  UI 只读 `App::project()`；不要自己 `push_undo` / `rebuild_audio`，也不要直接改工程。
+  UI 只读 `App::project()`；不要自己 `push_undo`，也不要绕过
+  `request_audio_rebuild` / `flush_audio` 自己建引擎，更不要直接改工程。
   现状（P0/A/B/C 已完成）：一次性编辑走 `Session::apply`，「要不要重建音频」由
   `audio_controller::plan` 统一回答、帧末合并；拖动走手势事务（`begin_gesture` /
   `commit_gesture` / `cancel_gesture`），`push_undo` 已清零；引擎创建收口到
-  `AudioController::open`，UI 不再直接 `rebuild_audio`；音频快照私有（`snapshot()`），
+  `AudioController::open`，UI 不再自己建引擎；音频快照私有（`snapshot()`），
   应用级设置走 `SettingsController`。这三条由
   `crates/arranger-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
   不要在绘制函数里直接改工程，也不要在手势里做一次性编辑（会被 debug 断言挡住）。

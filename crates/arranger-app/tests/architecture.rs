@@ -111,6 +111,26 @@ fn ui_never_writes_the_project_directly() {
     );
 }
 
+/// 当前状态文档不许再提已删除的入口：维护者会照着文档把入口加回来。
+///
+/// `BASELINE_PLAN.md` 的历史基线段和 `devlog.md` 是记录，不在检查范围内。
+#[test]
+fn current_docs_do_not_name_deleted_entries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for doc in ["README.md", "AGENTS.md"] {
+        let path = root.join(doc);
+        let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("读 {doc}: {err}"));
+        let hits: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("rebuild_audio"))
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "{doc} 还引用已删除的 rebuild_audio（重建走 request_audio_rebuild / flush_audio）：{hits:#?}"
+        );
+    }
+}
+
 #[test]
 fn undo_is_pushed_only_by_session() {
     let mut hits = Vec::new();
