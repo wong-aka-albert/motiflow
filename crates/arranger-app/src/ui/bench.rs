@@ -898,6 +898,87 @@ mod tests {
         bench.release(slot.center());
     }
 
+    /// 这一帧画出来的文本：内容 + 所在矩形（找菜单项、查「有没有那行字」用）。
+    fn texts_in_frame(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(String, egui::Rect)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(inner) => {
+                    for shape in inner {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 属性面板的「音色」行：点开的是**已导入音源的列表**，不是系统文件框。
+    ///
+    /// 原来是压在音色名上的一个「替换」按钮（`warm_替换`），点了直接弹文件框。
+    #[test]
+    fn the_instrument_row_opens_the_imported_list() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "Headroom Piano".to_owned(),
+            path: "C:/sfz/headroom.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.app.set_selected_track(2);
+        bench.frame(Vec::new());
+        let slot = bench.app.instrument_slot.expect("属性面板的音色行要记下来");
+
+        // 行上不该再有「替换」字样：它原来正好盖在音色名上。
+        let texts = texts_in_frame(&bench.frame_capture());
+        assert!(
+            !texts.iter().any(|(text, _)| text == "替换"),
+            "音色行上不该再压一个「替换」按钮"
+        );
+
+        // 点一下这一行。
+        bench.press(slot.center());
+        bench.release(slot.center());
+        let shapes = bench.frame_capture();
+        let texts = texts_in_frame(&shapes);
+
+        // 菜单里该有库里的音源、有「从文件导入…」兜底。
+        assert!(
+            texts.iter().any(|(text, _)| text == "从文件导入…"),
+            "点开音色行该弹出列表（带「从文件导入…」兜底）：{texts:?}"
+        );
+
+        // 从列表里挑一个：装到这条轨上（说明「从库里选」这条路是通的）。
+        let (item, item_rect) = texts
+            .iter()
+            .find(|(text, rect)| {
+                text == "Headroom Piano" && rect.center().x > slot.left() && rect.center().y > slot.bottom()
+            })
+            .expect("菜单里应该列出 Headroom Piano")
+            .clone();
+        assert_eq!(item, "Headroom Piano");
+        bench.press(item_rect.center());
+        bench.release(item_rect.center());
+        let installed = match &bench.project().tracks[2].instrument {
+            arranger_core::project::Instrument::Sfizz { sfz_path } => sfz_path.clone(),
+            other => panic!("音源没装上去：{other:?}"),
+        };
+        assert_eq!(
+            installed.as_path(),
+            std::path::Path::new("C:/sfz/headroom.sfz"),
+            "从菜单里挑的音源要装到这条轨上"
+        );
+    }
+
     /// 高亮必须**最后**画：被后铺的底色盖住，实机就是「拖了没反应」。
     ///
     /// 这条是补上一个真 bug 的：轨头和音源行的拖动高亮原来都画在底色**之前**，

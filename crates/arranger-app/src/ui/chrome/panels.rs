@@ -559,7 +559,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => !sfz_path.is_file(),
         _ => false,
     };
-    // 音色这一行有两个额外身份：拖音源进来的落点、「替换」按钮。
+    // 音色这一行有两个身份：拖音源进来的落点、点开换音色的入口。
     let slot = mix_row_rect(body, y);
     app.instrument_slot = Some(slot);
     // **只在光标真的停在这一行上时才亮**。原来只要在拖音源就亮，可亮的是
@@ -569,16 +569,37 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         && ui
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|pos| slot.contains(pos));
-    // 底色铺在字下面（不然 16% 的暖色蒙在字上会发灰），描边压在字上面。
+    // 整行一个控件：点它是「换音色」。
+    //
+    // **不弹系统文件框**：音色都登记在左边浏览器里，换音色是「从我的库里挑
+    // 一个」；找 .sfz 文件那一步属于「导入」，留在菜单最后一项。
+    let pick = ui.interact(slot, ui.scope_id().with("ins_pick"), Sense::click());
+    // 底色先铺（拖动落点优先，其次悬停），字和描边压在上面。
     if hovering_slot {
         p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
+    } else if pick.hovered() {
+        p.rect_filled(slot, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    simple_row(
+    text(
         &p,
-        body,
-        y,
+        pos2(slot.left() + 11.0, slot.center().y),
+        Align2::LEFT_CENTER,
         "音色",
+        f(11.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    // 值右对齐，**给右边的小三角留出位置**——原来这里直接压了一个「替换」
+    // 按钮，正好盖在音色名上（`warm_替换`）。
+    let caret = pos2(slot.right() - 10.0, slot.center().y);
+    let value_right = caret.x - 10.0;
+    text_elided(
+        &p,
+        pos2(value_right, slot.center().y),
+        Align2::RIGHT_CENTER,
         &instrument,
+        f(11.0),
         if missing_file {
             REC
         } else if loaded {
@@ -586,6 +607,28 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         } else {
             TEXT_FAINT
         },
+        0.0,
+        (value_right - (slot.left() + 41.0)).max(0.0),
+    );
+    // 小三角：这一行能点开。
+    let caret_color = if pick.hovered() || hovering_slot {
+        TEXT
+    } else {
+        TEXT_FAINT
+    };
+    p.line_segment(
+        [
+            pos2(caret.x - 4.0, caret.y - 2.0),
+            pos2(caret.x, caret.y + 2.0),
+        ],
+        Stroke::new(1.2, caret_color),
+    );
+    p.line_segment(
+        [
+            pos2(caret.x, caret.y + 2.0),
+            pos2(caret.x + 4.0, caret.y - 2.0),
+        ],
+        Stroke::new(1.2, caret_color),
     );
     if hovering_slot {
         p.rect_stroke(
@@ -595,34 +638,52 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             egui::StrokeKind::Inside,
         );
     }
-    let replace = Rect::from_center_size(
-        pos2(slot.right() - 24.0, slot.center().y),
-        Vec2::new(34.0, 16.0),
-    );
-    // 音色名可能很长，右侧留出按钮的位置。
-    let replace_resp = ui.interact(replace, ui.scope_id().with("ins_replace"), Sense::click());
-    if replace_resp.hovered() {
-        p.rect_filled(replace, CornerRadius::same(3), HOVER);
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    text(
-        &p,
-        replace.center(),
-        Align2::CENTER_CENTER,
-        "替换",
-        f(9.5),
-        if replace_resp.hovered() {
-            TEXT
-        } else {
-            TEXT_FAINT
-        },
-        0.0,
-    );
-    if replace_resp.clicked() {
+
+    // 点开是一份**已导入音源的列表**（当前那个打勾），不是文件浏览器。
+    let entries: Vec<(String, PathBuf)> = app
+        .instruments
+        .entries
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.path.clone()))
+        .collect();
+    let current_sfz = match app.selected_track().map(|track| track.instrument.clone()) {
+        Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path),
+        _ => None,
+    };
+    let mut pick_path: Option<PathBuf> = None;
+    let mut unload = false;
+    let mut from_file = false;
+    egui::Popup::menu(&pick).show(|ui| {
+        ui.set_min_width(150.0);
+        if entries.is_empty() {
+            ui.weak("还没有导入音源");
+        }
+        for (name, path) in &entries {
+            let is_current = current_sfz.as_deref() == Some(path.as_path());
+            if ui.selectable_label(is_current, name).clicked() {
+                pick_path = Some(path.clone());
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("从文件导入…").clicked() {
+            from_file = true;
+            ui.close();
+        }
+        if loaded && ui.button("卸载音源").clicked() {
+            unload = true;
+            ui.close();
+        }
+    });
+    if let Some(path) = pick_path {
+        app.drop_instrument(ti, &path);
+    } else if from_file {
         // 取消（对话框返回 None）就什么都不做。
         if let Some(path) = crate::dialogs::pick_instrument() {
             app.drop_instrument(ti, &path);
         }
+    } else if unload {
+        app.unload_instrument();
     }
     y += 25.0;
 
