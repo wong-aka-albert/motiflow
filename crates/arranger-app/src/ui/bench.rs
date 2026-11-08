@@ -128,6 +128,21 @@ impl Bench {
         self.release(to);
     }
 
+    /// 当前焦点落在哪个 Id 上（调试用）。
+    pub(crate) fn focused_id(&self) -> Option<egui::Id> {
+        self.ctx.memory(|memory| memory.focused())
+    }
+
+    /// 焦点是不是在浏览器搜索框上。
+    pub(crate) fn focus_is_search(&self) -> bool {
+        self.ctx.memory(|memory| memory.focused()) == Some(egui::Id::new("browser_search"))
+    }
+
+    /// 往当前有焦点的输入框里打字。
+    pub(crate) fn type_text(&mut self, text: &str) {
+        self.frame(vec![egui::Event::Text(text.to_owned())]);
+    }
+
     /// 按一个键（带修饰键），按一帧、松一帧。
     pub(crate) fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         let event = |pressed| egui::Event::Key {
@@ -146,6 +161,11 @@ impl Bench {
     /// 这一帧里第 `at` 个片段画在哪（交互矩形，已裁到轨道区）。
     pub(crate) fn clip_rect(&self, at: arranger_core::project::ClipRef) -> egui::Rect {
         probe::clip_rect(at).unwrap_or_else(|| panic!("片段 {at:?} 这一帧没画出来"))
+    }
+
+    /// 浏览器里第 `index` 条音源的名字区这一帧画在哪。
+    pub(crate) fn browser_row(&self, index: usize) -> egui::Rect {
+        probe::browser_row(index).unwrap_or_else(|| panic!("第 {index} 条音源这一帧没画出来"))
     }
 
     /// 卷帘里第 `index` 只音符这一帧画在哪。
@@ -575,6 +595,139 @@ mod tests {
             count,
             "拖动不改选择"
         );
+    }
+
+    /// 浏览器搜索：Ctrl+F 拿焦点 → 打字 → 按名字/路径过滤 → Esc 清空。
+    #[test]
+    fn browser_search_filters_by_name_and_path_and_esc_clears() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![
+            crate::storage::Entry {
+                name: "warm_pad".to_owned(),
+                path: "C:/sfz/warm_pad.sfz".into(),
+                gain_db: 0.0,
+            },
+            crate::storage::Entry {
+                name: "Headroom Piano".to_owned(),
+                path: "C:/pianos/headroom/Headroom Piano.sfz".into(),
+                gain_db: 0.0,
+            },
+        ];
+        bench.frame(Vec::new());
+
+        // Ctrl+F 之后输入框才有焦点，`Text` 事件才会进搜索框。
+        bench.key(
+            egui::Key::F,
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        bench.type_text("piano");
+        assert_eq!(bench.app.browser_query, "piano", "打字应该进搜索框");
+        assert!(bench.focus_is_search(), "打完字焦点该还在搜索框里");
+        assert_eq!(
+            bench.app.browser_match_count(),
+            1,
+            "只有 Headroom Piano 命中"
+        );
+
+        // 搜路径也要能命中（同名音色靠路径区分）。
+        bench.app.browser_query = "sfz/warm".to_owned();
+        assert_eq!(bench.app.browser_match_count(), 1);
+
+        bench.app.browser_query = "zzz".to_owned();
+        assert_eq!(bench.app.browser_match_count(), 0, "搜不到就是 0");
+
+        // Esc 清空（这是「搜索框里的 Esc」，焦点在框里时按键层不管）。
+        bench.app.browser_query = "piano".to_owned();
+        bench.frame(Vec::new());
+        assert!(
+            bench.focus_is_search(),
+            "Esc 之前焦点该还在搜索框，实际 {:?}",
+            bench.focused_id()
+        );
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(bench.app.browser_query.is_empty(), "Esc 清空搜索词");
+    }
+
+    /// 把浏览器里的音源拖到轨头上松手：装到**那条轨**，不是「选中轨」。
+    #[test]
+    fn dragging_an_instrument_onto_a_track_head_assigns_it() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let drums = bench.project().tracks[0].id;
+        let row = bench.browser_row(0);
+        let head = bench.track_header(drums);
+        bench.drag(row.center(), head.center(), 8);
+
+        let track = bench.project().track(drums).expect("轨还在");
+        match &track.instrument {
+            arranger_core::project::Instrument::Sfizz { sfz_path } => {
+                assert_eq!(
+                    sfz_path.as_path(),
+                    std::path::Path::new("C:/sfz/warm_pad.sfz"),
+                    "音源应该装到 Drums 上"
+                );
+            }
+            other => panic!("音源没装上去：{other:?}"),
+        }
+        assert!(bench.app.browser_drag.is_none(), "松手之后拖动状态要清掉");
+    }
+
+    /// 应用级设置（采样率、节拍器音量）**不进撤销层**：工程没变，Ctrl+Z 不该动它们。
+    #[test]
+    fn audio_settings_do_not_enter_the_undo_stack() {
+        let mut bench = Bench::new();
+        assert!(!bench.app.session.can_undo(), "一开始就没有历史");
+
+        bench.app.select_sample_rate(Some(96_000));
+        bench.app.set_metronome_gain(0.8);
+
+        assert_eq!(
+            bench.app.settings.sample_rate(),
+            Some(96_000),
+            "采样率该写进设置"
+        );
+        assert_eq!(
+            bench.app.audio_options.sample_rate,
+            Some(96_000),
+            "下次重建引擎要用新采样率"
+        );
+        assert!(
+            (bench.app.settings.metro_gain() - 0.8).abs() < 1e-6,
+            "节拍器音量该写进设置"
+        );
+        assert!(
+            !bench.app.session.can_undo(),
+            "改设置不碰工程，不该占撤销层"
+        );
+    }
+
+    /// 设置面板整个画得出来（采样率 chip / 节拍器推子 / MIDI 设备行都在里面）。
+    ///
+    /// 这条不验像素，只保证：打开设置不会 panic、也不会顺手改掉任何设置。
+    #[test]
+    fn the_settings_window_draws_without_touching_anything() {
+        let mut bench = Bench::new();
+        bench.app.midi.devices = vec!["Keystation 88".to_owned(), "MPK mini".to_owned()];
+        let rate_before = bench.app.settings.sample_rate();
+        let metro_before = bench.app.settings.metro_gain();
+
+        bench.app.settings_open = true;
+        bench.frame(Vec::new());
+        bench.frame(Vec::new());
+
+        assert_eq!(bench.app.settings.sample_rate(), rate_before, "只画不许改");
+        assert_eq!(bench.app.settings.metro_gain(), metro_before, "只画不许改");
+        assert!(!bench.app.session.can_undo(), "开设置不碰工程");
     }
 
     /// 拖动中按 Esc：回到按下之前，拖动状态清空。

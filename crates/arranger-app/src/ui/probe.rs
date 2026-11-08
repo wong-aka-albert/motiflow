@@ -17,6 +17,7 @@ thread_local! {
     static CLIPS: RefCell<Vec<(ClipRef, Rect)>> = const { RefCell::new(Vec::new()) };
     static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -24,6 +25,7 @@ pub fn clear() {
     CLIPS.with(|clips| clips.borrow_mut().clear());
     TRACKS.with(|tracks| tracks.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
+    BROWSER.with(|rows| rows.borrow_mut().clear());
 }
 
 /// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
@@ -76,6 +78,20 @@ pub fn note_rect(index: usize) -> Option<Rect> {
     NOTES.with(|notes| {
         notes
             .borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == index)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 浏览器里第 `index` 条音源的**名字区**这一帧画在哪（拖动从这儿开始）。
+pub fn record_browser_row(index: usize, rect: Rect) {
+    BROWSER.with(|rows| rows.borrow_mut().push((index, rect)));
+}
+
+pub fn browser_row(index: usize) -> Option<Rect> {
+    BROWSER.with(|rows| {
+        rows.borrow()
             .iter()
             .find(|(recorded, _)| *recorded == index)
             .map(|(_, rect)| *rect)

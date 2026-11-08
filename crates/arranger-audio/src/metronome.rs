@@ -18,6 +18,8 @@ pub struct Metronome {
     phase_inc: f32,
     env: f32,
     env_decay: f32,
+    /// 总音量（0..=1，设置面板里调）。
+    gain: f32,
 }
 
 impl Metronome {
@@ -34,9 +36,15 @@ impl Metronome {
             phase_inc: 0.0,
             env: 0.0,
             env_decay: (-1.0 / (CLICK_SEC * sr * 0.25)).exp(),
+            gain: 0.5,
         };
         metronome.reset(start);
         metronome
+    }
+
+    /// 节拍器音量（0..=1）。只改一个字段，音频线程随时可以调。
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = gain.clamp(0.0, 1.0);
     }
 
     /// 换拍号：改「一拍多少 tick」和「一小节几拍」，然后从 `at` 重新对齐拍点。
@@ -90,7 +98,7 @@ impl Metronome {
             if self.click_left == 0 {
                 continue;
             }
-            let sample = (self.phase * std::f32::consts::TAU).sin() * self.env;
+            let sample = (self.phase * std::f32::consts::TAU).sin() * self.env * self.gain;
             out_l[i] += sample;
             out_r[i] += sample;
             self.phase += self.phase_inc;
@@ -119,6 +127,27 @@ impl Metronome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 音量是**线性乘**：0 = 完全静音，1 = 比 0.5 响一倍。设置面板就靠它。
+    #[test]
+    fn gain_scales_the_click() {
+        let peak = |gain: f32| {
+            let mut metronome = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
+            metronome.set_gain(gain);
+            let mut left = vec![0.0f32; 4800];
+            let mut right = vec![0.0f32; 4800];
+            metronome.render(0.0, 4800, 1.0, true, &mut left, &mut right);
+            left.iter().fold(0.0f32, |acc, s| acc.max(s.abs()))
+        };
+        assert_eq!(peak(0.0), 0.0, "音量 0 就该完全没声");
+        let half = peak(0.5);
+        let full = peak(1.0);
+        assert!(half > 0.0, "0.5 得听得见");
+        assert!(
+            (full / half - 2.0).abs() < 0.05,
+            "音量是线性的：{full} 应该是 {half} 的两倍"
+        );
+    }
 
     #[test]
     fn click_starts_on_first_beat() {

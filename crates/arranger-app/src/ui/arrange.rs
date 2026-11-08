@@ -969,6 +969,19 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.track_heads.resize(ti + 1, Rect::NOTHING);
         }
         app.track_heads[ti] = head;
+        // 浏览器里拖音源过来：这一行就是落点，高亮它（松手在 tick 里处理）。
+        if app.browser_drag.is_some()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|pos| head.contains(pos))
+        {
+            p.rect_stroke(
+                head,
+                CornerRadius::ZERO,
+                Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         let selected = app.is_selected_track(ti);
         // 整行一个控件：按位置分派——落在音量条上就是调音量，别处就是选中。
         // 用两个重叠的 `interact` 会依赖 egui 的命中顺序，不值得赌。

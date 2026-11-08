@@ -246,6 +246,21 @@ pub struct Entry {
     pub gain_db: f32,
 }
 
+impl Entry {
+    /// 浏览器搜索：名字或完整路径里有这个关键词就算命中（忽略大小写）。
+    ///
+    /// 名字和路径都查是有原因的：同名音色很常见（`X.sfz` 与 `X (NoFX).sfz`），
+    /// 光搜名字分不出来，搜路径能。
+    pub fn matches_query(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        self.name.to_lowercase().contains(&query)
+            || self.path.to_string_lossy().to_lowercase().contains(&query)
+    }
+}
+
 pub fn instruments_file() -> PathBuf {
     config_dir().join("instruments.json")
 }
@@ -421,6 +436,12 @@ pub const MASTER_MAX: f32 = 2.0;
 /// 固定缓冲帧数的可选项。太小会爆音，太大延迟明显；设备默认通常最稳。
 pub const BUFFER_CHOICES: [u32; 4] = [128, 256, 512, 1024];
 
+/// 节拍器出厂音量：能听清真拍点，又不至于盖住素材。
+pub const DEFAULT_METRO_GAIN: f32 = 0.5;
+
+/// 采样率选项。`None`（默认）= 让设备自己挑。
+pub const SAMPLE_RATE_CHOICES: [u32; 3] = [44_100, 48_000, 96_000];
+
 /// 应用级设置。**不属于工程**：换工程、新建工程都保持不变。
 ///
 /// 输出设备存的是**名字**不是下标：设备列表的顺序在插拔/换驱动后会变，
@@ -430,10 +451,14 @@ pub struct Settings {
     pub device: Option<String>,
     /// `None` = 用设备默认缓冲。
     pub buffer_size: Option<u32>,
+    /// 采样率。`None` = 用设备默认。
+    pub sample_rate: Option<u32>,
     /// 主输出增益（线性）。
     pub master_gain: f32,
     /// 主总线限幅器。
     pub limiter: bool,
+    /// 节拍器音量（0..=1）。
+    pub metro_gain: f32,
 }
 
 impl Default for Settings {
@@ -441,8 +466,10 @@ impl Default for Settings {
         Self {
             device: None,
             buffer_size: None,
+            sample_rate: None,
             master_gain: arranger_audio::DEFAULT_MASTER_GAIN,
             limiter: false,
+            metro_gain: DEFAULT_METRO_GAIN,
         }
     }
 }
@@ -488,11 +515,25 @@ impl Settings {
             .get("limiter")
             .and_then(|limiter| limiter.as_bool())
             .unwrap_or(defaults.limiter);
+        // 采样率只认三个档位：手改出来的 12345 一律当「默认」。
+        let sample_rate = fields
+            .get("sample_rate")
+            .and_then(|rate| rate.as_u64())
+            .map(|rate| rate as u32)
+            .filter(|rate| SAMPLE_RATE_CHOICES.contains(rate));
+        let metro_gain = fields
+            .get("metro_gain")
+            .and_then(|gain| gain.as_f64())
+            .filter(|gain| gain.is_finite())
+            .map(|gain| (gain as f32).clamp(0.0, 1.0))
+            .unwrap_or(defaults.metro_gain);
         Self {
             device,
             buffer_size,
+            sample_rate,
             master_gain,
             limiter,
+            metro_gain,
         }
     }
 
@@ -509,6 +550,8 @@ impl Settings {
             // 先转 f64 再取整：f32 → f64 会把误差原样带出来。
             "master_gain": ((self.master_gain.clamp(MASTER_MIN, MASTER_MAX) as f64) * 1000.0).round() / 1000.0,
             "limiter": self.limiter,
+            "sample_rate": self.sample_rate,
+            "metro_gain": ((self.metro_gain.clamp(0.0, 1.0) as f64) * 1000.0).round() / 1000.0,
         });
         let text = serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?;
         if let Some(dir) = file.parent()
@@ -770,6 +813,8 @@ mod tests {
         let dir = temp_dir("settings");
         let file = dir.join("settings.json");
         let settings = Settings {
+            sample_rate: Some(48_000),
+            metro_gain: 0.8,
             device: Some("Speakers (Realtek)".to_owned()),
             buffer_size: Some(256),
             master_gain: 0.65,

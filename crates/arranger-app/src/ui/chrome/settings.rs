@@ -28,6 +28,7 @@ const MAX_DEVICE_ROWS: usize = 6;
 
 pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
     let device_rows = app.out_devices.len().clamp(1, MAX_DEVICE_ROWS);
+    let midi_rows = app.midi.devices.len().clamp(1, 4);
     let has_error = app.audio_error.is_some();
     let height = PAD * 2.0
         + HEAD_H
@@ -46,6 +47,10 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
         + SECT_H
         + ROW_H
         + ROW_H
+        + SEP
+        + SECT_H
+        + midi_rows as f32 * DEV_ROW_H
+        + BTN_H
         + PAD;
     let rect = Rect::from_min_size(
         pos2(anchor.right() + 8.0, (anchor.bottom() - height).max(8.0)),
@@ -251,6 +256,35 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             }
             y += CHIP_H + 4.0;
 
+            // ---- 采样率
+            text(
+                &p,
+                pos2(left, y + CHIP_H * 0.5),
+                Align2::LEFT_CENTER,
+                "采样率",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let mut cx = left + 42.0;
+            let choices = std::iter::once(None).chain(storage::SAMPLE_RATE_CHOICES.map(Some));
+            for choice in choices {
+                let label = match choice {
+                    None => "默认".to_owned(),
+                    Some(rate) => format!("{}k", rate / 1000),
+                };
+                let w = if choice.is_none() { 44.0 } else { 40.0 };
+                let chip = Rect::from_min_size(pos2(cx, y), Vec2::new(w, CHIP_H));
+                let active = app.settings.sample_rate() == choice;
+                if widgets::mini(ui, chip, ("settings_rate", choice), &label, active, ACCENT)
+                    .clicked()
+                {
+                    app.select_sample_rate(choice);
+                }
+                cx += w + 6.0;
+            }
+            y += CHIP_H + 4.0;
+
             // ---- 引擎状态
             let status = match &app.audio {
                 Some(audio) => format!(
@@ -382,6 +416,80 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 0.0,
             );
             y += ROW_H;
+
+            // ---- 节拍器音量（和主输出同款推子，只是不进撤销层）
+            let metro_fader = Rect::from_center_size(
+                pos2(left + 70.0 + fader_w * 0.5, y + ROW_H * 0.5),
+                Vec2::new(fader_w, 9.0),
+            );
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "节拍器",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let metro_before = app.settings.metro_gain();
+            let resp = widgets::slider(
+                ui,
+                metro_fader,
+                "settings_metro",
+                app.settings.metro_gain_mut(),
+                0.0,
+                1.0,
+            );
+            let dragged = resp.dragged_by(egui::PointerButton::Primary);
+            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
+            let clicked = resp.clicked();
+            if dragged || clicked {
+                let gain = app.settings.metro_gain();
+                app.set_metronome_gain(gain);
+            }
+            if resp.double_clicked() {
+                app.set_metronome_gain(storage::DEFAULT_METRO_GAIN);
+                app.save_settings();
+            } else if (released || clicked)
+                && (app.settings.metro_gain() - metro_before).abs() > 1e-6
+            {
+                app.save_settings();
+            }
+            resp.on_hover_text("节拍器音量 · 双击回默认");
+            text(
+                &p,
+                pos2(right, y + ROW_H * 0.5),
+                Align2::RIGHT_CENTER,
+                format!("{:.0}%", app.settings.metro_gain() * 100.0),
+                fmono(10.5),
+                TEXT,
+                0.0,
+            );
+            y += ROW_H;
+
+            // ---- MIDI 输入（和底部键盘的弹层是同一份列表）
+            y += SEP;
+            p.line_segment(
+                [pos2(left, y + SEP * 0.5), pos2(right, y + SEP * 0.5)],
+                Stroke::new(1.0, BORDER),
+            );
+            y += 1.0 + SEP;
+            section_label(&p, left, y, "MIDI 输入");
+            y += SECT_H;
+            let list = Rect::from_min_size(
+                pos2(left, y),
+                Vec2::new(inner_w, midi_rows as f32 * DEV_ROW_H + BTN_H),
+            );
+            if let Some(pick) = super::keyboard::midi_device_rows(
+                app,
+                ui,
+                &ui.painter().clone(),
+                list,
+                "settings_midi",
+            ) {
+                super::keyboard::apply_midi_pick(app, pick);
+            }
+            y += list.height();
 
             // ---- 限幅器
             let switch = Rect::from_min_size(pos2(left, y + 5.0), Vec2::new(30.0, 16.0));

@@ -127,17 +127,87 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let nx = rect.left() + 5.0;
     let nw = rect.width() - 10.0;
 
+    // ---- 搜索 ----
+    // 输入框撑满一行、高 24：和下面的音源行同一套边距，眼睛不用找。
+    let search = Rect::from_min_size(pos2(nx, y + 1.0), Vec2::new(nw, 24.0));
+    // 全局 Id：快捷键层（Esc 清空）也要认这个框，scope 里生成的就认不到了。
+    let search_id = egui::Id::new("browser_search");
+    y += 27.0;
+    let focus_now = std::mem::take(&mut app.focus_browser_search);
+    if focus_now {
+        ui.memory_mut(|memory| memory.request_focus(search_id));
+    }
+    p.rect_filled(search, CornerRadius::same(4), BG0);
+    p.rect_stroke(
+        search,
+        CornerRadius::same(4),
+        Stroke::new(
+            1.0,
+            if ui.memory(|m| m.has_focus(search_id)) {
+                ACCENT
+            } else {
+                BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    // 先记下焦点：egui 的 TextEdit 自己会消费 Esc 去失焦，等它画完再问就晚了。
+    let had_focus = ui.memory(|m| m.has_focus(search_id));
+    let out = ui.put(
+        search.shrink2(Vec2::new(7.0, 2.0)),
+        egui::TextEdit::singleline(&mut app.browser_query)
+            .id(search_id)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .background_color(BG0)
+            .hint_text("搜索音源…")
+            .font(egui::FontId::proportional(11.0))
+            .text_color(TEXT),
+    );
+    // Esc 清空搜索并交出焦点：这是「搜索框里的 Esc」，不是「取消手势」。
+    if (had_focus || out.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.browser_query.clear();
+        ui.memory_mut(|memory| memory.surrender_focus(search_id));
+    }
+    app.browser_search_focused = out.has_focus();
+    if !app.browser_query.is_empty() {
+        let clear = Rect::from_center_size(
+            pos2(search.right() - 10.0, search.center().y),
+            Vec2::splat(14.0),
+        );
+        let resp = ui.interact(clear, search_id.with("clear"), Sense::click());
+        text(
+            &p,
+            clear.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            f(11.0),
+            if resp.hovered() { TEXT } else { TEXT_FAINT },
+            0.0,
+        );
+        if resp.clicked() {
+            app.browser_query.clear();
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+    }
+
     let current = app.selected_track().map(|track| track.instrument.clone());
     let in_use = match &current {
         Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path.clone()),
         _ => None,
     };
     // 列表要「画」也要「改 app」，先拷出绘制需要的最小数据。
-    let entries: Vec<(String, PathBuf, f32)> = app
+    // 列表既要「画」也要「改 app」：按搜索过滤，但**带上原下标**——
+    // `selected_browser` / `remove` / `regrade` 都按原表下标干活，过滤不会错位。
+    let query = app.browser_query.clone();
+    let total = app.instruments.entries.len();
+    let entries: Vec<(usize, String, PathBuf, f32)> = app
         .instruments
         .entries
         .iter()
-        .map(|entry| (entry.name.clone(), entry.path.clone(), entry.gain_db))
+        .enumerate()
+        .filter(|(_, entry)| entry.matches_query(&query))
+        .map(|(index, entry)| (index, entry.name.clone(), entry.path.clone(), entry.gain_db))
         .collect();
 
     text(
@@ -149,18 +219,36 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         TEXT_DIM,
         0.0,
     );
+    let shown = app.browser_match_count();
+    let count_text = if app.browser_query.trim().is_empty() {
+        total.to_string()
+    } else {
+        format!("{shown}/{total}")
+    };
     text(
         &p,
         pos2(nx + nw - 8.0, y + 11.5),
         Align2::RIGHT_CENTER,
-        entries.len().to_string(),
+        count_text,
         f(9.0),
         TEXT_FAINT,
         0.0,
     );
     y += 23.0;
 
-    if entries.is_empty() {
+    if !app.browser_query.trim().is_empty() {
+        if shown == 0 {
+            text(
+                &p,
+                pos2(nx + 8.0, y + 11.5),
+                Align2::LEFT_CENTER,
+                "没有匹配的音源",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+        }
+    } else if total == 0 {
         let hint = "还没有导入音源。
 点右上角「导入」，或 文件 → 导入音源…
 填一个 .sfz 文件，或装音色的目录。
@@ -179,7 +267,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let mut load: Option<PathBuf> = None;
     let mut remove: Option<PathBuf> = None;
     let mut regrade: Option<(PathBuf, f32)> = None;
-    for (index, (name, path, gain_db)) in entries.iter().enumerate() {
+    for (index, name, path, gain_db) in entries.iter() {
         let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
         // 右侧两个热区：增益片（可拖）和最右的 ×（取消登记）。名字区才是点击区。
         let close = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
@@ -188,7 +276,27 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             Vec2::new(46.0, 18.0),
         );
         let name_rect = Rect::from_min_max(r.min, pos2(chip.left() - 4.0, r.max.y));
-        let resp = ui.interact(name_rect, ui.scope_id().with(("bi", index)), Sense::click());
+        #[cfg(test)]
+        crate::ui::probe::record_browser_row(*index, name_rect);
+        let resp = ui.interact(
+            name_rect,
+            ui.scope_id().with(("bi", index)),
+            Sense::click_and_drag(),
+        );
+        // 拖到轨头 / 检查器音色行上松手 = 装到那儿（落点在 App::handle_instrument_drop）。
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            app.browser_drag = Some(path.clone());
+            app.status_hint = format!("拖到轨道头松手：{name}");
+        }
+        if app.browser_drag.as_deref() == Some(path.as_path()) {
+            p.rect_stroke(
+                r,
+                CornerRadius::same(4),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
         let chip_resp = ui.interact(
             chip,
             ui.scope_id().with(("bgain", index)),
@@ -196,7 +304,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         );
         let close_resp = ui.interact(close, ui.scope_id().with(("birm", index)), Sense::click());
         let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
-        let cursor = app.selected_browser == Some((0, index));
+        let cursor = app.selected_browser == Some((0, *index));
         let hot = resp.hovered() || close_resp.hovered() || chip_resp.hovered();
         if used {
             p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
@@ -276,7 +384,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if close_resp.clicked() {
             remove = Some(path.clone());
         } else if resp.clicked() {
-            app.selected_browser = Some((0, index));
+            app.selected_browser = Some((0, *index));
             // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
             app.status_hint = if missing {
                 format!("文件不在了：{}", path.display())
@@ -439,15 +547,66 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let mut y = sep_y + 10.0;
-    // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了。
+    // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了；
+    // 文件不在了标红（和浏览器里同一条判断）。
+    let missing_file = match &app.selected_track().map(|track| track.instrument.clone()) {
+        Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => !sfz_path.is_file(),
+        _ => false,
+    };
     simple_row(
         &p,
         body,
         y,
         "音色",
         &instrument,
-        if loaded { TEXT } else { TEXT_FAINT },
+        if missing_file {
+            REC
+        } else if loaded {
+            TEXT
+        } else {
+            TEXT_FAINT
+        },
     );
+    // 音色这一行有两个额外身份：拖音源进来的落点、「替换」按钮。
+    let slot = mix_row_rect(body, y);
+    app.instrument_slot = Some(slot);
+    if app.browser_drag.is_some() {
+        p.rect_stroke(
+            slot,
+            CornerRadius::same(4),
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let replace = Rect::from_center_size(
+        pos2(slot.right() - 24.0, slot.center().y),
+        Vec2::new(34.0, 16.0),
+    );
+    // 音色名可能很长，右侧留出按钮的位置。
+    let replace_resp = ui.interact(replace, ui.scope_id().with("ins_replace"), Sense::click());
+    if replace_resp.hovered() {
+        p.rect_filled(replace, CornerRadius::same(3), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    text(
+        &p,
+        replace.center(),
+        Align2::CENTER_CENTER,
+        "替换",
+        f(9.5),
+        if replace_resp.hovered() {
+            TEXT
+        } else {
+            TEXT_FAINT
+        },
+        0.0,
+    );
+    if replace_resp.clicked() {
+        // 取消（对话框返回 None）就什么都不做。
+        if let Some(path) = crate::dialogs::pick_instrument() {
+            app.drop_instrument(ti, &path);
+        }
+    }
     y += 25.0;
 
     // 音量：整行可点/可拖，双击回到 100%。

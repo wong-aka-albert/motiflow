@@ -46,11 +46,24 @@ impl SettingsController {
         self.values.buffer_size
     }
 
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.values.sample_rate
+    }
+
+    pub fn metro_gain(&self) -> f32 {
+        self.values.metro_gain
+    }
+
     // ------------------------------------------------------------ 写
 
     /// 主输出推子的拖动目标。界限与夹取在 [`Self::set_master_gain`]。
     pub fn master_gain_mut(&mut self) -> &mut f32 {
         &mut self.values.master_gain
+    }
+
+    /// 节拍器推子的拖动目标。夹取在 [`Self::set_metro_gain`]。
+    pub fn metro_gain_mut(&mut self) -> &mut f32 {
+        &mut self.values.metro_gain
     }
 
     pub fn set_master_gain(&mut self, gain: f32) {
@@ -72,10 +85,19 @@ impl SettingsController {
         self.values.buffer_size = size;
     }
 
+    pub fn set_sample_rate(&mut self, rate: Option<u32>) {
+        self.values.sample_rate = rate;
+    }
+
+    pub fn set_metro_gain(&mut self, gain: f32) {
+        self.values.metro_gain = gain.clamp(0.0, 1.0);
+    }
+
     /// 把非工程参数重新下发给引擎（重启、换引擎、切设备之后都要来一次）。
     pub fn apply_to(&self, engine: &Engine) {
         engine.set_master_gain(self.values.master_gain);
         engine.set_limiter(self.values.limiter);
+        engine.set_metronome_gain(self.values.metro_gain);
     }
 
     pub fn save(&self) -> Result<(), String> {

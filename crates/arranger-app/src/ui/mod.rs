@@ -338,6 +338,23 @@ pub struct App {
     /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
     /// 直接从 `project.tracks[..].instrument` 推导，撤销/打开工程后不会错位。
     pub selected_browser: Option<(usize, usize)>,
+    /// 浏览器搜索词。空 = 不过滤。
+    pub browser_query: String,
+    /// Ctrl+F：下一帧把焦点给搜索框（按键层拿不到那个 `Id`，只能这样传）。
+    pub focus_browser_search: bool,
+    /// 浏览器里正在被拖的音源（拖动中的高亮和落点都用它）。
+    pub browser_drag: Option<PathBuf>,
+    /// 这个 App 要不要开声卡。测试台是 false：连重建都不该去碰设备。
+    pub audio_enabled: bool,
+    /// 设置要不要落盘。测试台是 false：不去改用户配置目录里的 `settings.json`。
+    pub settings_persist: bool,
+    /// 检查器「音色」那一行的矩形（拖音源进来的落点之一）。
+    pub instrument_slot: Option<egui::Rect>,
+    /// 上一帧搜索框有没有焦点。
+    ///
+    /// 不能现问：egui 在 `begin_pass` 里就把 Esc 的焦点收走了，等到快捷键层
+    /// 再看 `memory().focused()` 已经是 None——所以自己记一帧。
+    pub browser_search_focused: bool,
     /// 已导入的音源登记表（配置目录里的 `instruments.json`）。
     pub instruments: storage::Registry,
 
@@ -648,7 +665,8 @@ impl App {
             .map(str::to_owned);
         let audio_options = EngineOptions {
             device_index: resolved.map(|device| device.index),
-            sample_rate: None,
+            // 采样率也跟设置：`None` = 让设备自己挑。
+            sample_rate: settings.sample_rate(),
             buffer_size: settings.buffer_size(),
         };
         let start_gains = instruments.engine_gains();
@@ -798,6 +816,13 @@ impl App {
             note_velocity: 100,
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
+            browser_query: String::new(),
+            focus_browser_search: false,
+            browser_search_focused: false,
+            browser_drag: None,
+            instrument_slot: None,
+            audio_enabled: boot.audio,
+            settings_persist: boot.disk,
             selected_notes: BTreeSet::new(),
             note_drag: None,
             note_draw: None,
@@ -844,6 +869,7 @@ impl App {
 
         self.sync_monitor_track();
         self.handle_clip_shortcuts(ctx);
+        self.handle_instrument_drop(ctx);
         if self.computer_keyboard {
             self.handle_computer_keyboard(ctx);
         }
@@ -943,6 +969,38 @@ impl App {
         }
     }
 
+    /// 浏览器里的音源拖到轨头 / 检查器音色行上松手 → 装到那条轨。
+    ///
+    /// 在 `tick` 里做，用的还是**上一帧**记下的矩形：那一帧画完就没动过，
+    /// 放在画之前处理，就不用管「谁先画」这种顺序问题。
+    fn handle_instrument_drop(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.browser_drag.clone() else {
+            return;
+        };
+        let released = ctx.input(|i| i.pointer.any_released());
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        if let Some(pos) = pointer {
+            let over = self
+                .track_heads
+                .iter()
+                .position(|rect| rect.contains(pos))
+                .or_else(|| {
+                    self.instrument_slot
+                        .filter(|rect| rect.contains(pos))
+                        .and_then(|_| self.selected_track_index())
+                });
+            if let Some(index) = over {
+                ctx.set_cursor_icon(egui::CursorIcon::Copy);
+                if released {
+                    self.drop_instrument(index, &path);
+                }
+            }
+        }
+        if released {
+            self.browser_drag = None;
+        }
+    }
+
     fn handle_clip_shortcuts(&mut self, ctx: &egui::Context) {
         // 拖动中按 Esc / Ctrl+Z：取消这次拖动，回起点、不占历史。
         // 这一条必须排在最前面：拖动期间按撤销如果去动历史，工程会在拖动状态底下被换掉。
@@ -1034,6 +1092,7 @@ impl App {
             delete,
             select_all,
             quantize,
+            focus_search,
         ) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::C),
@@ -1066,6 +1125,7 @@ impl App {
                     && !i.modifiers.ctrl
                     && !i.modifiers.alt
                     && i.key_pressed(egui::Key::Q),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
             )
         });
         // 工程文件快捷键：保存 / 另存为 / 打开 / 新建。
@@ -1091,6 +1151,11 @@ impl App {
             }
         }
         if cancel {
+            // 搜索框里的 Esc：先清关键词（TextEdit 自己会失焦，不用我们管）。
+            // 用**上一帧**的焦点状态判断：egui 在 begin_pass 就把 Esc 的焦点收走了。
+            if self.browser_search_focused {
+                self.browser_query.clear();
+            }
             self.midi_popup = false;
             self.settings_open = false;
             self.value_edit = None;
@@ -1161,9 +1226,24 @@ impl App {
         if quantize && !self.recording && !ctx.text_edit_focused() {
             self.quantize_selected_notes();
         }
+        // Ctrl+F：打开侧栏并把焦点给搜索框（焦点要靠下一帧的侧栏去申请）。
+        if focus_search && !ctx.text_edit_focused() {
+            self.sidebar_open = true;
+            self.focus_browser_search = true;
+            self.status_hint = "搜索音源：名字或路径".to_owned();
+        }
     }
 
     // ------------------------------------------------------- 音符选择 / 剪贴板
+
+    /// 浏览器里命中当前搜索词的音源数（侧栏的「N」和测试共用）。
+    pub fn browser_match_count(&self) -> usize {
+        self.instruments
+            .entries
+            .iter()
+            .filter(|entry| entry.matches_query(&self.browser_query))
+            .count()
+    }
 
     /// 测试台用：拿到「当前编辑片段里有多少个音符」。
     #[cfg(test)]
@@ -2483,6 +2563,10 @@ impl App {
 
     /// 设置面板的「重启音频引擎」：立刻按当前设置重建一次。
     pub fn restart_audio(&mut self) {
+        if !self.audio_enabled {
+            self.audio_pending_rebuild = false;
+            return;
+        }
         self.request_audio_rebuild();
         self.flush_audio();
     }
@@ -2897,6 +2981,13 @@ impl App {
     /// 这里只做「抓当前播放状态 → 建新引擎 → 装回去」；
     /// **该不该重建**由 `audio_controller::plan` 和 `flush_audio` 的录音守卫回答。
     fn rebuild_engine(&mut self) {
+        // 测试台（audio_enabled = false）不碰设备：否则每个涉及换音源的测试
+        // 都会去开一次声卡、加载一遍采样。
+        if !self.audio_enabled {
+            self.audio_stale = false;
+            self.audio = None;
+            return;
+        }
         self.audio_stale = false;
         let was_playing = self
             .audio
@@ -3053,6 +3144,26 @@ impl App {
             self.status_hint = format!("先选一条轨道，再双击「{name}」");
             return;
         };
+        self.install_instrument_at(index, instrument, name);
+    }
+
+    /// 浏览器里的音源被拖到某条轨上：落到**那条轨**，不管当前选中谁。
+    pub fn drop_instrument(&mut self, index: usize, path: &std::path::Path) {
+        let name = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.install_instrument_at(
+            index,
+            core::Instrument::Sfizz {
+                sfz_path: path.to_path_buf(),
+            },
+            &name,
+        );
+    }
+
+    /// 换音源到指定行 + 重建 + 回报。双击（选中轨）和拖放（目标轨）都走这里。
+    fn install_instrument_at(&mut self, index: usize, instrument: core::Instrument, name: &str) {
         let Some(track) = self.project().tracks.get(index) else {
             return;
         };
@@ -3667,6 +3778,9 @@ impl App {
 
     /// 设置写回配置目录。失败只提示，不影响当前会话。
     pub fn save_settings(&mut self) {
+        if !self.settings_persist {
+            return;
+        }
         if let Err(err) = self.settings.save() {
             self.status_hint = format!("设置没能写盘：{err}");
         }
@@ -3716,6 +3830,46 @@ impl App {
             Some(frames) => format!("缓冲：{frames} 帧"),
             None => "缓冲：设备默认".to_owned(),
         };
+    }
+
+    /// 切采样率。失败（`UnsupportedConfig` 之类）**回退到上一个能用的值**。
+    ///
+    /// 采样率不在工程里，所以这一路不产生撤销层——这也是它必须独立于工程事务的原因。
+    pub fn select_sample_rate(&mut self, rate: Option<u32>) {
+        if self.settings.sample_rate() == rate {
+            return;
+        }
+        let previous = self.settings.sample_rate();
+        self.settings.set_sample_rate(rate);
+        self.audio_options.sample_rate = rate;
+        self.restart_audio();
+        if self.audio_enabled
+            && let Some(err) = self.audio_error.clone()
+        {
+            self.settings.set_sample_rate(previous);
+            self.audio_options.sample_rate = previous;
+            // 回退之后要把老配置重新打开，否则引擎就停在「没起来」的状态里。
+            self.restart_audio();
+            self.status_hint = format!("切采样率失败，已回到上一个：{err}");
+            return;
+        }
+        self.save_settings();
+        self.status_hint = match rate {
+            Some(rate) => format!("采样率：{} kHz", rate as f32 / 1000.0),
+            None => "采样率：设备默认".to_owned(),
+        };
+    }
+
+    /// 节拍器音量（0..=1）。和应用级设置一样：不进撤销层。
+    pub fn set_metronome_gain(&mut self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
+        let gain = gain.clamp(0.0, 1.0);
+        self.settings.set_metro_gain(gain);
+        if let Some(audio) = &self.audio {
+            audio.engine.set_metronome_gain(gain);
+        }
     }
 
     // ---------------------------------------------------------------- 顶栏数值

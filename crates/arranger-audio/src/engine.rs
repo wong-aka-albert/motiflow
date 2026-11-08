@@ -161,6 +161,8 @@ struct Shared {
     voices: AtomicU32,
     /// 节拍器开关。
     metronome: AtomicBool,
+    /// 节拍器音量（f32 的位模式）。和增益一样，UI 每帧写、音频线程每块读。
+    metro_gain: AtomicU32,
     /// 循环开关，以及等待音频线程应用的一次变更。
     loop_enabled: AtomicBool,
     loop_pending: AtomicBool,
@@ -216,6 +218,7 @@ impl Default for Shared {
             track_peak: Vec::new(),
             voices: AtomicU32::new(0),
             metronome: AtomicBool::new(false),
+            metro_gain: AtomicU32::new(0.5f32.to_bits()),
             loop_enabled: AtomicBool::new(false),
             loop_pending: AtomicBool::new(false),
             loop_start_milli: AtomicU64::new(0),
@@ -592,6 +595,11 @@ impl Renderer {
 
     /// 把 UI 线程写入的 mute/solo/增益原子量同步到轨道节点。
     fn apply_track_state(&mut self) {
+        // 节拍器音量：一个原子量，每块读一次就够。
+        let metro_gain = f32::from_bits(self.shared.metro_gain.load(Ordering::Relaxed));
+        if metro_gain.is_finite() {
+            self.metronome.set_gain(metro_gain);
+        }
         let count = self.tracks.len();
         if self.shared.track_muted.len() != count
             || self.shared.track_solo.len() != count
@@ -1264,6 +1272,17 @@ impl Engine {
 
     pub fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// 节拍器音量（0..=1）。只写一个原子量，不重建引擎。
+    pub fn set_metronome_gain(&self, gain: f32) {
+        self.shared
+            .metro_gain
+            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn metronome_gain(&self) -> f32 {
+        f32::from_bits(self.shared.metro_gain.load(Ordering::Relaxed))
     }
 
     pub fn set_metronome(&self, on: bool) {

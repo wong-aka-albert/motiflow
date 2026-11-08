@@ -16,6 +16,126 @@ fn note_name(midi: u8) -> String {
     format!("{}{}", N[(midi % 12) as usize], midi as i32 / 12 - 1)
 }
 
+/// 设备列表里点出来的动作。
+pub(super) enum MidiPick {
+    Device(String),
+    Rescan,
+}
+
+/// 画 MIDI 设备行 + 「重新扫描」，返回这一帧被点了什么。
+///
+/// 底部键盘的弹层和设置面板共用这一份：设备枚举、选中态、错误提示都只有一处，
+/// 免得两个地方各写一遍、改一个漏一个。`rect` 的左上角是第一条设备行。
+pub(super) fn midi_device_rows(
+    app: &App,
+    ui: &mut Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    salt: &str,
+) -> Option<MidiPick> {
+    let names = &app.midi.devices;
+    let selected = app.midi.selected.as_deref();
+    let mut action = None;
+    let mut y = rect.top();
+    if names.is_empty() {
+        text(
+            p,
+            pos2(rect.left() + 12.0, y + 10.0),
+            Align2::LEFT_CENTER,
+            "没有发现 MIDI 输入",
+            f(10.5),
+            TEXT_FAINT,
+            0.0,
+        );
+        y += 24.0;
+    }
+    for (index, name) in names.iter().enumerate() {
+        let row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), 24.0));
+        let resp = ui.interact(
+            row,
+            ui.scope_id().with((salt, "dev", index)),
+            Sense::click(),
+        );
+        let active = selected == Some(name.as_str());
+        if active {
+            p.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.14));
+        } else if resp.hovered() {
+            p.rect_filled(row, CornerRadius::same(4), HOVER);
+        }
+        p.circle_filled(
+            pos2(row.left() + 9.0, row.center().y),
+            2.5,
+            if active { GREEN } else { TEXT_FAINT },
+        );
+        text_elided(
+            p,
+            pos2(row.left() + 20.0, row.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            f(10.5),
+            if active || resp.hovered() {
+                TEXT
+            } else {
+                TEXT_DIM
+            },
+            0.0,
+            row.width() - 28.0,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            action = Some(MidiPick::Device(name.clone()));
+        }
+        y += 24.0;
+    }
+    let refresh = Rect::from_min_size(pos2(rect.left(), y + 2.0), Vec2::new(rect.width(), 24.0));
+    let resp = ui.interact(
+        refresh,
+        ui.scope_id().with((salt, "refresh")),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        p.rect_filled(refresh, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    text(
+        p,
+        pos2(refresh.left() + 14.0, refresh.center().y),
+        Align2::LEFT_CENTER,
+        "↻ 重新扫描设备",
+        f(10.5),
+        if resp.hovered() { TEXT } else { TEXT_DIM },
+        0.0,
+    );
+    if resp.clicked() {
+        action = Some(MidiPick::Rescan);
+    }
+    action
+}
+
+/// 处理设备列表点出来的动作（弹层和设置面板共用）。
+pub(super) fn apply_midi_pick(app: &mut App, pick: MidiPick) {
+    match pick {
+        MidiPick::Device(name) => {
+            app.midi.select(&name);
+            app.midi_popup = false;
+            app.status_hint = match &app.midi.error {
+                Some(error) => format!("MIDI：{error}"),
+                None => format!("MIDI 输入：{name}"),
+            };
+        }
+        MidiPick::Rescan => {
+            app.midi.refresh();
+            app.status_hint = if app.midi.devices.is_empty() {
+                "没有发现 MIDI 输入设备".to_owned()
+            } else {
+                format!("发现 {} 个 MIDI 输入设备", app.midi.devices.len())
+            };
+        }
+    }
+}
+
 fn midi_popup(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -23,7 +143,6 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
         return;
     }
     let names = app.midi.devices.clone();
-    let selected = app.midi.selected.clone();
     let error = app.midi.error.clone();
     let pos = app.midi_popup_pos;
     let width = 268.0;
@@ -32,7 +151,7 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
         + (names.len().max(1) as f32) * row_h
         + 26.0
         + if error.is_some() { 22.0 } else { 0.0 };
-    let mut action: Option<Result<String, ()>> = None;
+    let mut action: Option<super::keyboard::MidiPick> = None;
 
     egui::Area::new(egui::Id::new("midi_popup_area"))
         .order(egui::Order::Foreground)
@@ -40,9 +159,9 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
         .show(&ctx, |ui| {
             let rect = Rect::from_min_size(pos, Vec2::new(width, height));
             ui.set_clip_rect(rect.expand(2.0));
-            let pp = ui.painter();
+            let pp = ui.painter().clone();
             glow(
-                pp,
+                &pp,
                 rect.translate(Vec2::new(0.0, 4.0)),
                 CornerRadius::same(8),
                 rgba(0x000000, 0.55),
@@ -56,7 +175,7 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
                 egui::StrokeKind::Inside,
             );
             text(
-                pp,
+                &pp,
                 pos2(rect.left() + 12.0, rect.top() + 14.0),
                 Align2::LEFT_CENTER,
                 "MIDI 输入设备",
@@ -65,85 +184,17 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
                 0.6,
             );
 
-            let mut y = rect.top() + 28.0;
-            if names.is_empty() {
-                text(
-                    pp,
-                    pos2(rect.left() + 12.0, y + 12.0),
-                    Align2::LEFT_CENTER,
-                    "没有发现 MIDI 输入",
-                    f(10.5),
-                    TEXT_FAINT,
-                    0.0,
-                );
-                y += row_h;
-            }
-            for (index, name) in names.iter().enumerate() {
-                let row = Rect::from_min_size(
-                    pos2(rect.left() + 6.0, y),
-                    Vec2::new(rect.width() - 12.0, row_h),
-                );
-                let resp =
-                    ui.interact(row, ui.scope_id().with(("midi_dev", index)), Sense::click());
-                let active = selected.as_deref() == Some(name.as_str());
-                if active {
-                    pp.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.14));
-                } else if resp.hovered() {
-                    pp.rect_filled(row, CornerRadius::same(4), HOVER);
-                }
-                pp.circle_filled(
-                    pos2(row.left() + 9.0, row.center().y),
-                    2.5,
-                    if active { GREEN } else { TEXT_FAINT },
-                );
-                text_elided(
-                    pp,
-                    pos2(row.left() + 20.0, row.center().y),
-                    Align2::LEFT_CENTER,
-                    name,
-                    f(10.5),
-                    if active || resp.hovered() {
-                        TEXT
-                    } else {
-                        TEXT_DIM
-                    },
-                    0.0,
-                    row.width() - 28.0,
-                );
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    action = Some(Ok(name.clone()));
-                }
-                y += row_h;
-            }
-
-            let refresh = Rect::from_min_size(
-                pos2(rect.left() + 6.0, y + 2.0),
-                Vec2::new(rect.width() - 12.0, row_h),
+            let list = Rect::from_min_size(
+                pos2(rect.left() + 6.0, rect.top() + 28.0),
+                Vec2::new(
+                    rect.width() - 12.0,
+                    (names.len().max(1) as f32) * 24.0 + 26.0,
+                ),
             );
-            let resp = ui.interact(refresh, ui.scope_id().with("midi_refresh"), Sense::click());
-            if resp.hovered() {
-                pp.rect_filled(refresh, CornerRadius::same(4), HOVER);
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            text(
-                pp,
-                pos2(refresh.left() + 14.0, refresh.center().y),
-                Align2::LEFT_CENTER,
-                "↻ 重新扫描设备",
-                f(10.5),
-                if resp.hovered() { TEXT } else { TEXT_DIM },
-                0.0,
-            );
-            if resp.clicked() {
-                action = Some(Err(()));
-            }
-
+            action = super::keyboard::midi_device_rows(app, ui, &pp, list, "midi_popup");
             if let Some(error) = &error {
                 text_elided(
-                    pp,
+                    &pp,
                     pos2(rect.left() + 12.0, rect.bottom() - 12.0),
                     Align2::LEFT_CENTER,
                     error,
@@ -155,24 +206,8 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
             }
         });
 
-    match action {
-        Some(Ok(name)) => {
-            app.midi.select(&name);
-            app.midi_popup = false;
-            app.status_hint = match &app.midi.error {
-                Some(error) => format!("MIDI：{error}"),
-                None => format!("MIDI 输入：{name}"),
-            };
-        }
-        Some(Err(())) => {
-            app.midi.refresh();
-            app.status_hint = if app.midi.devices.is_empty() {
-                "没有发现 MIDI 输入设备".to_owned()
-            } else {
-                format!("发现 {} 个 MIDI 输入设备", app.midi.devices.len())
-            };
-        }
-        None => {}
+    if let Some(pick) = action {
+        super::keyboard::apply_midi_pick(app, pick);
     }
 }
 

@@ -995,6 +995,25 @@ egui drag-and-drop payload：拖起时 `data_mut(|d| d.insert_temp(Id::new("sfz_
 导入 10 个以上音源后搜索能过滤；拖到轨道头能挂上；切 96 kHz 失败能回退并说明；
 节拍器音量可听得出变化；改这些设置后 `Ctrl+Z` 不会撤销它们（工程没变）。
 
+**验收状态（2026-11-08）**
+
+- **搜索**：`Ctrl+F` 拿焦点 → 打字 → 按名字或**路径**过滤（同名音色靠路径区分），
+  标题显示「命中/总数」，搜不到时画一行「没有匹配的音源」，`Esc` 清空并交还焦点。
+  测试：`browser_search_filters_by_name_and_path_and_esc_clears`。
+- **拖拽分配**：浏览器行拖起 → 轨头 / 检查器「音色」行高亮 → 松手装到**落点那条轨**
+  （不是选中轨）。测试：`dragging_an_instrument_onto_a_track_head_assigns_it`。
+- **替换音源**：检查器「音色」右侧「替换」→ 原生文件对话框 → `drop_instrument`；
+  取消什么都不做；文件不在时这条和浏览器一样标红。
+- **采样率**：默认 / 44.1k / 48k / 96k 四档 chip；切失败回退到上一个可用值并说明
+  （`select_sample_rate`），成功才落盘。**96 kHz 失败回退只有真声卡能验**，待人工。
+- **节拍器音量**：设置面板一行推子（双击回 50%），走 `Engine::set_metronome_gain`；
+  线性增益有单测（`gain_scales_the_click`：0 = 静音、1 = 0.5 的两倍）。
+- **MIDI 设备列表**抽成 `chrome::keyboard::midi_device_rows`，底部弹层和设置面板共用一份。
+- **不进撤销层**：测试 `audio_settings_do_not_enter_the_undo_stack`（改采样率 +
+  节拍器音量之后 `can_undo()` 仍是 false）。
+
+未做（要人手）：96 kHz 失败回退的真机验证、节拍器音量的**听感**。
+
 ---
 
 ## P6 速度与拍号变化点（5 d，可砍）
