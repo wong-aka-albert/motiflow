@@ -53,6 +53,9 @@ impl Bench {
     /// 跑一帧并把这一帧画出来的图元留下来（断言「有没有画那圈高亮」用）。
     pub(crate) fn frame_capture(&mut self) -> Vec<egui::epaint::ClippedShape> {
         let mut output = self.frame_output(Vec::new());
+        // 抓图元的地方没有渲染器，纹理上传（新字形等）没人接；
+        // 不主动丢掉，epaint 在 Drop 时会 panic：「Deltas need to be handled」。
+        output.textures_delta.clear();
         std::mem::take(&mut output.shapes)
     }
 
@@ -859,16 +862,51 @@ mod tests {
         bench.release(row.center());
     }
 
+    /// 属性面板里那行「音色」只在**光标压上去**时才亮。
+    ///
+    /// 原来的毛病：只要在拖音源就亮，而亮的是「当前选中轨道」那一行——
+    /// 鼠标压在 Bass 上、选中是 Pad，亮的却是 Pad，看上去像要装到 Pad。
+    #[test]
+    fn the_inspector_slot_only_lights_up_under_the_pointer() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        assert!(bench.project().tracks.len() > 2, "演示工程得有几条轨");
+        bench.app.set_selected_track(2);
+        bench.frame(Vec::new());
+        let slot = bench.app.instrument_slot.expect("属性面板的音色行要记下来");
+
+        // 在浏览器里拖起来：光标离属性面板很远，那一行不该亮。
+        let row = bench.browser_row(0);
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(12.0, 0.0));
+        let shapes = bench.frame_capture();
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+        assert!(
+            accent_strokes_over(&shapes, slot).is_empty(),
+            "光标还在浏览器上，属性面板的音色行不该亮（亮的是选中轨道，不是落点）"
+        );
+
+        // 光标压到音色行上：这时候它才是落点，该亮。
+        bench.drag_to(slot.center());
+        let shapes = bench.frame_capture();
+        assert_highlight_on_top(&shapes, slot, "属性面板音色行");
+
+        bench.release(slot.center());
+    }
+
     /// 高亮必须**最后**画：被后铺的底色盖住，实机就是「拖了没反应」。
     ///
     /// 这条是补上一个真 bug 的：轨头和音源行的拖动高亮原来都画在底色**之前**，
     /// 图元里确实有那圈 ACCENT，于是「查有没有画」的测试全绿，人眼却什么都看不到。
     fn assert_highlight_on_top(shapes: &[egui::epaint::ClippedShape], area: egui::Rect, what: &str) {
+        let strokes = accent_strokes_over(shapes, area);
+        assert!(!strokes.is_empty(), "{what}上根本没有 ACCENT 描边");
         let rects = rects_in_paint_order(shapes);
-        let stroke_at = rects
-            .iter()
-            .position(|r| r.rect.contains_rect(area) && r.stroke.color == crate::ui::theme::ACCENT)
-            .unwrap_or_else(|| panic!("{what}上根本没有 ACCENT 描边"));
+        let stroke_at = strokes[0];
         let buried = rects[stroke_at + 1..]
             .iter()
             .filter(|r| r.fill.a() > 128 && r.rect.contains_rect(area))
@@ -877,6 +915,16 @@ mod tests {
             buried, 0,
             "{what}的高亮画完又被 {buried} 层不透明底色盖住了（实机上就是「拖了没反应」）"
         );
+    }
+
+    /// 这一帧里压在 `area` 上的 ACCENT 描边，按绘制顺序给下标。
+    fn accent_strokes_over(shapes: &[egui::epaint::ClippedShape], area: egui::Rect) -> Vec<usize> {
+        rects_in_paint_order(shapes)
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.rect.contains_rect(area) && r.stroke.color == crate::ui::theme::ACCENT)
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// 把一帧的图元按**绘制顺序**摊平成一串矩形（后画的后出现）。

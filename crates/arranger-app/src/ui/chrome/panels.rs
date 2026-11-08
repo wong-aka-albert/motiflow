@@ -562,9 +562,15 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     // 音色这一行有两个额外身份：拖音源进来的落点、「替换」按钮。
     let slot = mix_row_rect(body, y);
     app.instrument_slot = Some(slot);
-    let dragging_instrument = app.browser_drag.is_some();
+    // **只在光标真的停在这一行上时才亮**。原来只要在拖音源就亮，可亮的是
+    // 「当前选中轨道」那一行——鼠标压在 Bass 上、选中是 Pad，亮的却是 Pad，
+    // 看上去像「要装到 Pad」，其实落点是 Bass（或反过来），纯属误导。
+    let hovering_slot = app.browser_drag.is_some()
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| slot.contains(pos));
     // 底色铺在字下面（不然 16% 的暖色蒙在字上会发灰），描边压在字上面。
-    if dragging_instrument {
+    if hovering_slot {
         p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
     }
     simple_row(
@@ -581,7 +587,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             TEXT_FAINT
         },
     );
-    if dragging_instrument {
+    if hovering_slot {
         p.rect_stroke(
             slot,
             CornerRadius::same(4),
