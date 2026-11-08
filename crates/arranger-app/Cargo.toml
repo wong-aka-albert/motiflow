@@ -12,6 +12,8 @@ path = "src/main.rs"
 arranger-core = { workspace = true, features = ["serde"] }
 arranger-audio.workspace = true
 eframe = "0.37.0"
+# 只在设置 ARRANGER_LOG 时才出声：wgpu/egui 的错误默认会被吞掉。
+log = "0.4"
 midir = "0.11.1"
 # 打开/另存为/导入音源用系统原生文件对话框（Windows 的 IFileOpenDialog）。
 # Linux 后端（gtk3 / xdg-portal）MVP 不做，关掉默认特性少一堆依赖。

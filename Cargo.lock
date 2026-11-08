@@ -244,6 +244,7 @@ dependencies = [
  "arranger-audio",
  "arranger-core",
  "eframe",
+ "log",
  "midir",
  "rfd",
  "serde_json",

@@ -9,6 +9,7 @@ mod dialogs;
 mod edit;
 mod gain;
 mod library;
+mod logging;
 mod midi;
 mod refs;
 mod session;
@@ -24,6 +25,8 @@ use arranger_core::project::Project;
 use arranger_core::time::Tick;
 
 fn main() {
+    // 先装日志：wgpu/egui 的内部错误默认是静默的，出问题时只有这一条通路。
+    logging::init();
     let cli = match Cli::parse() {
         Ok(cli) => cli,
         Err(err) => {
