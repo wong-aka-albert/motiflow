@@ -828,8 +828,75 @@ mod tests {
                 }
         });
         assert!(tinted, "落点高亮要铺一层暖色底，不然看不出来");
+        // 更不能「画了又被盖掉」：轨头底色是后面才铺的。
+        assert_highlight_on_top(&shapes, head, "轨头");
 
         bench.release(head.center());
+    }
+
+    /// 浏览器里被拖的那一行：光标就停在它上面，`hot` 分支随后会铺 HOVER 底色。
+    /// 高亮要是先画，正好被这一层盖死——这就是实机「拖了没反应」的原因。
+    #[test]
+    fn the_browser_row_highlight_is_not_painted_over() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let row = bench.browser_row(0);
+        // 压在行内横着拖：拖动要起来，但光标一直留在这行上（hot = 真）。
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(9.0, 0.0));
+        bench.drag_to(row.center() + vec2(12.0, 0.0));
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+
+        let shapes = bench.frame_capture();
+        assert_highlight_on_top(&shapes, row, "浏览器音源行");
+
+        bench.release(row.center());
+    }
+
+    /// 高亮必须**最后**画：被后铺的底色盖住，实机就是「拖了没反应」。
+    ///
+    /// 这条是补上一个真 bug 的：轨头和音源行的拖动高亮原来都画在底色**之前**，
+    /// 图元里确实有那圈 ACCENT，于是「查有没有画」的测试全绿，人眼却什么都看不到。
+    fn assert_highlight_on_top(shapes: &[egui::epaint::ClippedShape], area: egui::Rect, what: &str) {
+        let rects = rects_in_paint_order(shapes);
+        let stroke_at = rects
+            .iter()
+            .position(|r| r.rect.contains_rect(area) && r.stroke.color == crate::ui::theme::ACCENT)
+            .unwrap_or_else(|| panic!("{what}上根本没有 ACCENT 描边"));
+        let buried = rects[stroke_at + 1..]
+            .iter()
+            .filter(|r| r.fill.a() > 128 && r.rect.contains_rect(area))
+            .count();
+        assert_eq!(
+            buried, 0,
+            "{what}的高亮画完又被 {buried} 层不透明底色盖住了（实机上就是「拖了没反应」）"
+        );
+    }
+
+    /// 把一帧的图元按**绘制顺序**摊平成一串矩形（后画的后出现）。
+    fn rects_in_paint_order(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::epaint::RectShape> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.clone()),
+                egui::Shape::Vec(inner) => {
+                    for shape in inner {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
     }
 
     /// 拖动中按 Esc：回到按下之前，拖动状态清空。

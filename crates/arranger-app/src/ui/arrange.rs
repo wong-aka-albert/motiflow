@@ -969,30 +969,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.track_heads.resize(ti + 1, Rect::NOTHING);
         }
         app.track_heads[ti] = head;
-        // 浏览器里拖音源过来：这一行就是落点，高亮它（松手在 tick 里处理）。
-        if app.browser_drag.is_some()
-            && ui
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|pos| head.contains(pos))
-        {
-            // 整块铺底色 + 2px 描边：只描一条 1px 的线，拖动时根本看不见。
-            p.rect_filled(head, CornerRadius::ZERO, alpha(ACCENT, 0.16));
-            p.rect_stroke(
-                head,
-                CornerRadius::ZERO,
-                Stroke::new(2.0, ACCENT),
-                egui::StrokeKind::Inside,
-            );
-            text(
-                &p,
-                pos2(head.center().x, head.top() + 10.0),
-                Align2::CENTER_CENTER,
-                "松手装到这里",
-                f(9.5),
-                ACCENT,
-                0.0,
-            );
-        }
         let selected = app.is_selected_track(ti);
         // 整行一个控件：按位置分派——落在音量条上就是调音量，别处就是选中。
         // 用两个重叠的 `interact` 会依赖 egui 的命中顺序，不值得赌。
@@ -1018,6 +994,26 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CornerRadius::ZERO,
             tcolor,
         );
+        // 浏览器里拖音源过来：这一行就是落点，高亮它（松手在 tick 里处理）。
+        //
+        // **必须画在底色之后**：上面这一串 `rect_filled` 会重铺整块轨头，
+        // 高亮要是先画就被盖掉了——实机上表现为「拖了没反应」，测试却查不出来。
+        if app.browser_drag.is_some()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|pos| head.contains(pos))
+        {
+            // 整块铺底色 + 2px 描边：只描一条 1px 的线，拖动时根本看不见。
+            // 不在轨头上写字：那一块已经有轨道名/音色名/三个小按钮/推子/电平表，
+            // 再压一行字只会糊成一团——「拖到轨道头松手」写在底部状态栏里。
+            p.rect_filled(head, CornerRadius::ZERO, alpha(ACCENT, 0.16));
+            p.rect_stroke(
+                head,
+                CornerRadius::ZERO,
+                Stroke::new(2.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         // 右键：选中这条轨道并弹出菜单。重命名/删除都从菜单走，
         // 和片段一样，右键本身不做破坏性操作。
         if resp.secondary_clicked() {

@@ -288,14 +288,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             app.browser_drag = Some(path.clone());
             app.status_hint = format!("拖到轨道头松手：{name}");
         }
-        if app.browser_drag.as_deref() == Some(path.as_path()) {
-            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
-            p.rect_stroke(
-                r,
-                CornerRadius::same(4),
-                Stroke::new(2.0, ACCENT),
-                egui::StrokeKind::Inside,
-            );
+        let dragging_this = app.browser_drag.as_deref() == Some(path.as_path());
+        if dragging_this {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
         let chip_resp = ui.interact(
@@ -312,6 +306,17 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
         } else if cursor || hot {
             p.rect_filled(r, CornerRadius::same(4), HOVER);
+        }
+        // 被拖的那一行：底色 + 描边**画在行底色之后**（上面刚铺过 HOVER），
+        // 否则鼠标停在行上时就被盖掉——实机看到的就是「拖了没反应」。
+        if dragging_this {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
+            p.rect_stroke(
+                r,
+                CornerRadius::same(4),
+                Stroke::new(2.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
         }
         // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
         let missing = !path.is_file();
@@ -554,6 +559,14 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => !sfz_path.is_file(),
         _ => false,
     };
+    // 音色这一行有两个额外身份：拖音源进来的落点、「替换」按钮。
+    let slot = mix_row_rect(body, y);
+    app.instrument_slot = Some(slot);
+    let dragging_instrument = app.browser_drag.is_some();
+    // 底色铺在字下面（不然 16% 的暖色蒙在字上会发灰），描边压在字上面。
+    if dragging_instrument {
+        p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
+    }
     simple_row(
         &p,
         body,
@@ -568,11 +581,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             TEXT_FAINT
         },
     );
-    // 音色这一行有两个额外身份：拖音源进来的落点、「替换」按钮。
-    let slot = mix_row_rect(body, y);
-    app.instrument_slot = Some(slot);
-    if app.browser_drag.is_some() {
-        p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
+    if dragging_instrument {
         p.rect_stroke(
             slot,
             CornerRadius::same(4),
