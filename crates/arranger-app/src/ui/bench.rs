@@ -1,0 +1,601 @@
+//! App 级交互测试台：把 `{按下 → 若干次移动 → 抬起}` 按帧喂进 `App::frame_ui`。
+//!
+//! 为什么要有它：合成鼠标在真窗口里进不了 egui 的拖动阈值（走不通 winit），
+//! 于是「拖片段 / 拖轨道 / 推子 Esc」这些只能手测。这里绕开窗口——
+//! 自己造 `egui::Context`、自己拼 `RawInput`，一帧一帧地喂，**同一套 UI 代码**
+//! 照样跑。验的是 `App` 的行为，不是 egui 的行为。
+//!
+//! 三条约定：
+//!
+//! - 布局坐标不抄第二份：片段画在哪由 `probe` 在画的那一帧记下来；
+//! - 不接声卡（`App::for_test`），也不读写配置目录；
+//! - 时间是假的：每帧 +1/60 秒，egui 的点击/拖动判定才有确定结果。
+
+#![cfg(test)]
+
+use eframe::egui;
+
+use super::App;
+use super::probe;
+
+/// 一次「帧」要喂给 egui 的东西，等价于 winit 那边转出来的 `RawInput`。
+pub(crate) struct Bench {
+    ctx: egui::Context,
+    pub(crate) app: App,
+    screen: egui::Rect,
+    time: f64,
+    /// 光标当前在哪：egui 要每次移动都报坐标，抬起来也一样。
+    pointer: egui::Pos2,
+    /// 这一帧按着哪些修饰键。egui 的 `InputState::modifiers` 是**跨帧保留**的，
+    /// 只能靠 `Event::ModifiersChanged` 改——不报这个事件，`i.modifiers.command`
+    /// 永远是 false，Ctrl+A 这类快捷键就测不出来。
+    modifiers: egui::Modifiers,
+}
+
+impl Bench {
+    pub(crate) fn new() -> Self {
+        let ctx = egui::Context::default();
+        let app = App::for_test(ctx.clone());
+        let mut bench = Self {
+            ctx,
+            app,
+            screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)),
+            time: 0.0,
+            pointer: egui::Pos2::new(10.0, 10.0),
+            modifiers: egui::Modifiers::default(),
+        };
+        // 前两帧只是把布局和字体建起来：第一帧很多矩形还没见过光标。
+        bench.frame(Vec::new());
+        bench.frame(Vec::new());
+        bench
+    }
+
+    /// 跑一帧。`events` 是这一帧收到的事件（顺序就是先后顺序）。
+    pub(crate) fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_with(events, egui::Modifiers::default());
+    }
+
+    /// 跑一帧，并声明这一帧按着哪些修饰键。
+    ///
+    /// `InputState::modifiers` 来自 `RawInput::modifiers`，不是从 Key 事件里推的——
+    /// 只把修饰键塞进事件、不设这里，App 里的 `i.modifiers.command` 永远是 false。
+    pub(crate) fn frame_with(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+        probe::clear();
+        self.time += 1.0 / 60.0;
+        let mut events = events;
+        if modifiers != self.modifiers {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            self.modifiers = modifiers;
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        // `run_ui` 就是 eframe 每帧做的事：给一块 root Ui，App 在上面摆面板。
+        // 这里不渲染，但纹理增量必须「处理掉」再丢：epaint 在 Drop 里检查这件事。
+        let mut output = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+    }
+
+    /// 光标移动一帧（不按键）。
+    pub(crate) fn move_to(&mut self, pos: egui::Pos2) {
+        self.pointer = pos;
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+    }
+
+    /// 在某处按下：先把光标挪过去（真鼠标就是这样），下一帧再按下。
+    pub(crate) fn press(&mut self, pos: egui::Pos2) {
+        self.move_to(pos);
+        self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+    }
+
+    /// 按住拖到某处（只报移动，按住状态由 egui 自己记）。
+    pub(crate) fn drag_to(&mut self, pos: egui::Pos2) {
+        self.pointer = pos;
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+    }
+
+    pub(crate) fn release(&mut self, pos: egui::Pos2) {
+        self.pointer = pos;
+        self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+    }
+
+    /// 完整的一手拖动：按下 → 分几步挪过去 → 抬起。
+    ///
+    /// 分步是为了越过 egui 的点击/拖动阈值（6 px）：一步跨过去会被当成
+    /// 「点击了别处」，而不是拖动。
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, steps: usize) {
+        self.press(from);
+        let steps = steps.max(2);
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            self.drag_to(from + (to - from) * t);
+        }
+        self.release(to);
+    }
+
+    /// 按一个键（带修饰键），按一帧、松一帧。
+    pub(crate) fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.frame_with(vec![event(true)], modifiers);
+        self.frame_with(vec![event(false)], modifiers);
+        // 松掉修饰键：不让 Ctrl 漏到下一帧的快捷键判断里。
+        self.frame_with(Vec::new(), egui::Modifiers::default());
+    }
+
+    /// 这一帧里第 `at` 个片段画在哪（交互矩形，已裁到轨道区）。
+    pub(crate) fn clip_rect(&self, at: arranger_core::project::ClipRef) -> egui::Rect {
+        probe::clip_rect(at).unwrap_or_else(|| panic!("片段 {at:?} 这一帧没画出来"))
+    }
+
+    /// 卷帘里第 `index` 只音符这一帧画在哪。
+    pub(crate) fn note_rect(&self, index: usize) -> egui::Rect {
+        probe::note_rect(index).unwrap_or_else(|| panic!("第 {index} 只音符这一帧没画出来"))
+    }
+
+    /// 当前编辑片段里所有音符的起点（tick）。
+    pub(crate) fn note_starts(&self) -> Vec<i64> {
+        let (track, clip) = self.app.editor_index();
+        self.project().tracks[track].clips[clip]
+            .notes
+            .iter()
+            .map(|note| note.at.0)
+            .collect()
+    }
+
+    /// 轨头画在哪（名称行在它上面 `TRACK_NAME_H` 之内）。
+    pub(crate) fn track_header(&self, id: arranger_core::project::TrackId) -> egui::Rect {
+        probe::track_header(id).unwrap_or_else(|| panic!("轨道 {id:?} 这一帧没画出来"))
+    }
+
+    pub(crate) fn project(&self) -> &arranger_core::project::Project {
+        self.app.project()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arranger_core::project::ClipRef;
+    use egui::{Modifiers, vec2};
+
+    /// demo 里 Pad 轨的第一块（`App::for_test` 用的就是 demo 工程）。
+    fn pad_clip(bench: &Bench) -> ClipRef {
+        let track = &bench.project().tracks[2];
+        ClipRef {
+            track: track.id,
+            clip: track.clips[0].id,
+        }
+    }
+
+    fn start_of(bench: &Bench, at: ClipRef) -> i64 {
+        bench.project().clip(at).expect("片段应该还在").start.0
+    }
+
+    /// 冒烟：两帧之后布局就位，片段被画出来了，测试才拿得到坐标。
+    #[test]
+    fn the_bench_draws_the_demo_project() {
+        let bench = Bench::new();
+        assert_eq!(bench.project().tracks.len(), 4, "demo 是 4 条轨");
+        let rect = bench.clip_rect(pad_clip(&bench));
+        assert!(
+            rect.width() > 1.0 && rect.height() > 1.0,
+            "片段的交互矩形应该是实的：{rect:?}"
+        );
+    }
+
+    /// 拖片段：起点跟着走，一整手拖动只占**一层**撤销。
+    #[test]
+    fn dragging_a_clip_moves_it_and_makes_one_undo_step() {
+        let mut bench = Bench::new();
+        let at = pad_clip(&bench);
+        let before = start_of(&bench, at);
+        let rect = bench.clip_rect(at);
+        let grab = rect.center();
+
+        bench.drag(grab, grab + vec2(60.0, 0.0), 6);
+
+        let after = start_of(&bench, at);
+        assert!(
+            after > before,
+            "往右拖 60px，起点该变大（{before} → {after}）"
+        );
+        assert_eq!(after % 240, 0, "落点要吸附到 1/16（240 tick）上：{after}");
+        assert!(bench.app.session.can_undo(), "拖动要占一层撤销");
+        assert!(bench.app.clip_drag.is_none(), "松手后拖动状态要清掉");
+    }
+
+    /// 只挪 2 像素：不到吸附步长，工程一个 tick 都不动，也不许占撤销层。
+    #[test]
+    fn a_two_pixel_nudge_changes_nothing() {
+        let mut bench = Bench::new();
+        let at = pad_clip(&bench);
+        let before = start_of(&bench, at);
+        let rect = bench.clip_rect(at);
+        let grab = rect.center();
+
+        bench.drag(grab, grab + vec2(2.0, 0.0), 2);
+
+        assert_eq!(start_of(&bench, at), before, "没动就是没动");
+        assert!(!bench.app.session.can_undo(), "不动的东西不该占撤销层");
+    }
+
+    /// 某一帧里片段属于哪条轨（跨轨拖动之后下标会变，按 ID 找）。
+    fn track_of(
+        bench: &Bench,
+        id: arranger_core::project::ClipId,
+    ) -> arranger_core::project::TrackId {
+        bench
+            .project()
+            .tracks
+            .iter()
+            .find(|track| track.clips.iter().any(|clip| clip.id == id))
+            .map(|track| track.id)
+            .expect("片段应该还在某条轨上")
+    }
+
+    /// Ctrl+A 全选音符，`Q` 量化——**键盘这一路**（菜单那路之前手测过）。
+    #[test]
+    fn ctrl_a_selects_all_notes_and_q_quantizes() {
+        let mut bench = Bench::new();
+        let notes = bench.app.editor_note_count_for_test();
+        assert!(notes > 0, "demo 的 Pad 块里应该有音符");
+
+        bench.key(
+            egui::Key::A,
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            bench.app.selected_note_indices().len(),
+            notes,
+            "Ctrl+A 应该把整块都选上"
+        );
+
+        bench.key(egui::Key::Q, Modifiers::default());
+        assert!(
+            bench.app.status_hint.contains("量化"),
+            "按 Q 之后状态栏该说量化了：{:?}",
+            bench.app.status_hint
+        );
+        assert_eq!(
+            bench.app.selected_note_indices().len(),
+            notes,
+            "量化不改下标，选择要留着"
+        );
+    }
+
+    /// 跨轨拖动：Bass 那块（第 5–7 小节）挪到 Lead 轨的同一时间位置——
+    /// 那边是空的，不撞。长度和 ID 都不变。
+    #[test]
+    fn dragging_a_clip_onto_another_lane_moves_the_clip() {
+        let mut bench = Bench::new();
+        let bass_track = bench.project().tracks[1].id;
+        let lead_track = bench.project().tracks[3].id;
+        let at = arranger_core::project::ClipRef {
+            track: bass_track,
+            clip: bench.project().tracks[1].clips[0].id,
+        };
+        let grab = bench.clip_rect(at).center();
+        // Lead 轨在 x 方向随便挑个点都行：只要 y 落在 Lead 那一行里。
+        let lead = arranger_core::project::ClipRef {
+            track: lead_track,
+            clip: bench.project().tracks[3].clips[0].id,
+        };
+        let target_y = bench.clip_rect(lead).center().y;
+
+        bench.drag(grab, egui::pos2(grab.x, target_y), 8);
+
+        assert_eq!(
+            track_of(&bench, at.clip),
+            lead_track,
+            "片段应该落到 Lead 轨上（状态栏：{}）",
+            bench.app.status_hint
+        );
+        let clip = bench
+            .project()
+            .clip(arranger_core::project::ClipRef {
+                track: lead_track,
+                clip: at.clip,
+            })
+            .expect("挪过去之后按新轨也该找得到");
+        assert_eq!(clip.length.0, 7680, "跨轨不改长度");
+        assert_eq!(clip.start.0, 3840, "只换行，不动时间");
+    }
+
+    /// 拖片段右边缘出末尾：工程自动变长；再拖回来，工程长度**不变**。
+    #[test]
+    fn dragging_the_tail_past_the_end_grows_the_project_once() {
+        let mut bench = Bench::new();
+        let at = pad_clip(&bench);
+        let project_len = bench.project().length;
+        let clip_len = bench.project().clip(at).expect("片段在").length;
+        assert_eq!(project_len, clip_len, "demo 里 Pad 块正好铺满工程");
+
+        let rect = bench.clip_rect(at);
+        let edge = egui::pos2(rect.right() - 2.0, rect.center().y);
+        bench.drag(edge, edge + vec2(140.0, 0.0), 6);
+
+        let grown = bench.project().length;
+        assert!(
+            grown > project_len,
+            "拖出末尾：工程应该跟着变长（{project_len:?} → {grown:?}）"
+        );
+        let stretched = bench.project().clip(at).expect("片段还在").length;
+        assert!(stretched > clip_len, "片段本身也变长了");
+
+        let rect = bench.clip_rect(at);
+        let edge = egui::pos2(rect.right() - 2.0, rect.center().y);
+        bench.drag(edge, edge - vec2(260.0, 0.0), 6);
+
+        assert_eq!(bench.project().length, grown, "拖回来不会再缩工程长度");
+        assert!(
+            bench.project().clip(at).expect("片段还在").length < stretched,
+            "片段自己当然可以变短"
+        );
+    }
+
+    /// 拆一刀之后拖右半块：它本来就不在整小节上，拖完不能跳回小节线。
+    #[test]
+    fn dragging_a_split_half_keeps_its_off_grid_offset() {
+        let mut bench = Bench::new();
+        // 播放头放在「第 3 小节 + 一格 1/16」，切点也就落在那里。
+        bench.app.seek_bars(2.0625);
+        bench.app.split_editor_clip();
+        // 探针记的是「上一帧画了什么」：拆完得让它在下一帧画出来。
+        bench.frame(Vec::new());
+
+        let track = bench.project().tracks[2].id;
+        let clips = bench.project().tracks[2].clips.clone();
+        assert_eq!(clips.len(), 2, "应该拆成两块");
+        let right = arranger_core::project::ClipRef {
+            track,
+            clip: clips[1].id,
+        };
+        let before = bench.project().clip(right).expect("右半块在").start.0;
+        assert_eq!(
+            before % 3840,
+            240,
+            "右半块的起点本来就不在整小节上：{before}"
+        );
+
+        let rect = bench.clip_rect(right);
+        let grab = rect.center();
+        bench.drag(grab, grab + vec2(120.0, 0.0), 6);
+
+        let after = bench.project().clip(right).expect("右半块在").start.0;
+        assert!(after > before, "往右拖就该往右走（{before} → {after}）");
+        assert_eq!(after % 240, 0, "落点吸附到 1/16 上：{after}");
+        assert_ne!(after % 3840, 0, "不能跳回整小节（这是 review 2.1 的那条）");
+    }
+
+    /// 连拖 100 次：18 号验收单里的「100 次撤销」。
+    #[test]
+    fn a_hundred_drags_cost_exactly_one_undo_step_each() {
+        let mut bench = Bench::new();
+        let at = pad_clip(&bench);
+        let original = start_of(&bench, at);
+
+        for step in 0..100 {
+            let rect = bench.clip_rect(at);
+            let grab = rect.center();
+            // 左右交替：位置回到原处不重要，重要的是每一次都真的动了一步。
+            let delta = if step % 2 == 0 { 60.0 } else { -60.0 };
+            bench.drag(grab, grab + vec2(delta, 0.0), 4);
+            assert_eq!(
+                start_of(&bench, at) % 240,
+                0,
+                "第 {step} 次拖动之后还该在 1/16 网格上"
+            );
+        }
+
+        for step in 0..100 {
+            assert!(bench.app.session.can_undo(), "第 {step} 次撤销时历史就空了");
+            bench.app.undo();
+        }
+        assert_eq!(start_of(&bench, at), original, "100 次撤销正好回到原处");
+        assert!(!bench.app.session.can_undo(), "一步不多、一步不少");
+    }
+
+    /// 拖到同轨的另一块身上：一点一点挪过去会在边界停住（不会穿过去），
+    /// 拖动过程中报冲突，松手也不会压上。
+    ///
+    /// 注意手感：挡住的那一帧**不写工程**（不是「夹到边界」），所以必须用
+    /// 平滑的小步长来测——大跳跃会整帧被拒，看起来像「原地没动」。
+    #[test]
+    fn dropping_a_clip_onto_a_neighbour_stops_at_the_last_legal_spot() {
+        let mut bench = Bench::new();
+        bench.app.seek_bars(2.0);
+        bench.app.split_editor_clip();
+        bench.frame(Vec::new());
+
+        let track = bench.project().tracks[2].id;
+        let clips = bench.project().tracks[2].clips.clone();
+        assert_eq!(clips.len(), 2, "应该拆成两块");
+        let left = arranger_core::project::ClipRef {
+            track,
+            clip: clips[0].id,
+        };
+        let right = arranger_core::project::ClipRef {
+            track,
+            clip: clips[1].id,
+        };
+        let left_len = clips[0].length.0;
+
+        // 先把右半块往右挪，腾出一段空地（往后拖是合法的，后面没邻居）。
+        let grab = bench.clip_rect(right).center();
+        bench.drag(grab, grab + vec2(70.0, 0.0), 6);
+        let right_start = bench.project().clip(right).expect("右半块在").start.0;
+        assert!(right_start > clips[1].start.0, "右半块应该挪开了");
+
+        // 再把左半块往右挪：一格一格挪到贴着右半块，再挪就穿过去了。
+        let grab = bench.clip_rect(left).center();
+        bench.press(grab);
+        for step in 1..=40 {
+            bench.drag_to(grab + vec2(step as f32 * 9.0, 0.0));
+        }
+        assert!(
+            bench
+                .app
+                .clip_drag
+                .as_ref()
+                .is_some_and(|drag| drag.conflict),
+            "挪到右边那块身上应该报冲突"
+        );
+        bench.release(grab + vec2(360.0, 0.0));
+
+        let left_start = bench.project().clip(left).expect("左半块还在").start.0;
+        let left_end = left_start + left_len;
+        assert!(
+            left_end <= right_start,
+            "松手不能压上去：{left_end} 应该 ≤ {right_start}"
+        );
+        assert!(
+            right_start - left_end < 240,
+            "应该正好停在边界（差不到一格）：{left_end} vs {right_start}"
+        );
+        assert!(left_start > 0, "它确实一路挪过去了，不是原地不动");
+    }
+
+    /// 轨道重排：按住 Bass 的名称行拖到 Drums 上面 → 顺序变了，
+    /// 引用层（选中轨 / 编辑目标）还指着**同一个 ID**。
+    #[test]
+    fn dragging_a_track_header_reorders_but_keeps_the_references() {
+        let mut bench = Bench::new();
+        let drums = bench.project().tracks[0].id;
+        let bass = bench.project().tracks[1].id;
+        let editor_clip = bench.app.refs.editor_clip.expect("demo 一进来就有编辑目标");
+        // 无头 demo 没有加载音源，选中轨落在第一条（Drums）——这里只要求
+        // **重排前后不变**，不假设它一定是 Pad。
+        let selected_before = bench.app.refs.selected_track;
+
+        let head = bench.track_header(bass);
+        let grab = egui::pos2(head.center().x, head.top() + 6.0);
+        // 往上拖到 Drums 那一行的顶部：在那里松手就是「插到最前面」。
+        let drop = egui::pos2(grab.x, bench.track_header(drums).top() + 6.0);
+        bench.drag(grab, drop, 8);
+
+        assert_eq!(bench.project().tracks[0].id, bass, "Bass 应该被搬到第一行");
+        assert!(bench.app.track_drag.is_none(), "松手后轨道拖动状态要清掉");
+        assert_eq!(
+            bench.app.refs.editor_clip,
+            Some(editor_clip),
+            "编辑目标还是同一块（按 ID 认，不按行号）"
+        );
+        assert_eq!(
+            bench.app.refs.selected_track, selected_before,
+            "选中轨不该被重排改掉"
+        );
+    }
+
+    /// 轨头拖动中按 Delete：命令被拒，轨道一个都不少。
+    #[test]
+    fn delete_is_refused_while_a_track_header_is_being_dragged() {
+        let mut bench = Bench::new();
+        let before = bench.project().tracks.len();
+        let bass = bench.project().tracks[1].id;
+        let head = bench.track_header(bass);
+        let grab = egui::pos2(head.center().x, head.top() + 6.0);
+
+        bench.press(grab);
+        bench.drag_to(grab + vec2(0.0, 30.0));
+        assert!(bench.app.track_drag.is_some(), "这时候应该正在搬轨道");
+
+        bench.key(egui::Key::Delete, Modifiers::default());
+        assert_eq!(bench.project().tracks.len(), before, "拖动中不许删轨");
+        assert!(
+            bench.app.status_hint.contains("拖动"),
+            "该说明为什么没删：{:?}",
+            bench.app.status_hint
+        );
+        bench.release(grab + vec2(0.0, 30.0));
+    }
+
+    /// 量化之后整组拖：抓**任意一只**，整组一起动，而且动的量一样。
+    ///
+    /// 这条盖住两件事：量化不打断选择（`quantize_keeps_note_selection`），
+    /// 以及「选中的那一批一起走」的手感。
+    #[test]
+    fn after_quantize_dragging_one_note_moves_the_whole_selection() {
+        let mut bench = Bench::new();
+        bench.key(
+            egui::Key::A,
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        bench.key(egui::Key::Q, Modifiers::default());
+        let count = bench.app.selected_note_indices().len();
+        assert!(count > 1, "量化的前提是有多只音符被选中，实际 {count}");
+
+        let before = bench.note_starts();
+        let rect = bench.note_rect(0);
+        let grab = rect.center();
+        bench.drag(grab, grab + vec2(80.0, 0.0), 6);
+
+        let after = bench.note_starts();
+        assert_eq!(after.len(), before.len(), "音符一只都不许少");
+        let deltas: Vec<i64> = before
+            .iter()
+            .zip(after.iter())
+            .map(|(before, after)| after - before)
+            .collect();
+        assert!(
+            deltas.iter().all(|delta| *delta == deltas[0]),
+            "整组要动同样多：{deltas:?}"
+        );
+        assert!(deltas[0] > 0, "往右拖，每只都该变大：{deltas:?}");
+        assert_eq!(
+            bench.app.selected_note_indices().len(),
+            count,
+            "拖动不改选择"
+        );
+    }
+
+    /// 拖动中按 Esc：回到按下之前，拖动状态清空。
+    #[test]
+    fn escape_cancels_a_clip_drag() {
+        let mut bench = Bench::new();
+        let at = pad_clip(&bench);
+        let before = start_of(&bench, at);
+        let rect = bench.clip_rect(at);
+        let grab = rect.center();
+
+        bench.press(grab);
+        bench.drag_to(grab + vec2(30.0, 0.0));
+        bench.drag_to(grab + vec2(70.0, 0.0));
+        assert!(bench.app.clip_drag.is_some(), "这时候应该正在拖");
+
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(bench.app.clip_drag.is_none(), "Esc 之后拖动状态要清掉");
+        bench.release(grab + vec2(70.0, 0.0));
+
+        assert_eq!(start_of(&bench, at), before, "取消 = 回到按下之前");
+        assert!(!bench.app.session.can_undo(), "取消不该留下撤销层");
+    }
+}

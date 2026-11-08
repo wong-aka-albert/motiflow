@@ -21,6 +21,13 @@ impl SettingsController {
         }
     }
 
+    /// 测试台用：不读配置文件，全用默认值。
+    pub fn defaults() -> Self {
+        Self {
+            values: storage::Settings::default(),
+        }
+    }
+
     // ------------------------------------------------------------ 读
 
     pub fn master_gain(&self) -> f32 {

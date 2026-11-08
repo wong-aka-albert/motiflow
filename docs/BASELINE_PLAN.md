@@ -1114,6 +1114,14 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | P5 音源与设置 | ⬜ 未开始 | | |
 | P6 速度/拍号 | ⬜ 未开始 | | 可砍；`TempoMap::insert` 已在 core，`MeterMap` 还没有 `insert` |
 
+> **App 级 RawInput 测试台（2026-11-08 已落地）**：`crates/arranger-app/src/ui/bench.rs`。
+> 自己造 `egui::Context`、自己拼 `RawInput`，按帧喂进 `App::frame_ui`——绕开 winit，
+> 拖动的手势语义终于能进 `cargo test`。已固化的验收项：拖片段（一层撤销 / 2px 不动 /
+> Esc 取消）、跨轨拖动、拖尾巴出末尾、拖到邻居身上停在边界、拆分后半块不跳小节线、
+> 连拖 100 次 = 100 层撤销、轨头重排后引用不变、拖动中 Delete 被拒、
+> `Ctrl+A`/`Q`、量化后整组拖动。还剩**只能人耳/眼睛**的：播放中拖动、
+> Space 不挂音、UI 卡 0.5 秒、拖短片段后「只有前几小节响」。
+>
 > 备注（2026-11-07）：B 的两条硬指标已在收口里兑现——`Engine::new` 只在
 > `audio_controller::open_engine`，UI 不再直接 push 片段/音符（见 §2 实测列）。
 > 这三条现在由 `cargo test -p arranger-app --test architecture` 守住。

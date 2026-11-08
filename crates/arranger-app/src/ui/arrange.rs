@@ -726,6 +726,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             if r_hit.width() <= 0.0 || r_hit.height() <= 0.0 {
                 continue;
             }
+            // 测试台要知道片段画在哪：布局公式只有这一份，别在测试里抄第二份。
+            #[cfg(test)]
+            crate::ui::probe::record_clip(
+                arranger_core::project::ClipRef {
+                    track: tid,
+                    clip: clip.id,
+                },
+                r_hit,
+            );
             let recording_clip = app.is_recording_clip(ti, ci);
             let clip_color = if recording_clip { REC } else { tcolor };
             // 被挡住：描边变红加粗。片段停在最后合法位置，不画幻影——
@@ -1002,6 +1011,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
         });
 
+        // 测试台要知道轨头画在哪（重排 / 推子都在这一块里）。
+        #[cfg(test)]
+        crate::ui::probe::record_track_header(tid, head);
         // 推子命中与「按下位置」判定挪到这里：重排手势要先知道按在不在推子上
         // （推子上按下是调音量，不是搬轨道）。
         let vol_hit = fader_hit(head);
@@ -2291,6 +2303,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         if r.width() <= 0.0 || r.height() <= 0.0 {
             continue;
         }
+        // 测试台要知道每只音符画在哪（整组拖动靠它找抓手）。
+        #[cfg(test)]
+        crate::ui::probe::record_note(index, r);
         let resp = ui.interact(
             r,
             ui.scope_id().with(("note", editor_ti, editor_ci, index)),

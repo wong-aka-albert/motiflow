@@ -1,0 +1,83 @@
+//! 交互测试台的「坐标探针」。
+//!
+//! 测试要「点在片段上」，可片段画在哪是布局算出来的。与其在测试里复制一遍
+//! 布局公式（改一次布局就全部失效），不如让**画的那一帧顺手记一下**。
+//!
+//! 只在测试构建里存在（`#[cfg(test)]`），发布二进制里一行都不剩。
+//! 用 thread_local：`cargo test` 默认多线程跑，各测各的。
+
+#![cfg(test)]
+
+use std::cell::RefCell;
+
+use arranger_core::project::{ClipId, ClipRef, TrackId};
+use eframe::egui::Rect;
+
+thread_local! {
+    static CLIPS: RefCell<Vec<(ClipRef, Rect)>> = const { RefCell::new(Vec::new()) };
+    static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
+    static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 每帧开头清一次（测试自己调，App 不用知道）。
+pub fn clear() {
+    CLIPS.with(|clips| clips.borrow_mut().clear());
+    TRACKS.with(|tracks| tracks.borrow_mut().clear());
+    NOTES.with(|notes| notes.borrow_mut().clear());
+}
+
+/// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
+pub fn record_clip(at: ClipRef, rect: Rect) {
+    CLIPS.with(|clips| clips.borrow_mut().push((at, rect)));
+}
+
+pub fn clip_rect(at: ClipRef) -> Option<Rect> {
+    CLIPS.with(|clips| {
+        clips
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == at)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 按片段 ID 找（跨轨拖动之后下标会变，ID 不变）。
+pub fn clip_rect_by_id(id: ClipId) -> Option<(ClipRef, Rect)> {
+    CLIPS.with(|clips| {
+        clips
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| recorded.clip == id)
+            .copied()
+    })
+}
+
+/// 轨头这一帧画在哪（重排要按它的名称行）。
+pub fn record_track_header(id: TrackId, rect: Rect) {
+    TRACKS.with(|tracks| tracks.borrow_mut().push((id, rect)));
+}
+
+pub fn track_header(id: TrackId) -> Option<Rect> {
+    TRACKS.with(|tracks| {
+        tracks
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == id)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 卷帘里第 `index` 只音符这一帧画在哪。
+pub fn record_note(index: usize, rect: Rect) {
+    NOTES.with(|notes| notes.borrow_mut().push((index, rect)));
+}
+
+pub fn note_rect(index: usize) -> Option<Rect> {
+    NOTES.with(|notes| {
+        notes
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == index)
+            .map(|(_, rect)| *rect)
+    })
+}

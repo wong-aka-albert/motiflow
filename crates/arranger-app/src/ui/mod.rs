@@ -9,9 +9,13 @@
 #![allow(deprecated)] // Id::new 在这里是稳定的动画 ID，不能改成每帧变化的 Id::unique
 
 mod arrange;
+#[cfg(test)]
+pub(crate) mod bench;
 mod chrome;
 pub(crate) mod data;
 mod icons;
+#[cfg(test)]
+pub(crate) mod probe;
 mod theme;
 mod trace;
 mod widgets;
@@ -570,25 +574,70 @@ fn step_meter(level: &mut f32, peak: f32, dt: f32) -> bool {
     *level > 0.0
 }
 
+/// 构造参数：正式启动和测试台只差这几项。
+///
+/// 测试台要一个**纯内存**的 App——不读配置目录、不写音源注册表、不开声卡。
+/// 三者都在 `App::create` 里，靠这个结构体分流，免得两套构造各走各的。
+#[derive(Clone, Copy)]
+struct Boot {
+    /// 读 `instruments.json` / `settings.json`（正式启动要，测试不要）。
+    disk: bool,
+    /// 打开声卡（测试不要：并行跑的测试会抢设备）。
+    audio: bool,
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        Self::create(
+            cc.egui_ctx.clone(),
+            Boot {
+                disk: true,
+                audio: true,
+            },
+        )
+    }
+
+    /// 测试台用：不碰磁盘、不开声卡。
+    #[cfg(test)]
+    pub(crate) fn for_test(ctx: egui::Context) -> Self {
+        theme::install(&ctx);
+        Self::create(
+            ctx,
+            Boot {
+                disk: false,
+                audio: false,
+            },
+        )
+    }
+
+    fn create(ctx: egui::Context, boot: Boot) -> Self {
         trace::trace("app: start（ARRANGER_UI_TRACE 已生效）");
-        let mut instruments = storage::Registry::load();
-        // 首次启动把随程序自带的 pad 登记进来；以后自带的音源都加到这个列表。
-        // +6 dB 是它的出厂校准（warm_pad 比内置音源低 4~5 dB，实测过）。
-        if instruments.seed(&[(crate::demo::default_pad_sfz_path(), 6.0)]) {
-            let _ = instruments.save();
+        let mut instruments = if boot.disk {
+            storage::Registry::load()
+        } else {
+            storage::Registry::default()
+        };
+        if boot.disk {
+            // 首次启动把随程序自带的 pad 登记进来；以后自带的音源都加到这个列表。
+            // +6 dB 是它的出厂校准（warm_pad 比内置音源低 4~5 dB，实测过）。
+            if instruments.seed(&[(crate::demo::default_pad_sfz_path(), 6.0)]) {
+                let _ = instruments.save();
+            }
         }
         let pad_sfz = crate::demo::default_pad_sfz_path();
-        let sfz_available = pad_sfz.is_file();
+        let sfz_available = boot.disk && pad_sfz.is_file();
         let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
         let session = Session::new(project.clone());
         let loop_on = project.is_looping();
 
         // 设置从配置目录读。输出设备存名字，启动时按名字找回下标：
         // 设备列表的顺序在插拔/换驱动后会变，存下标下次可能开到另一个设备。
-        let settings = SettingsController::load();
+        let settings = if boot.disk {
+            SettingsController::load()
+        } else {
+            SettingsController::defaults()
+        };
         let out_devices = Engine::output_devices().unwrap_or_default();
         let resolved = settings
             .device()
@@ -603,7 +652,7 @@ impl App {
             buffer_size: settings.buffer_size(),
         };
         let start_gains = instruments.engine_gains();
-        let (audio, audio_error) =
+        let (audio, audio_error) = if boot.audio {
             match AudioController::open(&project, &audio_options, &start_gains) {
                 Ok(audio) => {
                     // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
@@ -611,10 +660,13 @@ impl App {
                     (Some(audio), None)
                 }
                 Err(err) => (None, Some(err.to_string())),
-            };
+            }
+        } else {
+            (None, Some("测试环境：不接声卡".to_owned()))
+        };
         let live = audio.as_ref().map(|audio| audio.engine.live_sender());
         let midi = MidiState::new(LiveRelay::new(live.clone()), {
-            let ctx = cc.egui_ctx.clone();
+            let ctx = ctx.clone();
             move || ctx.request_repaint()
         });
         // 默认选中带音源的那条轨（demo 里是 Pad）：一进来检查器就有东西可看、可弹。
@@ -1112,6 +1164,12 @@ impl App {
     }
 
     // ------------------------------------------------------- 音符选择 / 剪贴板
+
+    /// 测试台用：拿到「当前编辑片段里有多少个音符」。
+    #[cfg(test)]
+    pub(crate) fn editor_note_count_for_test(&self) -> usize {
+        self.editor_note_count()
+    }
 
     /// 当前编辑片段里的音符数（没有片段时为 0）。
     fn editor_note_count(&self) -> usize {
@@ -4184,6 +4242,14 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl App {
+    /// 画一整帧。**不碰 `eframe::Frame`**：交互测试台直接喂一个 Ui 就能跑，
+    /// 不用造窗口、不用开声卡。
+    pub(crate) fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
         // 撤销被裁剪过：提示一次就够，别每帧刷。
