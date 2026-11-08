@@ -50,6 +50,12 @@ impl Bench {
         bench
     }
 
+    /// 跑一帧并把这一帧画出来的图元留下来（断言「有没有画那圈高亮」用）。
+    pub(crate) fn frame_capture(&mut self) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = self.frame_output(Vec::new());
+        std::mem::take(&mut output.shapes)
+    }
+
     /// 跑一帧。`events` 是这一帧收到的事件（顺序就是先后顺序）。
     pub(crate) fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_with(events, egui::Modifiers::default());
@@ -60,6 +66,16 @@ impl Bench {
     /// `InputState::modifiers` 来自 `RawInput::modifiers`，不是从 Key 事件里推的——
     /// 只把修饰键塞进事件、不设这里，App 里的 `i.modifiers.command` 永远是 false。
     pub(crate) fn frame_with(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+        let mut output = self.frame_output_with(events, modifiers);
+        output.textures_delta.clear();
+    }
+
+    /// 真正跑一帧并返回 `FullOutput`。所有 `frame*` 都从这里过。
+    pub(crate) fn frame_output_with(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) -> egui::FullOutput {
         probe::clear();
         self.time += 1.0 / 60.0;
         let mut events = events;
@@ -76,9 +92,11 @@ impl Bench {
         };
         let app = &mut self.app;
         // `run_ui` 就是 eframe 每帧做的事：给一块 root Ui，App 在上面摆面板。
-        // 这里不渲染，但纹理增量必须「处理掉」再丢：epaint 在 Drop 里检查这件事。
-        let mut output = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
-        output.textures_delta.clear();
+        self.ctx.run_ui(raw, |ui| app.frame_ui(ui))
+    }
+
+    fn frame_output(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.frame_output_with(events, egui::Modifiers::default())
     }
 
     /// 光标移动一帧（不按键）。
@@ -728,6 +746,90 @@ mod tests {
         assert_eq!(bench.app.settings.sample_rate(), rate_before, "只画不许改");
         assert_eq!(bench.app.settings.metro_gain(), metro_before, "只画不许改");
         assert!(!bench.app.session.can_undo(), "开设置不碰工程");
+    }
+
+    /// 拖音源的过程中要一直“记得自己在拖什么”（轨头亮圈靠它）。
+    #[test]
+    fn the_dragged_instrument_is_remembered_while_dragging() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let row = bench.browser_row(0);
+        let grab = row.center();
+        bench.press(grab);
+        assert!(
+            bench.app.browser_drag.is_none(),
+            "刚按下还不算拖（可能是点击）"
+        );
+        bench.drag_to(grab + vec2(0.0, -8.0));
+        bench.drag_to(grab + vec2(0.0, -20.0));
+        assert!(
+            bench.app.browser_drag.is_some(),
+            "拖起来之后要记住在拖哪个音源（否则轨头不亮圈、松手也不知道装什么）"
+        );
+        bench.release(grab + vec2(0.0, -20.0));
+    }
+
+    /// 拖音源的时候，落点必须**画出来**（ACCENT 的描边）：
+    /// 只把状态记对不算数，用户要看得见。
+    #[test]
+    fn the_drop_target_is_actually_painted_while_dragging() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let row = bench.browser_row(0);
+        let grab = row.center();
+        let drums = bench.project().tracks[0].id;
+        let head = bench.track_header(drums);
+
+        bench.press(grab);
+        bench.drag_to(row.left_top() + vec2(20.0, -10.0));
+        // 挪到轨头上（按住不放），这一帧应当画出高亮。
+        bench.drag_to(head.center());
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+        let shapes = bench.frame_capture();
+
+        // 找一圈 ACCENT 描边，且位置落在轨头上。
+        let accent = crate::ui::theme::ACCENT;
+        let painted = shapes.iter().any(|clipped| {
+            let in_head = clipped.clip_rect.intersects(head);
+            in_head && match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.stroke.color == accent,
+                egui::Shape::Vec(shapes) => shapes.iter().any(
+                    |shape| matches!(shape, egui::Shape::Rect(rect) if rect.stroke.color == accent),
+                ),
+                _ => false,
+            }
+        });
+        assert!(
+            painted,
+            "轨头上应该有一圈 ACCENT 描边（拖放落点高亮），这一帧没画出来"
+        );
+        // 描边之外还要**铺底色**：1px 的线在深色轨头上根本看不见。
+        let tinted = shapes.iter().any(|clipped| {
+            clipped.clip_rect.intersects(head)
+                && match &clipped.shape {
+                    egui::Shape::Rect(rect) => rect.fill.a() > 0 && rect.fill.r() > rect.fill.b(),
+                    egui::Shape::Vec(inner) => inner.iter().any(|shape| {
+                        matches!(shape, egui::Shape::Rect(rect)
+                            if rect.fill.a() > 0 && rect.fill.r() > rect.fill.b())
+                    }),
+                    _ => false,
+                }
+        });
+        assert!(tinted, "落点高亮要铺一层暖色底，不然看不出来");
+
+        bench.release(head.center());
     }
 
     /// 拖动中按 Esc：回到按下之前，拖动状态清空。

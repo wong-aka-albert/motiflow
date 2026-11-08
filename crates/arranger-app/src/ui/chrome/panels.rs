@@ -289,10 +289,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             app.status_hint = format!("拖到轨道头松手：{name}");
         }
         if app.browser_drag.as_deref() == Some(path.as_path()) {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
             p.rect_stroke(
                 r,
                 CornerRadius::same(4),
-                Stroke::new(1.0, ACCENT),
+                Stroke::new(2.0, ACCENT),
                 egui::StrokeKind::Inside,
             );
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -571,10 +572,11 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let slot = mix_row_rect(body, y);
     app.instrument_slot = Some(slot);
     if app.browser_drag.is_some() {
+        p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
         p.rect_stroke(
             slot,
             CornerRadius::same(4),
-            Stroke::new(1.0, ACCENT),
+            Stroke::new(2.0, ACCENT),
             egui::StrokeKind::Inside,
         );
     }

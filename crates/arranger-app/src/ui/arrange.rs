@@ -975,11 +975,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 .input(|i| i.pointer.interact_pos())
                 .is_some_and(|pos| head.contains(pos))
         {
+            // 整块铺底色 + 2px 描边：只描一条 1px 的线，拖动时根本看不见。
+            p.rect_filled(head, CornerRadius::ZERO, alpha(ACCENT, 0.16));
             p.rect_stroke(
                 head,
                 CornerRadius::ZERO,
-                Stroke::new(1.5, ACCENT),
+                Stroke::new(2.0, ACCENT),
                 egui::StrokeKind::Inside,
+            );
+            text(
+                &p,
+                pos2(head.center().x, head.top() + 10.0),
+                Align2::CENTER_CENTER,
+                "松手装到这里",
+                f(9.5),
+                ACCENT,
+                0.0,
             );
         }
         let selected = app.is_selected_track(ti);
