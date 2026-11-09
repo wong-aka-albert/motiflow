@@ -1,7 +1,7 @@
 # Arranger MVP 方案
 
 > 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.arranger` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
-> 更新：2026-11-07（基础补齐的 P0/A/B/C/P1/P2/P3 已完成，下一项 P4，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
+> 更新：2026-11-08（基础补齐的 P0/A/B/C/P1/P2/P3/P4/P5 已完成，下一项 P6，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
 
 ## 1. 目标

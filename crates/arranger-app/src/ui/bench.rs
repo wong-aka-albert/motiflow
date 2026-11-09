@@ -899,9 +899,7 @@ mod tests {
     }
 
     /// 这一帧画出来的文本：内容 + 所在矩形（找菜单项、查「有没有那行字」用）。
-    fn texts_in_frame(
-        shapes: &[egui::epaint::ClippedShape],
-    ) -> Vec<(String, egui::Rect)> {
+    fn texts_in_frame(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
         fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((
@@ -961,7 +959,9 @@ mod tests {
         let (item, item_rect) = texts
             .iter()
             .find(|(text, rect)| {
-                text == "Headroom Piano" && rect.center().x > slot.left() && rect.center().y > slot.bottom()
+                text == "Headroom Piano"
+                    && rect.center().x > slot.left()
+                    && rect.center().y > slot.bottom()
             })
             .expect("菜单里应该列出 Headroom Piano")
             .clone();
@@ -983,7 +983,11 @@ mod tests {
     ///
     /// 这条是补上一个真 bug 的：轨头和音源行的拖动高亮原来都画在底色**之前**，
     /// 图元里确实有那圈 ACCENT，于是「查有没有画」的测试全绿，人眼却什么都看不到。
-    fn assert_highlight_on_top(shapes: &[egui::epaint::ClippedShape], area: egui::Rect, what: &str) {
+    fn assert_highlight_on_top(
+        shapes: &[egui::epaint::ClippedShape],
+        area: egui::Rect,
+        what: &str,
+    ) {
         let strokes = accent_strokes_over(shapes, area);
         assert!(!strokes.is_empty(), "{what}上根本没有 ACCENT 描边");
         let rects = rects_in_paint_order(shapes);
@@ -1003,7 +1007,9 @@ mod tests {
         rects_in_paint_order(shapes)
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.rect.contains_rect(area) && r.stroke.color == crate::ui::theme::ACCENT)
+            .filter(|(_, r)| {
+                r.rect.contains_rect(area) && r.stroke.color == crate::ui::theme::ACCENT
+            })
             .map(|(index, _)| index)
             .collect()
     }
