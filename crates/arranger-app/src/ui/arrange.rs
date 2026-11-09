@@ -1037,10 +1037,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         // 推子命中与「按下位置」判定挪到这里：重排手势要先知道按在不在推子上
         // （推子上按下是调音量，不是搬轨道）。
         let vol_hit = fader_hit(head);
+        // 测试台要按推子：命中带只有 12px 高，别在测试里抄一遍布局。
+        #[cfg(test)]
+        crate::ui::probe::record_track_fader(tid, vol_hit);
         let pressed_on_fader = ui
             .input(|i| i.pointer.press_origin())
             .or_else(|| resp.interact_pointer_pos())
-            .is_some_and(|ptr| vol_hit.contains(ptr));
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+            .is_some_and(|ptr| vol_hit.contains(ptr))
+            // 中键点一下会把 press_origin 一起清掉（egui 只要有任何键松手就清），
+            // 这时候按「这个推子是不是当前手势的主人」认。
+            || app.owns_gesture(resp.id);
         // 轨道重排：按住**名称行**纵向拖。拖动中只记目标行、画插入线，
         // 工程到松手才改——顺序一次落地，撤销就是一层。
         if resp.drag_started_by(egui::PointerButton::Primary) && !pressed_on_fader {
@@ -1191,14 +1198,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.set_track_volume(ti, 1.0);
             app.commit_gesture();
         } else if pressed_on_fader
-            && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
+            && (super::still_dragging_by_primary(ui, app, &resp) || resp.clicked())
         {
             if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
                 app.begin_gesture(super::GestureKind::Realtime);
+                app.claim_gesture(resp.id);
             }
-            let ptr = resp.interact_pointer_pos().unwrap_or(vol_bg.center());
-            let t = ((ptr.x - vol_bg.left()) / vol_bg.width().max(1.0)).clamp(0.0, 1.0);
-            app.set_track_volume(ti, t);
+            // Esc 取消之后事务已经关了：指针再动也不许接着写。
+            if app.in_gesture() {
+                let ptr = resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+                    .unwrap_or(vol_bg.center());
+                let t = ((ptr.x - vol_bg.left()) / vol_bg.width().max(1.0)).clamp(0.0, 1.0);
+                app.set_track_volume(ti, t);
+            }
         } else if resp.clicked() {
             app.set_selected_track(ti);
             app.status_hint = format!("选中轨道：{} · {}", tname, tinstr);

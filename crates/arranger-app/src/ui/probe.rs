@@ -18,6 +18,8 @@ thread_local! {
     static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
+    static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -26,6 +28,8 @@ pub fn clear() {
     TRACKS.with(|tracks| tracks.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
     BROWSER.with(|rows| rows.borrow_mut().clear());
+    INSPECTOR.with(|rows| rows.borrow_mut().clear());
+    FADERS.with(|faders| faders.borrow_mut().clear());
 }
 
 /// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
@@ -94,6 +98,35 @@ pub fn browser_row(index: usize) -> Option<Rect> {
         rows.borrow()
             .iter()
             .find(|(recorded, _)| *recorded == index)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 检查器里某一行（"volume" / "pan"）这一帧画在哪。
+pub fn record_inspector_row(name: &'static str, rect: Rect) {
+    INSPECTOR.with(|rows| rows.borrow_mut().push((name, rect)));
+}
+
+/// 轨头推子的命中带这一帧在哪。
+pub fn record_track_fader(id: TrackId, rect: Rect) {
+    FADERS.with(|faders| faders.borrow_mut().push((id, rect)));
+}
+
+pub fn track_fader(id: TrackId) -> Option<Rect> {
+    FADERS.with(|faders| {
+        faders
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == id)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+pub fn inspector_row(name: &str) -> Option<Rect> {
+    INSPECTOR.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == name)
             .map(|(_, rect)| *rect)
     })
 }

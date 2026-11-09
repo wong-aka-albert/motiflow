@@ -396,6 +396,9 @@ pub struct App {
     /// 当前手势属于哪一类：结构类提交/取消要重建，实时类只把参数推回引擎，
     /// 标记类什么也不用做。`None` = 没有用户手势在跑（录音事务不算手势）。
     gesture_kind: Option<GestureKind>,
+    /// 这次手势是哪个控件开的（egui `Id`）。推子/滑杆用它判断「主键还按着，
+    /// 我就还在被拖」——egui 在任何按键松手时都会清 `dragged`，只靠 `Response` 认不出。
+    gesture_owner: Option<egui::Id>,
     /// 录音事务的句柄。录音和手势各自持有自己的句柄，谁也写不进对方那段。
     record_txn: Option<Txn>,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
@@ -804,6 +807,7 @@ impl App {
             audio_pending_rebuild: false,
             gesture_txn: None,
             gesture_kind: None,
+            gesture_owner: None,
             record_txn: None,
             window_title_sent: None,
             live,
@@ -2449,6 +2453,19 @@ impl App {
         }
     }
 
+    /// 记下「这次手势是哪个控件开的」。推子/滑杆在 `drag_started` 时顺手记一下，
+    /// 之后 egui 因为别的按键松手把 `dragged` 清掉，也还能认出「我还按着」。
+    pub fn claim_gesture(&mut self, owner: egui::Id) {
+        if self.gesture_txn.is_some() {
+            self.gesture_owner = Some(owner);
+        }
+    }
+
+    /// 这个控件是不是当前这次手势的主人。
+    pub fn owns_gesture(&self, owner: egui::Id) -> bool {
+        self.gesture_owner == Some(owner)
+    }
+
     /// 有没有用户手势在跑（录音不算）。
     pub fn in_gesture(&self) -> bool {
         self.gesture_kind.is_some()
@@ -2456,6 +2473,7 @@ impl App {
 
     /// 手势收尾：真改了才记一层，没改什么都不留。返回是否产生了历史层。
     pub fn commit_gesture(&mut self) -> bool {
+        self.gesture_owner = None;
         let (Some(txn), Some(kind)) = (self.gesture_txn.take(), self.gesture_kind.take()) else {
             self.gesture_txn = None;
             self.gesture_kind = None;
@@ -2470,6 +2488,7 @@ impl App {
 
     /// 手势取消（Esc / 拖动中按撤销）：工程和编辑目标回起点，不占历史。
     pub fn cancel_gesture(&mut self) -> bool {
+        self.gesture_owner = None;
         let (Some(txn), Some(kind)) = (self.gesture_txn.take(), self.gesture_kind.take()) else {
             self.gesture_txn = None;
             self.gesture_kind = None;
@@ -4306,6 +4325,20 @@ fn is_marker_double_click(last: Option<(Marker, f64)>, marker: Marker, now: f64)
 /// 指针还按着就说明这次拖动还在继续。
 fn settle_due(recording: bool, open: bool, primary_down: bool) -> bool {
     !recording && open && !primary_down
+}
+
+/// 这个控件是不是还在被主键拖着。
+///
+/// 为什么不能只看 `dragged_by(Primary)`：egui 的 `interaction.rs` 在**任何**按键的
+/// `Released` 上都会清掉 `dragged`（中键点一下就中招），之后推子会停在那一刻，
+/// 可人手还按着主键。兜底条件用**自己的**记录：这次手势是这个控件开的（`claim_gesture`）、
+/// 主键还按着 → 继续算拖动。
+///
+/// Esc 取消之后手势已经关了，`owns_gesture` 自然为 false，兜底不会把工程重新改回去；
+/// 这里也**不**重新 begin 事务，提交仍交给帧末的 `settle_open_transaction`。
+fn still_dragging_by_primary(ui: &egui::Ui, app: &App, resp: &egui::Response) -> bool {
+    resp.dragged_by(egui::PointerButton::Primary)
+        || (app.owns_gesture(resp.id) && ui.input(|i| i.pointer.primary_down()))
 }
 
 /// 再制的落点：从源块末尾起，找第一个放得下它的空位。

@@ -135,6 +135,34 @@ impl Bench {
         }]);
     }
 
+    /// 按下 / 松开**其它**键（中键、右键）。
+    ///
+    /// 用得上它的地方只有一处：egui 在**任何**按键的 `Released` 上都会清掉 `dragged`，
+    /// 中键点一下就会把主键的拖动掐断——这条路只有合成中键才测得到。
+    pub(crate) fn press_button(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+        if self.pointer != pos {
+            self.move_to(pos);
+        }
+        self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+    }
+
+    pub(crate) fn release_button(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+        if self.pointer != pos {
+            self.move_to(pos);
+        }
+        self.frame(vec![egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+    }
+
     /// 完整的一手拖动：按下 → 分几步挪过去 → 抬起。
     ///
     /// 分步是为了越过 egui 的点击/拖动阈值（6 px）：一步跨过去会被当成
@@ -184,6 +212,11 @@ impl Bench {
         probe::clip_rect(at).unwrap_or_else(|| panic!("片段 {at:?} 这一帧没画出来"))
     }
 
+    /// 检查器里某一行（"volume" / "pan"）这一帧画在哪。
+    pub(crate) fn inspector_row(&self, name: &str) -> egui::Rect {
+        probe::inspector_row(name).unwrap_or_else(|| panic!("检查器的 {name} 行这一帧没画出来"))
+    }
+
     /// 浏览器里第 `index` 条音源的名字区这一帧画在哪。
     pub(crate) fn browser_row(&self, index: usize) -> egui::Rect {
         probe::browser_row(index).unwrap_or_else(|| panic!("第 {index} 条音源这一帧没画出来"))
@@ -207,6 +240,11 @@ impl Bench {
     /// 轨头画在哪（名称行在它上面 `TRACK_NAME_H` 之内）。
     pub(crate) fn track_header(&self, id: arranger_core::project::TrackId) -> egui::Rect {
         probe::track_header(id).unwrap_or_else(|| panic!("轨道 {id:?} 这一帧没画出来"))
+    }
+
+    /// 轨头推子的命中带画在哪（比 2.5px 的条宽，±6px）。
+    pub(crate) fn track_fader(&self, id: arranger_core::project::TrackId) -> egui::Rect {
+        probe::track_fader(id).unwrap_or_else(|| panic!("轨道 {id:?} 的推子这一帧没画出来"))
     }
 
     pub(crate) fn project(&self) -> &arranger_core::project::Project {
@@ -977,6 +1015,106 @@ mod tests {
             std::path::Path::new("C:/sfz/headroom.sfz"),
             "从菜单里挑的音源要装到这条轨上"
         );
+    }
+
+    /// 中键点一下不该把主键的拖动掐断。
+    ///
+    /// `review.md` 复核留下的最后一条低优先项：egui 的 `interaction.rs` 在**任何**
+    /// 按键的 `Released` 上都会清掉 `dragged`，中键点一下之后 `dragged_by(Primary)`
+    /// 变 false，可人手还按着主键——推子会停在那一刻，不再跟手。
+    #[test]
+    fn a_middle_click_does_not_stop_a_primary_drag() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(2);
+        bench.frame(Vec::new());
+        let row = bench.inspector_row("volume");
+        let at = |t: f32| egui::pos2(row.left() + row.width() * t, row.center().y);
+
+        bench.press(at(0.2));
+        bench.drag_to(at(0.5));
+        let after_drag = bench.project().tracks[2].volume;
+        assert!(
+            (after_drag - 0.5).abs() < 0.1,
+            "主键拖动时推子要跟手：{after_drag}"
+        );
+
+        // 中键按一下再松：egui 会在这里把 `dragged` 清掉。
+        bench.press_button(at(0.5), egui::PointerButton::Middle);
+        bench.release_button(at(0.5), egui::PointerButton::Middle);
+
+        bench.drag_to(at(0.9));
+        let after_middle = bench.project().tracks[2].volume;
+        assert!(
+            after_middle > after_drag + 0.2,
+            "中键点一下之后主键还按着，推子得继续跟手：{after_drag} → {after_middle}"
+        );
+        bench.release(at(0.9));
+        assert_eq!(bench.app.session.undo_depth(), 1, "整段拖动只占一层撤销");
+    }
+
+    /// 轨头推子同样的毛病：中键点一下之后主键还按着，音量要继续跟手。
+    ///
+    /// 轨头这边还多一道坎——`press_origin` 会被 egui 一起清掉，
+    /// 「按在推子上还是名称行上」的判断也得跟着有兜底。
+    #[test]
+    fn a_middle_click_does_not_stop_the_track_fader() {
+        let mut bench = Bench::new();
+        let drums = bench.project().tracks[0].id;
+        let bar = bench.track_fader(drums);
+        let at = |t: f32| egui::pos2(bar.left() + bar.width() * t, bar.center().y);
+
+        bench.press(at(0.2));
+        bench.drag_to(at(0.5));
+        let after_drag = bench.project().tracks[0].volume;
+        assert!(
+            (after_drag - 0.5).abs() < 0.1,
+            "轨头推子要跟手：{after_drag}"
+        );
+
+        bench.press_button(at(0.5), egui::PointerButton::Middle);
+        bench.release_button(at(0.5), egui::PointerButton::Middle);
+
+        bench.drag_to(at(0.9));
+        let after_middle = bench.project().tracks[0].volume;
+        assert!(
+            after_middle > after_drag + 0.2,
+            "中键点一下之后轨头推子也得继续跟手：{after_drag} → {after_middle}"
+        );
+        bench.release(at(0.9));
+    }
+
+    /// Esc 取消推子拖动：回到按下之前，不留撤销层；指针再动也不该把值改回去。
+    /// 后半句靠的是「写工程必须凭手势事务句柄」（`write_project`），Esc 已经把事务
+    /// 关掉了——这条测试把它钉住：以后谁把这层门拆了，这里会红。
+    #[test]
+    fn escape_stops_a_slider_from_writing_again() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(2);
+        bench.frame(Vec::new());
+        let before = bench.project().tracks[2].volume;
+        let row = bench.inspector_row("volume");
+        let at = |t: f32| egui::pos2(row.left() + row.width() * t, row.center().y);
+
+        bench.press(at(0.2));
+        bench.drag_to(at(0.6));
+        assert!(
+            (bench.project().tracks[2].volume - before).abs() > 0.01,
+            "先得真的拖动了"
+        );
+
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(
+            (bench.project().tracks[2].volume - before).abs() < 1e-6,
+            "Esc 要退回按下之前"
+        );
+
+        bench.drag_to(at(0.9));
+        assert!(
+            (bench.project().tracks[2].volume - before).abs() < 1e-6,
+            "Esc 之后指针再动也不该接着写"
+        );
+        bench.release(at(0.9));
+        assert_eq!(bench.app.session.undo_depth(), 0, "取消不该留下撤销层");
     }
 
     /// 高亮必须**最后**画：被后铺的底色盖住，实机就是「拖了没反应」。

@@ -689,6 +689,8 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
 
     // 音量：整行可点/可拖，双击回到 100%。
     let volume_rect = mix_row_rect(body, y);
+    #[cfg(test)]
+    crate::ui::probe::record_inspector_row("volume", volume_rect);
     let volume_resp = ui.interact(
         volume_rect,
         ui.scope_id().with("ins_volume"),
@@ -702,21 +704,30 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         ACCENT,
         Some((0.0, volume)),
     );
-    if volume_resp.hovered() || volume_resp.dragged_by(egui::PointerButton::Primary) {
+    // 中键点一下会把 egui 的 `dragged` 清掉，可主键还按着：继续跟手。
+    let dragging_primary = crate::ui::still_dragging_by_primary(ui, app, &volume_resp);
+    if volume_resp.hovered() || dragging_primary {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if volume_resp.double_clicked() {
         app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_volume(ti, 1.0);
         app.commit_gesture();
-    } else if (volume_resp.dragged_by(egui::PointerButton::Primary) || volume_resp.clicked())
-        && let Some(ptr) = volume_resp.interact_pointer_pos()
+    } else if (dragging_primary || volume_resp.clicked())
+        && let Some(ptr) = volume_resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
         if volume_resp.drag_started_by(egui::PointerButton::Primary) || volume_resp.clicked() {
             app.begin_gesture(crate::ui::GestureKind::Realtime);
+            app.claim_gesture(volume_resp.id);
         }
-        let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
-        app.set_track_volume(ti, t);
+        // Esc 取消之后事务已经关了，写工程本来就凭句柄进不去（`write_project`）；
+        // 这里再显式挡住一次，别把「写不进去」交给下一层去兜。
+        if app.in_gesture() {
+            let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
+            app.set_track_volume(ti, t);
+        }
     }
     if volume_resp.drag_stopped_by(egui::PointerButton::Primary) {
         // 松手提交：音量没变就不占历史。
@@ -726,6 +737,8 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
 
     // 声像：中线为居中，左右各一半。
     let pan_rect = mix_row_rect(body, y);
+    #[cfg(test)]
+    crate::ui::probe::record_inspector_row("pan", pan_rect);
     let pan_resp = ui.interact(
         pan_rect,
         ui.scope_id().with("ins_pan"),
@@ -739,21 +752,27 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         TEXT,
         Some((0.5, (pan + 1.0) * 0.5)),
     );
-    if pan_resp.hovered() || pan_resp.dragged_by(egui::PointerButton::Primary) {
+    let dragging_primary = crate::ui::still_dragging_by_primary(ui, app, &pan_resp);
+    if pan_resp.hovered() || dragging_primary {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
     if pan_resp.double_clicked() {
         app.begin_gesture(crate::ui::GestureKind::Realtime);
         app.set_track_pan(ti, 0.0);
         app.commit_gesture();
-    } else if (pan_resp.dragged_by(egui::PointerButton::Primary) || pan_resp.clicked())
-        && let Some(ptr) = pan_resp.interact_pointer_pos()
+    } else if (dragging_primary || pan_resp.clicked())
+        && let Some(ptr) = pan_resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
         if pan_resp.drag_started_by(egui::PointerButton::Primary) || pan_resp.clicked() {
             app.begin_gesture(crate::ui::GestureKind::Realtime);
+            app.claim_gesture(pan_resp.id);
         }
-        let t = ((ptr.x - pan_rect.left()) / pan_rect.width().max(1.0)).clamp(0.0, 1.0);
-        app.set_track_pan(ti, t * 2.0 - 1.0);
+        if app.in_gesture() {
+            let t = ((ptr.x - pan_rect.left()) / pan_rect.width().max(1.0)).clamp(0.0, 1.0);
+            app.set_track_pan(ti, t * 2.0 - 1.0);
+        }
     }
     if pan_resp.drag_stopped_by(egui::PointerButton::Primary) {
         app.commit_gesture();

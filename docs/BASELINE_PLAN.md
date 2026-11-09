@@ -1135,7 +1135,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | P0 文档校准 | ✅ 已完成 | 2026-11-02 | 含 `storage.rs` 移出 `ui/`、新增 `gain.rs` |
 | A 引用 ID 化 | ✅ 已完成 | 2026-11-03 | 编辑目标/选中轨/录音目标全部 ID 化；`armed_track` 改为现查 `Track::armed`；撤销连引用一起还原 |
 | B Session/ChangeSet | ✅ 已完成 | 2026-11-07 | `Session` / `ChangeSet` / `Commit` / `edit/*` / `audio_controller::plan` 已落地。**偏差**：没建 `editor.rs` / `ProjectEditor`，写入口是 `Session::apply` + `App` 的手势方法（复核接受）。2026-11-07 收口：`rebuild_audio` 删除、`Engine::new` 单点、UI 写工程归零，由 `tests/architecture.rs` 固定 |
-| C 手势事务 | ✅ 已完成 | 2026-11-07 | 事务 + `Txn` 句柄，手势/录音互斥；`review.md` 5.1 的低优先级残留未修（中键释放会提前结束 egui drag） |
+| C 手势事务 | ✅ 已完成 | 2026-11-07 | 事务 + `Txn` 句柄，手势/录音互斥。`review.md` 5.1 的低优先级残留（中键释放会提前结束 egui drag）**2026-11-08 已收**：手势记 owner Id，主键还按着就继续跟手，见 devlog 同日第一条 |
 | P1 工程长度 | ✅ 已完成 | 2026-11-07 | 非破坏：缩短不动数据、范围外虚线灰显、状态栏计数；长度字段 + 循环夹进新长度（夹成空档退回整首，**不再清成 `None`**）；拖动自动延长只增不减，且**只在片段实际终点越界时**发生（见 devlog 当日修正） |
 | P2 片段边界/重叠 | ✅ 已完成 | 2026-11-07 | 播放按片段窗口裁剪；同轨禁止重叠走「挡住」（方案 A）：拖动停在最后合法位置 + 红框 + `NotAllowed`，粘贴/录音落点被占直接拒绝；录音越录越长夹到下一块起点；卷帘 40% 淡显 + 计数。**未做**：挤开邻居（本来就可砍） |
 | P3 拆分/跨轨/排序 | ✅ 已完成 | 2026-11-07 | 拆分走 `edit::clips::split_clip` + `snapped_cut`（相对片段起点吸附、必须严格落在内部），右块拿新 ID、编辑目标跟到右块；跨轨拖动在 `apply_clip_drag` 里一次做完（目标轨重叠就挡住），`ClipDrag` 改存 `ClipId`/`TrackId`；轨道排序拖动中只画插入线、松手才 `move_track`。**偏差**：`move_track` 收 `TrackId` + 目标行号，不收两个下标（拖动期间删轨不会搬错轨）；`Meters::reorder` 跟着重排。**复审修复（第四轮）**：`ClipDrag` 改成精确 tick（半小节块不再一拖就跳回小节线），复制/粘贴/再制不再量化长度，`replace_project` 清 `track_drag` 且拖动中拦一次性命令 |
