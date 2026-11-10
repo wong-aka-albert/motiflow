@@ -950,63 +950,66 @@ mod tests {
     #[test]
     fn every_settings_control_is_inside_the_panel() {
         let mut bench = Bench::new();
-        // 设备多到 MIDI 列表要滚（上限 4 行）：不能因为「画不下」又把面板撑高或裁掉。
-        bench.app.midi.devices = (0..6).map(|i| format!("MIDI 设备 {i}")).collect();
         bench.app.settings_open = true;
         bench.frame(Vec::new());
         bench.frame(Vec::new());
 
-        for error in [None, Some("测试用：设备打不开".to_owned())] {
-            bench.app.audio_error = error.clone();
-            let shapes = bench.frame_capture();
-            let panel = probe::settings_rect("panel").expect("设置面板这一帧没画出来");
-            for name in [
-                "device_list",
-                "buffer",
-                "rate",
-                "restart",
-                "master",
-                "metro",
-                "midi",
-                "midi_refresh",
-                "limiter",
-            ] {
-                let rect = probe::settings_rect(name)
-                    .unwrap_or_else(|| panic!("设置面板的 {name} 这一帧没画出来"));
+        // 0 个设备（「没有发现 MIDI 输入」+ 刷新行）和 6 个设备（滚轮翻到 4 行）都要试：
+        // 2.7 的实机复现就是 0 个设备时刷新行整行消失。
+        for (count, rows) in [(0usize, 1usize), (6, 4)] {
+            bench.app.midi.devices = (0..count).map(|i| format!("MIDI 设备 {i}")).collect();
+            for error in [None, Some("测试用：设备打不开".to_owned())] {
+                bench.app.audio_error = error.clone();
+                let shapes = bench.frame_capture();
+                let panel = probe::settings_rect("panel").expect("设置面板这一帧没画出来");
+                for name in [
+                    "device_list",
+                    "buffer",
+                    "rate",
+                    "restart",
+                    "master",
+                    "metro",
+                    "midi",
+                    "midi_refresh",
+                    "limiter",
+                ] {
+                    let rect = probe::settings_rect(name)
+                        .unwrap_or_else(|| panic!("设置面板的 {name} 这一帧没画出来"));
+                    assert!(
+                        panel.contains_rect(rect),
+                        "设置面板的 {name} 被裁掉了：{rect:?} 不在面板 {panel:?} 里"
+                    );
+                }
+                // MIDI 列表按 `rows` 行设备 + 刷新行算高。
+                let midi = probe::settings_rect("midi").expect("MIDI 列表");
                 assert!(
-                    panel.contains_rect(rect),
-                    "设置面板的 {name} 被裁掉了：{rect:?} 不在面板 {panel:?} 里"
+                    (midi.height() - (rows as f32 * 24.0 + 2.0 + 24.0)).abs() < 0.01,
+                    "{count} 个 MIDI 设备时列表该是 {rows} 行：{midi:?}"
+                );
+                // 「限幅器」这行字真的画出来、且没被裁掉。
+                let texts = texts_in_frame(&shapes);
+                let (_, text_rect) = texts
+                    .iter()
+                    .find(|(text, _)| text == "限幅器")
+                    .unwrap_or_else(|| panic!("「限幅器」这行字没画出来：{texts:?}"));
+                assert!(
+                    panel.contains_rect(*text_rect),
+                    "「限幅器」这行字在面板外：{text_rect:?} / {panel:?}"
+                );
+                // 2.7：刷新行在设备区的裁剪框**外面**，用错 painter 就只剩一个看不见的热区。
+                // 只查图元有没有画不够，得查它是否真的在裁剪框里（`visible_texts`）。
+                let visible = visible_texts(&shapes);
+                let (_, refresh_text) = visible
+                    .iter()
+                    .find(|(text, _)| text == "↻ 重新扫描设备")
+                    .unwrap_or_else(|| {
+                        panic!("「↻ 重新扫描设备」没画出来（或被裁剪掉了）：{visible:?}")
+                    });
+                assert!(
+                    panel.contains_rect(*refresh_text),
+                    "「↻ 重新扫描设备」在面板外：{refresh_text:?} / {panel:?}"
                 );
             }
-            // MIDI 列表只画 4 行设备 + 刷新行，剩下 2 个靠滚轮翻。
-            let midi = probe::settings_rect("midi").expect("MIDI 列表");
-            assert!(
-                (midi.height() - (4.0 * 24.0 + 2.0 + 24.0)).abs() < 0.01,
-                "6 个 MIDI 设备时列表该是 4 行：{midi:?}"
-            );
-            // 「限幅器」这行字真的画出来、且没被裁掉。
-            let texts = texts_in_frame(&shapes);
-            let (_, text_rect) = texts
-                .iter()
-                .find(|(text, _)| text == "限幅器")
-                .unwrap_or_else(|| panic!("「限幅器」这行字没画出来：{texts:?}"));
-            assert!(
-                panel.contains_rect(*text_rect),
-                "「限幅器」这行字在面板外：{text_rect:?} / {panel:?}"
-            );
-            // 2.7：刷新行在设备区的裁剪框**外面**，用错 painter 就只剩一个看不见的热区。
-            // 只查图元有没有画不够，得查它是否真的在裁剪框里（`visible_texts`）。
-            let visible = visible_texts(&shapes);
-            let (_, refresh_text) = visible
-                .iter()
-                .find(|(text, _)| text == "↻ 重新扫描设备")
-                .unwrap_or_else(|| {
-                    panic!("「↻ 重新扫描设备」没画出来（或被裁剪掉了）：{visible:?}")
-                });
-            assert!(
-                panel.contains_rect(*refresh_text),
-                "「↻ 重新扫描设备」在面板外：{refresh_text:?} / {panel:?}"
-            );
         }
     }
 
