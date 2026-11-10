@@ -33,8 +33,7 @@
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
 
-仍未接：采样率选择、MIDI 输入并进设置面板、浏览器搜索/拖拽分配、
-调性接卷帘音阶高亮。
+仍未接：调性接卷帘音阶高亮、编排区多选/框选、工程轨道树。
 
 音源路线已从 Kontakt 改为 **sfizz + SFZ**。`arranger-audio` 现在是多轨引擎：
 core 工程模型 → 每轨 `SfizzSynth` → 512 frame 块调度 → 混音 → cpal。
@@ -52,7 +51,7 @@ cargo run -p arranger-app                          # 开窗口，看 UI demo
 cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p arranger-app -- --headless --device 1 --seconds 5
 cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 275 个测试（274 通过 / 1 ignored：core 51 / audio 40 / app 177 / architecture 5 / sfizz 1）
+cargo test --workspace                             # 356 个测试（355 通过 / 1 ignored：core 55 / audio 45 / app 247 / architecture 7 / sfizz 1）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -80,9 +79,8 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
   这套界面够用。真要抠高斯模糊再加。
 - **目标不是像素 1:1**：浏览器和 egui 的字形、行高、抗锯齿不同，追求像素级会陷进
   永远调不完的字距。目标是「同款」：远看和 `design/autodemo.html` 一致，近看能认出是 egui 的实现。
-- **未做**：采样率选择（只显示不可选）、MIDI 输入并入设置面板、浏览器搜索/拖拽分配、
-  调性接卷帘音阶高亮、编排区多选/框选。片段拆分、跨轨搬片段、轨道排序也还没有——
-  这些按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
+- **未做**：调性接卷帘音阶高亮、编排区多选/框选、工程轨道树；
+  剩下的按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
 
 ## 分层
 
