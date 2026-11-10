@@ -51,7 +51,7 @@ cargo run -p arranger-app                          # 开窗口，看 UI demo
 cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p arranger-app -- --headless --device 1 --seconds 5
 cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 356 个测试（355 通过 / 1 ignored：core 55 / audio 45 / app 247 / architecture 7 / sfizz 1）
+cargo test --workspace                             # 357 个测试（356 通过 / 1 ignored：core 55 / audio 45 / app 248 / architecture 7 / sfizz 1）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
