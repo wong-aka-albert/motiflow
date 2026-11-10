@@ -968,6 +968,7 @@ mod tests {
                 "master",
                 "metro",
                 "midi",
+                "midi_refresh",
                 "limiter",
             ] {
                 let rect = probe::settings_rect(name)
@@ -993,7 +994,45 @@ mod tests {
                 panel.contains_rect(*text_rect),
                 "「限幅器」这行字在面板外：{text_rect:?} / {panel:?}"
             );
+            // 2.7：刷新行在设备区的裁剪框**外面**，用错 painter 就只剩一个看不见的热区。
+            // 只查图元有没有画不够，得查它是否真的在裁剪框里（`visible_texts`）。
+            let visible = visible_texts(&shapes);
+            let (_, refresh_text) = visible
+                .iter()
+                .find(|(text, _)| text == "↻ 重新扫描设备")
+                .unwrap_or_else(|| {
+                    panic!("「↻ 重新扫描设备」没画出来（或被裁剪掉了）：{visible:?}")
+                });
+            assert!(
+                panel.contains_rect(*refresh_text),
+                "「↻ 重新扫描设备」在面板外：{refresh_text:?} / {panel:?}"
+            );
         }
+    }
+
+    /// 底部键盘的 MIDI 弹层：没有设备时「↻ 重新扫描设备」也得看得见。
+    ///
+    /// 2.7 的另一个入口——设备行和刷新行共用 `midi_device_rows`，
+    /// 设备行裁到自己的区域时把刷新行一起裁掉了，弹层里同样只剩热区。
+    #[test]
+    fn the_midi_popup_shows_the_rescan_row() {
+        let mut bench = Bench::new();
+        bench.app.midi.devices.clear();
+        bench.app.midi_popup = true;
+        bench.app.midi_popup_pos = egui::pos2(20.0, 700.0);
+        bench.frame(Vec::new());
+        let shapes = bench.frame_capture();
+
+        let visible = visible_texts(&shapes);
+        let (_, text_rect) = visible
+            .iter()
+            .find(|(text, _)| text == "↻ 重新扫描设备")
+            .unwrap_or_else(|| panic!("弹层里没有可见的「重新扫描设备」：{visible:?}"));
+        let refresh = probe::settings_rect("midi_popup_refresh").expect("弹层这一帧没记下刷新行");
+        assert!(
+            refresh.contains_rect(*text_rect),
+            "刷新行的热区装不下这行字：{text_rect:?} / {refresh:?}"
+        );
     }
 
     /// 拖音源的过程中要一直“记得自己在拖什么”（轨头亮圈靠它）。
@@ -1162,6 +1201,34 @@ mod tests {
         let mut out = Vec::new();
         for clipped in shapes {
             visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 这一帧**真能看见**的文本：图元存在还不够，`clip_rect` 必须装得下它。
+    ///
+    /// painter 的裁剪框不包含文字时，图元照样在图元表里，屏幕上什么都没有——
+    /// 「重新扫描设备」整行消失（review 2.7）就是这么漏过 `texts_in_frame` 的。
+    fn visible_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn visit(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    if clip.contains_rect(rect) {
+                        out.push((text.galley.text().to_owned(), rect));
+                    }
+                }
+                egui::Shape::Vec(inner) => {
+                    for shape in inner {
+                        visit(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, clipped.clip_rect, &mut out);
         }
         out
     }

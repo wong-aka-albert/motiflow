@@ -76,13 +76,12 @@ pub(super) fn midi_device_rows(
         *scroll = (*scroll - delta).clamp(0.0, max);
     }
     let rows_p = p.with_clip_rect(rows_rect);
-    let p = &rows_p;
     let first = (*scroll / MIDI_ROW_H).floor() as usize;
     let offset = *scroll - first as f32 * MIDI_ROW_H;
     let y = rect.top();
     if names.is_empty() {
         text(
-            p,
+            &rows_p,
             pos2(rect.left() + 12.0, y + 10.0),
             Align2::LEFT_CENTER,
             "没有发现 MIDI 输入",
@@ -106,17 +105,17 @@ pub(super) fn midi_device_rows(
         );
         let active = selected == Some(name.as_str());
         if active {
-            p.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.14));
+            rows_p.rect_filled(row, CornerRadius::same(4), alpha(ACCENT, 0.14));
         } else if resp.hovered() {
-            p.rect_filled(row, CornerRadius::same(4), HOVER);
+            rows_p.rect_filled(row, CornerRadius::same(4), HOVER);
         }
-        p.circle_filled(
+        rows_p.circle_filled(
             pos2(row.left() + 9.0, row.center().y),
             2.5,
             if active { GREEN } else { TEXT_FAINT },
         );
         text_elided(
-            p,
+            &rows_p,
             pos2(row.left() + 20.0, row.center().y),
             Align2::LEFT_CENTER,
             name,
@@ -137,10 +136,15 @@ pub(super) fn midi_device_rows(
         }
     }
     // 刷新行钉在设备区下面：滚轮只动设备行，别把「重新扫描」一起滚走。
+    //
+    // 它在 `rows_rect` **外面**，所以必须用原始 painter `p`。上面设备行用的是
+    // 裁到 `rows_rect` 的 `rows_p`，拿它画刷新行会被整块裁掉——文字和悬停底色
+    // 都看不见，只剩一个能点的空白热区（review 2.7）。
     let refresh = Rect::from_min_size(
         pos2(rect.left(), rows_rect.bottom() + MIDI_REFRESH_GAP),
         Vec2::new(rect.width(), MIDI_REFRESH_H),
     );
+    record_refresh(salt, refresh);
     let resp = ui.interact(
         refresh,
         ui.scope_id().with((salt, "refresh")),
@@ -624,3 +628,20 @@ pub fn keyboard(app: &mut App, ui: &mut Ui) {
         }
     }
 }
+
+/// 把「重新扫描设备」这一行记给测试台。
+///
+/// 两个入口共用 `midi_device_rows`，所以按 `salt` 分开记：设置面板是
+/// `midi_refresh`，底部键盘的弹层是 `midi_popup_refresh`。
+#[cfg(test)]
+fn record_refresh(salt: &str, rect: Rect) {
+    let name = if salt == "midi_popup" {
+        "midi_popup_refresh"
+    } else {
+        "midi_refresh"
+    };
+    crate::ui::probe::record_settings(name, rect);
+}
+
+#[cfg(not(test))]
+fn record_refresh(_salt: &str, _rect: Rect) {}
