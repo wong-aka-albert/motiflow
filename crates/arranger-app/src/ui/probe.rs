@@ -20,6 +20,7 @@ thread_local! {
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
+    static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -30,6 +31,7 @@ pub fn clear() {
     BROWSER.with(|rows| rows.borrow_mut().clear());
     INSPECTOR.with(|rows| rows.borrow_mut().clear());
     FADERS.with(|faders| faders.borrow_mut().clear());
+    SETTINGS.with(|rows| rows.borrow_mut().clear());
 }
 
 /// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
@@ -124,6 +126,20 @@ pub fn track_fader(id: TrackId) -> Option<Rect> {
 
 pub fn inspector_row(name: &str) -> Option<Rect> {
     INSPECTOR.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == name)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 设置面板里某个控件这一帧画在哪（"panel" 是面板本身）。
+pub fn record_settings(name: &'static str, rect: Rect) {
+    SETTINGS.with(|rows| rows.borrow_mut().push((name, rect)));
+}
+
+pub fn settings_rect(name: &str) -> Option<Rect> {
+    SETTINGS.with(|rows| {
         rows.borrow()
             .iter()
             .find(|(recorded, _)| *recorded == name)

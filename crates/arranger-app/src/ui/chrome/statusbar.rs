@@ -1,6 +1,6 @@
 //! 状态栏：就绪 / 录音状态、提示文本、主输出推子 + 电平、设备与播放位置。
 
-use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Ui, Vec2};
+use eframe::egui::{Align2, CornerRadius, Rect, Sense, Ui, Vec2};
 
 use crate::storage;
 use crate::ui::theme::*;
@@ -129,10 +129,11 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 storage::MASTER_MAX,
             );
             // 同设置面板：只认左键，别的键释放不算拖完。
-            let dragged = resp.dragged_by(egui::PointerButton::Primary);
-            let clicked = resp.clicked();
-            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
-            let reset = resp.double_clicked();
+            // 中键点一下之后主键还按着，`dragging` 仍为真（滑杆自己记的手势）。
+            let dragged = resp.dragging;
+            let clicked = resp.response.clicked();
+            let released = resp.released;
+            let reset = resp.response.double_clicked();
             if dragged || clicked {
                 let gain = app.settings.master_gain();
                 app.set_master_gain(gain);
@@ -148,7 +149,7 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
                 app.save_settings();
                 app.status_hint = format!("主输出：{}", data::db_text(app.settings.master_gain()));
             }
-            resp.on_hover_text(format!(
+            resp.response.on_hover_text(format!(
                 "主输出音量 {}\n拖动调整 · 双击复位",
                 data::db_text(app.settings.master_gain())
             ));

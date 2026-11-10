@@ -10,6 +10,30 @@ use arranger_audio::Engine;
 
 use crate::storage;
 
+/// 引擎上「应用级设置」能碰的那几个入口。
+///
+/// 抽成 trait 只为一件事：测试台不开声卡，拿不到真的 `Engine`。没有它，
+/// 「重建之后设置有没有全部下发」只能靠人耳听——节拍器音量就是这么漏的。
+pub trait EngineSettings {
+    fn set_master_gain(&self, gain: f32);
+    fn set_limiter(&self, on: bool);
+    fn set_metronome_gain(&self, gain: f32);
+}
+
+impl EngineSettings for Engine {
+    fn set_master_gain(&self, gain: f32) {
+        Engine::set_master_gain(self, gain);
+    }
+
+    fn set_limiter(&self, on: bool) {
+        Engine::set_limiter(self, on);
+    }
+
+    fn set_metronome_gain(&self, gain: f32) {
+        Engine::set_metronome_gain(self, gain);
+    }
+}
+
 pub struct SettingsController {
     values: storage::Settings,
 }
@@ -93,8 +117,12 @@ impl SettingsController {
         self.values.metro_gain = gain.clamp(0.0, 1.0);
     }
 
-    /// 把非工程参数重新下发给引擎（重启、换引擎、切设备之后都要来一次）。
-    pub fn apply_to(&self, engine: &Engine) {
+    /// 把非工程参数重新下发给引擎（启动、重启、换引擎、切设备之后都要来一次）。
+    ///
+    /// **应用级设置只在这里列一份。** 早先 `rebuild_engine` 自己手写了
+    /// master + limiter 两行，漏了节拍器音量：换音源/改采样率之后节拍器回到 50%。
+    /// 新增设置项只要加到这里，就不会再有第二个列表可以漏。
+    pub fn apply_to(&self, engine: &impl EngineSettings) {
         engine.set_master_gain(self.values.master_gain);
         engine.set_limiter(self.values.limiter);
         engine.set_metronome_gain(self.values.metro_gain);
@@ -107,6 +135,8 @@ impl SettingsController {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     fn fresh() -> SettingsController {
@@ -114,6 +144,47 @@ mod tests {
         SettingsController {
             values: storage::Settings::default(),
         }
+    }
+
+    /// 假的引擎：只记「谁被设置了什么」，不碰声卡。
+    #[derive(Default)]
+    struct SpyEngine {
+        master: Cell<Option<f32>>,
+        limiter: Cell<Option<bool>>,
+        metro: Cell<Option<f32>>,
+    }
+
+    impl EngineSettings for SpyEngine {
+        fn set_master_gain(&self, gain: f32) {
+            self.master.set(Some(gain));
+        }
+
+        fn set_limiter(&self, on: bool) {
+            self.limiter.set(Some(on));
+        }
+
+        fn set_metronome_gain(&self, gain: f32) {
+            self.metro.set(Some(gain));
+        }
+    }
+
+    #[test]
+    fn apply_to_pushes_every_app_level_setting() {
+        let mut settings = fresh();
+        settings.set_master_gain(0.42);
+        settings.set_limiter(true);
+        settings.set_metro_gain(0.83);
+
+        let engine = SpyEngine::default();
+        settings.apply_to(&engine);
+
+        assert_eq!(engine.master.get(), Some(0.42), "主输出没下发");
+        assert_eq!(engine.limiter.get(), Some(true), "限幅器没下发");
+        assert_eq!(
+            engine.metro.get(),
+            Some(0.83),
+            "节拍器音量没下发：重建引擎后它就会回到默认 50%"
+        );
     }
 
     #[test]

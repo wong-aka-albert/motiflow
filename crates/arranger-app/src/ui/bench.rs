@@ -741,6 +741,159 @@ mod tests {
         assert!(bench.app.browser_drag.is_none(), "松手之后拖动状态要清掉");
     }
 
+    /// 拖音源到一半按 Esc：这次拖动作废，松手也不许装上去。
+    #[test]
+    fn escape_cancels_a_browser_drag() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let drums = bench.project().tracks[0].id;
+        let row = bench.browser_row(0);
+        let head = bench.track_header(drums);
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(0.0, -12.0));
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(
+            bench.app.browser_drag.is_none(),
+            "Esc 之后拖动状态要清掉（不清的话松手照样会装）"
+        );
+
+        bench.drag_to(head.center());
+        bench.release(head.center());
+        assert!(
+            matches!(
+                bench.project().tracks[0].instrument,
+                arranger_core::project::Instrument::Unloaded
+            ),
+            "Esc 取消之后松手不许再往轨上装音源"
+        );
+    }
+
+    /// 拖音源到一半换工程（Ctrl+N）：旧拖动作废，松手不许装到新工程上。
+    #[test]
+    fn switching_projects_cancels_a_browser_drag() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let row = bench.browser_row(0);
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(0.0, -12.0));
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+
+        bench.key(
+            egui::Key::N,
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            bench.app.browser_drag.is_none(),
+            "换工程之后旧拖动要作废（否则松手会装到新工程上）"
+        );
+        assert_eq!(bench.project().tracks.len(), 1, "Ctrl+N 该开的是新工程");
+
+        // 在新工程的轨头上松手：不许把旧工程里拖的那只音源装上去。
+        let head = bench.track_header(bench.project().tracks[0].id);
+        bench.drag_to(head.center());
+        bench.release(head.center());
+        assert!(
+            matches!(
+                bench.project().tracks[0].instrument,
+                arranger_core::project::Instrument::Unloaded
+            ),
+            "取消掉的拖动不该落到新工程上"
+        );
+    }
+
+    /// 中键松手不算拖放结束：主键还按着，音源不能就这么装上去。
+    #[test]
+    fn a_middle_click_does_not_drop_a_browser_instrument() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.frame(Vec::new());
+
+        let drums = bench.project().tracks[0].id;
+        let row = bench.browser_row(0);
+        let head = bench.track_header(drums);
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(0.0, -12.0));
+        bench.drag_to(head.center());
+        assert!(bench.app.browser_drag.is_some(), "这时候应该在拖音源");
+
+        bench.press_button(head.center(), egui::PointerButton::Middle);
+        bench.release_button(head.center(), egui::PointerButton::Middle);
+        assert!(
+            matches!(
+                bench.project().tracks[0].instrument,
+                arranger_core::project::Instrument::Unloaded
+            ),
+            "中键松开不算拖放结束"
+        );
+        assert!(
+            bench.app.browser_drag.is_some(),
+            "主键还按着，拖动状态该留着"
+        );
+
+        bench.release(head.center());
+    }
+
+    /// 检查器收起后，旧的「音色行」位置不再是落点。
+    ///
+    /// `instrument_slot` 原来只在画音色行时赋值、之后从不清空：收起面板后
+    /// 拖音源经过那块空白，会无高亮地装到当前选中轨。
+    #[test]
+    fn a_collapsed_inspector_is_not_a_drop_target() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![crate::storage::Entry {
+            name: "warm_pad".to_owned(),
+            path: "C:/sfz/warm_pad.sfz".into(),
+            gain_db: 0.0,
+        }];
+        bench.app.set_selected_track(2);
+        bench.frame(Vec::new());
+        let slot = bench.app.instrument_slot.expect("检查器打开时该有音色行");
+
+        bench.app.inspector_open = false;
+        // 检查器是动画收起的（0.18s）：等它真的收完再断言。
+        for _ in 0..20 {
+            bench.frame(Vec::new());
+        }
+        assert!(
+            bench.app.instrument_slot.is_none(),
+            "检查器收起后旧落点必须失效"
+        );
+
+        let before = bench.project().tracks[2].instrument.clone();
+        let row = bench.browser_row(0);
+        bench.press(row.center());
+        bench.drag_to(row.center() + vec2(0.0, -12.0));
+        bench.drag_to(slot.center());
+        bench.release(slot.center());
+        assert_eq!(
+            bench.project().tracks[2].instrument,
+            before,
+            "收起检查器后，拖过旧音色行的位置不该把音源装到选中轨"
+        );
+    }
+
     /// 应用级设置（采样率、节拍器音量）**不进撤销层**：工程没变，Ctrl+Z 不该动它们。
     #[test]
     fn audio_settings_do_not_enter_the_undo_stack() {
@@ -787,6 +940,60 @@ mod tests {
         assert_eq!(bench.app.settings.sample_rate(), rate_before, "只画不许改");
         assert_eq!(bench.app.settings.metro_gain(), metro_before, "只画不许改");
         assert!(!bench.app.session.can_undo(), "开设置不碰工程");
+    }
+
+    /// 面板高度必须真的装得下所有控件：上一版漏算了采样率那排 chip 和整个限幅器，
+    /// 面板到「↻ 重新扫描设备」就结束，「限幅器」整行被 `set_clip_rect` 裁没了。
+    ///
+    /// 这条不抄高度公式：控件矩形由画的那一帧记下来（`probe::record_settings`），
+    /// 断言的是「它落在面板里」。
+    #[test]
+    fn every_settings_control_is_inside_the_panel() {
+        let mut bench = Bench::new();
+        // 设备多到 MIDI 列表要滚（上限 4 行）：不能因为「画不下」又把面板撑高或裁掉。
+        bench.app.midi.devices = (0..6).map(|i| format!("MIDI 设备 {i}")).collect();
+        bench.app.settings_open = true;
+        bench.frame(Vec::new());
+        bench.frame(Vec::new());
+
+        for error in [None, Some("测试用：设备打不开".to_owned())] {
+            bench.app.audio_error = error.clone();
+            let shapes = bench.frame_capture();
+            let panel = probe::settings_rect("panel").expect("设置面板这一帧没画出来");
+            for name in [
+                "device_list",
+                "buffer",
+                "rate",
+                "restart",
+                "master",
+                "metro",
+                "midi",
+                "limiter",
+            ] {
+                let rect = probe::settings_rect(name)
+                    .unwrap_or_else(|| panic!("设置面板的 {name} 这一帧没画出来"));
+                assert!(
+                    panel.contains_rect(rect),
+                    "设置面板的 {name} 被裁掉了：{rect:?} 不在面板 {panel:?} 里"
+                );
+            }
+            // MIDI 列表只画 4 行设备 + 刷新行，剩下 2 个靠滚轮翻。
+            let midi = probe::settings_rect("midi").expect("MIDI 列表");
+            assert!(
+                (midi.height() - (4.0 * 24.0 + 2.0 + 24.0)).abs() < 0.01,
+                "6 个 MIDI 设备时列表该是 4 行：{midi:?}"
+            );
+            // 「限幅器」这行字真的画出来、且没被裁掉。
+            let texts = texts_in_frame(&shapes);
+            let (_, text_rect) = texts
+                .iter()
+                .find(|(text, _)| text == "限幅器")
+                .unwrap_or_else(|| panic!("「限幅器」这行字没画出来：{texts:?}"));
+            assert!(
+                panel.contains_rect(*text_rect),
+                "「限幅器」这行字在面板外：{text_rect:?} / {panel:?}"
+            );
+        }
     }
 
     /// 拖音源的过程中要一直“记得自己在拖什么”（轨头亮圈靠它）。
@@ -1017,6 +1224,38 @@ mod tests {
         );
     }
 
+    /// 属性面板的「从文件导入…」：装到**这条轨**，并且登记进音源库。
+    ///
+    /// 原来走的是 `drop_instrument`，只做 `assign_instrument`：轨道确实能响，
+    /// 但浏览器里没有它、`instruments.json` 里也没有，重启就找不回来——
+    /// 菜单文案写的是「导入」。
+    #[test]
+    fn importing_from_file_registers_the_instrument_and_assigns_it() {
+        let mut bench = Bench::new();
+        // 故意选中 Pad，导入到 Drums：菜单管的是「这条轨」，不是选中轨。
+        bench.app.set_selected_track(2);
+        let drums = bench.project().tracks[0].id;
+        let path = std::path::PathBuf::from("C:/sfz/from_file.sfz");
+
+        bench.app.import_instrument_at(0, &path);
+
+        match &bench.project().track(drums).expect("轨还在").instrument {
+            arranger_core::project::Instrument::Sfizz { sfz_path } => {
+                assert_eq!(sfz_path, &path, "导入的音源要装到调用方指定的轨上");
+            }
+            other => panic!("音源没装上去：{other:?}"),
+        }
+        assert!(
+            bench
+                .app
+                .instruments
+                .entries
+                .iter()
+                .any(|entry| entry.path == path),
+            "「从文件导入…」还得把它登记进音源库，否则浏览器里看不到、重启就丢"
+        );
+    }
+
     /// 中键点一下不该把主键的拖动掐断。
     ///
     /// `review.md` 复核留下的最后一条低优先项：egui 的 `interaction.rs` 在**任何**
@@ -1050,6 +1289,40 @@ mod tests {
         );
         bench.release(at(0.9));
         assert_eq!(bench.app.session.undo_depth(), 1, "整段拖动只占一层撤销");
+    }
+
+    /// 设置面板的主输出推子：中键点一下之后主键还按着，音量得继续跟手。
+    ///
+    /// 这是 `review.md` 第二轮的 2.5：上一轮只修了检查器音量和轨头推子，
+    /// 走 `widgets::slider` 的那几个（设置面板、状态栏、卷帘力度/缩放）还是老毛病。
+    /// 现在手势归属记在滑杆自己身上，所有调用点共用。
+    #[test]
+    fn a_middle_click_does_not_stop_the_settings_fader() {
+        let mut bench = Bench::new();
+        bench.app.settings_open = true;
+        bench.frame(Vec::new());
+        bench.frame(Vec::new());
+        let fader = probe::settings_rect("master").expect("设置面板这一帧没画出来");
+        let at = |t: f32| egui::pos2(fader.left() + fader.width() * t, fader.center().y);
+
+        bench.press(at(0.2));
+        bench.drag_to(at(0.5));
+        let after_drag = bench.app.settings.master_gain();
+        assert!(
+            (after_drag - 1.0).abs() < 0.2,
+            "主输出推子要跟手（0..2 的中点该是 1.0）：{after_drag}"
+        );
+
+        bench.press_button(at(0.5), egui::PointerButton::Middle);
+        bench.release_button(at(0.5), egui::PointerButton::Middle);
+
+        bench.drag_to(at(0.9));
+        let after_middle = bench.app.settings.master_gain();
+        assert!(
+            after_middle > after_drag + 0.3,
+            "中键点一下之后设置面板的推子也得继续跟手：{after_drag} → {after_middle}"
+        );
+        bench.release(at(0.9));
     }
 
     /// 轨头推子同样的毛病：中键点一下之后主键还按着，音量要继续跟手。

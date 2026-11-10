@@ -1842,7 +1842,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
         let resp = widgets::slider(ui, slider, "ce_velocity", &mut velocity, 1.0, 127.0);
         let value = velocity.round().clamp(1.0, 127.0) as u8;
-        if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
+        if resp.response.drag_started_by(egui::PointerButton::Primary) || resp.response.clicked() {
             app.begin_gesture(super::GestureKind::Structure);
         }
         if value != notes[index].velocity {
@@ -1862,9 +1862,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 }
             });
         }
-        if resp.drag_stopped_by(egui::PointerButton::Primary)
-            || (resp.clicked() && !resp.dragged_by(egui::PointerButton::Primary))
-        {
+        if resp.released || (resp.response.clicked() && !resp.dragging) {
             // 拖力度也走手势：松手才决定记不记一层。重建由手势收尾统一排队
             // （`sync_after_gesture` → 帧末 flush），这里不再单独重建一次。
             app.commit_gesture();
@@ -4475,5 +4473,75 @@ mod tests {
             (middle - 10.0).abs() < 1e-3,
             "中键拖动不该改值，实得 {middle}"
         );
+    }
+
+    /// 主键按着滑杆时中键点一下：值必须**继续跟手**。
+    ///
+    /// egui 的 `interaction.rs` 在任何按键的 `Released` 上清掉 `dragged`，
+    /// 连 `press_origin` 一起清。滑杆自己记「这次手势是谁开的」，才认得出
+    /// 「主键还按着」——设置面板、状态栏、卷帘头的推子共用这一份。
+    #[test]
+    fn a_middle_click_does_not_stop_a_slider_drag() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(200.0, 104.0));
+        let at = |t: f32| pos2(100.0 + 100.0 * t, 102.0);
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut value = 10.0f32;
+        let step = |time: f64, events: Vec<egui::Event>, value: &mut f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                widgets::slider(ui, rect, "hold_test", value, 0.0, 100.0);
+            });
+            out.textures_delta.clear();
+        };
+
+        step(0.0, vec![egui::Event::PointerMoved(at(0.2))], &mut value);
+        step(
+            0.1,
+            vec![button(at(0.2), egui::PointerButton::Primary, true)],
+            &mut value,
+        );
+        step(0.2, vec![egui::Event::PointerMoved(at(0.6))], &mut value);
+        assert!(
+            (value - 60.0).abs() < 1.0,
+            "主键拖动要跟手：{value}（60 才对）"
+        );
+
+        // 中键按一下再松：egui 会在这里把 `dragged` 清掉。
+        step(
+            0.3,
+            vec![button(at(0.6), egui::PointerButton::Middle, true)],
+            &mut value,
+        );
+        step(
+            0.4,
+            vec![button(at(0.6), egui::PointerButton::Middle, false)],
+            &mut value,
+        );
+
+        step(0.5, vec![egui::Event::PointerMoved(at(0.9))], &mut value);
+        assert!(
+            (value - 90.0).abs() < 1.0,
+            "中键点一下之后主键还按着，滑杆得继续跟手：{value}（90 才对）"
+        );
+        step(
+            0.6,
+            vec![button(at(0.9), egui::PointerButton::Primary, false)],
+            &mut value,
+        );
+        assert!((value - 90.0).abs() < 1.0, "松手不该把值弹回去：{value}");
     }
 }

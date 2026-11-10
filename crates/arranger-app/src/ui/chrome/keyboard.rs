@@ -22,21 +22,64 @@ pub(super) enum MidiPick {
     Rescan,
 }
 
+/// 一条 MIDI 设备行的高度。
+///
+/// 设置面板按它算面板总高；写死 21/24 两份数字的代价是「限幅器被裁掉」。
+pub(super) const MIDI_ROW_H: f32 = 24.0;
+/// 设备列表和「重新扫描」之间那 2px 缝。
+pub(super) const MIDI_REFRESH_GAP: f32 = 2.0;
+/// 「重新扫描」这一行的高度。
+pub(super) const MIDI_REFRESH_H: f32 = 24.0;
+
+/// 设备列表（设备行 + 刷新行）总共占多高。
+///
+/// 没有设备时也画一行「没有发现 MIDI 输入」，所以至少按 1 行算。
+pub(super) fn midi_list_height(total: usize, max_rows: usize) -> f32 {
+    total.clamp(1, max_rows.max(1)) as f32 * MIDI_ROW_H + MIDI_REFRESH_GAP + MIDI_REFRESH_H
+}
+
 /// 画 MIDI 设备行 + 「重新扫描」，返回这一帧被点了什么。
 ///
 /// 底部键盘的弹层和设置面板共用这一份：设备枚举、选中态、错误提示都只有一处，
-/// 免得两个地方各写一遍、改一个漏一个。`rect` 的左上角是第一条设备行。
+/// 免得两个地方各写一遍、改一个漏一个。`rect` 的左上角是第一条设备行，
+/// 高度必须用 [`midi_list_height`] 算——画多少行和占多高是同一个数。
+///
+/// `max_rows` 之外的设备用滚轮翻（偏移写回 `scroll`）；弹层传 `usize::MAX`，
+/// 它按设备数长高，不需要滚。
 pub(super) fn midi_device_rows(
     app: &App,
     ui: &mut Ui,
     p: &egui::Painter,
     rect: Rect,
     salt: &str,
+    max_rows: usize,
+    scroll: &mut f32,
 ) -> Option<MidiPick> {
     let names = &app.midi.devices;
     let selected = app.midi.selected.as_deref();
+    let max_rows = max_rows.max(1);
+    let visible = names.len().clamp(1, max_rows);
     let mut action = None;
-    let mut y = rect.top();
+    let rows_rect = Rect::from_min_size(
+        rect.min,
+        Vec2::new(rect.width(), visible as f32 * MIDI_ROW_H),
+    );
+    // 设备多到放不下时在这一块里滚轮翻页；列表外面不劫持滚轮。
+    if names.len() > max_rows
+        && ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|pos| rows_rect.contains(pos))
+    {
+        let delta = ui.input(|i| i.smooth_scroll_delta.y);
+        let max = (names.len() - max_rows) as f32 * MIDI_ROW_H;
+        *scroll = (*scroll - delta).clamp(0.0, max);
+    }
+    let rows_p = p.with_clip_rect(rows_rect);
+    let p = &rows_p;
+    let first = (*scroll / MIDI_ROW_H).floor() as usize;
+    let offset = *scroll - first as f32 * MIDI_ROW_H;
+    let y = rect.top();
     if names.is_empty() {
         text(
             p,
@@ -47,10 +90,15 @@ pub(super) fn midi_device_rows(
             TEXT_FAINT,
             0.0,
         );
-        y += 24.0;
     }
-    for (index, name) in names.iter().enumerate() {
-        let row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), 24.0));
+    for (index, name) in names.iter().enumerate().skip(first).take(visible) {
+        let row = Rect::from_min_size(
+            pos2(
+                rect.left(),
+                y + (index - first) as f32 * MIDI_ROW_H - offset,
+            ),
+            Vec2::new(rect.width(), MIDI_ROW_H),
+        );
         let resp = ui.interact(
             row,
             ui.scope_id().with((salt, "dev", index)),
@@ -87,9 +135,12 @@ pub(super) fn midi_device_rows(
         if resp.clicked() {
             action = Some(MidiPick::Device(name.clone()));
         }
-        y += 24.0;
     }
-    let refresh = Rect::from_min_size(pos2(rect.left(), y + 2.0), Vec2::new(rect.width(), 24.0));
+    // 刷新行钉在设备区下面：滚轮只动设备行，别把「重新扫描」一起滚走。
+    let refresh = Rect::from_min_size(
+        pos2(rect.left(), rows_rect.bottom() + MIDI_REFRESH_GAP),
+        Vec2::new(rect.width(), MIDI_REFRESH_H),
+    );
     let resp = ui.interact(
         refresh,
         ui.scope_id().with((salt, "refresh")),
@@ -146,11 +197,9 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
     let error = app.midi.error.clone();
     let pos = app.midi_popup_pos;
     let width = 268.0;
-    let row_h = 24.0;
-    let height = 28.0
-        + (names.len().max(1) as f32) * row_h
-        + 26.0
-        + if error.is_some() { 22.0 } else { 0.0 };
+    // 弹层的列表按设备数长高，因此不给行数上限（`usize::MAX`），也不需要滚动。
+    let list_h = super::keyboard::midi_list_height(names.len(), usize::MAX);
+    let height = 28.0 + list_h + if error.is_some() { 22.0 } else { 0.0 };
     let mut action: Option<super::keyboard::MidiPick> = None;
 
     egui::Area::new(egui::Id::new("midi_popup_area"))
@@ -186,12 +235,18 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
 
             let list = Rect::from_min_size(
                 pos2(rect.left() + 6.0, rect.top() + 28.0),
-                Vec2::new(
-                    rect.width() - 12.0,
-                    (names.len().max(1) as f32) * 24.0 + 26.0,
-                ),
+                Vec2::new(rect.width() - 12.0, list_h),
             );
-            action = super::keyboard::midi_device_rows(app, ui, &pp, list, "midi_popup");
+            let mut no_scroll = 0.0;
+            action = super::keyboard::midi_device_rows(
+                app,
+                ui,
+                &pp,
+                list,
+                "midi_popup",
+                usize::MAX,
+                &mut no_scroll,
+            );
             if let Some(error) = &error {
                 text_elided(
                     &pp,

@@ -120,6 +120,20 @@ pub fn plain_field(
     resp
 }
 
+/// 滑杆这一帧的手势状态。
+///
+/// 不能只看 `Response`：egui 在**任何**按键的 `Released` 上都会清掉 `dragged`、
+/// `is_pointer_button_down_on`，连 `press_origin` 也一起清。主键按着推子时点一下
+/// 中键，`dragged_by(Primary)` 立刻变 false——推子停在那一刻、松手还不落盘。
+/// 所以「这次手势是谁开的」由滑杆自己记，跨帧存在 `ctx.data` 里。
+pub struct SliderResponse {
+    pub response: Response,
+    /// 主键这一次按下是从这个滑杆开始的，而且现在还按着。
+    pub dragging: bool,
+    /// 主键刚在这个滑杆上松开：值定下来了，该落盘/下发/提交事务。
+    pub released: bool,
+}
+
 pub fn slider(
     ui: &mut Ui,
     rect: Rect,
@@ -127,17 +141,39 @@ pub fn slider(
     value: &mut f32,
     min: f32,
     max: f32,
-) -> Response {
+) -> SliderResponse {
     let hit = Rect::from_min_max(
         pos2(rect.left() - 4.0, rect.center().y - 8.0),
         pos2(rect.right() + 4.0, rect.center().y + 8.0),
     );
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag());
 
+    // 自己记「主键这次是按在谁身上」：中键松手只清 egui 的 `dragged`，清不掉这条。
+    let hold_id = resp.id.with("slider_primary_hold");
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let mut holding = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(hold_id))
+        .unwrap_or(false);
+    if resp.drag_started_by(PointerButton::Primary)
+        || (primary_down && resp.is_pointer_button_down_on())
+    {
+        holding = true;
+    }
+    let dragging = holding && primary_down;
+    let released = holding && !primary_down;
+    let holding = if primary_down { holding } else { false };
+    ui.ctx().data_mut(|d| d.insert_temp(hold_id, holding));
+
     // 只认左键：`dragged()` 不区分按键，两个主面板里中键拖动是平移手势，
     // 用它判定会让「中键划过滑杆」顺手把值改掉。
-    if (resp.dragged_by(PointerButton::Primary) || resp.clicked())
-        && let Some(ptr) = resp.interact_pointer_pos()
+    //
+    // 指针位置优先用 `interact_pointer_pos`；中键松手那一帧 egui 已经把交互
+    // 状态清干净，那个会变 None，退回全局指针位置（主键还按着，位置就在滑杆上）。
+    if (dragging || resp.clicked())
+        && let Some(ptr) = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
         let t = ((ptr.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
         *value = min + (max - min) * t;
@@ -149,12 +185,16 @@ pub fn slider(
     p.rect_filled(track, CornerRadius::same(2), BORDER_HI);
     let t = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
     let cx = rect.left() + rect.width() * t;
-    let hot = resp.hovered() || resp.dragged_by(PointerButton::Primary);
+    let hot = resp.hovered() || dragging;
     p.circle_filled(pos2(cx, cy), 5.0, if hot { TEXT } else { TEXT_DIM });
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp
+    SliderResponse {
+        response: resp,
+        dragging,
+        released,
+    }
 }
 
 pub fn mini(

@@ -77,6 +77,7 @@ pub fn activity_bar(app: &mut App, ui: &mut Ui) {
             // 打开面板时重新枚举设备：插拔耳机/显示器后菜单里的列表要跟着变。
             app.refresh_output_devices();
             app.settings_scroll = 0.0;
+            app.settings_midi_scroll = 0.0;
         }
     }
     if app.settings_open {
@@ -416,6 +417,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn inspector(app: &mut App, ui: &mut Ui) {
+    // 落点每帧重记：检查器收起/没选中轨/这一帧没画到时，旧的矩形必须失效，
+    // 否则拖音源经过「上一帧音色行的位置」会无高亮地装到当前轨。
+    app.instrument_slot = None;
     let rect = ui.max_rect();
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG1);
@@ -640,12 +644,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     }
 
     // 点开是一份**已导入音源的列表**（当前那个打勾），不是文件浏览器。
-    let entries: Vec<(String, PathBuf)> = app
-        .instruments
-        .entries
-        .iter()
-        .map(|entry| (entry.name.clone(), entry.path.clone()))
-        .collect();
+    // 不克隆整张表：库上千条时每帧克隆一遍是白花的内存/分配。
     let current_sfz = match app.selected_track().map(|track| track.instrument.clone()) {
         Some(arranger_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path),
         _ => None,
@@ -655,16 +654,24 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let mut from_file = false;
     egui::Popup::menu(&pick).show(|ui| {
         ui.set_min_width(150.0);
-        if entries.is_empty() {
+        if app.instruments.entries.is_empty() {
             ui.weak("还没有导入音源");
         }
-        for (name, path) in &entries {
-            let is_current = current_sfz.as_deref() == Some(path.as_path());
-            if ui.selectable_label(is_current, name).clicked() {
-                pick_path = Some(path.clone());
-                ui.close();
-            }
-        }
+        // 长列表给个滚动区：菜单不能长到出屏幕。
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for entry in &app.instruments.entries {
+                    let is_current = current_sfz.as_deref() == Some(entry.path.as_path());
+                    if ui
+                        .selectable_label(is_current, entry.name.as_str())
+                        .clicked()
+                    {
+                        pick_path = Some(entry.path.clone());
+                        ui.close();
+                    }
+                }
+            });
         ui.separator();
         if ui.button("从文件导入…").clicked() {
             from_file = true;
@@ -680,7 +687,8 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     } else if from_file {
         // 取消（对话框返回 None）就什么都不做。
         if let Some(path) = crate::dialogs::pick_instrument() {
-            app.drop_instrument(ti, &path);
+            // 「导入」得真的进库：只装到轨道上的话，浏览器里没有、重启就丢。
+            app.import_instrument_at(ti, &path);
         }
     } else if unload {
         app.unload_instrument();

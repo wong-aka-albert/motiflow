@@ -348,6 +348,8 @@ pub struct App {
     pub audio_enabled: bool,
     /// 设置要不要落盘。测试台是 false：不去改用户配置目录里的 `settings.json`。
     pub settings_persist: bool,
+    /// 音源登记表要不要落盘。测试台是 false：导入/移除都不写 `instruments.json`。
+    pub registry_persist: bool,
     /// 检查器「音色」那一行的矩形（拖音源进来的落点之一）。
     pub instrument_slot: Option<egui::Rect>,
     /// 上一帧搜索框有没有焦点。
@@ -379,6 +381,8 @@ pub struct App {
     pub out_devices: Vec<OutputDeviceInfo>,
     /// 设置面板里设备列表的滚动偏移（设备多到放不下时用滚轮）。
     pub settings_scroll: f32,
+    /// 设置面板里 MIDI 设备列表的滚动偏移（同上，上限 4 行）。
+    pub settings_midi_scroll: f32,
     /// 顶栏 BPM 的内联编辑器。
     pub value_edit: Option<ValueEdit>,
     /// 调性下拉的锚点矩形（`None` = 没打开）。
@@ -653,7 +657,7 @@ impl App {
 
         // 设置从配置目录读。输出设备存名字，启动时按名字找回下标：
         // 设备列表的顺序在插拔/换驱动后会变，存下标下次可能开到另一个设备。
-        let settings = if boot.disk {
+        let mut settings = if boot.disk {
             SettingsController::load()
         } else {
             SettingsController::defaults()
@@ -666,17 +670,33 @@ impl App {
             .device()
             .filter(|_| resolved.is_none())
             .map(str::to_owned);
-        let audio_options = EngineOptions {
+        let mut audio_options = EngineOptions {
             device_index: resolved.map(|device| device.index),
             // 采样率也跟设置：`None` = 让设备自己挑。
             sample_rate: settings.sample_rate(),
             buffer_size: settings.buffer_size(),
         };
         let start_gains = instruments.engine_gains();
+        let mut used_default_rate = false;
         let (audio, audio_error) = if boot.audio {
-            match AudioController::open(&project, &audio_options, &start_gains) {
+            let attempt = AudioController::open(&project, &audio_options, &start_gains);
+            // 配置里存的采样率在这台设备上打不开（换过设备/驱动）：退回设备默认再开一次。
+            // 不这么做的话，启动就是「没有音频」+ 一行错误，用户得先进设置自己改回来。
+            let attempt = match attempt {
+                Err(_) if audio_options.sample_rate.is_some() => {
+                    audio_options.sample_rate = None;
+                    settings.set_sample_rate(None);
+                    if boot.disk {
+                        let _ = settings.save();
+                    }
+                    used_default_rate = true;
+                    AudioController::open(&project, &audio_options, &start_gains)
+                }
+                other => other,
+            };
+            match attempt {
                 Ok(audio) => {
-                    // 主输出/限幅是应用级设置，不存工程：每次建引擎都要重新下发。
+                    // 主输出/限幅/节拍器也是应用级设置，不存工程：每次建引擎都要重新下发。
                     settings.apply_to(&audio.engine);
                     (Some(audio), None)
                 }
@@ -748,6 +768,9 @@ impl App {
         if let Some(name) = &missing_device {
             status_hint = format!("{status_hint} · 找不到上次的输出设备「{name}」，已用系统默认");
         }
+        if used_default_rate && audio.is_some() {
+            status_hint = format!("{status_hint} · 上次选的采样率打不开，已退回设备默认");
+        }
 
         Self {
             session,
@@ -799,6 +822,7 @@ impl App {
             settings,
             out_devices,
             settings_scroll: 0.0,
+            settings_midi_scroll: 0.0,
             value_edit: None,
             key_popup: None,
             time_sig_popup: None,
@@ -827,6 +851,7 @@ impl App {
             instrument_slot: None,
             audio_enabled: boot.audio,
             settings_persist: boot.disk,
+            registry_persist: boot.disk,
             selected_notes: BTreeSet::new(),
             note_drag: None,
             note_draw: None,
@@ -981,7 +1006,13 @@ impl App {
         let Some(path) = self.browser_drag.clone() else {
             return;
         };
-        let released = ctx.input(|i| i.pointer.any_released());
+        // 窗口失焦就再也收不到 release：留着这条状态，之后随便点一下都会落点。
+        if !ctx.input(|i| i.focused) {
+            self.browser_drag = None;
+            return;
+        }
+        // 只认主键松开。`any_released()` 连中键/右键都算，松一下中键就装上了。
+        let released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         if let Some(pos) = pointer {
             let over = self
@@ -989,8 +1020,10 @@ impl App {
                 .iter()
                 .position(|rect| rect.contains(pos))
                 .or_else(|| {
+                    // 检查器收起时 `instrument_slot` 已经是 None（每帧重记）；
+                    // 这里再挡一道：收起状态下它不可能是落点。
                     self.instrument_slot
-                        .filter(|rect| rect.contains(pos))
+                        .filter(|rect| self.inspector_open && rect.contains(pos))
                         .and_then(|_| self.selected_track_index())
                 });
             if let Some(index) = over {
@@ -1019,6 +1052,21 @@ impl App {
             self.status_hint = "已取消拖动".to_owned();
             ctx.request_repaint();
             return;
+        }
+        // 浏览器拖音源没有事务，所以不能像上面那样 `return`——但 Esc / Ctrl+Z/O/N
+        // 也得先把这次拖动取消掉：否则松手会装到「刚换过去的」新工程上。
+        if self.browser_drag.is_some()
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.modifiers.command
+                        && (i.key_pressed(egui::Key::Z)
+                            || i.key_pressed(egui::Key::O)
+                            || i.key_pressed(egui::Key::N)))
+            })
+        {
+            self.browser_drag = None;
+            self.status_hint = "已取消拖动音源".to_owned();
+            ctx.request_repaint();
         }
         // 确认弹窗/内联输入打开时只响应 Esc，避免空格/Delete 等穿透到工程。
         if self.pending.is_some() || self.inline_edit.is_some() {
@@ -1170,6 +1218,7 @@ impl App {
             self.note_marquee = None;
             self.clip_drag = None;
             self.track_drag = None;
+            self.browser_drag = None;
             self.clear_note_selection();
         }
         if play {
@@ -2972,6 +3021,9 @@ impl App {
         self.marker_drag = None;
         self.marker_click = None;
         self.marker_press = None;
+        // 拖音源拖到一半换了工程：旧拖动必须作废，否则松手装到新工程上。
+        self.browser_drag = None;
+        self.instrument_slot = None;
         self.track_heads.clear();
         self.section_rects.clear();
         self.chord_rects.clear();
@@ -3027,8 +3079,9 @@ impl App {
             Ok(audio) => {
                 audio.engine.set_loop_enabled(self.loop_on);
                 audio.engine.set_metronome(self.metro_on);
-                audio.engine.set_master_gain(self.settings.master_gain());
-                audio.engine.set_limiter(self.settings.limiter());
+                // 主输出 / 限幅 / 节拍器音量全部走 settings：这里手写过两行，
+                // 于是漏了节拍器——换音源之后它回到 50%。只留这一个入口。
+                self.settings.apply_to(&audio.engine);
                 audio.engine.set_monitor_track(monitor);
                 audio.engine.seek(position);
                 if was_playing {
@@ -3065,35 +3118,17 @@ impl App {
     /// 只登记路径、不复制采样。导入成功后立刻挂到选中轨（没有选中轨就只入列表），
     /// 所以「导入 → 能听到」是一步。
     pub fn import_instrument(&mut self, path: &Path) -> bool {
-        let files = if path.is_dir() {
-            crate::library::sfz_files_in(path)
-        } else {
-            vec![path.to_path_buf()]
+        let Some((files, added)) = self.register_instruments(path) else {
+            return false;
         };
-        if files.is_empty() {
-            self.status_hint = format!("{} 里没有 .sfz", path.display());
-            return false;
-        }
-
-        let mut added = 0usize;
-        for file in &files {
-            if self.instruments.insert(file) {
-                added += 1;
-            }
-        }
-        if let Err(err) = self.instruments.save() {
-            self.status_hint = format!("音源已登记，但写配置失败：{err}");
-            return false;
-        }
-        // 导入的最后一个（目录导入时是排序后的最后一个）直接挂到选中轨。
-        let first = files.first().cloned();
-        match (added, first) {
+        // 目录导入时挂排在最前面的那个（`sfz_files_in` 已排序）。
+        match (added, files.first()) {
             (0, _) => {
                 self.status_hint = format!("已经在列表里：{}", path.display());
             }
             (_, Some(file)) => {
                 if self.selected_track_id().is_some() {
-                    self.load_patch(&file);
+                    self.load_patch(file);
                 } else {
                     self.status_hint = format!("已导入 {added} 个音源（选一条轨道再双击挂上）");
                 }
@@ -3103,13 +3138,62 @@ impl App {
         true
     }
 
+    /// 属性面板「从文件导入…」：**先登记进音源库，再装到这条轨**。
+    ///
+    /// 和 [`Self::drop_instrument`] 的区别：那边的路径来自库、早就登记过；
+    /// 这里的路径是用户随手挑的文件。只装不登记的话，轨道确实能发声，但浏览器里
+    /// 没有它、`instruments.json` 里也没有——重启就找不回来了。
+    pub fn import_instrument_at(&mut self, index: usize, path: &Path) {
+        let Some((files, _)) = self.register_instruments(path) else {
+            return;
+        };
+        let Some(file) = files.first() else {
+            return;
+        };
+        self.drop_instrument(index, file);
+    }
+
+    /// 把文件（或目录下所有 `.sfz`）登记进音源库并落盘。
+    ///
+    /// `None` = 没有 `.sfz`，或写配置失败——两种都已在状态栏提示过。
+    /// `registry_persist` 为 false（测试台）时仍然登记到内存表，只是不写盘。
+    fn register_instruments(&mut self, path: &Path) -> Option<(Vec<PathBuf>, usize)> {
+        let files = if path.is_dir() {
+            crate::library::sfz_files_in(path)
+        } else {
+            vec![path.to_path_buf()]
+        };
+        if files.is_empty() {
+            self.status_hint = format!("{} 里没有 .sfz", path.display());
+            return None;
+        }
+
+        let mut added = 0usize;
+        for file in &files {
+            if self.instruments.insert(file) {
+                added += 1;
+            }
+        }
+        if self.registry_persist
+            && let Err(err) = self.instruments.save()
+        {
+            self.status_hint = format!("音源已登记，但写配置失败：{err}");
+            return None;
+        }
+        Some((files, added))
+    }
+
     /// 从列表里取消登记。工程里已经挂着的轨道不变——那只跟工程文件有关。
     pub fn remove_instrument(&mut self, path: &Path) {
         if !self.instruments.remove(path) {
             return;
         }
         self.selected_browser = None;
-        let saved = self.instruments.save();
+        let saved = if self.registry_persist {
+            self.instruments.save()
+        } else {
+            Ok(())
+        };
         self.status_hint = match saved {
             Ok(()) => format!("已从列表移除：{}（文件没动）", path.display()),
             Err(err) => format!("已移除，但写配置失败：{err}"),
@@ -3699,7 +3783,9 @@ impl App {
         for index in tracks_using(&self.project().tracks, path) {
             self.sync_track_mix(index);
         }
-        if let Err(err) = self.instruments.save() {
+        if self.registry_persist
+            && let Err(err) = self.instruments.save()
+        {
             self.status_hint = format!("增益已生效，但写配置失败：{err}");
             return;
         }

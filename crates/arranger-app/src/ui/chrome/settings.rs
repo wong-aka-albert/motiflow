@@ -22,14 +22,21 @@ const DEV_ROW_H: f32 = 21.0;
 const CHIP_H: f32 = 24.0;
 const BTN_H: f32 = 26.0;
 const ROW_H: f32 = 26.0;
+/// 限幅器那一行：开关 16px + 上下各留 4px。
+const LIMITER_H: f32 = 24.0;
 const SEP: f32 = 8.0;
 /// 设备列表最多显示几行，多出来的用滚轮。
 const MAX_DEVICE_ROWS: usize = 6;
+/// MIDI 设备列表最多显示几行，多出来的用滚轮。
+const MAX_MIDI_ROWS: usize = 4;
 
 pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
     let device_rows = app.out_devices.len().clamp(1, MAX_DEVICE_ROWS);
-    let midi_rows = app.midi.devices.len().clamp(1, 4);
+    let midi_total = app.midi.devices.len();
+    let midi_list_h = super::keyboard::midi_list_height(midi_total, MAX_MIDI_ROWS);
     let has_error = app.audio_error.is_some();
+    // 每一项都必须和下面的绘制序列一一对应：漏一项不是「紧一点」，是整行被裁掉。
+    // 上一版就是这样丢了采样率那排 chip 和整个限幅器。
     let height = PAD * 2.0
         + HEAD_H
         + SECT_H
@@ -37,6 +44,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
         + 4.0
         + CHIP_H
         + 4.0
+        + CHIP_H
         + 18.0
         + if has_error { 18.0 } else { 0.0 }
         + 6.0
@@ -48,14 +56,17 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
         + ROW_H
         + ROW_H
         + SEP
+        + 1.0
+        + SEP
         + SECT_H
-        + midi_rows as f32 * DEV_ROW_H
-        + BTN_H
+        + midi_list_h
+        + LIMITER_H
         + PAD;
     let rect = Rect::from_min_size(
         pos2(anchor.right() + 8.0, (anchor.bottom() - height).max(8.0)),
         Vec2::new(WIDTH, height),
     );
+    record("panel", rect);
     let ctx = ui.ctx().clone();
     let mut close = false;
 
@@ -139,6 +150,10 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 .map(|audio| audio.engine.device_name().to_owned())
                 .or_else(|| app.settings.device().map(str::to_owned));
             if app.out_devices.is_empty() {
+                record(
+                    "device_list",
+                    Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, DEV_ROW_H)),
+                );
                 text_elided(
                     &p,
                     pos2(left, y + DEV_ROW_H * 0.5),
@@ -156,6 +171,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                     pos2(left, y),
                     Vec2::new(inner_w, visible as f32 * DEV_ROW_H),
                 );
+                record("device_list", list);
                 // 设备多到放不下时滚轮翻列表；列表外面不劫持滚轮。
                 if app.out_devices.len() > MAX_DEVICE_ROWS
                     && ui
@@ -228,6 +244,10 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
 
             // ---- 缓冲
             y += 4.0;
+            record(
+                "buffer",
+                Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, CHIP_H)),
+            );
             text(
                 &p,
                 pos2(left, y + CHIP_H * 0.5),
@@ -257,6 +277,10 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             y += CHIP_H + 4.0;
 
             // ---- 采样率
+            record(
+                "rate",
+                Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, CHIP_H)),
+            );
             text(
                 &p,
                 pos2(left, y + CHIP_H * 0.5),
@@ -327,6 +351,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             // ---- 重启引擎
             y += 6.0;
             let btn = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, BTN_H));
+            record("restart", btn);
             let resp = ui.interact(btn, ui.scope_id().with("settings_restart"), Sense::click());
             p.rect_stroke(
                 btn,
@@ -372,6 +397,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 pos2(left + 70.0 + fader_w * 0.5, y + ROW_H * 0.5),
                 Vec2::new(fader_w, 9.0),
             );
+            record("master", fader);
             text(
                 &p,
                 pos2(left, y + ROW_H * 0.5),
@@ -391,21 +417,18 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             );
             // 只认左键：egui 的 `dragged()`/`drag_stopped()` 不区分按键，
             // 中键在滑杆上按一下就会被当成「拖完了」，把设置提前落盘。
-            let dragged = resp.dragged_by(egui::PointerButton::Primary);
-            let clicked = resp.clicked();
-            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
-            let reset = resp.double_clicked();
-            if dragged || clicked {
+            // 中键点一下之后主键还按着时，`dragging` 由滑杆自己记着，继续跟手。
+            if resp.dragging {
                 let gain = app.settings.master_gain();
                 app.set_master_gain(gain);
             }
-            if reset {
+            if resp.response.double_clicked() {
                 app.set_master_gain(arranger_audio::DEFAULT_MASTER_GAIN);
                 app.save_settings();
-            } else if released || clicked {
+            } else if resp.released || resp.response.clicked() {
                 app.save_settings();
             }
-            resp.on_hover_text("拖动调整总音量 · 双击复位");
+            resp.response.on_hover_text("拖动调整总音量 · 双击复位");
             text(
                 &p,
                 pos2(right, y + ROW_H * 0.5),
@@ -422,6 +445,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 pos2(left + 70.0 + fader_w * 0.5, y + ROW_H * 0.5),
                 Vec2::new(fader_w, 9.0),
             );
+            record("metro", metro_fader);
             text(
                 &p,
                 pos2(left, y + ROW_H * 0.5),
@@ -440,14 +464,14 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 0.0,
                 1.0,
             );
-            let dragged = resp.dragged_by(egui::PointerButton::Primary);
-            let released = resp.drag_stopped_by(egui::PointerButton::Primary);
-            let clicked = resp.clicked();
+            let dragged = resp.dragging;
+            let released = resp.released;
+            let clicked = resp.response.clicked();
             if dragged || clicked {
                 let gain = app.settings.metro_gain();
                 app.set_metronome_gain(gain);
             }
-            if resp.double_clicked() {
+            if resp.response.double_clicked() {
                 app.set_metronome_gain(storage::DEFAULT_METRO_GAIN);
                 app.save_settings();
             } else if (released || clicked)
@@ -455,7 +479,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             {
                 app.save_settings();
             }
-            resp.on_hover_text("节拍器音量 · 双击回默认");
+            resp.response.on_hover_text("节拍器音量 · 双击回默认");
             text(
                 &p,
                 pos2(right, y + ROW_H * 0.5),
@@ -476,23 +500,29 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             y += 1.0 + SEP;
             section_label(&p, left, y, "MIDI 输入");
             y += SECT_H;
-            let list = Rect::from_min_size(
-                pos2(left, y),
-                Vec2::new(inner_w, midi_rows as f32 * DEV_ROW_H + BTN_H),
-            );
+            let list = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, midi_list_h));
+            record("midi", list);
+            let mut midi_scroll = app.settings_midi_scroll;
             if let Some(pick) = super::keyboard::midi_device_rows(
                 app,
                 ui,
                 &ui.painter().clone(),
                 list,
                 "settings_midi",
+                MAX_MIDI_ROWS,
+                &mut midi_scroll,
             ) {
                 super::keyboard::apply_midi_pick(app, pick);
             }
+            app.settings_midi_scroll = midi_scroll;
             y += list.height();
 
             // ---- 限幅器
-            let switch = Rect::from_min_size(pos2(left, y + 5.0), Vec2::new(30.0, 16.0));
+            record(
+                "limiter",
+                Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, LIMITER_H)),
+            );
+            let switch = Rect::from_min_size(pos2(left, y + 4.0), Vec2::new(30.0, 16.0));
             let resp = ui.interact(
                 switch,
                 ui.scope_id().with("settings_limiter"),
@@ -570,3 +600,12 @@ fn section_label(p: &egui::Painter, x: f32, y: f32, label: &str) {
         0.8,
     );
 }
+
+/// 把控件矩形记给测试台：**画在哪就是哪**，测试不抄一份高度公式。
+#[cfg(test)]
+fn record(name: &'static str, rect: Rect) {
+    crate::ui::probe::record_settings(name, rect);
+}
+
+#[cfg(not(test))]
+fn record(_name: &'static str, _rect: Rect) {}
