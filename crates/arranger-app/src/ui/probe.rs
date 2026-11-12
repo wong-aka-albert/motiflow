@@ -21,6 +21,8 @@ thread_local! {
     static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
+    static RULER: RefCell<Option<Rect>> = const { RefCell::new(None) };
+    static COLOR_SWATCHES: RefCell<Vec<(u32, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -32,6 +34,8 @@ pub fn clear() {
     INSPECTOR.with(|rows| rows.borrow_mut().clear());
     FADERS.with(|faders| faders.borrow_mut().clear());
     SETTINGS.with(|rows| rows.borrow_mut().clear());
+    RULER.with(|rect| *rect.borrow_mut() = None);
+    COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
 }
 
 /// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
@@ -145,4 +149,32 @@ pub fn settings_rect(name: &str) -> Option<Rect> {
             .find(|(recorded, _)| *recorded == name)
             .map(|(_, rect)| *rect)
     })
+}
+
+/// 编排区标尺（不含循环括号那一条）这一帧的矩形。
+pub fn record_ruler(rect: Rect) {
+    RULER.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn ruler() -> Option<Rect> {
+    RULER.with(|slot| *slot.borrow())
+}
+
+/// 轨道颜色色块（属性面板的当前色 + 调色板里的候选色）这一帧画在哪。
+pub fn record_color_swatch(color: u32, rect: Rect) {
+    COLOR_SWATCHES.with(|rows| rows.borrow_mut().push((color, rect)));
+}
+
+pub fn color_swatch(color: u32) -> Option<Rect> {
+    COLOR_SWATCHES.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(value, _)| *value == color)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 这一帧所有颜色色块（当前色 + 调色板候选），按颜色值查重前保留原始记录。
+pub fn color_swatches() -> Vec<(u32, Rect)> {
+    COLOR_SWATCHES.with(|rows| rows.borrow().clone())
 }

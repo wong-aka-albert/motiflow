@@ -87,6 +87,21 @@ pub fn delete_clip(p: &mut Project, at: ClipRef) -> Result<ChangeSet, EditError>
     })
 }
 
+/// 批量删除。已经不存在的引用跳过；一块都没删到就是空 `ChangeSet`。
+///
+/// 一次事务里删多块，撤销只需一层——用户按的是「删除选中的片段」，
+/// 不该变成 N 次撤销。
+pub fn delete_clips(p: &mut Project, refs: &[ClipRef]) -> Result<ChangeSet, EditError> {
+    let mut changes = ChangeSet::default();
+    for at in refs {
+        if p.clip(*at).is_none() {
+            continue;
+        }
+        changes.clips.extend(delete_clip(p, *at)?.clips);
+    }
+    Ok(changes)
+}
+
 /// 这个片段 ID 在工程里出现过没有（跨轨也算）。
 pub fn find_clip_id(p: &Project, id: ClipId) -> Option<ClipRef> {
     p.tracks.iter().find_map(|track| {

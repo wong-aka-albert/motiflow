@@ -191,6 +191,8 @@ pub enum InlineTarget {
     Track(usize),
     Section(usize),
     Chord(usize),
+    /// 标尺上的速度点：提交时写 `project.tempo`。
+    Tempo(Tick),
 }
 
 /// 盖在原位上的内联输入框状态。
@@ -340,6 +342,8 @@ pub struct App {
     pub selected_browser: Option<(usize, usize)>,
     /// 浏览器搜索词。空 = 不过滤。
     pub browser_query: String,
+    /// 浏览器只显示「最近用过」的音源（和搜索叠加）。
+    pub browser_recent_only: bool,
     /// Ctrl+F：下一帧把焦点给搜索框（按键层拿不到那个 `Id`，只能这样传）。
     pub focus_browser_search: bool,
     /// 浏览器里正在被拖的音源（拖动中的高亮和落点都用它）。
@@ -352,6 +356,17 @@ pub struct App {
     pub registry_persist: bool,
     /// 检查器「音色」那一行的矩形（拖音源进来的落点之一）。
     pub instrument_slot: Option<egui::Rect>,
+    /// 编排区选中的片段（多选）；空 = 只有 `refs.editor_clip`（当前编辑片段）。
+    pub clip_selection: BTreeSet<core::ClipRef>,
+    /// Shift+拖空白处框选中的屏幕矩形（起点、当前点）。
+    pub clip_marquee: Option<(egui::Pos2, egui::Pos2)>,
+    /// 框选手势开始时的基准选区：Ctrl+Shift 是并集，普通框选是空集。
+    pub clip_marquee_base: BTreeSet<core::ClipRef>,
+    /// 选区被显式清空（框选没碰到任何片段 / 刚删完）：
+    /// 此时 `selected_clip_refs()` **不能**回退成当前编辑片段，否则 Delete 会删框外的主片段。
+    pub clip_selection_cleared: bool,
+    /// 标尺右键菜单打开的那一小节（0 起）。只在菜单打开期间有意义。
+    pub tempo_menu_bar: Option<i64>,
     /// 上一帧搜索框有没有焦点。
     ///
     /// 不能现问：egui 在 `begin_pass` 里就把 Esc 的焦点收走了，等到快捷键层
@@ -845,10 +860,16 @@ impl App {
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
             browser_query: String::new(),
+            browser_recent_only: false,
             focus_browser_search: false,
             browser_search_focused: false,
             browser_drag: None,
             instrument_slot: None,
+            clip_selection: BTreeSet::new(),
+            clip_marquee: None,
+            clip_marquee_base: BTreeSet::new(),
+            clip_selection_cleared: false,
+            tempo_menu_bar: None,
             audio_enabled: boot.audio,
             settings_persist: boot.disk,
             registry_persist: boot.disk,
@@ -1216,6 +1237,7 @@ impl App {
             self.note_drag = None;
             self.note_draw = None;
             self.note_marquee = None;
+            self.clip_marquee = None;
             self.clip_drag = None;
             self.track_drag = None;
             self.browser_drag = None;
@@ -1237,8 +1259,7 @@ impl App {
         // 避免一次按键同时删掉音符和整个片段。
         if delete && !self.recording && !ctx.text_edit_focused() && !self.note_selected_in_editor()
         {
-            let (track, clip) = self.editor_index();
-            self.delete_clip_at(track, clip);
+            self.delete_selected_clips();
         }
         // F2 改选中轨道的名字（轨道菜单里也挂了同一个入口）。
         if !self.recording
@@ -2797,7 +2818,7 @@ impl App {
         if self.file_action_blocked() {
             return;
         }
-        if let Some(path) = crate::dialogs::pick_instrument() {
+        if let Some(path) = crate::dialogs::pick_instrument(self.settings.instrument_dir()) {
             self.import_instrument(&path);
         }
     }
@@ -2807,7 +2828,7 @@ impl App {
         if self.file_action_blocked() {
             return;
         }
-        if let Some(dir) = crate::dialogs::pick_instrument_dir() {
+        if let Some(dir) = crate::dialogs::pick_instrument_dir(self.settings.instrument_dir()) {
             self.import_instrument(&dir);
         }
     }
@@ -3013,6 +3034,12 @@ impl App {
         self.note_drag = None;
         self.note_draw = None;
         self.clip_drag = None;
+        // 多选/框选都是按旧工程的 TrackId / ClipId 记的；新工程很容易复用同一批 ID。
+        self.clip_selection.clear();
+        self.clip_selection_cleared = false;
+        self.clip_marquee = None;
+        self.clip_marquee_base.clear();
+        self.tempo_menu_bar = None;
         // 轨道重排没有事务（松手才改工程），换工程时必须显式丢掉这只手：
         // 新工程通常会复用同一批 TrackId，靠「源位置还是同一个 ID」是区分不出来的。
         self.track_drag = None;
@@ -3136,6 +3163,22 @@ impl App {
             (_, None) => {}
         }
         true
+    }
+
+    /// 只把目录里的 `.sfz` 登记进库，**不碰任何轨道的音源**。
+    ///
+    /// 设置面板的「扫描」用它：那里的语义是「建库」，不是「换当前音色」。
+    /// 文件菜单的 [`Self::import_instrument`] 仍然保留「导入并挂到选中轨」。
+    pub fn scan_instrument_dir(&mut self, dir: &Path) -> usize {
+        let Some((_files, added)) = self.register_instruments(dir) else {
+            return 0;
+        };
+        self.status_hint = if added == 0 {
+            format!("目录里没有新音源：{}", dir.display())
+        } else {
+            format!("已登记 {added} 个音源（不会更换当前轨道的音源）")
+        };
+        added
     }
 
     /// 属性面板「从文件导入…」：**先登记进音源库，再装到这条轨**。
@@ -3271,9 +3314,20 @@ impl App {
             return;
         };
         let (track_id, track_name) = (track.id, track.name.clone());
+        let recent = match &instrument {
+            core::Instrument::Sfizz { sfz_path } => Some(sfz_path.clone()),
+            core::Instrument::Unloaded => None,
+        };
         if !self.assign_instrument(index, instrument) {
             self.status_hint = format!("{track_name} 已经在用「{name}」");
             return;
+        }
+        // 记进「最近使用」：重启后浏览器里先看到常用的。写盘失败不挡换音源。
+        if let Some(path) = recent {
+            self.settings.remember_instrument(&path);
+            if self.settings_persist {
+                let _ = self.settings.save();
+            }
         }
         // `assign_instrument` 已经把重建排进队列；这里立刻出队，
         // 因为下面要读引擎回报的 regions / 离线原因写状态栏。
@@ -3557,10 +3611,83 @@ impl App {
                 self.after_edit(&commit.changes);
                 self.status_hint = format!("和弦已改为：{text}");
             }
+            InlineTarget::Tempo(tick) => {
+                let Ok(bpm) = text.parse::<f64>() else {
+                    self.status_hint = format!("速度得是一个数字：{text}");
+                    return;
+                };
+                let commit = match self.session.apply(&mut self.refs, |project| {
+                    edit::project::set_tempo_at(project, tick, bpm).map(|changes| ((), changes))
+                }) {
+                    Ok(commit) => commit,
+                    Err(err) => {
+                        self.note_edit_error(&err);
+                        return;
+                    }
+                };
+                if !commit.changed {
+                    return;
+                }
+                self.after_edit(&commit.changes);
+                let bar = self.project().meter.position(tick).bar;
+                self.status_hint = format!("第 {} 小节速度：{:.1} BPM", bar + 1, bpm);
+            }
         }
     }
 
     // ---------------------------------------------------------------- 段落 / 和弦
+
+    /// 打开标尺速度点的内联输入框。`rect` 是输入框要盖住的位置。
+    pub fn begin_tempo_edit(&mut self, tick: Tick, rect: egui::Rect) {
+        let bpm = self.project().tempo.bpm_at(tick);
+        let text = format!("{bpm:.1}").trim_end_matches(".0").to_owned();
+        self.inline_edit = Some(InlineEdit {
+            target: InlineTarget::Tempo(tick),
+            text,
+            rect,
+            focused: false,
+        });
+        self.value_edit = None;
+        self.menu_open = None;
+    }
+
+    /// 在 `tick` 处设一个速度点（给右键菜单/测试用；校验与提交都走 [`edit::project`]）。
+    pub fn set_tempo_at_tick(&mut self, tick: Tick, bpm: f64) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_tempo_at(project, tick, bpm).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            return;
+        }
+        self.after_edit(&commit.changes);
+        let bar = self.project().meter.position(tick).bar;
+        self.status_hint = format!("第 {} 小节速度：{bpm:.1} BPM", bar + 1);
+    }
+
+    /// 删掉 `tick` 处的速度点。tick 0 删不掉（那是整首的起始速度）。
+    pub fn remove_tempo_point(&mut self, tick: Tick) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::remove_tempo_at(project, tick).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            self.status_hint = "这一小节没有速度点（或它是整首的起始速度）".to_owned();
+            return;
+        }
+        self.after_edit(&commit.changes);
+        self.status_hint = "已删除速度点".to_owned();
+    }
 
     /// 在 `at` 处切一刀新建段落，返回新下标（内联输入框要用它定位）。
     pub fn add_section_at(&mut self, at: Tick, name: &str) -> Option<usize> {
@@ -3646,7 +3773,8 @@ impl App {
             format!("轨道 {}", index + 1),
             core::Instrument::Unloaded,
         );
-        track.color = data::color_u32(theme::BLUE);
+        // 自动配色：优先挑工程里没用过的，避免「新建几条全一个颜色」。
+        track.color = data::color_u32(data::next_track_color(self.project()));
         track.volume = 0.75;
         let commit = match self.session.apply(&mut self.refs, |project| {
             edit::tracks::add_track(project, track)
@@ -3662,6 +3790,24 @@ impl App {
         // （实机：点「添加轨道」之后编辑器里正在编的片段凭空消失）。
         self.after_edit(&commit.changes);
         self.status_hint = format!("已添加轨道 {}", index + 1);
+    }
+
+    /// 改轨道颜色（属性面板的色块）。只影响 UI/存盘，不碰音频。
+    pub fn set_track_color(&mut self, id: TrackId, color: u32) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_track_color(project, id, color).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            return;
+        }
+        self.after_edit(&commit.changes);
+        self.status_hint = "轨道颜色已更新".to_owned();
     }
 
     /// 删除一轨。选中/编辑/录音目标都是稳定引用，删完只跑一次 `repair_refs()`。
@@ -4135,7 +4281,105 @@ impl App {
     /// 设置编辑目标：传当帧拿到的下标，内部转成稳定引用。
     pub fn set_editor_clip(&mut self, track: usize, clip: usize) {
         self.refs.editor_clip = self.project().clip_ref(track, clip);
+        // 程序性切换编辑目标 = 单选：多选是鼠标手势的结果，不该悄悄挂在新片段上。
+        self.clip_selection.clear();
+        self.clip_selection_cleared = false;
+        if let Some(at) = self.refs.editor_clip {
+            self.clip_selection.insert(at);
+        }
         self.refs.refresh(self.session.project());
+    }
+
+    /// 只换「主片段」，不动多选集合。框选收尾 / Ctrl 加选时用。
+    pub(crate) fn set_editor_primary(&mut self, track: usize, clip: usize) {
+        self.refs.editor_clip = self.project().clip_ref(track, clip);
+        self.refs.refresh(self.session.project());
+    }
+
+    /// 选中的片段（过滤掉已经删掉/挪走的旧引用）。空选择回退到当前编辑片段。
+    pub fn selected_clip_refs(&self) -> Vec<core::ClipRef> {
+        let mut refs: Vec<core::ClipRef> = self
+            .clip_selection
+            .iter()
+            .copied()
+            .filter(|at| self.project().clip(*at).is_some())
+            .collect();
+        if refs.is_empty()
+            && !self.clip_selection_cleared
+            && let Some(at) = self
+                .refs
+                .editor_clip
+                .filter(|at| self.project().clip(*at).is_some())
+        {
+            refs.push(at);
+        }
+        refs
+    }
+
+    /// 这一块片段在不在选中集合里（空集合时，当前编辑片段算选中）。
+    pub fn clip_is_selected(&self, at: core::ClipRef) -> bool {
+        self.clip_selection.contains(&at)
+            || (!self.clip_selection_cleared
+                && self.clip_selection.is_empty()
+                && self.refs.editor_clip == Some(at))
+    }
+
+    /// Ctrl+点击：有就取消、没有就加进来。取消主片段时把主片段挪到剩下的第一块。
+    pub fn toggle_clip_selection(&mut self, track: usize, clip: usize) {
+        let Some(at) = self.project().clip_ref(track, clip) else {
+            return;
+        };
+        if !self.clip_selection.remove(&at) {
+            self.clip_selection.insert(at);
+            self.set_editor_primary(track, clip);
+        } else if self.refs.editor_clip == Some(at)
+            && let Some(next) = self.clip_selection.iter().next().copied()
+            && let Some((ti, ci)) = self.project().clip_index(next)
+        {
+            self.set_editor_primary(ti, ci);
+        }
+        // Ctrl+点掉最后一块 = 显式空选区，不要让 Delete 又回退到主片段。
+        self.clip_selection_cleared = self.clip_selection.is_empty();
+    }
+
+    /// Shift+点击：只加不减。
+    pub fn add_clip_selection(&mut self, track: usize, clip: usize) {
+        if let Some(at) = self.project().clip_ref(track, clip) {
+            self.clip_selection_cleared = false;
+            self.clip_selection.insert(at);
+            if self.refs.editor_clip.is_none() {
+                self.set_editor_primary(track, clip);
+            }
+        }
+    }
+
+    /// 删掉所有选中的片段（Delete 键 / 右键菜单）。返回删掉的块数。
+    pub fn delete_selected_clips(&mut self) -> usize {
+        let refs = self.selected_clip_refs();
+        if refs.is_empty() {
+            self.status_hint = "没有选中的片段".to_owned();
+            return 0;
+        }
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::clips::delete_clips(project, &refs).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return 0;
+            }
+        };
+        if !commit.changed {
+            return 0;
+        }
+        let removed = commit.changes.clips.len();
+        self.clip_selection.clear();
+        self.clip_selection_cleared = true;
+        self.clip_drag = None;
+        self.repair_refs();
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("已删除 {removed} 个片段（Ctrl+Z 可撤销）");
+        removed
     }
 
     /// 修一次跨帧引用：删片段 / 删轨 / 撤销之后调用，每帧开头也顺手修一次。

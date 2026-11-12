@@ -97,7 +97,9 @@ impl AudioController {
     pub fn apply_realtime(&mut self, changes: &ChangeSet, project: &Project) {
         if changes.tempo_map {
             self.snapshot.tempo = project.tempo.clone();
-            self.engine.set_tempo(project.tempo.bpm_at(Tick::ZERO));
+            // 整张速度表下发：只传 tick 0 的 BPM 会把后续速度点静默抹掉
+            // （`Engine::set_tempo` 的旧语义是「整首常量速度」）。
+            self.engine.set_tempo_map(&project.tempo);
         }
         if changes.meter_map {
             self.snapshot.meter = project.meter.clone();
@@ -184,6 +186,15 @@ pub fn plan(changes: &ChangeSet) -> AudioSync {
     }) {
         return AudioSync::Rebuild;
     }
+    // 只改了颜色：显示/存盘的事，别让音频线程白跑一趟。
+    if !changes.tracks.is_empty()
+        && changes
+            .tracks
+            .iter()
+            .all(|change| matches!(change, TrackChange::ColorChanged { .. }))
+    {
+        return AudioSync::Nothing;
+    }
     if changes.tempo_map || changes.meter_map || changes.loop_range || !changes.tracks.is_empty() {
         return AudioSync::Realtime;
     }
@@ -207,6 +218,15 @@ mod tests {
     #[test]
     fn an_empty_changeset_asks_for_nothing() {
         assert_eq!(plan(&ChangeSet::default()), AudioSync::Nothing);
+    }
+
+    #[test]
+    fn color_changes_do_not_reach_the_engine() {
+        let changes = ChangeSet {
+            tracks: vec![TrackChange::ColorChanged { id: TrackId(1) }],
+            ..Default::default()
+        };
+        assert_eq!(plan(&changes), AudioSync::Nothing);
     }
 
     #[test]

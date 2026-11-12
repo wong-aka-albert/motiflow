@@ -8,6 +8,7 @@
 //! 设置是**应用级**的，不进工程文件：换工程不会把输出设备换掉。
 
 use eframe::egui::{self, Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2};
+use std::path::Path;
 
 use crate::storage;
 use crate::ui::theme::*;
@@ -60,6 +61,8 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
         + SEP
         + SECT_H
         + midi_list_h
+        + 6.0
+        + ROW_H
         + LIMITER_H
         + PAD;
     let rect = Rect::from_min_size(
@@ -516,6 +519,64 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             }
             app.settings_midi_scroll = midi_scroll;
             y += list.height();
+
+            // ---- 音源目录（导入对话框的起始位置；「扫描」把它整个登记一遍）
+            y += 6.0;
+            let sfz_dir = app.settings.instrument_dir().map(Path::to_path_buf);
+            record(
+                "sfz_dir",
+                Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, ROW_H)),
+            );
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "音源目录",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let dir_text = sfz_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| "未设置（导入时用自带音色目录）".to_owned());
+            let select = Rect::from_min_size(pos2(right - 42.0, y + 4.0), Vec2::new(42.0, 18.0));
+            let text_w =
+                (inner_w - 66.0 - 46.0 - if sfz_dir.is_some() { 40.0 } else { 0.0 }).max(40.0);
+            text_elided(
+                &p,
+                pos2(left + 62.0, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                &dir_text,
+                f(9.0),
+                if sfz_dir.is_some() {
+                    TEXT_DIM
+                } else {
+                    TEXT_FAINT
+                },
+                0.0,
+                text_w,
+            );
+            if widgets::mini(ui, select, "settings_sfz_dir", "选择…", false, ACCENT).clicked()
+                && let Some(dir) =
+                    crate::dialogs::pick_instrument_dir(app.settings.instrument_dir())
+            {
+                app.settings.set_instrument_dir(Some(dir.clone()));
+                app.save_settings();
+                app.status_hint = format!("音源目录：{}", dir.display());
+            }
+            if let Some(dir) = &sfz_dir {
+                let scan = Rect::from_min_size(
+                    pos2(right - 42.0 - 4.0 - 34.0, y + 4.0),
+                    Vec2::new(34.0, 18.0),
+                );
+                if widgets::mini(ui, scan, "settings_sfz_scan", "扫描", false, ACCENT).clicked() {
+                    // 只建库：设置里的「扫描」不该顺手换掉选中轨的音源。
+                    let dir = dir.clone();
+                    app.scan_instrument_dir(&dir);
+                }
+            }
+            y += ROW_H;
 
             // ---- 限幅器
             record(

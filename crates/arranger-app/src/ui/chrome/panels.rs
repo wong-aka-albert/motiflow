@@ -201,15 +201,84 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     // 列表既要「画」也要「改 app」：按搜索过滤，但**带上原下标**——
     // `selected_browser` / `remove` / `regrade` 都按原表下标干活，过滤不会错位。
     let query = app.browser_query.clone();
-    let total = app.instruments.entries.len();
-    let entries: Vec<(usize, String, PathBuf, f32)> = app
-        .instruments
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.matches_query(&query))
-        .map(|(index, entry)| (index, entry.name.clone(), entry.path.clone(), entry.gain_db))
-        .collect();
+    let registry_total = app.instruments.entries.len();
+    let recent: Vec<PathBuf> = if app.browser_recent_only {
+        app.settings.recent_instruments().to_vec()
+    } else {
+        Vec::new()
+    };
+    let recent_total = recent.len();
+    let entries: Vec<(usize, String, PathBuf, f32)> = if app.browser_recent_only {
+        // 最近使用：按**使用顺序**排，不是按登记表顺序。
+        recent
+            .iter()
+            .filter_map(|path| {
+                app.instruments
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| &entry.path == path)
+                    .filter(|(_, entry)| entry.matches_query(&query))
+                    .map(|(index, entry)| {
+                        (index, entry.name.clone(), entry.path.clone(), entry.gain_db)
+                    })
+            })
+            .collect()
+    } else {
+        app.instruments
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.matches_query(&query))
+            .map(|(index, entry)| (index, entry.name.clone(), entry.path.clone(), entry.gain_db))
+            .collect()
+    };
+
+    // 已导入 / 最近 这个小筛选片。
+    let chip = Rect::from_min_size(pos2(nx + 48.0, y + 3.0), Vec2::new(34.0, 17.0));
+    let chip_resp = ui.interact(
+        chip,
+        ui.scope_id().with("browser_recent_filter"),
+        Sense::click(),
+    );
+    if chip_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let chip_on = app.browser_recent_only;
+    p.rect_filled(
+        chip,
+        CornerRadius::same(3),
+        if chip_on {
+            alpha(ACCENT, 0.18)
+        } else if chip_resp.hovered() {
+            HOVER
+        } else {
+            BG2
+        },
+    );
+    p.rect_stroke(
+        chip,
+        CornerRadius::same(3),
+        Stroke::new(1.0, if chip_on { ACCENT } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    text(
+        &p,
+        chip.center(),
+        Align2::CENTER_CENTER,
+        "最近",
+        fbd(8.5),
+        if chip_on { ACCENT } else { TEXT_DIM },
+        0.0,
+    );
+    if chip_resp.clicked() {
+        app.browser_recent_only = !app.browser_recent_only;
+        app.status_hint = if app.browser_recent_only {
+            "浏览器：只显示最近用过的音源".to_owned()
+        } else {
+            "浏览器：显示全部已导入音源".to_owned()
+        };
+    }
 
     text(
         &p,
@@ -220,8 +289,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         TEXT_DIM,
         0.0,
     );
-    let shown = app.browser_match_count();
-    let count_text = if app.browser_query.trim().is_empty() {
+    let shown = entries.len();
+    let total = if app.browser_recent_only {
+        recent_total
+    } else {
+        registry_total
+    };
+    let count_text = if app.browser_query.trim().is_empty() && !app.browser_recent_only {
         total.to_string()
     } else {
         format!("{shown}/{total}")
@@ -249,7 +323,18 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 0.0,
             );
         }
-    } else if total == 0 {
+    } else if app.browser_recent_only && recent_total == 0 {
+        let hint = "还没有用过的音源。
+点「最近」切回全部列表，双击一个音源就会记进来。";
+        wrapped(
+            &p,
+            Rect::from_min_max(pos2(nx + 5.0, y + 3.0), pos2(nx + nw - 5.0, rect.bottom())),
+            hint,
+            f(10.0),
+            TEXT_FAINT,
+            16.5,
+        );
+    } else if registry_total == 0 {
         let hint = "还没有导入音源。
 点右上角「导入」，或 文件 → 导入音源…
 填一个 .sfz 文件，或装音色的目录。
@@ -532,14 +617,102 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let title_y = body.top() + 9.0 + 8.0;
-    p.rect_filled(
-        Rect::from_min_size(pos2(body.left() + 11.0, title_y - 4.0), Vec2::splat(8.0)),
-        CornerRadius::same(2),
-        data::color32(color),
-    );
+    // 色块 = 轨道颜色入口：点一下弹调色板，换色走一次可撤销编辑。
+    // 14px 见方 + 8px 间距，和 11.5px 的标题在同一视觉重量上。
+    let swatch = Rect::from_center_size(pos2(body.left() + 18.0, title_y), Vec2::splat(14.0));
+    // 画 14px、点 24px：色块小，命中区不能跟着小。
+    let swatch_hit = Rect::from_center_size(swatch.center(), Vec2::splat(24.0));
+    let swatch_resp = ui
+        .interact(
+            swatch_hit,
+            ui.scope_id().with("ins_track_color"),
+            Sense::click(),
+        )
+        .on_hover_text("轨道颜色");
+    if swatch_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        p.rect_stroke(
+            swatch.expand(1.5),
+            CornerRadius::same(3),
+            Stroke::new(1.0, TEXT_DIM),
+            egui::StrokeKind::Outside,
+        );
+    }
+    p.rect_filled(swatch, CornerRadius::same(2), data::color32(color));
+    #[cfg(test)]
+    crate::ui::probe::record_color_swatch(color, swatch);
+    let mut pick_color = None;
+    egui::Popup::menu(&swatch_resp).show(|ui| {
+        // 自己排：默认的 ui.label + horizontal 会把标题撑成正文大小、色块挤在一起。
+        const COLS: usize = 4;
+        const CELL: f32 = 20.0;
+        const GAP: f32 = 6.0;
+        const PAD: f32 = 4.0;
+        const TITLE_H: f32 = 14.0;
+        let rows = data::TRACK_COLORS.len().div_ceil(COLS);
+        let width = PAD * 2.0 + COLS as f32 * CELL + (COLS - 1) as f32 * GAP;
+        let height = PAD * 2.0 + TITLE_H + 7.0 + rows as f32 * CELL + (rows - 1) as f32 * GAP;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let mp = ui.painter().clone();
+        text(
+            &mp,
+            pos2(rect.left() + PAD + 1.0, rect.top() + PAD + TITLE_H * 0.5),
+            Align2::LEFT_CENTER,
+            "轨道颜色",
+            fsb(9.0),
+            TEXT_FAINT,
+            0.8,
+        );
+        let grid_top = rect.top() + PAD + TITLE_H + 7.0;
+        for (index, candidate) in data::TRACK_COLORS.iter().enumerate() {
+            let cell = Rect::from_min_size(
+                pos2(
+                    rect.left() + PAD + (index % COLS) as f32 * (CELL + GAP),
+                    grid_top + (index / COLS) as f32 * (CELL + GAP),
+                ),
+                Vec2::splat(CELL),
+            );
+            let resp = ui.interact(
+                cell,
+                ui.scope_id().with(("track_color", index)),
+                Sense::click(),
+            );
+            mp.rect_filled(cell, CornerRadius::same(4), *candidate);
+            let value = data::color_u32(*candidate);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                mp.rect_stroke(
+                    cell.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, TEXT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if value == color {
+                mp.rect_stroke(
+                    cell.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            #[cfg(test)]
+            crate::ui::probe::record_color_swatch(value, cell);
+            if resp.clicked() {
+                pick_color = Some(value);
+                ui.close();
+            }
+        }
+    });
+    if let Some(value) = pick_color
+        && let Some(track) = app.project().tracks.get(ti)
+    {
+        let id = track.id;
+        app.set_track_color(id, value);
+    }
     text(
         &p,
-        pos2(body.left() + 26.0, title_y),
+        pos2(body.left() + 34.0, title_y),
         Align2::LEFT_CENTER,
         &name,
         fsb(11.5),
@@ -652,6 +825,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let mut pick_path: Option<PathBuf> = None;
     let mut unload = false;
     let mut from_file = false;
+    let mut reveal: Option<PathBuf> = None;
     egui::Popup::menu(&pick).show(|ui| {
         ui.set_min_width(150.0);
         if app.instruments.entries.is_empty() {
@@ -677,6 +851,14 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             from_file = true;
             ui.close();
         }
+        // 「打开目录」：在资源管理器里选中当前 `.sfz`。找采样、换音色、
+        // 看文件到底在哪，都比在浏览器里自己翻目录快。
+        if let Some(path) = &current_sfz
+            && ui.button("在资源管理器中显示").clicked()
+        {
+            reveal = Some(path.clone());
+            ui.close();
+        }
         if loaded && ui.button("卸载音源").clicked() {
             unload = true;
             ui.close();
@@ -686,9 +868,13 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         app.drop_instrument(ti, &path);
     } else if from_file {
         // 取消（对话框返回 None）就什么都不做。
-        if let Some(path) = crate::dialogs::pick_instrument() {
+        if let Some(path) = crate::dialogs::pick_instrument(app.settings.instrument_dir()) {
             // 「导入」得真的进库：只装到轨道上的话，浏览器里没有、重启就丢。
             app.import_instrument_at(ti, &path);
+        }
+    } else if let Some(path) = reveal {
+        if !crate::dialogs::reveal_in_file_manager(&path) {
+            app.status_hint = format!("打不开文件管理器：{}", path.display());
         }
     } else if unload {
         app.unload_instrument();

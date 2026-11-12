@@ -7,7 +7,7 @@ use arranger_core::time::{BPM_MAX, BPM_MIN, MeterMap, Tick, TimeSignature};
 
 use super::{ChangeSet, EditError};
 
-/// 改速度。MVP 没有速度轨：只改第一段（`set_constant`）。
+/// 改速度。只改**第一个速度点**（tick 0），后面的速度点不动。
 ///
 /// 超出 [`BPM_MIN`, `BPM_MAX`] 的输入按边界夹取——UI 的输入框允许手打任意数字，
 /// 夹取规则只能有一份，放在这里。
@@ -16,10 +16,41 @@ pub fn set_tempo(p: &mut Project, bpm: f64) -> Result<ChangeSet, EditError> {
         return Err(EditError::InvalidTempo);
     }
     let bpm = bpm.clamp(BPM_MIN, BPM_MAX);
-    if (p.tempo.bpm_at(arranger_core::time::Tick::ZERO) - bpm).abs() < 1e-9 {
+    if (p.tempo.bpm_at(Tick::ZERO) - bpm).abs() < 1e-9 {
         return Ok(ChangeSet::default());
     }
-    p.tempo.set_constant(bpm);
+    p.tempo.insert(Tick::ZERO, bpm);
+    Ok(ChangeSet {
+        tempo_map: true,
+        ..Default::default()
+    })
+}
+
+/// 在 `at` 处设置速度点（同一 tick 视为覆盖）。`at = 0` 就是整首的起始速度。
+pub fn set_tempo_at(p: &mut Project, at: Tick, bpm: f64) -> Result<ChangeSet, EditError> {
+    if !bpm.is_finite() {
+        return Err(EditError::InvalidTempo);
+    }
+    let bpm = bpm.clamp(BPM_MIN, BPM_MAX);
+    let at = Tick(at.0.max(0));
+    // 只有「这个 tick 已经有速度点且值相同」才算空操作。
+    // 没有点时，值等于继承的 BPM 也要插：用户靠这个「锚定」后面的段落。
+    let already = p.tempo.points().any(|(point, _)| point == at);
+    if already && (p.tempo.bpm_at(at) - bpm).abs() < 1e-9 {
+        return Ok(ChangeSet::default());
+    }
+    p.tempo.insert(at, bpm);
+    Ok(ChangeSet {
+        tempo_map: true,
+        ..Default::default()
+    })
+}
+
+/// 删掉一个速度点。tick 0 是整首的起始速度，删不掉（返回空 ChangeSet）。
+pub fn remove_tempo_at(p: &mut Project, at: Tick) -> Result<ChangeSet, EditError> {
+    if at == Tick::ZERO || !p.tempo.remove(at) {
+        return Ok(ChangeSet::default());
+    }
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -212,6 +243,66 @@ mod tests {
     fn setting_the_same_tempo_is_a_noop() {
         let mut project = project();
         assert!(set_tempo(&mut project, 120.0).unwrap().is_empty());
+    }
+
+    /// 改起始速度不能把后面的速度点抹掉（`set_constant` 以前会）。
+    #[test]
+    fn set_tempo_keeps_later_tempo_points() {
+        let mut project = project();
+        set_tempo_at(&mut project, Tick(4 * 3840), 60.0).unwrap();
+
+        let changes = set_tempo(&mut project, 150.0).unwrap();
+
+        assert!(changes.tempo_map);
+        assert_eq!(project.tempo.bpm_at(Tick::ZERO), 150.0);
+        assert_eq!(project.tempo.bpm_at(Tick(4 * 3840)), 60.0);
+        assert_eq!(project.tempo.points().count(), 2);
+    }
+
+    /// 在任意 tick 设速度点；同 tick 再设就是覆盖，值没变是空 ChangeSet。
+    #[test]
+    fn set_tempo_at_inserts_and_overwrites() {
+        let mut project = project();
+        let at = Tick(2 * 3840);
+        let changes = set_tempo_at(&mut project, at, 90.0).unwrap();
+        assert!(changes.tempo_map);
+        assert_eq!(project.tempo.bpm_at(at), 90.0);
+        assert_eq!(project.tempo.bpm_at(Tick::ZERO), 120.0);
+
+        set_tempo_at(&mut project, at, 100.0).unwrap();
+        assert_eq!(project.tempo.bpm_at(at), 100.0);
+        assert!(set_tempo_at(&mut project, at, 100.0).unwrap().is_empty());
+    }
+
+    /// 没有速度点时，哪怕输入值等于继承的 BPM，也要真的建一个点。
+    #[test]
+    fn set_tempo_at_creates_a_point_even_when_bpm_matches_inherited() {
+        let mut project = project();
+        let at = Tick(2 * 3840);
+        let before = project.tempo.points().count();
+        let changes = set_tempo_at(&mut project, at, 120.0).unwrap();
+        assert!(changes.tempo_map, "同值但没点：必须插入并上报变化");
+        assert_eq!(project.tempo.points().count(), before + 1);
+        // 点已经存在、值也一样，才是空操作。
+        assert!(set_tempo_at(&mut project, at, 120.0).unwrap().is_empty());
+    }
+
+    /// 删速度点：tick 0 删不掉，别的删了之后回到前一段速度。
+    #[test]
+    fn remove_tempo_at_only_deletes_real_points() {
+        let mut project = project();
+        let at = Tick(2 * 3840);
+        set_tempo_at(&mut project, at, 90.0).unwrap();
+
+        assert!(
+            remove_tempo_at(&mut project, Tick::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+        let changes = remove_tempo_at(&mut project, at).unwrap();
+        assert!(changes.tempo_map);
+        assert_eq!(project.tempo.bpm_at(at), 120.0);
+        assert!(remove_tempo_at(&mut project, at).unwrap().is_empty());
     }
 
     #[test]

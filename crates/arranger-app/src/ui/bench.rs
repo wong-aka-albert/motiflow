@@ -163,6 +163,68 @@ impl Bench {
         }]);
     }
 
+    /// 带修饰键的点击（Ctrl+点击 / Shift+点击）。
+    pub(crate) fn click_with(&mut self, pos: egui::Pos2, modifiers: egui::Modifiers) {
+        self.move_to(pos);
+        self.pointer = pos;
+        self.frame_with(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            modifiers,
+        );
+        self.frame_with(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+    }
+
+    /// 带修饰键的拖动（Shift+拖空白 = 框选）。
+    pub(crate) fn drag_with(
+        &mut self,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        steps: usize,
+        modifiers: egui::Modifiers,
+    ) {
+        self.move_to(from);
+        self.pointer = from;
+        self.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            modifiers,
+        );
+        let steps = steps.max(1);
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let pos = from + (to - from) * t;
+            self.pointer = pos;
+            self.frame_with(vec![egui::Event::PointerMoved(pos)], modifiers);
+        }
+        self.pointer = to;
+        self.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+    }
+
     /// 完整的一手拖动：按下 → 分几步挪过去 → 抬起。
     ///
     /// 分步是为了越过 egui 的点击/拖动阈值（6 px）：一步跨过去会被当成
@@ -215,6 +277,16 @@ impl Bench {
     /// 检查器里某一行（"volume" / "pan"）这一帧画在哪。
     pub(crate) fn inspector_row(&self, name: &str) -> egui::Rect {
         probe::inspector_row(name).unwrap_or_else(|| panic!("检查器的 {name} 行这一帧没画出来"))
+    }
+
+    /// 某个颜色值的色块（属性面板当前色 / 调色板候选）这一帧画在哪。
+    pub(crate) fn color_swatch(&self, color: u32) -> egui::Rect {
+        probe::color_swatch(color).unwrap_or_else(|| panic!("颜色 {color:#x} 的色块这一帧没画出来"))
+    }
+
+    /// 编排区标尺（不含循环括号）这一帧的矩形。
+    pub(crate) fn ruler_rect(&self) -> egui::Rect {
+        probe::ruler().expect("标尺这一帧没画出来")
     }
 
     /// 浏览器里第 `index` 条音源的名字区这一帧画在哪。
@@ -1323,6 +1395,648 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == path),
             "「从文件导入…」还得把它登记进音源库，否则浏览器里看不到、重启就丢"
+        );
+    }
+
+    /// 「最近」筛选片：只列用过的音源，按使用顺序。
+    #[test]
+    fn the_recent_filter_lists_only_used_instruments() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![
+            crate::storage::Entry {
+                name: "Old Two".to_owned(),
+                path: "C:/sfz/old_two.sfz".into(),
+                gain_db: 0.0,
+            },
+            crate::storage::Entry {
+                name: "Recent One".to_owned(),
+                path: "C:/sfz/recent.sfz".into(),
+                gain_db: 0.0,
+            },
+            crate::storage::Entry {
+                name: "Old Three".to_owned(),
+                path: "C:/sfz/old_three.sfz".into(),
+                gain_db: 0.0,
+            },
+        ];
+        bench
+            .app
+            .settings
+            .remember_instrument(std::path::Path::new("C:/sfz/recent.sfz"));
+        bench.app.browser_recent_only = true;
+        bench.frame(Vec::new());
+        let texts = visible_texts(&bench.frame_capture());
+        assert!(
+            texts.iter().any(|(text, _)| text == "Recent One"),
+            "最近用过的那条要出现：{texts:?}"
+        );
+        for hidden in ["Old Two", "Old Three"] {
+            assert!(
+                !texts.iter().any(|(text, _)| text == hidden),
+                "「最近」筛选下不该出现 {hidden}：{texts:?}"
+            );
+        }
+    }
+
+    /// 标尺右键：菜单里给出「在此设置速度…」，提交后工程里多一个速度点。
+    #[test]
+    fn the_ruler_menu_sets_a_tempo_point() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let ruler = bench.ruler_rect();
+        let at = egui::pos2(ruler.left() + ruler.width() * 0.35, ruler.center().y);
+        bench.press_button(at, egui::PointerButton::Secondary);
+        bench.release_button(at, egui::PointerButton::Secondary);
+
+        let texts = texts_in_frame(&bench.frame_capture());
+        let bar_text = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("第 ") && text.ends_with(" 小节"))
+            .map(|(text, _)| text.clone())
+            .expect("标尺右键菜单里该有「第 N 小节」");
+        let bar: i64 = bar_text
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .expect("小节号");
+        let item = texts
+            .iter()
+            .find(|(text, _)| text == "在此设置速度…")
+            .map(|(_, rect)| *rect)
+            .expect("菜单里该有「在此设置速度…」");
+        bench.press(item.center());
+        bench.release(item.center());
+        // 内联输入框第一帧会全选原值，直接打新值再回车。
+        bench.type_text("90");
+        bench.key(egui::Key::Enter, egui::Modifiers::default());
+
+        let tick = bench.project().meter.bar_start(bar - 1).expect("小节起点");
+        assert_eq!(
+            bench.project().tempo.bpm_at(tick),
+            90.0,
+            "第 {bar} 小节该有 90 BPM 的速度点"
+        );
+        assert_eq!(bench.project().tempo.points().count(), 2);
+    }
+
+    /// 速度点可以再从右键菜单里删掉；tick 0 没有「删除」项。
+    #[test]
+    fn the_ruler_menu_can_delete_a_tempo_point() {
+        let mut bench = Bench::new();
+        let bar = 2i64;
+        let tick = bench.project().meter.bar_start(bar).unwrap();
+        bench.app.set_tempo_at_tick(tick, 80.0);
+        bench.frame(Vec::new());
+        assert_eq!(bench.project().tempo.points().count(), 2);
+
+        let ruler = bench.ruler_rect();
+        // 3/4 之外默认 4/4：bar 2 的 x = 标尺左端 + 2 小节宽。
+        let bar_w = ruler.width() / crate::ui::data::view_bars(bench.project()) as f32;
+        let at = egui::pos2(ruler.left() + bar_w * bar as f32 + 1.0, ruler.center().y);
+        bench.press_button(at, egui::PointerButton::Secondary);
+        bench.release_button(at, egui::PointerButton::Secondary);
+        let texts = texts_in_frame(&bench.frame_capture());
+        let delete = texts
+            .iter()
+            .find(|(text, _)| text == "删除速度点")
+            .map(|(_, rect)| *rect)
+            .expect("已存在的速度点该能删");
+        bench.press(delete.center());
+        bench.release(delete.center());
+        assert_eq!(
+            bench.project().tempo.points().count(),
+            1,
+            "删掉后只剩起始速度"
+        );
+    }
+
+    /// 演示工程里所有片段引用。
+    fn all_clip_refs(bench: &Bench) -> Vec<arranger_core::project::ClipRef> {
+        bench
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .map(|clip| arranger_core::project::ClipRef {
+                        track: track.id,
+                        clip: clip.id,
+                    })
+            })
+            .collect()
+    }
+
+    /// Shift+拖轨道空白，把矩形从 `from` 拉到 `to` 再松手。
+    fn shift_drag_lane(bench: &mut Bench, from: egui::Pos2, to: egui::Pos2) {
+        let shift = egui::Modifiers::SHIFT;
+        bench.move_to(from);
+        bench.pointer = from;
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift,
+            }],
+            shift,
+        );
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let pos = from + (to - from) * t;
+            bench.pointer = pos;
+            bench.frame_with(vec![egui::Event::PointerMoved(pos)], shift);
+        }
+        bench.pointer = to;
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            }],
+            shift,
+        );
+    }
+
+    /// 框选整片轨道区（覆盖所有可见片段）。
+    fn marquee_all_clips(bench: &mut Bench) -> Vec<arranger_core::project::ClipRef> {
+        let refs = all_clip_refs(bench);
+        let rects: Vec<egui::Rect> = refs.iter().map(|at| bench.clip_rect(*at)).collect();
+        let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = rects
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ruler = bench.ruler_rect();
+        shift_drag_lane(
+            bench,
+            egui::pos2(ruler.right() - 4.0, top - 2.0),
+            egui::pos2(ruler.left() + 4.0, bottom + 2.0),
+        );
+        refs
+    }
+
+    /// 框选换主片段时必须清掉音符选择：否则 Delete 会被卷帘截走，
+    /// 删的是旧片段里的音符（review #3）。
+    #[test]
+    fn marquee_clears_note_selection_so_delete_removes_clips() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        bench.app.editor_open = true;
+        bench.app.select_note(0);
+        assert!(
+            bench.app.note_selected_in_editor(),
+            "先造出「卷帘里有选中音符」的状态"
+        );
+
+        marquee_all_clips(&mut bench);
+        assert!(
+            bench.app.selected_note_indices().is_empty(),
+            "框选片段之后音符选择该清空"
+        );
+
+        let selected = bench.app.selected_clip_refs();
+        assert!(selected.len() >= 2, "框选该选中片段");
+        bench.key(egui::Key::Delete, egui::Modifiers::default());
+        for at in selected {
+            assert!(
+                bench.project().clip(at).is_none(),
+                "Delete 该删片段，不是音符"
+            );
+        }
+    }
+
+    /// 框选缩小后，之前碰到、现在在框外的片段必须取消选中（review #7）。
+    #[test]
+    fn shrinking_the_marquee_drops_clips_outside_it() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let refs = all_clip_refs(&bench);
+        let rects: Vec<egui::Rect> = refs.iter().map(|at| bench.clip_rect(*at)).collect();
+        let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = rects
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ruler = bench.ruler_rect();
+        let shift = egui::Modifiers::SHIFT;
+        let from = egui::pos2(ruler.right() - 4.0, top - 2.0);
+        bench.move_to(from);
+        bench.pointer = from;
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift,
+            }],
+            shift,
+        );
+        // 先扩到最左：全部选中。
+        let wide = egui::pos2(ruler.left() + 4.0, bottom + 2.0);
+        bench.pointer = wide;
+        bench.frame_with(vec![egui::Event::PointerMoved(wide)], shift);
+        assert!(
+            !bench.app.selected_clip_refs().is_empty(),
+            "扩到最左应先选中片段"
+        );
+        // 起点固定在右边，缩小 = 把左边缘往右收：
+        // 收到「右沿最靠左」那块片段的右边，它必须从选区里掉出去
+        // （长片段可能一直顶到可视区右沿，不能拿它当缩小目标）。
+        let shortest = refs
+            .iter()
+            .zip(&rects)
+            .min_by(|a, b| a.1.right().total_cmp(&b.1.right()))
+            .expect("至少一块片段");
+        let narrow = egui::pos2(shortest.1.right() + 2.0, bottom + 2.0);
+        bench.pointer = narrow;
+        bench.frame_with(vec![egui::Event::PointerMoved(narrow)], shift);
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: narrow,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            }],
+            shift,
+        );
+        let selected = bench.app.selected_clip_refs();
+        assert!(
+            !selected.contains(shortest.0),
+            "缩框之后这块已经在框外，不该还选中：{selected:?}"
+        );
+        assert!(
+            selected.len() < refs.len(),
+            "缩框应该真的少选几块（原来 {} 块）",
+            refs.len()
+        );
+    }
+
+    /// 换工程必须清掉旧的片段多选：新工程可能复用同一批 TrackId/ClipId（review #4）。
+    #[test]
+    fn replacing_the_project_clears_the_clip_selection() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let a = bench.project().clip_ref(0, 0).expect("Drums 有片段");
+        let b = bench.project().clip_ref(1, 0).expect("Bass 有片段");
+        bench.press(bench.clip_rect(a).center());
+        bench.release(bench.clip_rect(a).center());
+        bench.click_with(bench.clip_rect(b).center(), egui::Modifiers::COMMAND);
+        assert_eq!(bench.app.selected_clip_refs().len(), 2);
+
+        bench.app.replace_project(None);
+
+        assert!(
+            bench.app.clip_selection.is_empty(),
+            "换工程后旧选区不该留下"
+        );
+        assert!(bench.app.clip_marquee.is_none());
+        assert!(bench.app.clip_marquee_base.is_empty());
+    }
+
+    /// 新轨自动配色：前几条不重复；属性面板色块能改色且可撤销。
+    #[test]
+    fn new_tracks_get_distinct_colors_and_can_be_recolored() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let existing: Vec<u32> = bench.project().tracks.iter().map(|t| t.color).collect();
+
+        bench.app.add_track();
+        bench.app.add_track();
+        bench.frame(Vec::new());
+        let added: Vec<u32> = bench.project().tracks[existing.len()..]
+            .iter()
+            .map(|t| t.color)
+            .collect();
+        assert_eq!(added.len(), 2);
+        assert_ne!(added[0], added[1], "两条新轨不该同色");
+        for color in &added {
+            assert!(
+                !existing.contains(color),
+                "新轨颜色 {color:#x} 和已有轨道撞了：{existing:?}"
+            );
+        }
+
+        // add_track 选中最后一条；点属性面板的色块改色。
+        let track_id = bench.project().tracks.last().unwrap().id;
+        let current = bench.project().tracks.last().unwrap().color;
+        let target = crate::ui::data::color_u32(crate::ui::theme::PINK);
+        assert_ne!(current, target);
+        let swatch = bench.color_swatch(current);
+        bench.press(swatch.center());
+        bench.release(swatch.center());
+        bench.frame(Vec::new());
+        let candidate = bench.color_swatch(target);
+        bench.press(candidate.center());
+        bench.release(candidate.center());
+        assert_eq!(
+            bench.project().track(track_id).unwrap().color,
+            target,
+            "点调色板该改轨道颜色"
+        );
+
+        bench.key(egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(
+            bench.project().track(track_id).unwrap().color,
+            current,
+            "改色要能撤销"
+        );
+    }
+
+    /// 调色板是 4×4、20px 方块、6px 间距；标题和格子之间留 7px。
+    #[test]
+    fn the_color_popup_is_a_tidy_4x4_grid() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let current = bench.project().tracks[0].color;
+        let swatch = bench.color_swatch(current);
+        bench.press(swatch.center());
+        bench.release(swatch.center());
+        bench.frame(Vec::new());
+
+        // 属性面板自己的色块也记了一条；调色板是另外 16 条。
+        let all = probe::color_swatches();
+        let mut palette: Vec<egui::Rect> = all
+            .iter()
+            .filter(|(_, rect)| {
+                (rect.width() - 20.0).abs() < 0.1 && (rect.height() - 20.0).abs() < 0.1
+            })
+            .map(|(_, rect)| *rect)
+            .collect();
+        palette.sort_by(|a, b| {
+            a.top()
+                .total_cmp(&b.top())
+                .then_with(|| a.left().total_cmp(&b.left()))
+        });
+        assert_eq!(palette.len(), 16, "调色板该有 16 个候选色");
+        for cell in &palette {
+            assert!((cell.width() - 20.0).abs() < 0.1, "色块该是 20×20");
+            assert!((cell.height() - 20.0).abs() < 0.1);
+        }
+        let first_left = palette[0].left();
+        let first_top = palette[0].top();
+        for (index, cell) in palette.iter().enumerate() {
+            let col = index % 4;
+            let row = index / 4;
+            let expect_x = first_left + col as f32 * 26.0;
+            let expect_y = first_top + row as f32 * 26.0;
+            assert!(
+                (cell.left() - expect_x).abs() < 0.1 && (cell.top() - expect_y).abs() < 0.1,
+                "第 {index} 个色块位置不对：{cell:?}，期望 ({expect_x}, {expect_y})"
+            );
+        }
+        let texts = texts_in_frame(&bench.frame_capture());
+        let title = texts
+            .iter()
+            .find(|(text, _)| text == "轨道颜色")
+            .map(|(_, rect)| *rect)
+            .expect("调色板该有「轨道颜色」标题");
+        assert!(
+            title.bottom() <= first_top - 3.0,
+            "标题和色块之间该留出空隙：title={title:?} grid_top={first_top}"
+        );
+    }
+
+    /// 编辑菜单的「删除选中的片段」和 Delete 键走同一条批量删除（review #8）。
+    #[test]
+    fn the_edit_menu_deletes_all_selected_clips() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let a = bench.project().clip_ref(0, 0).expect("Drums 有片段");
+        let b = bench.project().clip_ref(1, 0).expect("Bass 有片段");
+        bench.press(bench.clip_rect(a).center());
+        bench.release(bench.clip_rect(a).center());
+        bench.click_with(bench.clip_rect(b).center(), egui::Modifiers::COMMAND);
+        assert_eq!(bench.app.selected_clip_refs().len(), 2);
+
+        let texts = visible_texts(&bench.frame_capture());
+        let edit = texts
+            .iter()
+            .find(|(text, _)| text == "编辑")
+            .map(|(_, rect)| *rect)
+            .expect("菜单栏该有「编辑」");
+        bench.press(edit.center());
+        bench.release(edit.center());
+        bench.frame(Vec::new());
+
+        let texts = texts_in_frame(&bench.frame_capture());
+        let delete = texts
+            .iter()
+            .find(|(text, _)| text == "删除选中的片段")
+            .map(|(_, rect)| *rect)
+            .expect("多选时编辑菜单该显示「删除选中的片段」");
+        bench.press(delete.center());
+        bench.release(delete.center());
+
+        assert!(bench.project().clip(a).is_none(), "Drums 片段该被删掉");
+        assert!(bench.project().clip(b).is_none(), "Bass 片段该被删掉");
+    }
+
+    /// 框选最后落在空白处（一个片段都没碰到）：选区必须是空的，
+    /// 不能回退成旧的主片段，Delete 也不该删框外的片段（review #7 补充）。
+    #[test]
+    fn an_empty_marquee_selects_nothing_and_delete_keeps_clips() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let before = all_clip_refs(&bench);
+        let rects: Vec<egui::Rect> = before.iter().map(|at| bench.clip_rect(*at)).collect();
+        let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = rects
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ruler = bench.ruler_rect();
+        let shift = egui::Modifiers::SHIFT;
+        let start = egui::pos2(ruler.right() - 4.0, top - 2.0);
+        bench.move_to(start);
+        bench.pointer = start;
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift,
+            }],
+            shift,
+        );
+        // 先扩到覆盖全部片段。
+        let wide = egui::pos2(ruler.left() + 4.0, bottom + 2.0);
+        bench.pointer = wide;
+        bench.frame_with(vec![egui::Event::PointerMoved(wide)], shift);
+        assert!(!bench.app.selected_clip_refs().is_empty());
+        // 再缩回起点：最终矩形为空。
+        bench.pointer = start;
+        bench.frame_with(vec![egui::Event::PointerMoved(start)], shift);
+        bench.frame_with(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            }],
+            shift,
+        );
+
+        assert!(
+            bench.app.selected_clip_refs().is_empty(),
+            "空框选之后选区必须为空，不能回退到主片段"
+        );
+        assert!(
+            bench.app.status_hint.contains("没有碰到"),
+            "状态栏该说没框到：{}",
+            bench.app.status_hint
+        );
+        bench.key(egui::Key::Delete, egui::Modifiers::default());
+        assert_eq!(
+            all_clip_refs(&bench).len(),
+            before.len(),
+            "空框选之后按 Delete 不该删任何片段"
+        );
+    }
+
+    /// 设置里的「扫描」只登记，不换选中轨的音源（review #5）。
+    #[test]
+    fn scanning_the_sfz_dir_does_not_replace_the_track_instrument() {
+        let dir = std::env::temp_dir().join(format!(
+            "arranger-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scan_test.sfz"),
+            "<region>sample=*silence</region>",
+        )
+        .unwrap();
+
+        let mut bench = Bench::new();
+        let before = bench.project().tracks[0].instrument.clone();
+        let added = bench.app.scan_instrument_dir(&dir);
+        assert_eq!(added, 1, "目录里有一个新 .sfz");
+        assert_eq!(
+            bench.project().tracks[0].instrument,
+            before,
+            "扫描不能换掉选中轨的音源"
+        );
+        assert!(
+            bench
+                .app
+                .instruments
+                .entries
+                .iter()
+                .any(|entry| entry.path.ends_with("scan_test.sfz")),
+            "扫描要把它登记进库"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ctrl+点击加选片段，Delete 一次删掉整组（一层撤销）。
+    #[test]
+    fn ctrl_click_selects_several_clips_and_delete_removes_them() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let a = bench.project().clip_ref(0, 0).expect("Drums 有片段");
+        let b = bench.project().clip_ref(1, 0).expect("Bass 有片段");
+        let ra = bench.clip_rect(a);
+        let rb = bench.clip_rect(b);
+
+        bench.press(ra.center());
+        bench.release(ra.center());
+        bench.click_with(rb.center(), egui::Modifiers::COMMAND);
+        assert_eq!(
+            bench.app.selected_clip_refs().len(),
+            2,
+            "Ctrl+点击之后两块都该选中"
+        );
+
+        bench.key(egui::Key::Delete, egui::Modifiers::default());
+        assert!(bench.project().clip(a).is_none(), "Drums 片段该被删掉");
+        assert!(bench.project().clip(b).is_none(), "Bass 片段该被删掉");
+    }
+
+    /// Shift+拖轨道空白 = 框选：矩形碰到的片段全选中，Delete 删整组。
+    #[test]
+    fn shift_dragging_the_lane_marquee_selects_clips() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let refs: Vec<arranger_core::project::ClipRef> = bench
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .map(|clip| arranger_core::project::ClipRef {
+                        track: track.id,
+                        clip: clip.id,
+                    })
+            })
+            .collect();
+        assert!(refs.len() >= 2, "演示工程该有多块片段");
+        let rects: Vec<egui::Rect> = refs.iter().map(|at| bench.clip_rect(*at)).collect();
+        let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = rects
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let ruler = bench.ruler_rect();
+        // 从工程右侧空白往左上拖，整条覆盖所有轨道。
+        let from = egui::pos2(ruler.right() - 4.0, top - 2.0);
+        let to = egui::pos2(ruler.left() + 4.0, bottom + 2.0);
+        bench.drag_with(from, to, 10, egui::Modifiers::SHIFT);
+
+        let selected = bench.app.selected_clip_refs();
+        assert!(
+            selected.len() >= 2,
+            "框选该选中多块片段，实际 {}",
+            selected.len()
+        );
+        assert!(
+            bench.app.status_hint.contains("框选"),
+            "状态栏该报告框选结果：{}",
+            bench.app.status_hint
+        );
+
+        let selected_count = selected.len();
+        bench.key(egui::Key::Delete, egui::Modifiers::default());
+        for at in selected {
+            assert!(bench.project().clip(at).is_none(), "框选中的片段都该被删掉");
+        }
+        assert_eq!(
+            bench
+                .project()
+                .tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>(),
+            refs.len() - selected_count
+        );
+    }
+
+    /// 属性面板音色行的菜单里要有「在资源管理器中显示」（打开目录）。
+    #[test]
+    fn the_instrument_menu_can_reveal_the_file() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(2);
+        bench.app.assign_instrument(
+            2,
+            arranger_core::project::Instrument::Sfizz {
+                sfz_path: "C:/sfz/warm_pad.sfz".into(),
+            },
+        );
+        bench.frame(Vec::new());
+        let slot = bench.app.instrument_slot.expect("属性面板的音色行");
+        bench.press(slot.center());
+        bench.release(slot.center());
+        let texts = texts_in_frame(&bench.frame_capture());
+        assert!(
+            texts.iter().any(|(text, _)| text == "在资源管理器中显示"),
+            "音色菜单里该有「在资源管理器中显示」：{texts:?}"
         );
     }
 

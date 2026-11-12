@@ -13,11 +13,12 @@
 //! - 每个渲染段不跨循环终点；回绕时 `all_sound_off()` 并重置事件游标。
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use arranger_core::project::{Instrument, Project, TrackId};
 use arranger_core::schedule::{EventKind, flatten_track};
-use arranger_core::time::{Tick, TimeSignature};
+use arranger_core::time::{TempoMap, Tick, TimeSignature};
 use arranger_sfizz::{SfizzLibrary, SfizzSynth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -193,13 +194,16 @@ struct Shared {
     limiter_on: AtomicBool,
     /// 自上次发布以来限幅器最多压了多少 dB（≤ 0，0 = 没压）。
     limiter_gr_db: AtomicU32,
-    /// 播放中改速度：bpm × 1000，外加一个「有新值」标记。
-    tempo_milli: AtomicU64,
-    tempo_pending: AtomicBool,
     /// 播放中改拍号：分子/分母，外加待应用标记。
     meter_num: AtomicU32,
     meter_den: AtomicU32,
     meter_pending: AtomicBool,
+    /// 速度点表：UI 换 `Arc`，音频线程只在 generation 变化时取一次。
+    tempo_map: Mutex<Option<Arc<TempoMap>>>,
+    tempo_map_gen: AtomicU64,
+    /// 音频线程换下来的旧速度表：不能在本线程 drop（会释放 Vec），
+    /// 先放这里，由 UI 线程下一次 `set_tempo_map` 时释放。
+    tempo_retired: Mutex<Option<Arc<TempoMap>>>,
 }
 
 impl Default for Shared {
@@ -234,11 +238,12 @@ impl Default for Shared {
             master_gain: AtomicU32::new(DEFAULT_MASTER_GAIN.to_bits()),
             limiter_on: AtomicBool::new(false),
             limiter_gr_db: AtomicU32::new(0.0f32.to_bits()),
-            tempo_milli: AtomicU64::new(0),
-            tempo_pending: AtomicBool::new(false),
             meter_num: AtomicU32::new(4),
             meter_den: AtomicU32::new(4),
             meter_pending: AtomicBool::new(false),
+            tempo_map: Mutex::new(None),
+            tempo_map_gen: AtomicU64::new(0),
+            tempo_retired: Mutex::new(None),
         }
     }
 }
@@ -531,6 +536,10 @@ struct Renderer {
     auditions: Auditions,
     /// 真实按住的键：试听到点时若这个键还按着，就不许发 Note Off。
     held: HeldKeys,
+    /// 已经装进 transport 的速度表版本号（避免每块都碰 Mutex）。
+    tempo_gen: u64,
+    /// 刚换下来的旧速度表：等下一块交给 UI 线程释放，绝不在回调里 drop。
+    tempo_retired: Option<Arc<TempoMap>>,
 }
 
 impl Renderer {
@@ -574,12 +583,23 @@ impl Renderer {
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
         }
-        // 播放中改速度/拍号：只改前进速率和节拍器网格，不动播放头、不重载音源。
-        if self.shared.tempo_pending.swap(false, Ordering::AcqRel) {
-            let bpm = self.shared.tempo_milli.load(Ordering::Relaxed) as f64 / 1000.0;
-            if bpm > 0.0 {
-                self.transport.set_tempo(bpm);
-            }
+        // 速度点：换代时换一张表，下一段开头生效；同一块内速度视为常量。
+        // 旧表不在回调里 drop：先交还 UI 线程（`tempo_retired`），由那边释放。
+        if self.tempo_retired.is_some()
+            && let Ok(mut slot) = self.shared.tempo_retired.try_lock()
+            && slot.is_none()
+        {
+            *slot = self.tempo_retired.take();
+        }
+        let tempo_gen = self.shared.tempo_map_gen.load(Ordering::Acquire);
+        if tempo_gen != self.tempo_gen
+            && self.tempo_retired.is_none()
+            && let Ok(slot) = self.shared.tempo_map.try_lock()
+            && let Some(map) = slot.as_ref()
+        {
+            let old = self.transport.replace_tempo_map(Arc::clone(map));
+            self.tempo_retired = Some(old);
+            self.tempo_gen = tempo_gen;
         }
         if self.shared.meter_pending.swap(false, Ordering::AcqRel) {
             let ts = TimeSignature::new(
@@ -989,8 +1009,11 @@ impl Engine {
         }
 
         let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains);
-        let shared = Arc::new(Shared::default());
+        let mut shared = Shared::default();
         shared.playing.store(true, Ordering::Relaxed);
+        shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
+        shared.tempo_map_gen.store(1, Ordering::Relaxed);
+        let shared = Arc::new(shared);
         shared
             .loop_enabled
             .store(project.is_looping(), Ordering::Relaxed);
@@ -1020,6 +1043,8 @@ impl Engine {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         let mut left = vec![0.0f32; frames];
@@ -1093,6 +1118,8 @@ impl Engine {
         let (record_tx, record_rx) = crate::record::channel();
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks, gains);
+        shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
+        shared.tempo_map_gen.store(1, Ordering::Relaxed);
         let shared = Arc::new(shared);
         shared
             .loop_enabled
@@ -1124,6 +1151,8 @@ impl Engine {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         let stream = match sample_format {
@@ -1352,15 +1381,28 @@ impl Engine {
         f32::from_bits(self.shared.limiter_gr_db.load(Ordering::Relaxed))
     }
 
-    /// 播放中改速度：下一音频块起按新 BPM 前进，播放头位置不变、不重载音源。
+    /// 整首改成恒定速度。**只给旧调用方/测试用**：有速度点时请走
+    /// [`Self::set_tempo_map`]，否则后续速度点会被抹掉。
     pub fn set_tempo(&self, bpm: f64) {
         if !bpm.is_finite() || bpm <= 0.0 {
             return;
         }
-        self.shared
-            .tempo_milli
-            .store((bpm * 1000.0).round() as u64, Ordering::Relaxed);
-        self.shared.tempo_pending.store(true, Ordering::Release);
+        self.set_tempo_map(&TempoMap::constant(bpm));
+    }
+
+    /// 换一张速度表（速度点）。走 generation + `try_lock`，音频线程不阻塞、不分配；
+    /// 下一音频块起按新表前进，播放头位置不变。
+    pub fn set_tempo_map(&self, map: &TempoMap) {
+        let Ok(mut slot) = self.shared.tempo_map.lock() else {
+            return;
+        };
+        *slot = Some(Arc::new(map.clone()));
+        self.shared.tempo_map_gen.fetch_add(1, Ordering::Release);
+        drop(slot);
+        // 音频线程换下来的旧表在这里释放（UI 线程，允许 dealloc）。
+        if let Ok(mut retired) = self.shared.tempo_retired.lock() {
+            retired.take();
+        }
     }
 
     /// 播放中改拍号：节拍器从当前位置按新拍号重新对齐拍点。
@@ -1760,6 +1802,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         let mut peak = 0.0f32;
@@ -1816,6 +1860,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         for _ in 0..8 {
@@ -1864,6 +1910,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
         (shared, renderer)
     }
@@ -1956,8 +2004,9 @@ mod tests {
         renderer.render_chunk(MAX_BLOCK);
         let first = shared.pos_milli.load(Ordering::Relaxed) as i64;
 
-        shared.tempo_milli.store(240_000, Ordering::Relaxed);
-        shared.tempo_pending.store(true, Ordering::Relaxed);
+        *shared.tempo_map.lock().expect("测试里没人抢锁") =
+            Some(Arc::new(TempoMap::constant(240.0)));
+        shared.tempo_map_gen.fetch_add(1, Ordering::Relaxed);
         renderer.render_chunk(MAX_BLOCK);
         let second = shared.pos_milli.load(Ordering::Relaxed) as i64;
 
@@ -1970,6 +2019,31 @@ mod tests {
             (second - first - 40_960).abs() <= 2,
             "改速度后一块走了 {} milli-tick",
             second - first
+        );
+    }
+
+    /// 回调里换速度表：旧表不 drop，交给下一块的控制线程回收（review #2）。
+    #[test]
+    fn renderer_hands_the_old_tempo_map_back_to_the_control_thread() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+        let (shared, mut renderer) = click_renderer(&project);
+        *shared.tempo_map.lock().unwrap() = Some(Arc::new(TempoMap::constant(240.0)));
+        shared.tempo_map_gen.fetch_add(1, Ordering::Relaxed);
+
+        renderer.render_chunk(MAX_BLOCK);
+        assert!(
+            renderer.tempo_retired.is_some(),
+            "第一块：旧表应留在 renderer 里，不能在本线程 drop"
+        );
+
+        renderer.render_chunk(MAX_BLOCK);
+        assert!(
+            renderer.tempo_retired.is_none(),
+            "第二块：旧表该交给 UI 线程"
+        );
+        assert!(
+            shared.tempo_retired.lock().unwrap().is_some(),
+            "UI 线程的回收槽应该拿到旧表"
         );
     }
 
@@ -2021,6 +2095,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         live_tx.note_on(None, 60, 100);
@@ -2079,6 +2155,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         renderer.apply_track_state();
@@ -2130,6 +2208,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         renderer.apply_track_state();
@@ -2288,6 +2368,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
 
         let mut peak = 0.0f32;
@@ -2333,6 +2415,8 @@ mod tests {
             peak_r: 0.0,
             auditions: Auditions::default(),
             held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
         };
         renderer.render_chunk(512);
         let peak = renderer.mix_l[..512]

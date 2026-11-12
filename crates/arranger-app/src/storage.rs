@@ -459,7 +459,14 @@ pub struct Settings {
     pub limiter: bool,
     /// 节拍器音量（0..=1）。
     pub metro_gain: f32,
+    /// 音源导入对话框的起始目录（也用来「扫描导入」）。
+    pub instrument_dir: Option<PathBuf>,
+    /// 最近用过的音源（最近的在最前，最多 [`MAX_RECENT_INSTRUMENTS`] 条）。
+    pub recent_instruments: Vec<PathBuf>,
 }
+
+/// 「最近使用」最多记多少条。
+pub const MAX_RECENT_INSTRUMENTS: usize = 12;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -470,6 +477,8 @@ impl Default for Settings {
             master_gain: arranger_audio::DEFAULT_MASTER_GAIN,
             limiter: false,
             metro_gain: DEFAULT_METRO_GAIN,
+            instrument_dir: None,
+            recent_instruments: Vec::new(),
         }
     }
 }
@@ -527,6 +536,31 @@ impl Settings {
             .filter(|gain| gain.is_finite())
             .map(|gain| (gain as f32).clamp(0.0, 1.0))
             .unwrap_or(defaults.metro_gain);
+        let instrument_dir = fields
+            .get("instrument_dir")
+            .and_then(|dir| dir.as_str())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let recent_instruments = fields
+            .get("recent_instruments")
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                let mut recent: Vec<PathBuf> = Vec::new();
+                for item in list {
+                    let Some(path) = item.as_str().map(PathBuf::from) else {
+                        continue;
+                    };
+                    if !recent.contains(&path) {
+                        recent.push(path);
+                    }
+                    if recent.len() >= MAX_RECENT_INSTRUMENTS {
+                        break;
+                    }
+                }
+                recent
+            })
+            .unwrap_or_default();
         Self {
             device,
             buffer_size,
@@ -534,6 +568,8 @@ impl Settings {
             master_gain,
             limiter,
             metro_gain,
+            instrument_dir,
+            recent_instruments,
         }
     }
 
@@ -552,6 +588,12 @@ impl Settings {
             "limiter": self.limiter,
             "sample_rate": self.sample_rate,
             "metro_gain": ((self.metro_gain.clamp(0.0, 1.0) as f64) * 1000.0).round() / 1000.0,
+            "instrument_dir": self.instrument_dir.as_ref().map(|dir| dir.display().to_string()),
+            "recent_instruments": self
+                .recent_instruments
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
         });
         let text = serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?;
         if let Some(dir) = file.parent()
@@ -561,6 +603,14 @@ impl Settings {
                 .map_err(|err| format!("创建目录 {} 失败：{err}", dir.display()))?;
         }
         write_atomic(file, text.as_bytes())
+    }
+
+    /// 记一次「用过这个音源」：去重、放最前、截到 [`MAX_RECENT_INSTRUMENTS`]。
+    pub fn remember_instrument(&mut self, path: &Path) {
+        let path = absolute(path);
+        self.recent_instruments.retain(|old| old != &path);
+        self.recent_instruments.insert(0, path);
+        self.recent_instruments.truncate(MAX_RECENT_INSTRUMENTS);
     }
 }
 
@@ -819,10 +869,40 @@ mod tests {
             buffer_size: Some(256),
             master_gain: 0.65,
             limiter: true,
+            instrument_dir: Some(PathBuf::from("C:/sfz")),
+            recent_instruments: vec![PathBuf::from("C:/sfz/a.sfz"), PathBuf::from("C:/sfz/b.sfz")],
         };
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file), settings);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 「最近使用」：新的在前、重复的挪到最前、超过上限截掉最旧的。
+    #[test]
+    fn recent_instruments_are_moved_to_front_and_capped() {
+        let mut settings = Settings::default();
+        settings.remember_instrument(Path::new("C:/sfz/a.sfz"));
+        settings.remember_instrument(Path::new("C:/sfz/b.sfz"));
+        assert_eq!(
+            settings.recent_instruments,
+            vec![PathBuf::from("C:/sfz/b.sfz"), PathBuf::from("C:/sfz/a.sfz")]
+        );
+
+        // 再用一次 a：挪到最前，不重复。
+        settings.remember_instrument(Path::new("C:/sfz/a.sfz"));
+        assert_eq!(
+            settings.recent_instruments,
+            vec![PathBuf::from("C:/sfz/a.sfz"), PathBuf::from("C:/sfz/b.sfz")]
+        );
+
+        for i in 0..MAX_RECENT_INSTRUMENTS + 3 {
+            settings.remember_instrument(&PathBuf::from(format!("C:/sfz/{i}.sfz")));
+        }
+        assert_eq!(
+            settings.recent_instruments.len(),
+            MAX_RECENT_INSTRUMENTS,
+            "最近使用要截断"
+        );
     }
 
     #[test]

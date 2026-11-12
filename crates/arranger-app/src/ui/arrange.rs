@@ -1,5 +1,7 @@
 //! 编排区（标尺 / 段落 / 和弦 / 轨道 / 片段 / 播放头）和钢琴卷帘。
 
+use std::collections::BTreeSet;
+
 use arranger_core::project as core;
 use arranger_core::time::{PPQ, Tick};
 use eframe::egui::{
@@ -87,6 +89,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let bar_ticks = data::bar_ticks(app.project());
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut split_clip = false;
+    let mut delete_selection = false;
     let mut rename_track: Option<usize> = None;
     let mut delete_track: Option<usize> = None;
     let mut rename_section: Option<usize> = None;
@@ -192,9 +195,56 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let project_length = app.project().length;
     let project_end_x =
         lane_left + data::tick_to_bars(app.project(), project_length) * bar - app.scroll_x;
-    // 轨道空白处只做「单击定位」；平移两个方向都归中键。
+    // 轨道空白处：单击定位；Shift+拖动 = 框选片段（和卷帘同一套手势）。
+    // 平移两个方向都归中键。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
-    let lane_resp = ui.interact(lane_hit, ui.scope_id().with("arrange_lane"), Sense::click());
+    let lane_resp = ui.interact(
+        lane_hit,
+        ui.scope_id().with("arrange_lane"),
+        Sense::click_and_drag(),
+    );
+    if lane_resp.drag_started_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.modifiers.shift)
+        && let Some(pos) = lane_resp.interact_pointer_pos()
+    {
+        // Ctrl+Shift = 并到原选区；普通 Shift+拖 = 从空选区重来。
+        app.clip_marquee_base = if ui.input(|i| i.modifiers.command) {
+            app.clip_selection.clone()
+        } else {
+            BTreeSet::new()
+        };
+        app.clip_selection = app.clip_marquee_base.clone();
+        // 框选是「显式选择」：就算最后一块都没框到，也不能回退成旧的主片段。
+        app.clip_selection_cleared = true;
+        // 起点用按下的位置，不用这一帧的指针位置：跨过拖动阈值才收到 drag_started，
+        // 这时指针已经离开起点了。拿当前位置当起点，快速一拖就会得到一个空矩形。
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        app.clip_marquee = Some((origin, pos));
+        // 框选片段会换主片段：旧音符下标对新片段没有意义，Delete 也不该再删音符。
+        app.clear_note_selection();
+        app.note_draw = None;
+        app.note_drag = None;
+    }
+    let mut finish_marquee = false;
+    // 每帧按「基准选区 + 当前矩形命中的片段」重算：缩小矩形后，
+    // 之前碰到、现在已经在框外的片段必须取消选中。
+    if app.clip_marquee.is_some() {
+        app.clip_selection = app.clip_marquee_base.clone();
+    }
+    if let Some((start, _)) = app.clip_marquee
+        && lane_resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(pos) = lane_resp.interact_pointer_pos()
+    {
+        app.clip_marquee = Some((start, pos));
+    }
+    if let Some((start, _)) = app.clip_marquee
+        && lane_resp.drag_stopped_by(egui::PointerButton::Primary)
+        && let Some(pos) = lane_resp.interact_pointer_pos()
+    {
+        // 松手这一帧的矩形也要参与命中：等片段画完再收尾。
+        app.clip_marquee = Some((start, pos));
+        finish_marquee = true;
+    }
     if lane_resp.clicked()
         && let Some(pointer) = lane_resp.interact_pointer_pos()
     {
@@ -253,12 +303,85 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         pos2(lane_left, ruler.top()),
         pos2(lane_right, ruler.bottom() - LOOP_STRIP_H),
     );
+    #[cfg(test)]
+    crate::ui::probe::record_ruler(ruler_hit);
     let ruler_resp = ui.interact(
         ruler_hit,
         ui.scope_id().with("arrange_ruler"),
         Sense::click_and_drag(),
     );
     pan_or_seek(app, ui, &ruler_resp, lane_left, bar);
+
+    // ---- 速度点：标尺下沿的小竖线；点一下改、右键菜单在任意小节设/删。
+    let tempo_points: Vec<(Tick, f64)> = app.project().tempo.points().collect();
+    for (tick, bpm) in &tempo_points {
+        let bar_pos = data::tick_to_bars(app.project(), *tick);
+        let x = lane_left + bar_pos * bar - scroll;
+        if x < lane_left - 6.0 || x > lane_right + 6.0 {
+            continue;
+        }
+        let bottom = ruler.bottom() - LOOP_STRIP_H;
+        let mark = Rect::from_min_max(pos2(x - 1.5, bottom - 7.0), pos2(x + 1.5, bottom - 1.0));
+        lane_p.rect_filled(mark, CornerRadius::ZERO, ACCENT);
+        let hit = Rect::from_center_size(pos2(x, bottom - 4.0), Vec2::new(11.0, 12.0));
+        let resp = ui.interact(
+            hit,
+            ui.scope_id().with(("tempo_point", tick.0)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            resp.clone().on_hover_text(format!(
+                "{bpm:.1} BPM · 第 {} 小节（点击修改）",
+                app.project().meter.position(*tick).bar + 1
+            ));
+        }
+        if resp.clicked() {
+            let edit_rect =
+                Rect::from_min_size(pos2(x - 30.0, bottom - 28.0), Vec2::new(64.0, 22.0));
+            app.begin_tempo_edit(*tick, edit_rect);
+        }
+    }
+    let mut open_tempo: Option<Tick> = None;
+    let mut delete_tempo: Option<Tick> = None;
+    if ruler_resp.secondary_clicked()
+        && let Some(pos) = ruler_resp.interact_pointer_pos()
+    {
+        let bar_index = ((pos.x - lane_left + app.scroll_x) / bar.max(1.0))
+            .max(0.0)
+            .floor() as i64;
+        app.tempo_menu_bar = Some(bar_index);
+    }
+    egui::Popup::context_menu(&ruler_resp).show(|ui| {
+        let Some(bar_index) = app.tempo_menu_bar else {
+            return;
+        };
+        if !(0..data::project_bars(app.project()) as i64).contains(&bar_index) {
+            return;
+        }
+        let Some(tick) = app.project().meter.bar_start(bar_index) else {
+            return;
+        };
+        ui.label(format!("第 {} 小节", bar_index + 1));
+        if ui.button("在此设置速度…").clicked() {
+            open_tempo = Some(tick);
+            ui.close();
+        }
+        let exists = app.project().tempo.points().any(|(at, _)| at == tick);
+        if tick != Tick::ZERO && exists && ui.button("删除速度点").clicked() {
+            delete_tempo = Some(tick);
+            ui.close();
+        }
+    });
+    if let Some(tick) = open_tempo {
+        let bar_pos = data::tick_to_bars(app.project(), tick);
+        let x = lane_left + bar_pos * bar - scroll;
+        let rect = Rect::from_min_size(pos2(x + 2.0, ruler.top() + 2.0), Vec2::new(64.0, 20.0));
+        app.begin_tempo_edit(tick, rect);
+    }
+    if let Some(tick) = delete_tempo {
+        app.remove_tempo_point(tick);
+    }
 
     // ---- 循环括号 ----
     loop_brace(
@@ -736,6 +859,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 r_hit,
             );
             let recording_clip = app.is_recording_clip(ti, ci);
+            let clip_ref = arranger_core::project::ClipRef {
+                track: tid,
+                clip: clip.id,
+            };
+            // 框选：矩形和整块片段相交就选中（不要求完全包住，和卷帘一致）。
+            if !recording_clip
+                && let Some((a, b)) = app.clip_marquee
+                && Rect::from_two_pos(a, b).intersects(r)
+            {
+                app.clip_selection.insert(clip_ref);
+            }
             let clip_color = if recording_clip { REC } else { tcolor };
             // 被挡住：描边变红加粗。片段停在最后合法位置，不画幻影——
             // 幻影会让人以为「松手就能放那儿」。
@@ -761,18 +895,31 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 });
             }
             if !recording_clip && resp.clicked() {
+                let (command, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                 app.set_selected_track(ti);
-                if app.editor_index() != (ti, ci) {
-                    app.editor_scroll_x = 0.0;
-                    app.editor_pitch_offset = 0.0;
+                if command {
+                    // Ctrl+点击：加/减选。
+                    app.toggle_clip_selection(ti, ci);
+                } else if shift {
+                    app.add_clip_selection(ti, ci);
+                } else {
+                    if app.editor_index() != (ti, ci) {
+                        app.editor_scroll_x = 0.0;
+                        app.editor_pitch_offset = 0.0;
+                    }
+                    app.set_editor_clip(ti, ci);
                 }
-                app.set_editor_clip(ti, ci);
                 app.clear_note_selection();
                 app.note_draw = None;
-                app.status_hint = format!(
-                    "选中片段：{} · {} · 双击打开，Delete 删除，Ctrl+C/V 复制粘贴",
-                    tname, tinstr
-                );
+                let count = app.selected_clip_refs().len();
+                app.status_hint = if count > 1 {
+                    format!("已选中 {count} 个片段 · Delete 删除，Shift+拖空白框选")
+                } else {
+                    format!(
+                        "选中片段：{} · {} · 双击打开，Delete 删除，Ctrl+C/V 复制粘贴",
+                        tname, tinstr
+                    )
+                };
                 ui.ctx().request_repaint();
             }
             if !recording_clip && resp.double_clicked() {
@@ -790,23 +937,38 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             // 右键只负责选中并弹出菜单，不直接删除。
             if !recording_clip && resp.secondary_clicked() {
                 app.set_selected_track(ti);
-                if app.editor_index() != (ti, ci) {
-                    app.editor_scroll_x = 0.0;
-                    app.editor_pitch_offset = 0.0;
+                if app.clip_is_selected(clip_ref) {
+                    // 点在已选中的一块上：保留整组，菜单里的删除作用于全部选中。
+                    app.set_editor_primary(ti, ci);
+                } else {
+                    if app.editor_index() != (ti, ci) {
+                        app.editor_scroll_x = 0.0;
+                        app.editor_pitch_offset = 0.0;
+                    }
+                    app.set_editor_clip(ti, ci);
                 }
-                app.set_editor_clip(ti, ci);
                 app.clear_note_selection();
                 app.note_draw = None;
                 ui.ctx().request_repaint();
             }
             if !recording_clip {
+                let selected_count = app.selected_clip_refs().len();
                 resp.context_menu(|ui| {
                     if ui.button("拆分片段（Ctrl+E）").clicked() {
                         split_clip = true;
                         ui.close();
                     }
-                    if ui.button("删除片段（Delete）").clicked() {
-                        delete_clip = Some((ti, ci));
+                    let delete_label = if selected_count > 1 {
+                        format!("删除选中的 {selected_count} 个片段（Delete）")
+                    } else {
+                        "删除片段（Delete）".to_owned()
+                    };
+                    if ui.button(delete_label).clicked() {
+                        if selected_count > 1 {
+                            delete_selection = true;
+                        } else {
+                            delete_clip = Some((ti, ci));
+                        }
                         ui.close();
                     }
                 });
@@ -895,6 +1057,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 ),
                 egui::StrokeKind::Inside,
             );
+            // 选中态：白描边。多选时每一块都画，眼睛能数出「Drag 这几块是一组」。
+            if !recording_clip && app.clip_is_selected(clip_ref) {
+                lane_p.rect_stroke(
+                    r.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
             lane_p.rect_filled(
                 Rect::from_min_max(pos2(r.left(), r.top()), pos2(r.left() + 3.0, r.bottom())),
                 CornerRadius {
@@ -1222,6 +1393,43 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             // 推子松手提交（没开始过手势时是空操作）。
             app.commit_gesture();
         }
+    }
+
+    // 框选矩形：最后画，盖在所有片段上。
+    if let Some((a, b)) = app.clip_marquee {
+        let rect = Rect::from_two_pos(a, b);
+        lane_p.rect_filled(rect, CornerRadius::ZERO, alpha(ACCENT, 0.10));
+        lane_p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if finish_marquee {
+        app.clip_marquee = None;
+        app.clip_marquee_base.clear();
+        // 数**框选真正碰到的**片段；这里不能用 `selected_clip_refs()`：
+        // 它会把「一块都没框到」回退成当前编辑片段，报成 1 块。
+        let hits: Vec<_> = app
+            .clip_selection
+            .iter()
+            .copied()
+            .filter(|at| app.project().clip(*at).is_some())
+            .collect();
+        let count = hits.len();
+        if let Some(at) = hits.first().copied()
+            && let Some((ti, ci)) = app.project().clip_index(at)
+        {
+            app.set_selected_track(ti);
+            app.set_editor_primary(ti, ci);
+        }
+        app.status_hint = if count == 0 {
+            "框选：没有碰到片段".to_owned()
+        } else {
+            format!("框选：{count} 个片段（Ctrl+点击加减选，Delete 删除）")
+        };
+        ui.ctx().request_repaint();
     }
 
     // 拖着片段这一帧的落位：整段轨道都画完之后才写工程（原因见 `pending_clip_drag`）。
@@ -1633,6 +1841,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         // 片段已经画过了：删完要一帧才看得出变化。
         ui.ctx().request_repaint();
     }
+    if delete_selection {
+        app.delete_selected_clips();
+        ui.ctx().request_repaint();
+    }
     if split_clip {
         // 右键菜单先把这一块选成了编辑目标，所以拆的就是它。
         app.split_editor_clip();
@@ -2021,6 +2233,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let grid_p = p.with_clip_rect(grid);
     let keys_p = p.with_clip_rect(keys);
     let timeline_p = p.with_clip_rect(timeline);
+    // 调性音阶：不为空时，键列给音阶内的键标一条 ACCENT，网格把音阶外的行压暗。
+    // 调性只是「注释」-> 现在开始参与绘制，但仍然不参与调度/音频。
+    let scale_key = core::Key::parse(&app.project().key);
 
     // 时间轴：小节刻度 + 片段范围。拖动它平移卷帘，单击定位播放头。
     timeline_p.rect_filled(timeline, CornerRadius::ZERO, BG1);
@@ -2176,6 +2391,17 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             [pos2(keys.left(), y1), pos2(keys.right(), y1)],
             Stroke::new(1.0, rgba(0x000000, 0.13)),
         );
+        // 音阶内的键：键列最右边一条细 ACCENT。白键/黑键都画在最上层，避免被键块盖住。
+        if scale_key.is_some_and(|key| key.in_scale(pc as u8)) {
+            keys_p.rect_filled(
+                Rect::from_min_max(
+                    pos2(keys.right() - 3.0, y0 + 1.0),
+                    pos2(keys.right() - 1.0, y1 - 1.0),
+                ),
+                CornerRadius::ZERO,
+                alpha(ACCENT, 0.65),
+            );
+        }
         if pc == 0 {
             text(
                 &keys_p,
@@ -2203,6 +2429,14 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 Rect::from_min_max(pos2(grid.left(), y0), pos2(grid.right(), y1)),
                 CornerRadius::ZERO,
                 rgba(0x000000, 0.22),
+            );
+        }
+        // 音阶外的行再压暗一层：白键行也要能一眼看出「这个音不在调里」。
+        if scale_dim(scale_key, pc) {
+            grid_p.rect_filled(
+                Rect::from_min_max(pos2(grid.left(), y0), pos2(grid.right(), y1)),
+                CornerRadius::ZERO,
+                rgba(0x000000, 0.10),
             );
         }
         grid_p.line_segment(
@@ -2686,6 +2920,11 @@ fn pitch_anchor_for_clip(
         hi = hi.max(note.key as i32);
     }
     Some((lo + hi) / 2)
+}
+
+/// 音阶外的行要不要再压暗一层。`None`（没设置调性）= 不压。
+fn scale_dim(key: Option<core::Key>, pitch_class: i32) -> bool {
+    key.is_some_and(|key| !key.in_scale(pitch_class.rem_euclid(12) as u8))
 }
 
 /// 视口中心对应的偏移边界。把偏移限制在“可视音域还能动”的范围内，
@@ -4543,5 +4782,23 @@ mod tests {
             &mut value,
         );
         assert!((value - 90.0).abs() < 1.0, "松手不该把值弹回去：{value}");
+    }
+
+    /// 音阶外的行要压暗；没设置调性时一行都不压。
+    #[test]
+    fn scale_dim_only_touches_rows_outside_the_key() {
+        let c_major = arranger_core::project::Key::new(0, false);
+        assert!(!scale_dim(c_major, 0), "C 在 C 大调里");
+        assert!(!scale_dim(c_major, 4), "E 在 C 大调里");
+        assert!(scale_dim(c_major, 1), "C# 不在 C 大调里");
+        assert!(scale_dim(c_major, 6), "F# 不在 C 大调里");
+        // 跨八度同一个音级。
+        assert!(scale_dim(c_major, 13), "C#5 同样不在");
+
+        let a_minor = arranger_core::project::Key::new(9, true);
+        assert!(!scale_dim(a_minor, 9), "A 在 A 小调里");
+        assert!(!scale_dim(a_minor, 0), "C 在 A 小调里");
+        assert!(scale_dim(a_minor, 8), "G# 不在 A 小调里");
+        assert!(!scale_dim(None, 1), "没设置调性就什么都不压");
     }
 }

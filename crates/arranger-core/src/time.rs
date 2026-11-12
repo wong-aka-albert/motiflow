@@ -255,6 +255,26 @@ impl TempoMap {
         self.reflow_from(1);
     }
 
+    /// 删除一个速度点。`tick 0` 是第一段（整首的起始速度），删不掉。
+    ///
+    /// 返回是否真的删了——UI 靠它决定要不要提示「这里没有速度点」。
+    pub fn remove(&mut self, at: Tick) -> bool {
+        if at == Tick::ZERO {
+            return false;
+        }
+        let Some(index) = self.segs.iter().position(|seg| seg.start == at) else {
+            return false;
+        };
+        self.segs.remove(index);
+        self.reflow_from(1);
+        true
+    }
+
+    /// 所有速度点（含 tick 0），按时间顺序。卷帘/标尺画标记、设置面板列表都用它。
+    pub fn points(&self) -> impl Iterator<Item = (Tick, f64)> + '_ {
+        self.segs.iter().map(|seg| (seg.start, seg.bpm))
+    }
+
     /// 从第 `from` 段开始，逐段重算 `start_sec` 前缀和。
     fn reflow_from(&mut self, from: usize) {
         for i in from..self.segs.len() {
@@ -371,6 +391,49 @@ impl MeterMap {
     pub fn ticks_per_bar_at(&self, t: Tick) -> i64 {
         self.ts_at(t).ticks_per_bar()
     }
+
+    /// 在 `at` 处插入/覆盖拍号变化点，并重排其后各段的 `start_bar`。
+    ///
+    /// `at` 所在的小节会被当作**新段的第 0 小节**：正好落在小节线上时就是正常换拍号；
+    /// 落在小节中间时，前一拍号的那一小节被截断（UI 只在小节线上插，正常不会碰到）。
+    ///
+    /// 后续段保持自己的 `start` tick 不动，`start_bar` 按前一段的拍号向下取整重算：
+    /// 如果它不在新拍号的小节线上，它自己就从新的一小节开始——宁可让小节号连续，
+    /// 也不移动音频事件。
+    pub fn insert(&mut self, at: Tick, ts: TimeSignature) {
+        if !ts.is_valid() {
+            return;
+        }
+        let at = Tick(at.0.max(0));
+        match self.segs.iter().position(|seg| seg.start == at) {
+            Some(index) => self.segs[index].ts = ts,
+            None => {
+                let index = self.seg_index_at(at);
+                let seg = &self.segs[index];
+                let bars = (at.0 - seg.start.0).div_euclid(seg.ts.ticks_per_bar());
+                let start_bar = seg.start_bar + bars;
+                self.segs.insert(
+                    index + 1,
+                    MeterSeg {
+                        start: at,
+                        start_bar,
+                        ts,
+                    },
+                );
+            }
+        }
+        self.reflow_bars_from(1);
+    }
+
+    /// 从第 `from` 段起重排 `start_bar`：每段起点都当作小节线。
+    fn reflow_bars_from(&mut self, from: usize) {
+        for i in from..self.segs.len() {
+            let prev_bar = self.segs[i - 1].ts.ticks_per_bar().max(1);
+            let delta = self.segs[i].start.0 - self.segs[i - 1].start.0;
+            let bars = delta.div_euclid(prev_bar).max(0);
+            self.segs[i].start_bar = self.segs[i - 1].start_bar + bars;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +487,23 @@ mod tests {
         assert_eq!(map.bpm_at(Tick(4 * 3840)), 60.0);
     }
 
+    /// 速度点：`points` 按时间列出；删掉中间的点后前缀秒数要重算；tick 0 删不掉。
+    #[test]
+    fn tempo_points_roundtrip_and_remove() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(4 * 3840), 60.0);
+        assert_eq!(
+            map.points().collect::<Vec<_>>(),
+            vec![(Tick::ZERO, 120.0), (Tick(4 * 3840), 60.0)]
+        );
+        assert!(!map.remove(Tick::ZERO), "第一段是整首起始速度，不能删");
+        assert!(map.remove(Tick(4 * 3840)));
+        assert_eq!(map.points().collect::<Vec<_>>(), vec![(Tick::ZERO, 120.0)]);
+        // 删掉之后回到 120：第 5 小节 4 秒整。
+        assert!((map.tick_to_sec(Tick(4 * 3840)) - 8.0).abs() < 1e-9);
+        assert!(!map.remove(Tick(4 * 3840)), "已经没有了");
+    }
+
     #[test]
     fn meter_positioning() {
         let map = MeterMap::constant(TimeSignature::new(4, 4));
@@ -451,6 +531,63 @@ mod tests {
                 tick: 120
             }
         );
+    }
+
+    /// 在 4/4 的第 5 小节线上插 3/4：前 4 小节不变，后面的小节号跟着连续。
+    #[test]
+    fn meter_insert_renumbers_following_bars() {
+        let bar4 = 4 * 3840;
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        map.insert(Tick(bar4), TimeSignature::new(3, 4));
+        assert!(map.is_valid());
+        assert_eq!(map.ts_at(Tick(bar4)), TimeSignature::new(3, 4));
+        assert_eq!(map.position(Tick(bar4)).bar, 4, "第 5 小节换拍号");
+        assert_eq!(map.ticks_per_bar_at(Tick(bar4)), 3 * 960);
+        // 3/4 的第 2 小节从 bar4 + 3 拍开始。
+        assert_eq!(map.bar_start(5), Some(Tick(bar4 + 3 * 960)));
+        assert_eq!(map.position(Tick(bar4 + 3 * 960)).bar, 5);
+        // 变化点之前完全不受影响。
+        assert_eq!(map.position(Tick(bar4 - 1)).bar, 3);
+        assert_eq!(map.ticks_per_bar_at(Tick::ZERO), 3840);
+    }
+
+    /// 后面已经有别的拍号段时，插入点会把它的小节号重排，但不动它的 tick。
+    #[test]
+    fn meter_insert_keeps_later_segments_in_place() {
+        let bar4 = 4 * 3840;
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        map.insert(Tick(bar4), TimeSignature::new(3, 4));
+        let back_to_4 = bar4 + 2 * 3 * 960;
+        map.insert(Tick(back_to_4), TimeSignature::new(4, 4));
+        assert!(map.is_valid());
+        // 3/4 从第 5 小节（0 起 4）开始，占两小节 → 回到 4/4 是第 7 小节（0 起 6）。
+        assert_eq!(map.position(Tick(back_to_4)).bar, 6);
+        assert_eq!(map.bar_start(6), Some(Tick(back_to_4)));
+        assert_eq!(map.ts_at(Tick(back_to_4 + 1)), TimeSignature::new(4, 4));
+
+        // 在 4/4 段里再插一个 6/8：它只影响自己之后的小节号。
+        let six_eight_at = back_to_4 + 3840;
+        map.insert(Tick(six_eight_at), TimeSignature::new(6, 8));
+        assert_eq!(map.position(Tick(six_eight_at)).bar, 7);
+        assert_eq!(map.ts_at(Tick(six_eight_at)), TimeSignature::new(6, 8));
+        assert_eq!(
+            map.bar_start(8),
+            Some(Tick(six_eight_at + 6 * 480)),
+            "6/8 的一小节是 6 个八分音符"
+        );
+    }
+
+    /// 同一 tick 重复插入 = 覆盖；非法拍号直接忽略。
+    #[test]
+    fn meter_insert_overwrites_and_rejects_junk() {
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        map.insert(Tick(3840), TimeSignature::new(3, 4));
+        map.insert(Tick(3840), TimeSignature::new(5, 4));
+        assert_eq!(map.ts_at(Tick(3840)), TimeSignature::new(5, 4));
+        assert_eq!(map.position(Tick(3840)).bar, 1);
+        let before = map.clone();
+        map.insert(Tick(7680), TimeSignature::new(0, 4));
+        assert_eq!(map, before, "非法拍号不该改动表");
     }
 
     #[test]

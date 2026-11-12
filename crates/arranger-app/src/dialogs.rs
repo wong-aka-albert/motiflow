@@ -42,8 +42,10 @@ pub fn pick_save_path(name: &str) -> Option<PathBuf> {
 }
 
 /// 选一个 `.sfz` 导入。
-pub fn pick_instrument() -> Option<PathBuf> {
-    let dir = default_instrument_dir();
+///
+/// `start` 是设置里存的「音源目录」；它不存在/没设置时退回随程序自带的音色目录。
+pub fn pick_instrument(start: Option<&Path>) -> Option<PathBuf> {
+    let dir = instrument_start_dir(start);
     rfd::FileDialog::new()
         .set_title("导入音源（.sfz）")
         .set_directory(dir)
@@ -52,17 +54,46 @@ pub fn pick_instrument() -> Option<PathBuf> {
 }
 
 /// 选一个目录，把里面的 `.sfz` 全部导入。
-pub fn pick_instrument_dir() -> Option<PathBuf> {
+pub fn pick_instrument_dir(start: Option<&Path>) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("导入音源目录")
-        .set_directory(default_instrument_dir())
+        .set_directory(instrument_start_dir(start))
         .pick_folder()
 }
 
-/// 音源对话框的起始目录：上次导入的位置，否则随程序自带的音色目录。
-fn default_instrument_dir() -> PathBuf {
-    crate::demo::default_pad_sfz_path()
-        .parent()
+/// 音源对话框的起始目录：设置里的目录优先，否则随程序自带的音色目录。
+///
+/// 目录可能被用户删了/挪了，`is_dir()` 挡一下，别让对话框开在一个不存在的路径上。
+fn instrument_start_dir(start: Option<&Path>) -> PathBuf {
+    start
+        .filter(|dir| dir.is_dir())
         .map(Path::to_path_buf)
-        .unwrap_or_else(storage::default_dir)
+        .unwrap_or_else(|| {
+            crate::demo::default_pad_sfz_path()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(storage::default_dir)
+        })
+}
+
+/// 在系统文件管理器里选中这个文件。
+///
+/// Windows 用 `explorer /select,<path>`；其它平台打开它所在的目录。
+/// 只负责拉起进程，不等它退出——用户可能要在里面翻很久。
+pub fn reveal_in_file_manager(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .is_ok()
+    }
 }

@@ -9,7 +9,7 @@ use arranger_core::project as core;
 use arranger_core::time::{PPQ, Tick, TimeSignature};
 use eframe::egui::Color32;
 
-use super::theme::{ACCENT, BLUE, GREEN, PURPLE};
+use super::theme::{ACCENT, BLUE, CYAN, GREEN, PINK, PURPLE, RED, YELLOW};
 
 // ---------------------------------------------------------------- 换算 / 显示
 
@@ -300,6 +300,44 @@ fn lead_notes() -> Vec<core::Note> {
         note(72, 5.0, 0.9, 94),
         note(76, 6.0, 1.8, 104),
     ]
+}
+
+/// 新轨道的候选颜色。前 16 条轨能拿到互不重复的颜色，之后才循环。
+///
+/// 前 8 支来自 `theme`，后 8 支是为了让「多轨工程」也有足够的区分度：
+/// 4×4 的调色板刚好铺满，不会出现两条相近的蓝挤在一起。
+pub const TRACK_COLORS: [Color32; 16] = [
+    ACCENT,
+    BLUE,
+    PURPLE,
+    GREEN,
+    PINK,
+    YELLOW,
+    CYAN,
+    RED,
+    Color32::from_rgb(0x9b, 0xcf, 0x5a), // 青柠
+    Color32::from_rgb(0x3f, 0xb6, 0xa8), // 青绿
+    Color32::from_rgb(0x7a, 0x7a, 0xe0), // 靛蓝
+    Color32::from_rgb(0xd9, 0x6a, 0xc8), // 品红
+    Color32::from_rgb(0xf0, 0x7a, 0x5a), // 珊瑚
+    Color32::from_rgb(0xc9, 0xa8, 0x7c), // 沙色
+    Color32::from_rgb(0x6f, 0xb6, 0xe8), // 天蓝
+    Color32::from_rgb(0x8e, 0x9c, 0xb8), // 灰蓝
+];
+
+/// 给新轨挑颜色：优先用工程里还没出现过的颜色；全用过了就按轨道数循环。
+///
+/// 只比较 `Track::color` 的数值，不知道「哪种颜色更好看」——调色板本身就是设计稿的
+/// 那几支颜色，顺序已经按对比度排过。
+pub fn next_track_color(project: &core::Project) -> Color32 {
+    TRACK_COLORS
+        .iter()
+        .copied()
+        .find(|color| {
+            let value = color_u32(*color);
+            project.tracks.iter().all(|track| track.color != value)
+        })
+        .unwrap_or_else(|| TRACK_COLORS[project.tracks.len() % TRACK_COLORS.len()])
 }
 
 /// 设计稿里的 4 轨 / 8 小节演示工程。`pad_sfz` 存在时才给 Pad 接真实音色。

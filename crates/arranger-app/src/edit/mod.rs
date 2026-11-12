@@ -135,6 +135,10 @@ pub enum TrackChange {
     ArmedChanged {
         id: TrackId,
     },
+    /// 轨道颜色变了。只影响显示和存盘，音频侧不重建。
+    ColorChanged {
+        id: TrackId,
+    },
     /// 换了 `Vec` 里的位置。ID 不变、内容不变，但混音顺序变了，
     /// 所以音频侧要按新顺序重排调度表。
     Reordered {

@@ -343,13 +343,20 @@ fn menu_popup(
 
 /// 编辑菜单：撤销/重做 + 片段剪贴板。走的是和快捷键同一套 `App` 方法。
 fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
+    // 多选时菜单文案跟着变：删除入口和 Delete 键走同一个 App 方法。
+    let selected_clips = app.selected_clip_refs().len();
+    let delete_label = if selected_clips > 1 {
+        "删除选中的片段"
+    } else {
+        "删除片段"
+    };
     let items = [
         MenuItem::row("撤销", "Ctrl+Z").enabled_if(app.session.can_undo()),
         MenuItem::row("重做", "Ctrl+Y").enabled_if(app.session.can_redo()),
         MenuItem::row("复制片段", "Ctrl+C").after_sep(),
         MenuItem::row("粘贴片段", "Ctrl+V").enabled_if(app.clip_clipboard.is_some()),
         MenuItem::row("再制片段", "Ctrl+D"),
-        MenuItem::row("删除片段", "Delete"),
+        MenuItem::row(delete_label, "Delete"),
         MenuItem::row("拆分片段", "Ctrl+E").enabled_if(app.editor_clip().is_some()),
         // 音符剪贴板和片段剪贴板是两回事：卷帘里有选中音符时 Ctrl+C/V 走这两个。
         MenuItem::row("复制音符", "Ctrl+C")
@@ -377,8 +384,7 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             app.duplicate_clip();
         }
         5 => {
-            let (track, clip) = app.editor_index();
-            app.delete_clip_at(track, clip);
+            app.delete_selected_clips();
         }
         6 => {
             app.split_editor_clip();

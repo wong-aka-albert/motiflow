@@ -19,6 +19,21 @@ pub fn rename_track(p: &mut Project, id: TrackId, name: &str) -> Result<ChangeSe
     })
 }
 
+/// 改轨道颜色。只影响显示和存盘，音频侧不需要同步。
+pub fn set_track_color(p: &mut Project, id: TrackId, color: u32) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.color == color {
+        return Ok(ChangeSet::default());
+    }
+    track.color = color;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::ColorChanged { id }],
+        ..Default::default()
+    })
+}
+
 /// 换一条轨的音源。换成同一个就是空改动。
 pub fn set_instrument(
     p: &mut Project,
@@ -191,6 +206,22 @@ mod tests {
             EditError::TrackMissing(TrackId(9))
         );
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn set_track_color_changes_the_value_and_noops_on_same() {
+        let mut project = project_with(TrackId(1), &[]);
+        let changes = set_track_color(&mut project, TrackId(1), 0x12_34_56).unwrap();
+        assert_eq!(
+            changes.tracks,
+            vec![TrackChange::ColorChanged { id: TrackId(1) }]
+        );
+        assert_eq!(project.track(TrackId(1)).unwrap().color, 0x12_34_56);
+        assert!(
+            set_track_color(&mut project, TrackId(1), 0x12_34_56)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

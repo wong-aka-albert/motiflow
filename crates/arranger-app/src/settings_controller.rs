@@ -78,6 +78,16 @@ impl SettingsController {
         self.values.metro_gain
     }
 
+    /// 音源导入对话框的起始目录（也用于「扫描导入」）。
+    pub fn instrument_dir(&self) -> Option<&std::path::Path> {
+        self.values.instrument_dir.as_deref()
+    }
+
+    /// 最近用过的音源，最近的在前。
+    pub fn recent_instruments(&self) -> &[std::path::PathBuf] {
+        &self.values.recent_instruments
+    }
+
     // ------------------------------------------------------------ 写
 
     /// 主输出推子的拖动目标。界限与夹取在 [`Self::set_master_gain`]。
@@ -115,6 +125,16 @@ impl SettingsController {
 
     pub fn set_metro_gain(&mut self, gain: f32) {
         self.values.metro_gain = gain.clamp(0.0, 1.0);
+    }
+
+    /// 设置音源导入的起始目录。传 `None` 清除。
+    pub fn set_instrument_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.values.instrument_dir = dir.map(|dir| storage::absolute(&dir));
+    }
+
+    /// 记一次「用过这个音源」。
+    pub fn remember_instrument(&mut self, path: &std::path::Path) {
+        self.values.remember_instrument(path);
     }
 
     /// 把非工程参数重新下发给引擎（启动、重启、换引擎、切设备之后都要来一次）。

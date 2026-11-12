@@ -227,6 +227,20 @@ impl Key {
         )
     }
 
+    /// 这个 MIDI 音高在不在调内音阶里（自然大调 / 自然小调）。
+    ///
+    /// 卷帘用它给行上色。只认自然小调：和声/旋律小调需要额外状态，MVP 不做。
+    pub fn in_scale(&self, pitch: u8) -> bool {
+        const MAJOR: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
+        const MINOR: [u8; 7] = [0, 2, 3, 5, 7, 8, 10];
+        let steps = if self.minor { &MINOR } else { &MAJOR };
+        let pc = i32::from(pitch % 12);
+        let root = i32::from(self.root);
+        steps
+            .iter()
+            .any(|step| (root + i32::from(*step)).rem_euclid(12) == pc)
+    }
+
     /// 解析工程里存的显示文本（`"A 小调"`）。空串/未设置/无法识别都返回 `None`。
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
@@ -904,6 +918,27 @@ mod tests {
             assert_eq!(Key::parse(text), None, "{text:?} 不该被解析成调性");
         }
         assert_eq!(Key::new(12, false), None);
+    }
+
+    /// 音阶：C 大调 / A 小调各钉一遍，跨八度同一个音级。
+    #[test]
+    fn key_knows_which_pitches_are_in_scale() {
+        let c_major = Key::new(0, false).unwrap();
+        for pitch in [0u8, 2, 4, 5, 7, 9, 11, 12, 14, 60, 64, 71, 120] {
+            assert!(c_major.in_scale(pitch), "C 大调里 {pitch} 该在音阶内");
+        }
+        for pitch in [1u8, 3, 6, 8, 10, 13, 61, 66, 70, 121] {
+            assert!(!c_major.in_scale(pitch), "C 大调里 {pitch} 不该在音阶内");
+        }
+
+        // A 小调（自然小调）：A B C D E F G。
+        let a_minor = Key::new(9, true).unwrap();
+        for pitch in [9u8, 11, 0, 2, 4, 5, 7, 57, 60, 64, 67, 71] {
+            assert!(a_minor.in_scale(pitch), "A 小调里 {pitch} 该在音阶内");
+        }
+        for pitch in [8u8, 10, 1, 3, 6, 58, 61, 63] {
+            assert!(!a_minor.in_scale(pitch), "A 小调里 {pitch} 不该在音阶内");
+        }
     }
 
     fn project_with_clip(start_bars: i64, len_bars: i64) -> Project {

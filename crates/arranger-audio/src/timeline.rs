@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use arranger_core::schedule::TimedEvent;
-use arranger_core::time::{PPQ, Tick};
+use arranger_core::time::{PPQ, TempoMap, Tick};
 
 /// 一个不会跨循环边界的渲染段。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +38,9 @@ pub struct Transport {
     ticks_per_sample: f64,
     /// 建 transport 时的采样率。播放中改速度要按它重算 `ticks_per_sample`。
     sample_rate: u32,
+    /// 速度表副本。每段开头按 `bpm_at(当前 tick)` 重算前进速率，
+    /// 所以一「块」（512 frame ≈ 10.7ms）内的速度视为常量。
+    tempo: Arc<TempoMap>,
 }
 
 impl Transport {
@@ -54,6 +57,7 @@ impl Transport {
             Some((a, b)) if b > a => (a.0.max(0) as f64, b.0.max(0) as f64, true),
             _ => (0.0, project_end, false),
         };
+        let bpm = bpm.max(1.0);
         let mut transport = Self {
             tick: s,
             loop_start,
@@ -61,19 +65,46 @@ impl Transport {
             project_end,
             has_loop,
             looping: has_loop,
-            ticks_per_sample: bpm.max(1.0) / 60.0 * PPQ as f64 / sample_rate.max(1) as f64,
+            ticks_per_sample: bpm / 60.0 * PPQ as f64 / sample_rate.max(1) as f64,
             sample_rate: sample_rate.max(1),
+            tempo: Arc::new(TempoMap::constant(bpm)),
         };
         transport.seek(start);
         transport
     }
 
-    /// 播放中改速度。播放头位置不动，只改前进速率：
-    /// 下一段起按新的 BPM 走（音频线程在块边界调用）。
+    /// 整首改成恒定速度。播放头位置不动，只改前进速率。
+    ///
+    /// **不要在音频回调里调用**：这里会 `Arc::new(TempoMap::constant(..))`。
+    /// 回调里的换表入口是 [`Self::replace_tempo_map`]，表由 UI 线程预分配。
     pub fn set_tempo(&mut self, bpm: f64) {
         if !bpm.is_finite() || bpm <= 0.0 {
             return;
         }
+        self.tempo = Arc::new(TempoMap::constant(bpm));
+        self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
+    }
+
+    /// 换一张速度表，**返回被换下来的旧表**。
+    ///
+    /// 调用方（音频线程）必须接住返回值交给控制线程释放：`TempoMap` 里有 `Vec`，
+    /// 如果在回调里 drop 最后一个引用，就会在实时线程 dealloc。
+    pub fn replace_tempo_map(&mut self, map: Arc<TempoMap>) -> Arc<TempoMap> {
+        let old = std::mem::replace(&mut self.tempo, map);
+        self.refresh_tempo();
+        old
+    }
+
+    /// 非实时入口：换表并丢弃旧表。测试/控制线程用；音频回调用
+    /// [`Self::replace_tempo_map`] 接住旧表。
+    pub fn set_tempo_map(&mut self, map: Arc<TempoMap>) {
+        drop(self.replace_tempo_map(map));
+    }
+
+    /// 按当前 tick 的速度重算「每样本多少 tick」。
+    fn refresh_tempo(&mut self) {
+        let tick = Tick(self.tick.max(0.0).round() as i64);
+        let bpm = self.tempo.bpm_at(tick).max(1.0);
         self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
     }
 
@@ -179,6 +210,7 @@ impl Transport {
         }
 
         let start = self.tick;
+        self.refresh_tempo();
         let end_tick = self.end_tick();
         let to_end = (end_tick - start).max(0.0) / self.ticks_per_sample;
         let frames_to_end = (to_end.ceil() as u32).max(1);
@@ -337,6 +369,32 @@ mod tests {
         t.set_tempo(0.0);
         t.set_tempo(-60.0);
         assert_eq!(t.ticks_per_sample(), before);
+    }
+
+    /// 速度点：块边界按当前 tick 的速度重算前进速率，播放头不动。
+    #[test]
+    fn tempo_map_takes_effect_at_the_next_segment() {
+        let mut t = Transport::new(Tick(0), None, Tick(10_000), 120.0, 48_000);
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(480), 60.0);
+        t.set_tempo_map(Arc::new(map));
+
+        // 变化点之前是 120 BPM。
+        t.seek(Tick(400));
+        let seg = segment(&mut t, 8);
+        assert_eq!(seg.start_tick, 400.0);
+        let fast = t.ticks_per_sample();
+        assert!((fast - 0.04).abs() < 1e-12, "120 BPM 时每样本 0.04 tick");
+
+        // 越过变化点：下一段按 60 BPM 走，速度正好减半，位置不被重置。
+        t.seek(Tick(480));
+        segment(&mut t, 8);
+        let slow = t.ticks_per_sample();
+        assert!(
+            (slow - fast / 2.0).abs() < 1e-12,
+            "60 BPM 时每样本前进的 tick 应该减半"
+        );
+        assert!(t.tick_f64() > 480.0);
     }
 
     #[test]
