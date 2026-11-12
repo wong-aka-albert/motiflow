@@ -13,21 +13,21 @@
 
 - UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
 - 音源路线已确定：**sfizz + SFZ**，走 sfizz 原生 C API，不做 VST3 宿主。
-- `crates/arranger-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
-- `crates/arranger-audio` 已是多轨引擎：块调度、每轨 SFZ 音源、混音
+- `crates/motiflow-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
+- `crates/motiflow-audio` 已是多轨引擎：块调度、每轨 SFZ 音源、混音
   （volume/gain/pan/mute/solo）、transport、节拍器、设备选择、`render_offline()`。
   **内置合成器已删除**：轨道没挂 SFZ 就是不发声（`Instrument::Unloaded`）。
-- `crates/arranger-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
+- `crates/motiflow-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
 - `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
 - portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
 - 主 UI 的播放/暂停/停止/回开头/跳结尾/循环/节拍器已接音频引擎；轨道头
   M/S 也接实时 mute/solo。UI 的 Pad 用 `assets/pads/warm_pad/` 的 SFZ，
-  headless demo 用 Headroom。UI 工程直接用 `arranger_core::project::Project`，
+  headless demo 用 Headroom。UI 工程直接用 `motiflow_core::project::Project`，
   不再维护第二套绘制结构。
-- M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `arranger-audio::live`
+- M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `motiflow-audio::live`
   无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
   基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
-- 工程存盘已接：`.arranger` JSON、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
+- 工程存盘已接：`.motiflow` JSON、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
 - 轨道可增删改名；检查器音量/声像可拖。
 - **增益是音源的属性**（`instruments.json` 里每条一个 `gain_db`，±36 dB）：
   只存这一处，**工程文件里没有增益字段**（`Track` 没有 `gain`）。
@@ -40,8 +40,8 @@
   `assign_instrument` → `after_edit` → `flush_audio` → `AudioController::open`）；
   首次启动自动登记随程序自带的 `assets/pads/warm_pad/`。新轨道默认不带音源。
 - 设置面板（左下角齿轮）：输出设备、缓冲、采样率、主输出、节拍器音量、MIDI 输入、
-  限幅器；存在 `%APPDATA%/arranger/settings.json`（设备存名字不存下标，找不到回落系统默认）。
-- 主总线：`Engine::set_master_gain` + 可选限幅（`arranger-audio/src/limiter.rs`，
+  限幅器；存在 `%APPDATA%/motiflow/settings.json`（设备存名字不存下标，找不到回落系统默认）。
+- 主总线：`Engine::set_master_gain` + 可选限幅（`motiflow-audio/src/limiter.rs`，
   无 look-ahead）；状态栏常驻主输出推子和 GR 读数。
 - 顶栏 BPM 可就地输入；拍号（分子 1–32 + 分母 1/2/4/8/16/32）与
   调性（12 根音 × 大小调，`core::project::Key`）是弹层选择。
@@ -58,14 +58,14 @@
 
 | crate | 职责 | 硬约束 |
 |---|---|---|
-| `arranger-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
-| `arranger-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
-| `arranger-audio` | cpal、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
-| `arranger-app` | egui UI、Session、工程文件、MIDI 管理（`midir`） | 不直接碰音频线程内部状态，只发命令/读原子量 |
+| `motiflow-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
+| `motiflow-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
+| `motiflow-audio` | cpal、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
+| `motiflow-app` | egui UI、Session、工程文件、MIDI 管理（`midir`） | 不直接碰音频线程内部状态，只发命令/读原子量 |
 
 - 工程数据里的位置一律用 `Tick`（`PPQ = 960`），**不要把 `f64` 秒写进工程**。
-- `arranger-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。
-- 不要让 `arranger-app` 依赖 `cpal`/`sfizz` 的内部类型；通过 `arranger-audio` 的 API 交互。
+- `motiflow-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。
+- 不要让 `motiflow-app` 依赖 `cpal`/`sfizz` 的内部类型；通过 `motiflow-audio` 的 API 交互。
 
 ## 2. 实时音频规则
 
@@ -81,13 +81,13 @@
 
 ## 3. sfizz 使用规则
 
-- 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `arranger.exe` 同目录，或设置 `ARRANGER_SFIZZ_DLL`。
-- UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `ARRANGER_PAD_SFZ` 覆盖；
-  headless 默认钢琴音色用 `ARRANGER_SFZ` 覆盖。
+- 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `motiflow.exe` 同目录，或设置 `MOTIFLOW_SFIZZ_DLL`。
+- UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `MOTIFLOW_PAD_SFZ` 覆盖；
+  headless 默认钢琴音色用 `MOTIFLOW_SFZ` 覆盖。
 - 音源必须**先导入**才进列表：导入只登记路径，不复制采样；登记表在
-  `%APPDATA%/arranger/instruments.json`（`ARRANGER_CONFIG_DIR` 可覆盖）。
+  `%APPDATA%/motiflow/instruments.json`（`MOTIFLOW_CONFIG_DIR` 可覆盖）。
   导入目录时递归最多 4 层、跳过 `Samples/`、最多 1000 个，不要在 UI 线程扫全盘。
-  排查用 `arranger --list-patches`。
+  排查用 `motiflow --list-patches`。
 - **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
 - 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
 - 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。
@@ -115,7 +115,7 @@
   `commit_gesture` / `cancel_gesture`），`push_undo` 已清零；引擎创建收口到
   `AudioController::open`，UI 不再自己建引擎；音频快照私有（`snapshot()`），
   应用级设置走 `SettingsController`。这三条由
-  `crates/arranger-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
+  `crates/motiflow-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
   不要在绘制函数里直接改工程，也不要在手势里做一次性编辑（会被 debug 断言挡住）。
 - **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销。
   不要每帧压栈，也不要每帧克隆整份 `Project`（`Project` 里全是嵌套 `Vec`/`String`）。
@@ -131,8 +131,8 @@
 
 ## 5. 依赖与许可
 
-- `arranger-core` 默认零第三方；新增依赖先说明理由。
-- 音频只允许 `cpal` + `arranger-sfizz`；UI 只允许 `eframe`/`egui` + `midir`
+- `motiflow-core` 默认零第三方；新增依赖先说明理由。
+- 音频只允许 `cpal` + `motiflow-sfizz`；UI 只允许 `eframe`/`egui` + `midir`
   （及必要的小工具）。
 - 不要为 MVP 引入 VST3 宿主、Kontakt、插件扫描器；以后作为可选模块。
 - `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
@@ -154,8 +154,8 @@
    新增警告要修；已有历史警告不要扩大。
 5. 涉及音频改动时，额外跑：
    ```bash
-   cargo run -p arranger-app -- --offline --seconds 2
-   cargo run -p arranger-app -- --headless --device 1 --seconds 5
+   cargo run -p motiflow-app -- --offline --seconds 2
+   cargo run -p motiflow-app -- --headless --device 1 --seconds 5
    ```
    `--offline` 不打开声卡，必须有非零 peak/rms；`--headless` 才验证真实设备。
    记录输出/峰值/声部数；不要在没验证的情况下说“能响”。
@@ -167,7 +167,7 @@
 - Rust edition 2024；先 `cargo fmt`。
 - 注释/文档/提交信息用中文；标识符用英文。
 - 错误用 `Result` + 明确上下文；音频/UI 路径不要 `unwrap()`。
-- 纯函数优先放 `arranger-core` 并写单测；音频/设备相关测试要能在无设备环境跳过。
+- 纯函数优先放 `motiflow-core` 并写单测；音频/设备相关测试要能在无设备环境跳过。
 - 不要为了“看起来完整”写占位实现；占位必须显式标记并登记到 devlog/计划。
 
 ## 8. Git
@@ -200,7 +200,7 @@
 | 笔记本扬声器 endpoint 打不开 | 记录错误码，提示用户换输出/检查驱动，不要静默 |
 | cpal 0.18 `config` 按值传 | 见 `engine.rs` |
 | eframe 0.37 `App::ui` / `Panel` API | 不要照旧教程写 `update(ctx)` |
-| sfizz 测试找不到 DLL | `cargo test` 会跳过；设置 `ARRANGER_SFIZZ_DLL` 或放到 `vendor/sfizz/bin` |
+| sfizz 测试找不到 DLL | `cargo test` 会跳过；设置 `MOTIFLOW_SFIZZ_DLL` 或放到 `vendor/sfizz/bin` |
 | portable Kontakt VST2 静音 | 已验证，不再投入；Kontakt VST3 以后可选 |
 | 大钢琴库加载慢/占内存 | 先测 4 轨；必要时做共享/流式优化，不要盲目加实例 |
 | `then_some` 在哨兵值上立即求值 | `decode_track_id(0)` 曾因此下溢 panic；用 `then(|| ...)` |

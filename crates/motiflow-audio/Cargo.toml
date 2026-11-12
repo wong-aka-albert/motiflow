@@ -1,0 +1,10 @@
+[package]
+name = "motiflow-audio"
+version.workspace = true
+edition.workspace = true
+description = "实时音频引擎：cpal 输出 + 块调度 + 多轨 sfizz 混音。"
+
+[dependencies]
+motiflow-core.workspace = true
+motiflow-sfizz.workspace = true
+cpal = "0.18.2"

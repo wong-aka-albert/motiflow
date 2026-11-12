@@ -24,7 +24,7 @@ pub struct HostWindow {
 
 impl HostWindow {
     pub fn create(title: &str, client_w: i32, client_h: i32) -> Result<Self> {
-        let class = wide("arranger_kontakt_spike");
+        let class = wide("motiflow_kontakt_spike");
         let title = wide(title);
         let instance = unsafe { GetModuleHandleW(null()) } as HINSTANCE;
 

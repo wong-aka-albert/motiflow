@@ -1,0 +1,540 @@
+//! 音频线程的块调度：把 tick 位置切成不跨循环边界的渲染块。
+//!
+//! 这里不碰 cpal，也不碰 sfizz，纯计算，因此可以在没有声卡的环境里单测。
+//! 关键约束：
+//! - 一个 [`Segment`] 不会跨过循环终点；
+//! - 循环回绕时由调用方 `all_sound_off()` 并重置事件游标；
+//! - 事件偏移以“当前 segment 的第几个 frame”表示，直接喂给 sfizz。
+
+use std::sync::Arc;
+
+use motiflow_core::schedule::TimedEvent;
+use motiflow_core::time::{PPQ, TempoMap, Tick};
+
+/// 一个不会跨循环边界的渲染段。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    /// 段起点，单位 tick（浮点）。
+    pub start_tick: f64,
+    /// 这段有多少 frame。
+    pub frames: u32,
+    /// 这段在循环终点结束，调用方需要回绕。
+    pub wraps: bool,
+    /// 非循环播放到了工程终点，调用方应停止。
+    pub finished: bool,
+}
+
+/// 播放头。只在音频线程里推进；UI 只能读发布出去的原子量。
+#[derive(Clone, Debug)]
+pub struct Transport {
+    tick: f64,
+    loop_start: f64,
+    loop_end: f64,
+    project_end: f64,
+    /// 工程里是否定义了有效循环区间。
+    has_loop: bool,
+    /// 当前是否启用循环。关闭后播放到 `project_end`。
+    looping: bool,
+    ticks_per_sample: f64,
+    /// 建 transport 时的采样率。播放中改速度要按它重算 `ticks_per_sample`。
+    sample_rate: u32,
+    /// 速度表副本。每段开头按 `bpm_at(当前 tick)` 重算前进速率，
+    /// 所以一「块」（512 frame ≈ 10.7ms）内的速度视为常量。
+    tempo: Arc<TempoMap>,
+}
+
+impl Transport {
+    pub fn new(
+        start: Tick,
+        loop_range: Option<(Tick, Tick)>,
+        project_end: Tick,
+        bpm: f64,
+        sample_rate: u32,
+    ) -> Self {
+        let s = start.0.max(0) as f64;
+        let project_end = project_end.0.max(1) as f64;
+        let (loop_start, loop_end, has_loop) = match loop_range {
+            Some((a, b)) if b > a => (a.0.max(0) as f64, b.0.max(0) as f64, true),
+            _ => (0.0, project_end, false),
+        };
+        let bpm = bpm.max(1.0);
+        let mut transport = Self {
+            tick: s,
+            loop_start,
+            loop_end,
+            project_end,
+            has_loop,
+            looping: has_loop,
+            ticks_per_sample: bpm / 60.0 * PPQ as f64 / sample_rate.max(1) as f64,
+            sample_rate: sample_rate.max(1),
+            tempo: Arc::new(TempoMap::constant(bpm)),
+        };
+        transport.seek(start);
+        transport
+    }
+
+    /// 整首改成恒定速度。播放头位置不动，只改前进速率。
+    ///
+    /// **不要在音频回调里调用**：这里会 `Arc::new(TempoMap::constant(..))`。
+    /// 回调里的换表入口是 [`Self::replace_tempo_map`]，表由 UI 线程预分配。
+    pub fn set_tempo(&mut self, bpm: f64) {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
+        self.tempo = Arc::new(TempoMap::constant(bpm));
+        self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
+    }
+
+    /// 换一张速度表，**返回被换下来的旧表**。
+    ///
+    /// 调用方（音频线程）必须接住返回值交给控制线程释放：`TempoMap` 里有 `Vec`，
+    /// 如果在回调里 drop 最后一个引用，就会在实时线程 dealloc。
+    pub fn replace_tempo_map(&mut self, map: Arc<TempoMap>) -> Arc<TempoMap> {
+        let old = std::mem::replace(&mut self.tempo, map);
+        self.refresh_tempo();
+        old
+    }
+
+    /// 非实时入口：换表并丢弃旧表。测试/控制线程用；音频回调用
+    /// [`Self::replace_tempo_map`] 接住旧表。
+    pub fn set_tempo_map(&mut self, map: Arc<TempoMap>) {
+        drop(self.replace_tempo_map(map));
+    }
+
+    /// 按当前 tick 的速度重算「每样本多少 tick」。
+    fn refresh_tempo(&mut self) {
+        let tick = Tick(self.tick.max(0.0).round() as i64);
+        let bpm = self.tempo.bpm_at(tick).max(1.0);
+        self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
+    }
+
+    pub fn tick_f64(&self) -> f64 {
+        self.tick
+    }
+
+    pub fn tick(&self) -> Tick {
+        Tick(self.tick.round() as i64)
+    }
+
+    pub fn ticks_per_sample(&self) -> f64 {
+        self.ticks_per_sample
+    }
+
+    pub fn loop_start(&self) -> f64 {
+        self.loop_start
+    }
+
+    pub fn loop_end(&self) -> f64 {
+        self.loop_end
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    /// 打开/关闭循环。关闭后从当前位置一直播到工程终点。
+    pub fn set_looping(&mut self, enabled: bool) {
+        self.looping = enabled && self.has_loop;
+        if self.looping && (self.tick < self.loop_start || self.tick >= self.loop_end) {
+            self.tick = self.loop_start;
+        }
+        if self.tick > self.project_end {
+            self.tick = self.project_end;
+        }
+    }
+
+    /// 换循环区间（`None` = 没有循环）。
+    ///
+    /// 播放头在区间外时必须折回起点：不折的话会一直播到工程结尾才回绕，
+    /// 用户看到的是「循环开关亮着但没循环」。区间非法（终点 ≤ 起点）等于取消循环。
+    pub fn set_loop_range(&mut self, range: Option<(Tick, Tick)>) {
+        match range {
+            Some((start, end)) if end.0 > start.0 => {
+                self.loop_start = start.0.max(0) as f64;
+                self.loop_end = end.0.max(0) as f64;
+                self.has_loop = true;
+                if self.looping && (self.tick < self.loop_start || self.tick >= self.loop_end) {
+                    self.tick = self.loop_start;
+                }
+            }
+            _ => {
+                self.has_loop = false;
+                self.looping = false;
+                self.loop_start = 0.0;
+                self.loop_end = self.project_end;
+            }
+        }
+    }
+
+    fn end_tick(&self) -> f64 {
+        if self.looping {
+            self.loop_end
+        } else {
+            self.project_end
+        }
+    }
+
+    /// 定位。循环开启时把位置折回循环区间，避免停在区间外。
+    pub fn seek(&mut self, tick: Tick) {
+        let mut t = tick.0.max(0) as f64;
+        if self.looping {
+            let len = self.loop_end - self.loop_start;
+            if len > 0.0 {
+                t = (t - self.loop_start).rem_euclid(len) + self.loop_start;
+            }
+        } else {
+            t = t.clamp(0.0, self.project_end);
+        }
+        self.tick = t;
+    }
+
+    /// 定位但不折回循环区间，只 clamp 到工程范围。UI 的“跳到结尾”用。
+    pub fn seek_clamped(&mut self, tick: Tick) {
+        self.tick = (tick.0.max(0) as f64).min(self.project_end);
+    }
+
+    /// 回到起点（循环开启时是循环起点）。开始播放、停止时用。
+    pub fn rewind(&mut self) {
+        self.tick = if self.looping { self.loop_start } else { 0.0 };
+    }
+
+    /// 取下一个渲染段，最多 `max_frames`。返回 `frames == 0` 表示没有可播内容。
+    pub fn next_segment(&mut self, max_frames: u32) -> Segment {
+        if max_frames == 0 {
+            return Segment {
+                start_tick: self.tick,
+                frames: 0,
+                wraps: false,
+                finished: false,
+            };
+        }
+
+        let start = self.tick;
+        self.refresh_tempo();
+        let end_tick = self.end_tick();
+        let to_end = (end_tick - start).max(0.0) / self.ticks_per_sample;
+        let frames_to_end = (to_end.ceil() as u32).max(1);
+        let frames = max_frames.min(frames_to_end);
+        let end = start + frames as f64 * self.ticks_per_sample;
+        let reaches_end = end >= end_tick - 1e-9;
+
+        self.tick = end;
+        if reaches_end {
+            if self.looping {
+                self.tick = self.loop_start;
+            } else {
+                self.tick = end_tick;
+            }
+        }
+
+        Segment {
+            start_tick: start,
+            frames,
+            wraps: reaches_end && self.looping,
+            finished: reaches_end && !self.looping,
+        }
+    }
+}
+
+/// 一轨的事件游标。事件本身由 `motiflow-core::schedule` 排好序。
+pub struct TrackTimeline {
+    events: Arc<[TimedEvent]>,
+    cursor: usize,
+}
+
+impl TrackTimeline {
+    pub fn new(events: Vec<TimedEvent>) -> Self {
+        Self {
+            events: Arc::from(events),
+            cursor: 0,
+        }
+    }
+
+    /// 把游标放到 `at_tick` 及之后。循环回绕/seek 时调用。
+    pub fn reset(&mut self, at_tick: f64) {
+        self.cursor = self
+            .events
+            .partition_point(|event| (event.at.0 as f64) < at_tick - 1e-9);
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// 遍历落在 `[start_tick, start_tick + frames * ticks_per_sample)` 的事件。
+    ///
+    /// 回调的 `offset` 是段内 frame 偏移，保证 `< frames`。同一偏移上可能
+    /// 连续回调多个事件（例如同 tick 的 note-off/note-on）。
+    #[inline]
+    pub fn for_each_in_segment(
+        &mut self,
+        start_tick: f64,
+        frames: u32,
+        ticks_per_sample: f64,
+        mut f: impl FnMut(&TimedEvent, u32),
+    ) {
+        if frames == 0 {
+            return;
+        }
+        let end_tick = start_tick + frames as f64 * ticks_per_sample;
+        let last = frames.saturating_sub(1);
+        while let Some(event) = self.events.get(self.cursor) {
+            let at = event.at.0 as f64;
+            if at >= end_tick - 1e-9 {
+                break;
+            }
+            let offset = ((at - start_tick) / ticks_per_sample).round();
+            let offset = offset.clamp(0.0, last as f64) as u32;
+            f(event, offset);
+            self.cursor += 1;
+        }
+    }
+
+    /// 跳过整段，不触发事件。离线轨用，保持游标与其它轨同步。
+    pub fn skip_segment(&mut self, start_tick: f64, frames: u32, ticks_per_sample: f64) {
+        if frames == 0 {
+            return;
+        }
+        let end_tick = start_tick + frames as f64 * ticks_per_sample;
+        self.cursor = self
+            .events
+            .partition_point(|event| (event.at.0 as f64) < end_tick - 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use motiflow_core::schedule::{EventKind, TimedEvent};
+
+    fn segment(transport: &mut Transport, frames: u32) -> Segment {
+        transport.next_segment(frames)
+    }
+
+    #[test]
+    fn segments_do_not_cross_loop_end() {
+        // 120 BPM：1 tick = 1/1920 sample? 实际每 sample 0.04 tick。
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(3840),
+            120.0,
+            48_000,
+        );
+        let a = segment(&mut t, 1000);
+        assert!(a.frames <= 1000);
+        assert!(!a.wraps);
+        let mut total = a.frames;
+        let mut wraps = 0;
+        while total < 96_000 {
+            let s = segment(&mut t, 1000);
+            assert!(s.frames > 0);
+            if s.wraps {
+                wraps += 1;
+            }
+            total += s.frames;
+        }
+        assert!(wraps >= 1, "一整小节至少应回绕一次");
+    }
+
+    #[test]
+    fn tempo_change_rescales_advance_without_moving_playhead() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(3840),
+            120.0,
+            48_000,
+        );
+        // 120 BPM @48k：每采样 0.04 tick。
+        let before = t.ticks_per_sample();
+        let s = segment(&mut t, 1000);
+        let after_first = t.tick_f64();
+        assert!((after_first - 40.0).abs() < 1e-9);
+
+        // 翻倍：同一段帧数应该走两倍 tick，且播放头不被重置成 0。
+        t.set_tempo(240.0);
+        assert!((t.ticks_per_sample() - before * 2.0).abs() < 1e-12);
+        assert!((t.tick_f64() - after_first).abs() < 1e-9);
+        let s2 = segment(&mut t, 1000);
+        assert_eq!(s.frames, s2.frames);
+        assert!((t.tick_f64() - after_first - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tempo_change_rejects_junk() {
+        let mut t = Transport::new(Tick(0), None, Tick(3840), 120.0, 48_000);
+        let before = t.ticks_per_sample();
+        t.set_tempo(f64::NAN);
+        t.set_tempo(0.0);
+        t.set_tempo(-60.0);
+        assert_eq!(t.ticks_per_sample(), before);
+    }
+
+    /// 速度点：块边界按当前 tick 的速度重算前进速率，播放头不动。
+    #[test]
+    fn tempo_map_takes_effect_at_the_next_segment() {
+        let mut t = Transport::new(Tick(0), None, Tick(10_000), 120.0, 48_000);
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(480), 60.0);
+        t.set_tempo_map(Arc::new(map));
+
+        // 变化点之前是 120 BPM。
+        t.seek(Tick(400));
+        let seg = segment(&mut t, 8);
+        assert_eq!(seg.start_tick, 400.0);
+        let fast = t.ticks_per_sample();
+        assert!((fast - 0.04).abs() < 1e-12, "120 BPM 时每样本 0.04 tick");
+
+        // 越过变化点：下一段按 60 BPM 走，速度正好减半，位置不被重置。
+        t.seek(Tick(480));
+        segment(&mut t, 8);
+        let slow = t.ticks_per_sample();
+        assert!(
+            (slow - fast / 2.0).abs() < 1e-12,
+            "60 BPM 时每样本前进的 tick 应该减半"
+        );
+        assert!(t.tick_f64() > 480.0);
+    }
+
+    #[test]
+    fn loop_wrap_resets_position_to_loop_start() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(3840),
+            120.0,
+            48_000,
+        );
+        for _ in 0..1000 {
+            let s = segment(&mut t, 1000);
+            if s.wraps {
+                assert!((t.tick_f64() - 0.0).abs() < 1e-6);
+                return;
+            }
+        }
+        panic!("没有发生循环回绕");
+    }
+
+    #[test]
+    fn seek_wraps_into_loop_range() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(3840), Tick(7680))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        t.seek(Tick(7680));
+        assert!((t.tick_f64() - 3840.0).abs() < 1e-6);
+        t.seek(Tick(8000));
+        assert!((t.tick_f64() - 4160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn changing_the_loop_range_folds_the_playhead_into_it() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        t.seek(Tick(1000));
+        // 新区间不含当前播放头：必须折回区间起点，否则「循环亮着却不循环」。
+        t.set_loop_range(Some((Tick(3840), Tick(7680))));
+        assert!((t.loop_start() - 3840.0).abs() < 1e-6);
+        assert!((t.loop_end() - 7680.0).abs() < 1e-6);
+        assert!((t.tick_f64() - 3840.0).abs() < 1e-6);
+        // 播放头已经在区间里就原地不动。
+        t.seek(Tick(4000));
+        t.set_loop_range(Some((Tick(3840), Tick(7680))));
+        assert!((t.tick_f64() - 4000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_loop_range_clears_looping() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        assert!(t.is_looping());
+        // 终点不大于起点 = 没有循环区间。
+        t.set_loop_range(Some((Tick(3840), Tick(3840))));
+        assert!(!t.is_looping());
+        assert!((t.loop_end() - 7680.0).abs() < 1e-6, "退回工程终点");
+        // 之后即使再打开循环也不会生效（没有区间）。
+        t.set_looping(true);
+        assert!(!t.is_looping());
+    }
+
+    #[test]
+    fn can_disable_loop_and_play_to_project_end() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3840))),
+            Tick(7680),
+            120.0,
+            48_000,
+        );
+        assert!(t.is_looping());
+        t.set_looping(false);
+        let mut finished = false;
+        for _ in 0..1000 {
+            if segment(&mut t, 1000).finished {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "关闭循环后应能播到工程终点");
+        assert!((t.tick_f64() - 7680.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_looping_finishes_at_project_end() {
+        let mut t = Transport::new(Tick(0), None, Tick(3840), 120.0, 48_000);
+        let mut finished = false;
+        for _ in 0..1000 {
+            let s = segment(&mut t, 1000);
+            if s.finished {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert!((t.tick_f64() - 3840.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn events_get_segment_offsets_and_loop_reset() {
+        let events = vec![
+            TimedEvent {
+                at: Tick(0),
+                kind: EventKind::NoteOn,
+                key: 60,
+                velocity: 100,
+            },
+            TimedEvent {
+                at: Tick(960),
+                kind: EventKind::NoteOff,
+                key: 60,
+                velocity: 0,
+            },
+        ];
+        let mut timeline = TrackTimeline::new(events);
+        let mut got = Vec::new();
+        timeline.for_each_in_segment(0.0, 480, 0.04, |event, off| {
+            got.push((event.kind, off));
+        });
+        // 960 tick / 0.04 = 24000 frame，不在这个 480 frame 段内
+        assert_eq!(got, vec![(EventKind::NoteOn, 0)]);
+        timeline.reset(0.0);
+        timeline.for_each_in_segment(0.0, 48_000, 0.04, |event, off| {
+            got.push((event.kind, off));
+        });
+        assert!(got.contains(&(EventKind::NoteOff, 24_000)));
+    }
+}

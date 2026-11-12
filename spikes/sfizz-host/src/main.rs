@@ -15,7 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use libloading::Library;
 
 const DEFAULT_DLL: &str = r"vendor\sfizz\bin\sfizz.dll";
-const DEFAULT_SFZ: &str = r"crates\arranger-sfizz\tests\fixtures\sine.sfz";
+const DEFAULT_SFZ: &str = r"crates\motiflow-sfizz\tests\fixtures\sine.sfz";
 
 type CreateSynth = unsafe extern "C" fn() -> *mut c_void;
 type FreeSynth = unsafe extern "C" fn(*mut c_void);

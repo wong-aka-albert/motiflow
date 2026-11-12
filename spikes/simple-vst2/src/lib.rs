@@ -34,7 +34,7 @@ impl Plugin for Sine {
     fn get_info(&self) -> Info {
         Info {
             name: "Sine Test".to_owned(),
-            vendor: "arranger spike".to_owned(),
+            vendor: "motiflow spike".to_owned(),
             unique_id: 0x53494e45,
             inputs: 0,
             outputs: 2,

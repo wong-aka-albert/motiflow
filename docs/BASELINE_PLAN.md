@@ -108,9 +108,9 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 | UI 层写 `track.clips.push` / `clip.notes.push` | 4 | 0（只出现在 `edit/*`） | **0**（`ui/data.rs` 的示例工程与 `RecordedNote` 是局部构造，不算写工程） |
 | `clear_note_selection()` 调用点 | 10 | 2（`refs::repair` + 打开工程） | **11**（不再当硬指标，理由见下） |
 
-前三条已经兑现，并由 `crates/arranger-app/tests/architecture.rs` 固定：
+前三条已经兑现，并由 `crates/motiflow-app/tests/architecture.rs` 固定：
 `Engine::new` 单点、`src/ui` 不直接 push 片段/音符、没有 `push_undo`——
-`cargo test -p arranger-app --test architecture` 就是附录 E 的自动版。
+`cargo test -p motiflow-app --test architecture` 就是附录 E 的自动版。
 
 第四条**不再是硬指标**：`selected_notes` 按 A.1 的设计不进 `EditorRefs`（换编辑目标就
 没意义），清选择必然散在 App 的入口里。约束改成描述性的——只允许出现在
@@ -155,8 +155,8 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 1. `README.md` 第 31 行「仍未接」清单与事实对齐（采样率、MIDI 输入面板、浏览器搜索/拖拽、调性高亮仍缺，保留）。
 2. `README.md` 第 77-78 行「未做」清单整条已过时（菜单弹层、录音量化、卷帘框选、轨道改名/删除、未保存关闭提示都做完了），改写成真正的剩余项。
 3. `docs/MVP_PLAN.md` §3.1 / §5-M1「剩余」里已完成的打勾（`App::handle_close_request`、`storage::load_recent`、文件菜单「最近打开」）。
-4. 把 `crates/arranger-app/src/ui/storage.rs` 移到 `crates/arranger-app/src/storage.rs`（`git mv` + 改 5 处引用：`main.rs`、`dialogs.rs`、`library.rs`、`chrome/settings.rs`、`chrome/statusbar.rs`）。它装着工程存盘、最近列表、音源登记、应用设置四件事，CLI 现在得通过 `ui::storage` 用它（`main.rs:159-162`）；放在 `ui/` 下，「UI 层不碰文件」这条没法执行。
-5. 顺手把 `ui/data.rs` 里的增益换算（`GAIN_MIN_DB`/`GAIN_MAX_DB`/`gain_db`/`db_to_gain`/`gain_text`）提到 `crates/arranger-app/src/gain.rs`：`storage.rs` 读 `instruments.json` 要用它，不能让 crate 根反向依赖 `ui`。`ui/data.rs` 只 re-export 仍在用的名字。
+4. 把 `crates/motiflow-app/src/ui/storage.rs` 移到 `crates/motiflow-app/src/storage.rs`（`git mv` + 改 5 处引用：`main.rs`、`dialogs.rs`、`library.rs`、`chrome/settings.rs`、`chrome/statusbar.rs`）。它装着工程存盘、最近列表、音源登记、应用设置四件事，CLI 现在得通过 `ui::storage` 用它（`main.rs:159-162`）；放在 `ui/` 下，「UI 层不碰文件」这条没法执行。
+5. 顺手把 `ui/data.rs` 里的增益换算（`GAIN_MIN_DB`/`GAIN_MAX_DB`/`gain_db`/`db_to_gain`/`gain_text`）提到 `crates/motiflow-app/src/gain.rs`：`storage.rs` 读 `instruments.json` 要用它，不能让 crate 根反向依赖 `ui`。`ui/data.rs` 只 re-export 仍在用的名字。
 6. `AGENTS.md` 加/改四条：编辑入口只有一个、手势一次快照、跨帧状态用 ID、一条规则只写一份；并注明「现状还没做到，新代码先满足」。
 
 **怎么验**：`rg -n "未做|仍未接|未完成" README.md docs/MVP_PLAN.md` 逐条对照代码。
@@ -170,7 +170,7 @@ MVP 计划里「能弹、能放、能录」的闭环已经成立，但**把一�
 
 ### A.1 引用模型
 
-新增 `crates/arranger-app/src/refs.rs`：
+新增 `crates/motiflow-app/src/refs.rs`：
 
 ```rust
 pub struct ClipRef {
@@ -261,7 +261,7 @@ impl MeterMap {
 | `audio.project.tracks[index].id` | ✅ 三处都改成直接读 `selected_track_id()`（B 阶段再统一走 `Session::project()`） |
 | `shift_after_remove` | ✅ 删除（连同测试）：引用迁移后没有使用者，不留两套 |
 
-### A.5 测试（`crates/arranger-app/src/refs.rs`，均已落地）
+### A.5 测试（`crates/motiflow-app/src/refs.rs`，均已落地）
 
 - `repair_picks_the_next_clip_in_the_same_track`（删当前片段 → 落到相邻块，不是第一块）；
 - `undo_style_restore_keeps_the_same_clip`（删别的片段不动编辑目标）；
@@ -301,7 +301,7 @@ impl MeterMap {
 ### B.1 模块结构（不新增 crate）
 
 ```text
-crates/arranger-app/src/
+crates/motiflow-app/src/
   session.rs              Project、undo/redo、保存点 state_id、字节预算
   editor.rs               ProjectEditor：唯一工程写入口
   audio_controller.rs     Engine 生命周期、音频快照、ChangeSet 同步
@@ -317,7 +317,7 @@ crates/arranger-app/src/
   ui/ ...                 只读状态、产生调用、展示结果
 ```
 
-依赖方向：`ui → editor → {session, audio_controller, edit}`，`edit/*` 只依赖 `arranger-core`。
+依赖方向：`ui → editor → {session, audio_controller, edit}`，`edit/*` 只依赖 `motiflow-core`。
 
 ### B.2 `ChangeSet`：描述事实，不描述策略
 
@@ -696,7 +696,7 @@ app：
 - ①④ **通过**（2026-11-07 用户手动）：扎根在「必须真机」那一栏——本环境的合成拖拽
   进不了 egui 的拖动阈值，所以这两条由人过：拖到第 12 小节后存盘重开位置不变，
   拖尾巴出末尾工程自动变长、拖回来长度不缩。存盘/重开另有一份
-  `target/accept/demo.arranger` 的对照（内容一致）。
+  `target/accept/demo.motiflow` 的对照（内容一致）。
 - 「不发声」这半条由单测 `out_of_range_clip_is_not_scheduled` 兜，GUI 验了视觉与计数。
 
 ### 1.7 风险
@@ -710,7 +710,7 @@ app：
 
 ### 2.1 播放裁剪
 
-`arranger-core/src/schedule.rs::flatten_track`（约 15 行，签名加一个长度参数）：
+`motiflow-core/src/schedule.rs::flatten_track`（约 15 行，签名加一个长度参数）：
 
 ```rust
 // P1 之前：pub fn flatten_track(track: &Track) -> Vec<TimedEvent>
@@ -925,7 +925,7 @@ impl Engine {
 - `audition_does_not_stop_held_notes`（来源计数）。
 
 > 实现时落到更贴切的层次（2026-11-07）：前三条在 core / `edit::notes`，
-> 后两条在 `arranger_audio::audition`——`note_off_is_driven_by_frames`（纯帧数表，
+> 后两条在 `motiflow_audio::audition`——`note_off_is_driven_by_frames`（纯帧数表，
 > 不碰声卡就能断言「到第几帧收尾」）和 `held_keys_are_remembered_separately`。
 > 走 `--offline` 渲染断言 NoteOff 帧号需要把试听注入离线路径，收益不大：
 > 试听的收尾逻辑全在表里，离线和实时共用同一张表。
@@ -1036,7 +1036,7 @@ egui drag-and-drop payload：拖起时 `data_mut(|d| d.insert_temp(Id::new("sfz_
 
 ### 6.2 音频线程
 
-- `Transport` 目前只有标量 BPM（`arranger-audio/src/timeline.rs::set_tempo`）→ 改成持有 `TempoMap` 副本 + `set_tempo_map(map)`；
+- `Transport` 目前只有标量 BPM（`motiflow-audio/src/timeline.rs::set_tempo`）→ 改成持有 `TempoMap` 副本 + `set_tempo_map(map)`；
 - 每块开头取 `bpm_at(current_tick)`，块内视为常量（512 帧 ≈ 10.7 ms，渐变速度听不出来）；
 - 循环回跳后按 `bpm_at(loop_start)` 重新算，不沿用上一段；
 - 传参走命令队列（和 mute/solo 同一条路），**不重建引擎**；`ChangeSet { tempo_map: true }` 由 `AudioController` 解释成这条命令。
@@ -1107,22 +1107,22 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 
 | 文件 | 阶段 | 改动 |
 |---|---|---|
-| `crates/arranger-app/src/refs.rs`（**新增**） | A | `ClipRef`、`EditorRefs`、`repair` |
-| `crates/arranger-app/src/session.rs`（**新增**） | B | 工程、undo/redo、`state_id`、字节预算、`apply` |
-| `crates/arranger-app/src/editor.rs`（**新增**） | B | `ProjectEditor`、`Commit<T>`、私有 `apply` |
-| `crates/arranger-app/src/audio_controller.rs`（**新增**） | B | `Engine` 生命周期、音频快照、`ChangeSet` 解释 |
-| `crates/arranger-app/src/settings_controller.rs`（**新增**） | B | 设备/采样率/主输出/节拍器音量 |
-| `crates/arranger-app/src/edit/{mod,notes,clips,tracks,project,gesture}.rs`（**新增**） | B C | `ChangeSet`、`EditError`、纯编辑函数、手势计算 |
-| `crates/arranger-app/src/ui/mod.rs` | A B C P1 P3 P4 | 删 `push_undo`/`rebuild_audio`/`pub project`；`ValueField::Bars`；试听入口 |
-| `crates/arranger-app/src/ui/arrange.rs` | C P1 P2 P3 | 5 个手势改 begin/update/commit/cancel；重叠判定；插入线；拆分入口 |
-| `crates/arranger-app/src/storage.rs` | P0 P5 | 从 `ui/storage.rs` 移出；`Settings.sample_rate`、`metro_gain` |
-| `crates/arranger-app/src/ui/data.rs` | A P1 | `bar_ticks` 改走 meter-aware 接口；越界可见性 |
-| `crates/arranger-core/src/project.rs` | A P1 P2 | `track_index`/`clip_index`/`clip_ref`；`set_length`+`LengthReport`；`clip_overlapping`；`undo_weight` |
-| `crates/arranger-core/src/time.rs` | A P6 | `bar_index_at`/`bar_start`/`ticks_per_bar_at`；`MeterMap::insert` |
-| `crates/arranger-core/src/schedule.rs` | P1 P2 | 按片段窗口 + 工程长度裁剪 |
-| `crates/arranger-core/src/quantize.rs` | P4 | `quantize_selected` |
-| `crates/arranger-audio/src/engine.rs` / `timeline.rs` | P4 P6 | `audition` 表；`set_tempo_map`；`set_metronome_gain` |
-| `crates/arranger-app/src/ui/chrome/{toolbar,dialogs,panels,settings}.rs` | P1 P4 P5 | 长度字段、`ValueEdit` 分派、搜索/拖拽/试听、采样率与节拍器音量 |
+| `crates/motiflow-app/src/refs.rs`（**新增**） | A | `ClipRef`、`EditorRefs`、`repair` |
+| `crates/motiflow-app/src/session.rs`（**新增**） | B | 工程、undo/redo、`state_id`、字节预算、`apply` |
+| `crates/motiflow-app/src/editor.rs`（**新增**） | B | `ProjectEditor`、`Commit<T>`、私有 `apply` |
+| `crates/motiflow-app/src/audio_controller.rs`（**新增**） | B | `Engine` 生命周期、音频快照、`ChangeSet` 解释 |
+| `crates/motiflow-app/src/settings_controller.rs`（**新增**） | B | 设备/采样率/主输出/节拍器音量 |
+| `crates/motiflow-app/src/edit/{mod,notes,clips,tracks,project,gesture}.rs`（**新增**） | B C | `ChangeSet`、`EditError`、纯编辑函数、手势计算 |
+| `crates/motiflow-app/src/ui/mod.rs` | A B C P1 P3 P4 | 删 `push_undo`/`rebuild_audio`/`pub project`；`ValueField::Bars`；试听入口 |
+| `crates/motiflow-app/src/ui/arrange.rs` | C P1 P2 P3 | 5 个手势改 begin/update/commit/cancel；重叠判定；插入线；拆分入口 |
+| `crates/motiflow-app/src/storage.rs` | P0 P5 | 从 `ui/storage.rs` 移出；`Settings.sample_rate`、`metro_gain` |
+| `crates/motiflow-app/src/ui/data.rs` | A P1 | `bar_ticks` 改走 meter-aware 接口；越界可见性 |
+| `crates/motiflow-core/src/project.rs` | A P1 P2 | `track_index`/`clip_index`/`clip_ref`；`set_length`+`LengthReport`；`clip_overlapping`；`undo_weight` |
+| `crates/motiflow-core/src/time.rs` | A P6 | `bar_index_at`/`bar_start`/`ticks_per_bar_at`；`MeterMap::insert` |
+| `crates/motiflow-core/src/schedule.rs` | P1 P2 | 按片段窗口 + 工程长度裁剪 |
+| `crates/motiflow-core/src/quantize.rs` | P4 | `quantize_selected` |
+| `crates/motiflow-audio/src/engine.rs` / `timeline.rs` | P4 P6 | `audition` 表；`set_tempo_map`；`set_metronome_gain` |
+| `crates/motiflow-app/src/ui/chrome/{toolbar,dialogs,panels,settings}.rs` | P1 P4 P5 | 长度字段、`ValueEdit` 分派、搜索/拖拽/试听、采样率与节拍器音量 |
 | `AGENTS.md` | P0 A B | 两条规范 + 三条 grep 指标 |
 | `README.md` / `docs/MVP_PLAN.md` / `DEVLOG.md` | 每阶段 | 状态同步 |
 
@@ -1143,7 +1143,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | P5 音源与设置 | ✅ 已完成 | 2026-11-08 | 搜索 / 拖拽分配 / 采样率 / 节拍器音量。**5.3 已改**：检查器「音色」行不再放「替换」按钮（那个按钮正好压在音色名上，且点了直接弹文件框），改成整行点开**已导入音源列表**，选一个就装到这条轨，「从文件导入…」降为菜单末项 |
 | P6 速度/拍号 | ⬜ 未开始 | | **下一项**；可砍。`TempoMap::insert` 已在 core，`MeterMap` 还没有 `insert` |
 
-> **App 级 RawInput 测试台（2026-11-08 已落地）**：`crates/arranger-app/src/ui/bench.rs`。
+> **App 级 RawInput 测试台（2026-11-08 已落地）**：`crates/motiflow-app/src/ui/bench.rs`。
 > 自己造 `egui::Context`、自己拼 `RawInput`，按帧喂进 `App::frame_ui`——绕开 winit，
 > 拖动的手势语义终于能进 `cargo test`。已固化的验收项：拖片段（一层撤销 / 2px 不动 /
 > Esc 取消）、跨轨拖动、拖尾巴出末尾、拖到邻居身上停在边界、拆分后半块不跳小节线、
@@ -1153,7 +1153,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 >
 > 备注（2026-11-07）：B 的两条硬指标已在收口里兑现——`Engine::new` 只在
 > `audio_controller::open_engine`，UI 不再直接 push 片段/音符（见 §2 实测列）。
-> 这三条现在由 `cargo test -p arranger-app --test architecture` 守住。
+> 这三条现在由 `cargo test -p motiflow-app --test architecture` 守住。
 > **实机验收已全部过完（2026-11-07，用户手动）**：C 的五条（连拖 100 次逐次撤销、
 > 2 像素不产生历史、拖动中 Esc、播放中拖片段、推子 Esc 回原值）、P1 ①④、P2 ①②、
 > P3 ②③，加上本轮三个修复（再制找空位、跨轨拖动不再闪 ID 冲突红字、卷帘按绝对小节对齐）。
@@ -1167,7 +1167,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 **自动化（必须绿）**：
 
 ```bash
-cargo test -p arranger-app --test architecture
+cargo test -p motiflow-app --test architecture
 ```
 
 它扫描源码并固定三条不变量：
@@ -1179,8 +1179,8 @@ cargo test -p arranger-app --test architecture
 手工核对仍然保留（这类语义测试覆盖不了）：
 
 ```bash
-rg -n "clear_note_selection\(\)" crates/arranger-app/src  # 只允许换目标/撤销/删音符三类时机
-rg -n "Option<usize>" crates/arranger-app/src             # 不该出现新的跨帧选中态
+rg -n "clear_note_selection\(\)" crates/motiflow-app/src  # 只允许换目标/撤销/删音符三类时机
+rg -n "Option<usize>" crates/motiflow-app/src             # 不该出现新的跨帧选中态
 ```
 
 再加两条语义自查：

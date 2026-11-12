@@ -238,42 +238,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arranger-app"
-version = "0.1.0"
-dependencies = [
- "arranger-audio",
- "arranger-core",
- "eframe",
- "log",
- "midir",
- "rfd",
- "serde_json",
-]
-
-[[package]]
-name = "arranger-audio"
-version = "0.1.0"
-dependencies = [
- "arranger-core",
- "arranger-sfizz",
- "cpal",
-]
-
-[[package]]
-name = "arranger-core"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "arranger-sfizz"
-version = "0.1.0"
-dependencies = [
- "libloading 0.8.9",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2064,6 +2028,42 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "motiflow-app"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "log",
+ "midir",
+ "motiflow-audio",
+ "motiflow-core",
+ "rfd",
+ "serde_json",
+]
+
+[[package]]
+name = "motiflow-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "motiflow-core",
+ "motiflow-sfizz",
+]
+
+[[package]]
+name = "motiflow-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "motiflow-sfizz"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.8.9",
 ]
 
 [[package]]

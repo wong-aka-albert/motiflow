@@ -1,6 +1,6 @@
-# Arranger MVP 方案
+# Motiflow MVP 方案
 
-> 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.arranger` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
+> 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.motiflow` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
 > 更新：2026-11-08（基础补齐的 P0/A/B/C/P1/P2/P3/P4/P5 已完成，下一项 P6，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
 
@@ -64,10 +64,10 @@
 ### 2.4 分层
 
 ```
-arranger-core      时间/工程模型/调度纯函数（无 IO/音频/采样率）
-arranger-sfizz     sfizz C API 包装（已完成）
-arranger-audio     cpal + transport + 每轨 SFZ + 混音 + 节拍器
-arranger-app       egui UI + Session + MIDI + 工程文件
+motiflow-core      时间/工程模型/调度纯函数（无 IO/音频/采样率）
+motiflow-sfizz     sfizz C API 包装（已完成）
+motiflow-audio     cpal + transport + 每轨 SFZ + 混音 + 节拍器
+motiflow-app       egui UI + Session + MIDI + 工程文件
 ```
 
 ### 2.5 线程模型
@@ -94,7 +94,7 @@ MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offs
 |---|---|
 | UI demo | 菜单栏/工具栏/浏览器/编排区/检查器/卷帘/键盘/状态栏已自绘 |
 | sfizz 1.2.3 win64 | 已下载并放入 `vendor/sfizz/` |
-| `arranger-sfizz` | 动态加载 + C API 包装完成 |
+| `motiflow-sfizz` | 动态加载 + C API 包装完成 |
 | 离线测试 | `cargo test --workspace` 通过（含 sfizz smoke test） |
 | 真实钢琴 | Headroom Piano 通过 sfizz → cpal 出声；`voices=2`，峰值正常 |
 | 输出设备 | 默认是显示器 HDMI；笔记本扬声器 endpoint 打开失败，需设备选择 |
@@ -106,10 +106,10 @@ MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offs
 cargo test --workspace
 
 # 不开声卡，验证 4 轨工程、SFZ 加载、块调度、循环和混音
-cargo run -p arranger-app -- --offline --seconds 10
+cargo run -p motiflow-app -- --offline --seconds 10
 
 # 实机播放；设备下标用 --list-devices 查
-cargo run -p arranger-app -- --headless --device 1 --seconds 5
+cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 ```
 
 ## 3.1 M1 当前进度
@@ -227,8 +227,8 @@ enum Instrument {
 
 已完成：
 
-- [x] `arranger-core` 加 `project`/`schedule`；
-- [x] `arranger-audio` 块渲染（内部 512 frame）；
+- [x] `motiflow-core` 加 `project`/`schedule`；
+- [x] `motiflow-audio` 块渲染（内部 512 frame）；
 - [x] transport（play/pause/stop/seek/loop/metronome）；
 - [x] 每轨 `SfizzSynth` + 混音 + volume/pan/mute/solo（内置合成器后来删除）；
 - [x] 播放头/电平/声部数原子量；
@@ -239,7 +239,7 @@ enum Instrument {
 - [x] UI 轨道 M/S 接实时 mute/solo；
 - [x] UI 启动时把轻量工程转成 core 工程（Pad 轨用 `assets/pads/warm_pad/` SFZ）；
 - [x] UI 工程直接用 core 模型，去掉 `to_core_project` adapter；
-- [x] `.arranger` JSON 存盘/读取 + 文件菜单 + Ctrl+N/O/S 快捷键；
+- [x] `.motiflow` JSON 存盘/读取 + 文件菜单 + Ctrl+N/O/S 快捷键；
 - [x] 默认 SFZ 路径跨 cwd 解析；文件缺失时 Pad 降级内置音色。
 
 剩余：
@@ -248,7 +248,7 @@ enum Instrument {
 - [x] 实机声卡听音确认（默认设备出声，4 轨 warm_pad 同时播放不爆音）；
 - [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM；归到 `BASELINE_PLAN.md` 的 P6）。
 
-**出口**：`cargo run -p arranger-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
+**出口**：`cargo run -p motiflow-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
 
 ### M2：MIDI + 录音 + 基础编辑（10~15 人日）
 
@@ -279,7 +279,7 @@ enum Instrument {
 - 检查器：音色槽、音量/声像、静音/独奏/录音准备；
 - 设置：✅ 输出设备、缓冲、采样率、主输出、节拍器音量、限幅器、MIDI 输入并入面板；⏳ SFZ 目录；
 - ✅ 段落/和弦编辑（双击改名/改符号、右键重命名/删除、按小节拖动）+ ✅ 标尺定位 + ✅ 循环范围拖拽；
-- ✅ 打开/保存/另存为接 `.arranger`；✅ 未保存关闭提示/放弃确认/最近工程；
+- ✅ 打开/保存/另存为接 `.motiflow`；✅ 未保存关闭提示/放弃确认/最近工程；
 - 逐项检查“控件 → 动作”，移除假控件。
 
 **出口**：UI 控件清单 100% 有真实行为；没有假数据。
@@ -352,7 +352,7 @@ enum Instrument {
 1. ✅ 设置面板：输出设备、缓冲、采样率、主输出、节拍器音量、限幅器、MIDI 输入
    （存 `settings.json`）；✅ 采样率切失败报错回退、✅ 音源登记表管理；⏳ SFZ 目录。
 2. ✅ 主输出推子 + 限幅：状态栏常驻推子，限幅器有实时 GR 读数；算法见
-   `arranger-audio/src/limiter.rs`（无 look-ahead）。
+   `motiflow-audio/src/limiter.rs`（无 look-ahead）。
 3. ✅ 顶栏 BPM / 拍号 / 调性可编辑：BPM 就地输入，拍号（分子 + 分母六选一）与
    调性（12 根音 × 大小调）走弹层；播放中改速度/拍号在音频线程块边界生效。
 4. ✅ 浏览器搜索/拖拽分配；⏳ 工程轨道树；`sfizz` 换音色仍走整引擎重建（实测约 0.4s），

@@ -47,7 +47,7 @@ impl Host for SpikeHost {
     }
 
     fn get_info(&self) -> (isize, String, String) {
-        (1, "arranger".to_owned(), "kontakt-host spike".to_owned())
+        (1, "motiflow".to_owned(), "kontakt-host spike".to_owned())
     }
 
     fn get_time_info(&self, _mask: i32) -> Option<api::TimeInfo> {
@@ -377,7 +377,7 @@ fn main() -> Result<()> {
             (1000, 700)
         };
         println!("[editor] create window, requested {w}x{h}");
-        let window = HostWindow::create("Kontakt — arranger spike", w, h)?;
+        let window = HostWindow::create("Kontakt — motiflow spike", w, h)?;
         if !editor.open(window.hwnd()) {
             bail!("editor.open() 返回 false");
         }

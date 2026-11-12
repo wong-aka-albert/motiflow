@@ -1,4 +1,6 @@
-# arranger
+# Motiflow
+
+> 2026-11 改名：原 `arranger` → `Motiflow`。旧 `.arranger` 工程与 `%APPDATA%/arranger` 配置会自动兼容/迁移。
 
 能跑回放的 MIDI 编曲工作台。
 
@@ -29,7 +31,7 @@
   拖到同轨别的片段身上会被挡住——停在最后合法位置、描边变红、光标变禁止符号；
   粘贴和录音落点被占会直接拒绝并说明是哪一块占了；卷帘里不发声的音符压到 40% 透明，
   标题报「N 个在片段外」；
-- 文件菜单新建/打开/保存/另存为（`.arranger` JSON），`Ctrl+N/O/S/Shift+S`；
+- 文件菜单新建/打开/保存/另存为（`.motiflow` JSON），`Ctrl+N/O/S/Shift+S`；
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
 
@@ -37,11 +39,11 @@
 编排区多选/框选都已接上。工程轨道树不做：编排区轨头 + 检查器已经覆盖选轨/换音源，
 侧栏再列一份只是重复状态。
 
-音源路线已从 Kontakt 改为 **sfizz + SFZ**。`arranger-audio` 现在是多轨引擎：
+音源路线已从 Kontakt 改为 **sfizz + SFZ**。`motiflow-audio` 现在是多轨引擎：
 core 工程模型 → 每轨 `SfizzSynth` → 512 frame 块调度 → 混音 → cpal。
 **内置合成器已删除**：轨道没挂音源就不发声（`Instrument::Unloaded`，新轨道默认如此）。
 音源要先导入：文件 → 导入音源…（只登记路径，不复制采样），登记表在
-`%APPDATA%/arranger/instruments.json`；首次启动会自动登记项目内生成的
+`%APPDATA%/motiflow/instruments.json`；首次启动会自动登记项目内生成的
 `assets/pads/warm_pad/`。headless demo 是 8 小节 4 轨：2 轨 Headroom Piano +
 2 轨 warm_pad。
 默认 SFZ 路径会从当前目录、exe 目录及其祖先、workspace 根依次解析，因此从
@@ -49,10 +51,10 @@ IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pa
 状态栏会提示去导入。轨道头的 `M`/`S` 已接实时引擎。
 
 ```
-cargo run -p arranger-app                          # 开窗口，看 UI demo
-cargo run -p arranger-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
-cargo run -p arranger-app -- --headless --device 1 --seconds 5
-cargo run -p arranger-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
+cargo run -p motiflow-app                          # 开窗口，看 UI demo
+cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
+cargo run -p motiflow-app -- --headless --device 1 --seconds 5
+cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
 cargo test --workspace                             # 357 个测试（356 通过 / 1 ignored：core 55 / audio 45 / app 248 / architecture 7 / sfizz 1）
 ```
 
@@ -89,10 +91,10 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 
 | crate | 职责 | 硬约束 |
 |---|---|---|
-| `arranger-core` | 时间模型、乐理、工程数据 | **零第三方依赖**、不碰 IO、不知道采样率存在 |
-| `arranger-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
-| `arranger-audio` | cpal 输出、块调度、多轨 sfizz/混音、离线渲染 | 唯一允许知道「采样率」和「秒」的地方 |
-| `arranger-app` | eframe/egui 界面 + MIDI 管理 + 编辑 | 不碰音频线程内部状态，只发无锁事件/读原子量 |
+| `motiflow-core` | 时间模型、乐理、工程数据 | **零第三方依赖**、不碰 IO、不知道采样率存在 |
+| `motiflow-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
+| `motiflow-audio` | cpal 输出、块调度、多轨 sfizz/混音、离线渲染 | 唯一允许知道「采样率」和「秒」的地方 |
+| `motiflow-app` | eframe/egui 界面 + MIDI 管理 + 编辑 | 不碰音频线程内部状态，只发无锁事件/读原子量 |
 
 ## UI 选型：egui
 

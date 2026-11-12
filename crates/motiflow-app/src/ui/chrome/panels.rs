@@ -1,0 +1,1146 @@
+//! 左右两栏：活动栏（含齿轮弹层）、浏览器侧栏、检查器。
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2,
+};
+
+use crate::ui::App;
+use crate::ui::data;
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme::*;
+
+pub fn activity_bar(app: &mut App, ui: &mut Ui) {
+    let rect = ui.max_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(rect, CornerRadius::ZERO, BG1);
+    border_right(&p, rect, BORDER);
+
+    let bw = 32.0;
+    let bx = rect.left() + (rect.width() - bw) / 2.0;
+    let browser = Rect::from_min_size(pos2(bx, rect.top() + 8.0), Vec2::splat(bw));
+    let resp = ui.interact(browser, ui.scope_id().with("act_browser"), Sense::click());
+    if app.sidebar_open {
+        p.rect_filled(browser, CornerRadius::same(7), alpha(ACCENT, 0.14));
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(rect.left(), browser.center().y - 8.5),
+                Vec2::new(2.0, 17.0),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: 2,
+                sw: 0,
+                se: 2,
+            },
+            ACCENT,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(browser, CornerRadius::same(7), HOVER);
+    }
+    let color = if app.sidebar_open {
+        ACCENT
+    } else if resp.hovered() {
+        TEXT
+    } else {
+        TEXT_DIM
+    };
+    icons::draw(
+        &p,
+        Icon::Browser,
+        Rect::from_center_size(browser.center(), Vec2::splat(15.0)),
+        color,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        app.sidebar_open = !app.sidebar_open;
+    }
+
+    let gear = Rect::from_min_size(pos2(bx, rect.bottom() - 8.0 - bw), Vec2::splat(bw));
+    let resp = ui.interact(gear, ui.scope_id().with("act_gear"), Sense::click());
+    if resp.hovered() {
+        p.rect_filled(gear, CornerRadius::same(7), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    icons::draw(
+        &p,
+        Icon::Gear,
+        Rect::from_center_size(gear.center(), Vec2::splat(15.0)),
+        if resp.hovered() { TEXT } else { TEXT_DIM },
+    );
+    if resp.clicked() {
+        app.settings_open = !app.settings_open;
+        if app.settings_open {
+            // 打开面板时重新枚举设备：插拔耳机/显示器后菜单里的列表要跟着变。
+            app.refresh_output_devices();
+            app.settings_scroll = 0.0;
+            app.settings_midi_scroll = 0.0;
+        }
+    }
+    if app.settings_open {
+        super::settings::settings_window(app, ui, gear);
+    }
+}
+
+pub fn sidebar(app: &mut App, ui: &mut Ui) {
+    let rect = ui.max_rect();
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, CornerRadius::ZERO, BG1);
+    border_right(&p, rect, BORDER);
+
+    let head_h = 27.0;
+    text(
+        &p,
+        pos2(rect.left() + 11.0, rect.top() + 15.0),
+        Align2::LEFT_CENTER,
+        "浏览器",
+        fbd(9.5),
+        TEXT_FAINT,
+        0.8,
+    );
+    // 右上角「导入」：音源只有导入之后才进列表（文件菜单里也有同一个入口）。
+    let import = Rect::from_min_size(
+        pos2(rect.right() - 11.0 - 30.0, rect.top() + 6.0),
+        Vec2::new(30.0, 15.0),
+    );
+    let resp = ui.interact(import, ui.scope_id().with("browser_import"), Sense::click());
+    if resp.hovered() {
+        p.rect_filled(import, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    text(
+        &p,
+        import.center(),
+        Align2::CENTER_CENTER,
+        "导入",
+        f(9.5),
+        if resp.hovered() { TEXT } else { TEXT_FAINT },
+        0.0,
+    );
+    if resp.clicked() {
+        app.open_import_dialog();
+    }
+
+    let mut y = rect.top() + head_h;
+    let nx = rect.left() + 5.0;
+    let nw = rect.width() - 10.0;
+
+    // ---- 搜索 ----
+    // 输入框撑满一行、高 24：和下面的音源行同一套边距，眼睛不用找。
+    let search = Rect::from_min_size(pos2(nx, y + 1.0), Vec2::new(nw, 24.0));
+    // 全局 Id：快捷键层（Esc 清空）也要认这个框，scope 里生成的就认不到了。
+    let search_id = egui::Id::new("browser_search");
+    y += 27.0;
+    let focus_now = std::mem::take(&mut app.focus_browser_search);
+    if focus_now {
+        ui.memory_mut(|memory| memory.request_focus(search_id));
+    }
+    p.rect_filled(search, CornerRadius::same(4), BG0);
+    p.rect_stroke(
+        search,
+        CornerRadius::same(4),
+        Stroke::new(
+            1.0,
+            if ui.memory(|m| m.has_focus(search_id)) {
+                ACCENT
+            } else {
+                BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    // 先记下焦点：egui 的 TextEdit 自己会消费 Esc 去失焦，等它画完再问就晚了。
+    let had_focus = ui.memory(|m| m.has_focus(search_id));
+    let out = ui.put(
+        search.shrink2(Vec2::new(7.0, 2.0)),
+        egui::TextEdit::singleline(&mut app.browser_query)
+            .id(search_id)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .background_color(BG0)
+            .hint_text("搜索音源…")
+            .font(egui::FontId::proportional(11.0))
+            .text_color(TEXT),
+    );
+    // Esc 清空搜索并交出焦点：这是「搜索框里的 Esc」，不是「取消手势」。
+    if (had_focus || out.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.browser_query.clear();
+        ui.memory_mut(|memory| memory.surrender_focus(search_id));
+    }
+    app.browser_search_focused = out.has_focus();
+    if !app.browser_query.is_empty() {
+        let clear = Rect::from_center_size(
+            pos2(search.right() - 10.0, search.center().y),
+            Vec2::splat(14.0),
+        );
+        let resp = ui.interact(clear, search_id.with("clear"), Sense::click());
+        text(
+            &p,
+            clear.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            f(11.0),
+            if resp.hovered() { TEXT } else { TEXT_FAINT },
+            0.0,
+        );
+        if resp.clicked() {
+            app.browser_query.clear();
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+    }
+
+    let current = app.selected_track().map(|track| track.instrument.clone());
+    let in_use = match &current {
+        Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path.clone()),
+        _ => None,
+    };
+    // 列表要「画」也要「改 app」，先拷出绘制需要的最小数据。
+    // 列表既要「画」也要「改 app」：按搜索过滤，但**带上原下标**——
+    // `selected_browser` / `remove` / `regrade` 都按原表下标干活，过滤不会错位。
+    let query = app.browser_query.clone();
+    let registry_total = app.instruments.entries.len();
+    let recent: Vec<PathBuf> = if app.browser_recent_only {
+        app.settings.recent_instruments().to_vec()
+    } else {
+        Vec::new()
+    };
+    let recent_total = recent.len();
+    let entries: Vec<(usize, String, PathBuf, f32)> = if app.browser_recent_only {
+        // 最近使用：按**使用顺序**排，不是按登记表顺序。
+        recent
+            .iter()
+            .filter_map(|path| {
+                app.instruments
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| &entry.path == path)
+                    .filter(|(_, entry)| entry.matches_query(&query))
+                    .map(|(index, entry)| {
+                        (index, entry.name.clone(), entry.path.clone(), entry.gain_db)
+                    })
+            })
+            .collect()
+    } else {
+        app.instruments
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.matches_query(&query))
+            .map(|(index, entry)| (index, entry.name.clone(), entry.path.clone(), entry.gain_db))
+            .collect()
+    };
+
+    // 已导入 / 最近 这个小筛选片。
+    let chip = Rect::from_min_size(pos2(nx + 48.0, y + 3.0), Vec2::new(34.0, 17.0));
+    let chip_resp = ui.interact(
+        chip,
+        ui.scope_id().with("browser_recent_filter"),
+        Sense::click(),
+    );
+    if chip_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let chip_on = app.browser_recent_only;
+    p.rect_filled(
+        chip,
+        CornerRadius::same(3),
+        if chip_on {
+            alpha(ACCENT, 0.18)
+        } else if chip_resp.hovered() {
+            HOVER
+        } else {
+            BG2
+        },
+    );
+    p.rect_stroke(
+        chip,
+        CornerRadius::same(3),
+        Stroke::new(1.0, if chip_on { ACCENT } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    text(
+        &p,
+        chip.center(),
+        Align2::CENTER_CENTER,
+        "最近",
+        fbd(8.5),
+        if chip_on { ACCENT } else { TEXT_DIM },
+        0.0,
+    );
+    if chip_resp.clicked() {
+        app.browser_recent_only = !app.browser_recent_only;
+        app.status_hint = if app.browser_recent_only {
+            "浏览器：只显示最近用过的音源".to_owned()
+        } else {
+            "浏览器：显示全部已导入音源".to_owned()
+        };
+    }
+
+    text(
+        &p,
+        pos2(nx + 8.0, y + 11.5),
+        Align2::LEFT_CENTER,
+        "已导入",
+        fsb(11.0),
+        TEXT_DIM,
+        0.0,
+    );
+    let shown = entries.len();
+    let total = if app.browser_recent_only {
+        recent_total
+    } else {
+        registry_total
+    };
+    let count_text = if app.browser_query.trim().is_empty() && !app.browser_recent_only {
+        total.to_string()
+    } else {
+        format!("{shown}/{total}")
+    };
+    text(
+        &p,
+        pos2(nx + nw - 8.0, y + 11.5),
+        Align2::RIGHT_CENTER,
+        count_text,
+        f(9.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    y += 23.0;
+
+    if !app.browser_query.trim().is_empty() {
+        if shown == 0 {
+            text(
+                &p,
+                pos2(nx + 8.0, y + 11.5),
+                Align2::LEFT_CENTER,
+                "没有匹配的音源",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+        }
+    } else if app.browser_recent_only && recent_total == 0 {
+        let hint = "还没有用过的音源。
+点「最近」切回全部列表，双击一个音源就会记进来。";
+        wrapped(
+            &p,
+            Rect::from_min_max(pos2(nx + 5.0, y + 3.0), pos2(nx + nw - 5.0, rect.bottom())),
+            hint,
+            f(10.0),
+            TEXT_FAINT,
+            16.5,
+        );
+    } else if registry_total == 0 {
+        let hint = "还没有导入音源。
+点右上角「导入」，或 文件 → 导入音源…
+填一个 .sfz 文件，或装音色的目录。
+
+没有音源的轨道照常显示，但不会发声。";
+        wrapped(
+            &p,
+            Rect::from_min_max(pos2(nx + 5.0, y + 3.0), pos2(nx + nw - 5.0, rect.bottom())),
+            hint,
+            f(10.0),
+            TEXT_FAINT,
+            16.5,
+        );
+    }
+
+    let mut load: Option<PathBuf> = None;
+    let mut remove: Option<PathBuf> = None;
+    let mut regrade: Option<(PathBuf, f32)> = None;
+    for (index, name, path, gain_db) in entries.iter() {
+        let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
+        // 右侧两个热区：增益片（可拖）和最右的 ×（取消登记）。名字区才是点击区。
+        let close = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
+        let chip = Rect::from_min_size(
+            pos2(close.left() - 6.0 - 46.0, r.center().y - 9.0),
+            Vec2::new(46.0, 18.0),
+        );
+        let name_rect = Rect::from_min_max(r.min, pos2(chip.left() - 4.0, r.max.y));
+        #[cfg(test)]
+        crate::ui::probe::record_browser_row(*index, name_rect);
+        let resp = ui.interact(
+            name_rect,
+            ui.scope_id().with(("bi", index)),
+            Sense::click_and_drag(),
+        );
+        // 拖到轨头 / 检查器音色行上松手 = 装到那儿（落点在 App::handle_instrument_drop）。
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            app.browser_drag = Some(path.clone());
+            app.status_hint = format!("拖到轨道头松手：{name}");
+        }
+        let dragging_this = app.browser_drag.as_deref() == Some(path.as_path());
+        if dragging_this {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        let chip_resp = ui.interact(
+            chip,
+            ui.scope_id().with(("bgain", index)),
+            Sense::click_and_drag(),
+        );
+        let close_resp = ui.interact(close, ui.scope_id().with(("birm", index)), Sense::click());
+        let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
+        let cursor = app.selected_browser == Some((0, *index));
+        let hot = resp.hovered() || close_resp.hovered() || chip_resp.hovered();
+        if used {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
+            p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
+        } else if cursor || hot {
+            p.rect_filled(r, CornerRadius::same(4), HOVER);
+        }
+        // 被拖的那一行：底色 + 描边**画在行底色之后**（上面刚铺过 HOVER），
+        // 否则鼠标停在行上时就被盖掉——实机看到的就是「拖了没反应」。
+        if dragging_this {
+            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
+            p.rect_stroke(
+                r,
+                CornerRadius::same(4),
+                Stroke::new(2.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
+        let missing = !path.is_file();
+        let color = if missing {
+            REC
+        } else if used {
+            ACCENT
+        } else if hot {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        text_elided(
+            &p,
+            pos2(r.left() + 19.0, r.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            f(11.0),
+            color,
+            0.0,
+            name_rect.width() - 22.0,
+        );
+
+        // 音源增益：属于音源本身，所以放在音源列表里，不放进轨道检查器。
+        if chip_resp.hovered() || chip_resp.dragged() {
+            p.rect_filled(chip, CornerRadius::same(3), BG0);
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        text(
+            &p,
+            chip.center(),
+            Align2::CENTER_CENTER,
+            data::gain_text(data::db_to_gain(*gain_db)),
+            f(9.5),
+            if gain_db.abs() < 0.05 {
+                TEXT_FAINT
+            } else {
+                GREEN
+            },
+            0.0,
+        );
+        // 拖动按增量改（0.25 dB/px）：单击不会把值一下甩到 +36，
+        // 双击回 0 dB。增益只写登记表一处。
+        if chip_resp.double_clicked() {
+            regrade = Some((path.clone(), 0.0));
+        } else if chip_resp.dragged() {
+            let delta = chip_resp.drag_delta().x * 0.25;
+            if delta.abs() > 0.0 {
+                regrade = Some((path.clone(), gain_db + delta));
+            }
+        }
+
+        if close_resp.hovered() || resp.hovered() {
+            ui.ctx().set_cursor_icon(if close_resp.hovered() {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if close_resp.hovered() {
+            text(
+                &p,
+                close.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                f(11.0),
+                TEXT,
+                0.0,
+            );
+        }
+        if close_resp.clicked() {
+            remove = Some(path.clone());
+        } else if resp.clicked() {
+            app.selected_browser = Some((0, *index));
+            // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
+            app.status_hint = if missing {
+                format!("文件不在了：{}", path.display())
+            } else {
+                format!("双击加载到轨道：{}", path.display())
+            };
+            if resp.double_clicked() {
+                load = Some(path.clone());
+            }
+        }
+        y += 23.0;
+    }
+
+    if let Some((path, db)) = regrade {
+        app.set_instrument_gain(&path, db);
+    }
+    if let Some(path) = remove {
+        app.remove_instrument(&path);
+    }
+    if let Some(path) = load {
+        app.load_patch(&path);
+    }
+}
+
+pub fn inspector(app: &mut App, ui: &mut Ui) {
+    // 落点每帧重记：检查器收起/没选中轨/这一帧没画到时，旧的矩形必须失效，
+    // 否则拖音源经过「上一帧音色行的位置」会无高亮地装到当前轨。
+    app.instrument_slot = None;
+    let rect = ui.max_rect();
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, CornerRadius::ZERO, BG1);
+    border_left(&p, rect, BORDER);
+
+    if rect.width() < 60.0 {
+        let icon =
+            Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), Vec2::splat(15.0));
+        let hit = Rect::from_min_size(
+            pos2(rect.left(), rect.top() + 10.0),
+            Vec2::new(rect.width(), 34.0),
+        );
+        let resp = ui.interact(hit, ui.scope_id().with("ins_rail"), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(hit, CornerRadius::ZERO, alpha(ACCENT, 0.14));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        icons::draw(
+            &p,
+            Icon::Sliders,
+            icon,
+            if resp.hovered() { ACCENT } else { TEXT_FAINT },
+        );
+        if resp.clicked() {
+            app.inspector_open = true;
+        }
+        return;
+    }
+
+    let head_h = 30.0;
+    text(
+        &p,
+        pos2(rect.left() + 11.0, rect.top() + 15.0),
+        Align2::LEFT_CENTER,
+        "属性",
+        fbd(9.5),
+        TEXT_FAINT,
+        0.8,
+    );
+
+    let scope = app
+        .selected_track()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "未选中".to_owned());
+    let collapse = Rect::from_min_size(
+        pos2(rect.right() - 11.0 - 18.0, rect.top() + 6.0),
+        Vec2::splat(18.0),
+    );
+    let scope_right = collapse.left() - 6.0;
+    text_elided(
+        &p,
+        pos2(scope_right, rect.top() + 15.0),
+        Align2::RIGHT_CENTER,
+        scope,
+        fsb(10.0),
+        if app.selected_track().is_some() {
+            ACCENT
+        } else {
+            TEXT_FAINT
+        },
+        0.0,
+        100.0,
+    );
+
+    let resp = ui.interact(collapse, ui.scope_id().with("ins_collapse"), Sense::click());
+    if resp.hovered() {
+        p.rect_filled(collapse, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    icons::draw(
+        &p,
+        Icon::ChevronRight,
+        Rect::from_center_size(collapse.center(), Vec2::splat(14.0)),
+        if resp.hovered() { TEXT } else { TEXT_FAINT },
+    );
+    if resp.clicked() {
+        app.inspector_open = false;
+    }
+
+    let body = Rect::from_min_max(pos2(rect.left(), rect.top() + head_h), rect.right_bottom());
+    border_bottom(&p, body, BORDER);
+
+    let Some(ti) = app.selected_track_index() else {
+        let text_rect = Rect::from_min_max(
+            pos2(body.left() + 12.0, body.top() + 11.0),
+            pos2(body.right() - 12.0, body.bottom()),
+        );
+        wrapped(
+            &p,
+            text_rect,
+            "点一条轨道头，这里显示音色、音量、声像。
+音源增益在左侧浏览器里调。",
+            f(10.5),
+            TEXT_FAINT,
+            18.9,
+        );
+        return;
+    };
+    let Some(track) = app.project().tracks.get(ti) else {
+        return;
+    };
+    let (name, color, instrument, volume, pan, armed, loaded) = (
+        track.name.clone(),
+        track.color,
+        data::instrument_label(&track.instrument),
+        track.volume,
+        track.pan,
+        track.armed,
+        track.instrument.is_loaded(),
+    );
+
+    let title_y = body.top() + 9.0 + 8.0;
+    // 色块 = 轨道颜色入口：点一下弹调色板，换色走一次可撤销编辑。
+    // 14px 见方 + 8px 间距，和 11.5px 的标题在同一视觉重量上。
+    let swatch = Rect::from_center_size(pos2(body.left() + 18.0, title_y), Vec2::splat(14.0));
+    // 画 14px、点 24px：色块小，命中区不能跟着小。
+    let swatch_hit = Rect::from_center_size(swatch.center(), Vec2::splat(24.0));
+    let swatch_resp = ui
+        .interact(
+            swatch_hit,
+            ui.scope_id().with("ins_track_color"),
+            Sense::click(),
+        )
+        .on_hover_text("轨道颜色");
+    if swatch_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        p.rect_stroke(
+            swatch.expand(1.5),
+            CornerRadius::same(3),
+            Stroke::new(1.0, TEXT_DIM),
+            egui::StrokeKind::Outside,
+        );
+    }
+    p.rect_filled(swatch, CornerRadius::same(2), data::color32(color));
+    #[cfg(test)]
+    crate::ui::probe::record_color_swatch(color, swatch);
+    let mut pick_color = None;
+    egui::Popup::menu(&swatch_resp).show(|ui| {
+        // 自己排：默认的 ui.label + horizontal 会把标题撑成正文大小、色块挤在一起。
+        const COLS: usize = 4;
+        const CELL: f32 = 20.0;
+        const GAP: f32 = 6.0;
+        const PAD: f32 = 4.0;
+        const TITLE_H: f32 = 14.0;
+        let rows = data::TRACK_COLORS.len().div_ceil(COLS);
+        let width = PAD * 2.0 + COLS as f32 * CELL + (COLS - 1) as f32 * GAP;
+        let height = PAD * 2.0 + TITLE_H + 7.0 + rows as f32 * CELL + (rows - 1) as f32 * GAP;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let mp = ui.painter().clone();
+        text(
+            &mp,
+            pos2(rect.left() + PAD + 1.0, rect.top() + PAD + TITLE_H * 0.5),
+            Align2::LEFT_CENTER,
+            "轨道颜色",
+            fsb(9.0),
+            TEXT_FAINT,
+            0.8,
+        );
+        let grid_top = rect.top() + PAD + TITLE_H + 7.0;
+        for (index, candidate) in data::TRACK_COLORS.iter().enumerate() {
+            let cell = Rect::from_min_size(
+                pos2(
+                    rect.left() + PAD + (index % COLS) as f32 * (CELL + GAP),
+                    grid_top + (index / COLS) as f32 * (CELL + GAP),
+                ),
+                Vec2::splat(CELL),
+            );
+            let resp = ui.interact(
+                cell,
+                ui.scope_id().with(("track_color", index)),
+                Sense::click(),
+            );
+            mp.rect_filled(cell, CornerRadius::same(4), *candidate);
+            let value = data::color_u32(*candidate);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                mp.rect_stroke(
+                    cell.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, TEXT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if value == color {
+                mp.rect_stroke(
+                    cell.expand(1.0),
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            #[cfg(test)]
+            crate::ui::probe::record_color_swatch(value, cell);
+            if resp.clicked() {
+                pick_color = Some(value);
+                ui.close();
+            }
+        }
+    });
+    if let Some(value) = pick_color
+        && let Some(track) = app.project().tracks.get(ti)
+    {
+        let id = track.id;
+        app.set_track_color(id, value);
+    }
+    text(
+        &p,
+        pos2(body.left() + 34.0, title_y),
+        Align2::LEFT_CENTER,
+        &name,
+        fsb(11.5),
+        TEXT,
+        0.0,
+    );
+
+    let sep_y = body.top() + 34.0 + 7.0;
+    p.line_segment(
+        [
+            pos2(body.left() + 11.0, sep_y),
+            pos2(body.right() - 11.0, sep_y),
+        ],
+        Stroke::new(1.0, BORDER),
+    );
+
+    let mut y = sep_y + 10.0;
+    // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了；
+    // 文件不在了标红（和浏览器里同一条判断）。
+    let missing_file = match &app.selected_track().map(|track| track.instrument.clone()) {
+        Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => !sfz_path.is_file(),
+        _ => false,
+    };
+    // 音色这一行有两个身份：拖音源进来的落点、点开换音色的入口。
+    let slot = mix_row_rect(body, y);
+    app.instrument_slot = Some(slot);
+    // **只在光标真的停在这一行上时才亮**。原来只要在拖音源就亮，可亮的是
+    // 「当前选中轨道」那一行——鼠标压在 Bass 上、选中是 Pad，亮的却是 Pad，
+    // 看上去像「要装到 Pad」，其实落点是 Bass（或反过来），纯属误导。
+    let hovering_slot = app.browser_drag.is_some()
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| slot.contains(pos));
+    // 整行一个控件：点它是「换音色」。
+    //
+    // **不弹系统文件框**：音色都登记在左边浏览器里，换音色是「从我的库里挑
+    // 一个」；找 .sfz 文件那一步属于「导入」，留在菜单最后一项。
+    let pick = ui.interact(slot, ui.scope_id().with("ins_pick"), Sense::click());
+    // 底色先铺（拖动落点优先，其次悬停），字和描边压在上面。
+    if hovering_slot {
+        p.rect_filled(slot, CornerRadius::same(4), alpha(ACCENT, 0.16));
+    } else if pick.hovered() {
+        p.rect_filled(slot, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    text(
+        &p,
+        pos2(slot.left() + 11.0, slot.center().y),
+        Align2::LEFT_CENTER,
+        "音色",
+        f(11.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    // 值右对齐，**给右边的小三角留出位置**——原来这里直接压了一个「替换」
+    // 按钮，正好盖在音色名上（`warm_替换`）。
+    let caret = pos2(slot.right() - 10.0, slot.center().y);
+    let value_right = caret.x - 10.0;
+    text_elided(
+        &p,
+        pos2(value_right, slot.center().y),
+        Align2::RIGHT_CENTER,
+        &instrument,
+        f(11.0),
+        if missing_file {
+            REC
+        } else if loaded {
+            TEXT
+        } else {
+            TEXT_FAINT
+        },
+        0.0,
+        (value_right - (slot.left() + 41.0)).max(0.0),
+    );
+    // 小三角：这一行能点开。
+    let caret_color = if pick.hovered() || hovering_slot {
+        TEXT
+    } else {
+        TEXT_FAINT
+    };
+    p.line_segment(
+        [
+            pos2(caret.x - 4.0, caret.y - 2.0),
+            pos2(caret.x, caret.y + 2.0),
+        ],
+        Stroke::new(1.2, caret_color),
+    );
+    p.line_segment(
+        [
+            pos2(caret.x, caret.y + 2.0),
+            pos2(caret.x + 4.0, caret.y - 2.0),
+        ],
+        Stroke::new(1.2, caret_color),
+    );
+    if hovering_slot {
+        p.rect_stroke(
+            slot,
+            CornerRadius::same(4),
+            Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // 点开是一份**已导入音源的列表**（当前那个打勾），不是文件浏览器。
+    // 不克隆整张表：库上千条时每帧克隆一遍是白花的内存/分配。
+    let current_sfz = match app.selected_track().map(|track| track.instrument.clone()) {
+        Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path),
+        _ => None,
+    };
+    let mut pick_path: Option<PathBuf> = None;
+    let mut unload = false;
+    let mut from_file = false;
+    let mut reveal: Option<PathBuf> = None;
+    egui::Popup::menu(&pick).show(|ui| {
+        ui.set_min_width(150.0);
+        if app.instruments.entries.is_empty() {
+            ui.weak("还没有导入音源");
+        }
+        // 长列表给个滚动区：菜单不能长到出屏幕。
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for entry in &app.instruments.entries {
+                    let is_current = current_sfz.as_deref() == Some(entry.path.as_path());
+                    if ui
+                        .selectable_label(is_current, entry.name.as_str())
+                        .clicked()
+                    {
+                        pick_path = Some(entry.path.clone());
+                        ui.close();
+                    }
+                }
+            });
+        ui.separator();
+        if ui.button("从文件导入…").clicked() {
+            from_file = true;
+            ui.close();
+        }
+        // 「打开目录」：在资源管理器里选中当前 `.sfz`。找采样、换音色、
+        // 看文件到底在哪，都比在浏览器里自己翻目录快。
+        if let Some(path) = &current_sfz
+            && ui.button("在资源管理器中显示").clicked()
+        {
+            reveal = Some(path.clone());
+            ui.close();
+        }
+        if loaded && ui.button("卸载音源").clicked() {
+            unload = true;
+            ui.close();
+        }
+    });
+    if let Some(path) = pick_path {
+        app.drop_instrument(ti, &path);
+    } else if from_file {
+        // 取消（对话框返回 None）就什么都不做。
+        if let Some(path) = crate::dialogs::pick_instrument(app.settings.instrument_dir()) {
+            // 「导入」得真的进库：只装到轨道上的话，浏览器里没有、重启就丢。
+            app.import_instrument_at(ti, &path);
+        }
+    } else if let Some(path) = reveal {
+        if !crate::dialogs::reveal_in_file_manager(&path) {
+            app.status_hint = format!("打不开文件管理器：{}", path.display());
+        }
+    } else if unload {
+        app.unload_instrument();
+    }
+    y += 25.0;
+
+    // 音量：整行可点/可拖，双击回到 100%。
+    let volume_rect = mix_row_rect(body, y);
+    #[cfg(test)]
+    crate::ui::probe::record_inspector_row("volume", volume_rect);
+    let volume_resp = ui.interact(
+        volume_rect,
+        ui.scope_id().with("ins_volume"),
+        Sense::click_and_drag(),
+    );
+    mix_row(
+        &p,
+        volume_rect,
+        "音量",
+        &format!("{}%", data::volume_percent(volume)),
+        ACCENT,
+        Some((0.0, volume)),
+    );
+    // 中键点一下会把 egui 的 `dragged` 清掉，可主键还按着：继续跟手。
+    let dragging_primary = crate::ui::still_dragging_by_primary(ui, app, &volume_resp);
+    if volume_resp.hovered() || dragging_primary {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if volume_resp.double_clicked() {
+        app.begin_gesture(crate::ui::GestureKind::Realtime);
+        app.set_track_volume(ti, 1.0);
+        app.commit_gesture();
+    } else if (dragging_primary || volume_resp.clicked())
+        && let Some(ptr) = volume_resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+    {
+        if volume_resp.drag_started_by(egui::PointerButton::Primary) || volume_resp.clicked() {
+            app.begin_gesture(crate::ui::GestureKind::Realtime);
+            app.claim_gesture(volume_resp.id);
+        }
+        // Esc 取消之后事务已经关了，写工程本来就凭句柄进不去（`write_project`）；
+        // 这里再显式挡住一次，别把「写不进去」交给下一层去兜。
+        if app.in_gesture() {
+            let t = ((ptr.x - volume_rect.left()) / volume_rect.width().max(1.0)).clamp(0.0, 1.0);
+            app.set_track_volume(ti, t);
+        }
+    }
+    if volume_resp.drag_stopped_by(egui::PointerButton::Primary) {
+        // 松手提交：音量没变就不占历史。
+        app.commit_gesture();
+    }
+    y += 25.0;
+
+    // 声像：中线为居中，左右各一半。
+    let pan_rect = mix_row_rect(body, y);
+    #[cfg(test)]
+    crate::ui::probe::record_inspector_row("pan", pan_rect);
+    let pan_resp = ui.interact(
+        pan_rect,
+        ui.scope_id().with("ins_pan"),
+        Sense::click_and_drag(),
+    );
+    mix_row(
+        &p,
+        pan_rect,
+        "声像",
+        &data::pan_text(pan),
+        TEXT,
+        Some((0.5, (pan + 1.0) * 0.5)),
+    );
+    let dragging_primary = crate::ui::still_dragging_by_primary(ui, app, &pan_resp);
+    if pan_resp.hovered() || dragging_primary {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if pan_resp.double_clicked() {
+        app.begin_gesture(crate::ui::GestureKind::Realtime);
+        app.set_track_pan(ti, 0.0);
+        app.commit_gesture();
+    } else if (dragging_primary || pan_resp.clicked())
+        && let Some(ptr) = pan_resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+    {
+        if pan_resp.drag_started_by(egui::PointerButton::Primary) || pan_resp.clicked() {
+            app.begin_gesture(crate::ui::GestureKind::Realtime);
+            app.claim_gesture(pan_resp.id);
+        }
+        if app.in_gesture() {
+            let t = ((ptr.x - pan_rect.left()) / pan_rect.width().max(1.0)).clamp(0.0, 1.0);
+            app.set_track_pan(ti, t * 2.0 - 1.0);
+        }
+    }
+    if pan_resp.drag_stopped_by(egui::PointerButton::Primary) {
+        app.commit_gesture();
+    }
+    y += 25.0;
+
+    simple_row(
+        &p,
+        body,
+        y,
+        "录音准备",
+        if armed { "ON" } else { "OFF" },
+        if armed { REC } else { TEXT_FAINT },
+    );
+}
+
+/// 检查器里一行「标签 + 值」的只读行。
+fn simple_row(p: &egui::Painter, body: Rect, y: f32, label: &str, value: &str, color: Color32) {
+    text(
+        p,
+        pos2(body.left() + 11.0, y + 7.5),
+        Align2::LEFT_CENTER,
+        label,
+        f(11.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    text(
+        p,
+        pos2(body.right() - 11.0, y + 7.5),
+        Align2::RIGHT_CENTER,
+        value,
+        f(11.0),
+        color,
+        0.0,
+    );
+}
+
+/// 可调参数行的命中/绘制矩形。
+fn mix_row_rect(body: Rect, y: f32) -> Rect {
+    Rect::from_min_size(
+        pos2(body.left() + 6.0, y - 3.0),
+        Vec2::new(body.width() - 12.0, 22.0),
+    )
+}
+
+/// 可调参数行：背景填充条 + 标签 + 值。`fill` 是 (起点, 终点) 的 0..1 比例。
+fn mix_row(
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    value: &str,
+    color: Color32,
+    fill: Option<(f32, f32)>,
+) {
+    p.rect_filled(rect, CornerRadius::same(4), BG0);
+    if let Some((from, to)) = fill {
+        let (a, b) = if from <= to { (from, to) } else { (to, from) };
+        if b - a > 0.002 {
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() + rect.width() * a, rect.top() + 1.5),
+                    pos2(rect.left() + rect.width() * b, rect.bottom() - 1.5),
+                ),
+                CornerRadius::same(3),
+                alpha(color, 0.24),
+            );
+        }
+    }
+    text(
+        p,
+        pos2(rect.left() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        f(11.0),
+        TEXT_FAINT,
+        0.0,
+    );
+    text(
+        p,
+        pos2(rect.right() - 7.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        value,
+        f(11.0),
+        color,
+        0.0,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 检查器的拖动收尾必须按 primary 限定（复核 5.1）。
+    ///
+    /// 这条锁的是 **egui 的约定**，不是我们自己的逻辑：`interaction.rs` 处理
+    /// `PointerEvent::Released { button: _ }` 时根本不看键种，任一键松开都会
+    /// 结束当前拖动。所以「primary 按着拖音量、中键点一下」会让 `drag_stopped()`
+    /// 提前成立：检查器当场提交，之后指针再怎么移都写不进去（拖动已经没了，
+    /// `drag_started()` 也不会重新触发），最终值停在提前提交的位置。
+    ///
+    /// `drag_stopped_by(Primary)` 不会提前成立——检查器现在用的就是它。
+    /// 哪天升级 egui 改了这条语义，先炸的是这里；炸了再回来看收尾条件。
+    #[test]
+    fn a_secondary_release_ends_the_drag_while_primary_is_still_down() {
+        let ctx = egui::Context::default();
+        let center = pos2(100.0, 100.0);
+
+        probe(&ctx, vec![egui::Event::PointerMoved(center)]);
+        probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Primary, true)],
+        );
+        // 移出点击容差（默认 6px）才算真拖起来。
+        let dragging = probe(
+            &ctx,
+            vec![egui::Event::PointerMoved(center + Vec2::new(40.0, 0.0))],
+        );
+        assert!(dragging.0 && dragging.1, "左键拖动应当开始");
+        assert!(!dragging.2, "还没松手，不该有收尾");
+
+        probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Secondary, true)],
+        );
+        // 中键松开，左键还按着。
+        let other_released = probe(
+            &ctx,
+            vec![button(center, egui::PointerButton::Secondary, false)],
+        );
+
+        assert!(
+            other_released.2,
+            "egui 对任一键释放都会报 drag_stopped()，所以检查器不能只看它"
+        );
+        assert!(
+            !other_released.3,
+            "按 primary 限定之后，中键松开不算这次拖动收尾"
+        );
+        assert!(
+            !other_released.1,
+            "拖动已被 egui 清掉：后续移动不会再有写入，这正是提前提交的后果"
+        );
+    }
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// 跑一帧：在固定矩形上做一个可拖控件，返回这一帧的四个判定。
+    fn probe(ctx: &egui::Context, events: Vec<egui::Event>) -> (bool, bool, bool, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut seen = (false, false, false, false);
+        let mut out = ctx.run_ui(input, |ui| {
+            let rect = Rect::from_min_size(pos2(50.0, 50.0), Vec2::splat(100.0));
+            let resp = ui.interact(rect, egui::Id::new("probe"), Sense::click_and_drag());
+            seen = (
+                resp.dragged(),
+                resp.dragged_by(egui::PointerButton::Primary),
+                resp.drag_stopped(),
+                resp.drag_stopped_by(egui::PointerButton::Primary),
+            );
+        });
+        // 没有渲染器接手纹理，得自己清掉，否则 drop 时 panic。
+        out.textures_delta.clear();
+        seen
+    }
+}

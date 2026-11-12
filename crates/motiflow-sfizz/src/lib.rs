@@ -1,0 +1,264 @@
+//! sfizz C API 的薄封装。
+//!
+//! 设计目标：
+//! - 不把 C++/CMake 带进主工程：运行时加载官方 `sfizz.dll`。
+//! - 一个 [`SfizzSynth`] 对应一轨一个 SFZ 音色；加载在控制线程，渲染在音频线程。
+//! - C API 是 BSD-2-Clause，头文件在 `vendor/sfizz/include`。
+//!
+//! 线程约束（来自 sfizz.h）：同一时间只能有一个控制线程和一个实时线程；
+//! `SfizzSynth` 因此只实现 `Send`，不实现 `Sync`。加载/换音色要在音频线程之外完成，
+//! 再把所有权交给音频线程。
+
+use std::ffi::{CString, c_char, c_void};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use libloading::Library;
+
+type CreateSynth = unsafe extern "C" fn() -> *mut c_void;
+type FreeSynth = unsafe extern "C" fn(*mut c_void);
+type SetSampleRate = unsafe extern "C" fn(*mut c_void, f32);
+type SetSamplesPerBlock = unsafe extern "C" fn(*mut c_void, i32);
+type LoadFile = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
+type NoteOn = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
+type NoteOff = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
+type SendCc = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
+type RenderBlock = unsafe extern "C" fn(*mut c_void, *mut *mut f32, i32, i32);
+type AllSoundOff = unsafe extern "C" fn(*mut c_void);
+type ActiveVoices = unsafe extern "C" fn(*mut c_void) -> i32;
+type NumRegions = unsafe extern "C" fn(*mut c_void) -> i32;
+
+struct Api {
+    _lib: Library,
+    create: CreateSynth,
+    free: FreeSynth,
+    set_sample_rate: SetSampleRate,
+    set_samples_per_block: SetSamplesPerBlock,
+    load_file: LoadFile,
+    note_on: NoteOn,
+    note_off: NoteOff,
+    send_cc: SendCc,
+    render: RenderBlock,
+    all_sound_off: AllSoundOff,
+    active_voices: ActiveVoices,
+    num_regions: NumRegions,
+}
+
+impl Api {
+    fn load(path: &Path) -> Result<Arc<Self>, SfizzError> {
+        let lib = unsafe { Library::new(path) }
+            .map_err(|e| SfizzError(format!("加载 sfizz.dll 失败 ({}): {e}", path.display())))?;
+        unsafe {
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {
+                    *lib.get::<$ty>(concat!($name, "\0").as_bytes())
+                        .map_err(|e| SfizzError(format!("缺少符号 {}: {e}", $name)))?
+                };
+            }
+            Ok(Arc::new(Self {
+                create: sym!("sfizz_create_synth", CreateSynth),
+                free: sym!("sfizz_free", FreeSynth),
+                set_sample_rate: sym!("sfizz_set_sample_rate", SetSampleRate),
+                set_samples_per_block: sym!("sfizz_set_samples_per_block", SetSamplesPerBlock),
+                load_file: sym!("sfizz_load_file", LoadFile),
+                note_on: sym!("sfizz_send_note_on", NoteOn),
+                note_off: sym!("sfizz_send_note_off", NoteOff),
+                send_cc: sym!("sfizz_send_cc", SendCc),
+                render: sym!("sfizz_render_block", RenderBlock),
+                all_sound_off: sym!("sfizz_all_sound_off", AllSoundOff),
+                active_voices: sym!("sfizz_get_num_active_voices", ActiveVoices),
+                num_regions: sym!("sfizz_get_num_regions", NumRegions),
+                _lib: lib,
+            }))
+        }
+    }
+}
+
+/// 一轨一个 SFZ 采样器实例。
+pub struct SfizzSynth {
+    api: Arc<Api>,
+    synth: *mut c_void,
+    max_block: usize,
+}
+
+// sfizz 的 C API 允许控制/实时任务在不同线程间转移，只要同一时间不并发；
+// SfizzSynth 在加载完成后整体移交给音频线程，因此只需 Send。
+unsafe impl Send for SfizzSynth {}
+
+impl SfizzSynth {
+    /// 创建并加载一个 SFZ。必须在控制线程调用；返回后可以把所有权移到音频线程。
+    pub fn load(
+        library: &SfizzLibrary,
+        sfz_path: impl AsRef<Path>,
+        sample_rate: f32,
+        max_block: usize,
+    ) -> Result<Self, SfizzError> {
+        if max_block == 0 {
+            return Err(SfizzError("max_block 不能为 0".to_owned()));
+        }
+        let synth = unsafe { (library.api.create)() };
+        if synth.is_null() {
+            return Err(SfizzError("sfizz_create_synth 返回空".to_owned()));
+        }
+        unsafe {
+            (library.api.set_sample_rate)(synth, sample_rate);
+            (library.api.set_samples_per_block)(synth, max_block.min(i32::MAX as usize) as i32);
+        }
+        let path = sfz_path.as_ref();
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| SfizzError(format!("SFZ 路径包含 NUL: {}", path.display())))?;
+        let loaded = unsafe { (library.api.load_file)(synth, c_path.as_ptr()) };
+        if !loaded {
+            unsafe { (library.api.free)(synth) };
+            return Err(SfizzError(format!(
+                "sfizz 加载 SFZ 失败: {}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            api: Arc::clone(&library.api),
+            synth,
+            max_block,
+        })
+    }
+
+    /// 触发一个音符；`delay_frames` 是当前块内的采样偏移。
+    pub fn note_on(&mut self, delay_frames: u32, key: u8, velocity: u8) {
+        unsafe {
+            (self.api.note_on)(
+                self.synth,
+                delay_frames.min(i32::MAX as u32) as i32,
+                key as i32,
+                velocity as i32,
+            )
+        };
+    }
+
+    pub fn note_off(&mut self, delay_frames: u32, key: u8, velocity: u8) {
+        unsafe {
+            (self.api.note_off)(
+                self.synth,
+                delay_frames.min(i32::MAX as u32) as i32,
+                key as i32,
+                velocity as i32,
+            )
+        };
+    }
+
+    pub fn cc(&mut self, delay_frames: u32, controller: u8, value: u8) {
+        unsafe {
+            (self.api.send_cc)(
+                self.synth,
+                delay_frames.min(i32::MAX as u32) as i32,
+                controller as i32,
+                value as i32,
+            )
+        };
+    }
+
+    /// 渲染一个立体声块。左右长度必须一致，且不超过 `max_block`。
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<(), SfizzError> {
+        if left.len() != right.len() {
+            return Err(SfizzError("左右声道长度不一致".to_owned()));
+        }
+        if left.len() > self.max_block {
+            return Err(SfizzError(format!(
+                "渲染块 {} 超过 max_block {}",
+                left.len(),
+                self.max_block
+            )));
+        }
+        let mut channels = [left.as_mut_ptr(), right.as_mut_ptr()];
+        unsafe { (self.api.render)(self.synth, channels.as_mut_ptr(), 2, left.len() as i32) };
+        Ok(())
+    }
+
+    pub fn all_sound_off(&mut self) {
+        unsafe { (self.api.all_sound_off)(self.synth) };
+    }
+
+    pub fn active_voices(&self) -> i32 {
+        unsafe { (self.api.active_voices)(self.synth) }
+    }
+
+    /// 当前 SFZ 有效 region 数；0 通常意味着采样路径/映射有问题。
+    pub fn num_regions(&self) -> i32 {
+        unsafe { (self.api.num_regions)(self.synth) }
+    }
+}
+
+impl Drop for SfizzSynth {
+    fn drop(&mut self) {
+        if !self.synth.is_null() {
+            unsafe { (self.api.free)(self.synth) };
+            self.synth = std::ptr::null_mut();
+        }
+    }
+}
+
+/// 已加载的 sfizz 动态库。多个 `SfizzSynth` 可以共享同一个 Library。
+pub struct SfizzLibrary {
+    api: Arc<Api>,
+}
+
+impl SfizzLibrary {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, SfizzError> {
+        Ok(Self {
+            api: Api::load(path.as_ref())?,
+        })
+    }
+
+    /// 依次查找：`MOTIFLOW_SFIZZ_DLL`（兼容旧名 `ARRANGER_SFIZZ_DLL`）、
+    /// exe 同目录、开发目录 `vendor/sfizz/bin`。
+    pub fn load_default() -> Result<Self, SfizzError> {
+        if let Some(path) = std::env::var_os("MOTIFLOW_SFIZZ_DLL")
+            .or_else(|| std::env::var_os("ARRANGER_SFIZZ_DLL"))
+        {
+            return Self::load(PathBuf::from(path));
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("sfizz.dll"));
+        }
+        candidates.push(PathBuf::from("vendor/sfizz/bin/sfizz.dll"));
+        candidates
+            .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/sfizz/bin/sfizz.dll"));
+
+        let mut last = None;
+        for path in candidates {
+            if path.exists() {
+                match Self::load(&path) {
+                    Ok(lib) => return Ok(lib),
+                    Err(e) => last = Some(e),
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            SfizzError("找不到 sfizz.dll；设置 MOTIFLOW_SFIZZ_DLL 或放到 exe 同目录".to_owned())
+        }))
+    }
+
+    pub fn create(
+        &self,
+        sfz_path: impl AsRef<Path>,
+        sample_rate: f32,
+        max_block: usize,
+    ) -> Result<SfizzSynth, SfizzError> {
+        SfizzSynth::load(self, sfz_path, sample_rate, max_block)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SfizzError(pub String);
+
+impl fmt::Display for SfizzError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SfizzError {}

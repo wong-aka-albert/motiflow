@@ -7,8 +7,8 @@
 - Headers: `include/sfizz.h`, `include/sfizz_message.h`
 - SHA-256: `aa4bfa4ad9a57cfbb3c832a50be14bfe5aeaf7a36ffcdf0178547abe8719e653`
 
-`arranger-sfizz` loads this DLL dynamically. For a packaged app, copy
-`bin/sfizz.dll` next to `arranger.exe` (or set `ARRANGER_SFIZZ_DLL`).
+`motiflow-sfizz` loads this DLL dynamically. For a packaged app, copy
+`bin/sfizz.dll` next to `motiflow.exe` (or set `MOTIFLOW_SFIZZ_DLL`).
 
 The DLL is the official release build; only `sfizz.dll` is vendored, not the
 VST3/CLAP/standalone binaries or the sample content.
