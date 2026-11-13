@@ -21,6 +21,7 @@ thread_local! {
     static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
+    static TOOLBAR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static RULER: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static LOOP_BRACE: RefCell<Option<(Rect, Rect, Rect)>> = const { RefCell::new(None) };
     static COLOR_SWATCHES: RefCell<Vec<(u32, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -35,6 +36,7 @@ pub fn clear() {
     INSPECTOR.with(|rows| rows.borrow_mut().clear());
     FADERS.with(|faders| faders.borrow_mut().clear());
     SETTINGS.with(|rows| rows.borrow_mut().clear());
+    TOOLBAR.with(|rows| rows.borrow_mut().clear());
     RULER.with(|rect| *rect.borrow_mut() = None);
     LOOP_BRACE.with(|rect| *rect.borrow_mut() = None);
     COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
@@ -146,6 +148,20 @@ pub fn record_settings(name: &'static str, rect: Rect) {
 
 pub fn settings_rect(name: &str) -> Option<Rect> {
     SETTINGS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == name)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 顶栏按钮/网格档位这一帧的真实交互矩形。
+pub fn record_toolbar(name: &'static str, rect: Rect) {
+    TOOLBAR.with(|rows| rows.borrow_mut().push((name, rect)));
+}
+
+pub fn toolbar_rect(name: &str) -> Option<Rect> {
+    TOOLBAR.with(|rows| {
         rows.borrow()
             .iter()
             .find(|(recorded, _)| *recorded == name)

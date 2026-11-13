@@ -583,9 +583,16 @@ impl Renderer {
             } else {
                 None
             });
-            // 播放头可能被折回新区间，节拍器要跟着对齐。
+            // 播放头可能被折回新区间：节拍器、每轨事件游标和旧音都要跟着对齐。
+            // 即便新位置仍落在区间里，游标方向也可能因区间回绕而改变；统一 reset
+            // 才能同时避免向后折回漏音、向前跳转把旧事件聚到块首。
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
+            self.limiter.reset();
+            for track in &mut self.tracks {
+                track.reset(at);
+                track.all_sound_off();
+            }
         }
         // 速度点：换代时换一张表，下一段开头生效；同一块内速度视为常量。
         // 旧表不在回调里 drop：先交还 UI 线程（`tempo_retired`），由那边释放。
@@ -952,7 +959,6 @@ pub struct Engine {
     channels: u16,
     device_name: String,
     statuses: Vec<TrackStatus>,
-    loop_start: Tick,
     length: Tick,
 }
 
@@ -1141,6 +1147,13 @@ impl Engine {
         shared.tempo_map_gen.store(1, Ordering::Relaxed);
         shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
         shared.meter_map_gen.store(1, Ordering::Relaxed);
+        let (loop_start, loop_end) = project.loop_bounds();
+        shared
+            .loop_start_milli
+            .store(loop_start.0.max(0) as u64 * 1000, Ordering::Relaxed);
+        shared
+            .loop_end_milli
+            .store(loop_end.0.max(0) as u64 * 1000, Ordering::Relaxed);
         let shared = Arc::new(shared);
         shared
             .loop_enabled
@@ -1228,7 +1241,6 @@ impl Engine {
             channels,
             device_name,
             statuses,
-            loop_start,
             length: project.length,
         })
     }
@@ -1300,10 +1312,18 @@ impl Engine {
             .send(LiveEvent::audition(track, key, velocity, frames));
     }
 
-    /// 停止并回到循环起点，同时让所有音源立即静音。
+    fn request_stop(shared: &Shared) {
+        shared.playing.store(false, Ordering::Release);
+        // 循环区间可以热改，停止不能回到建引擎时保存的旧起点。
+        let start = shared.loop_start_milli.load(Ordering::Relaxed);
+        shared.seek_wrap.store(true, Ordering::Relaxed);
+        shared.seek_milli.store(start, Ordering::Relaxed);
+        shared.seek_pending.store(true, Ordering::Release);
+    }
+
+    /// 停止并回到当前循环起点，同时让所有音源立即静音。
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Release);
-        self.seek(self.loop_start);
+        Self::request_stop(&self.shared);
     }
 
     /// 定位。真正执行在音频线程的块边界，避免在 UI 线程碰播放头。
@@ -2055,6 +2075,100 @@ mod tests {
             previous = pos;
         }
         assert!(wrapped, "改完循环区间后没有回绕");
+    }
+
+    #[test]
+    fn changing_loop_range_rewinds_track_event_cursors() {
+        // 必须用真实发声轨：Unloaded 的 skip_segment 会按段尾重算游标，
+        // 恰好把这个漏音问题遮住。
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
+        project.length = Tick(4 * 3_840);
+        project.loop_range = Some((Tick::ZERO, project.length));
+        let clip = &mut project.tracks[0].clips[0];
+        clip.length = project.length;
+        clip.notes = [0, 3_840, 7_680]
+            .into_iter()
+            .map(|at| motiflow_core::project::Note {
+                at: Tick(at),
+                key: 60,
+                velocity: 100,
+                length: Tick(480),
+            })
+            .collect();
+        let (shared, mut renderer) = click_renderer(&project);
+
+        // 进入第 2 小节：tick 0 / 3840 两个事件都已经越过。
+        for _ in 0..200 {
+            renderer.render_chunk(MAX_BLOCK);
+        }
+        // 游标按 TimedEvent 计数：tick 0 的 on/off + tick 3840 的 on。
+        assert_eq!(renderer.tracks[0].timeline.cursor(), 3);
+
+        // 把循环拉回第 1 小节。新区间起点的事件必须重新可调度，不能沿用
+        // 旧位置留下的游标，否则第一圈完全漏掉它。
+        shared.loop_start_milli.store(0, Ordering::Relaxed);
+        shared.loop_end_milli.store(3_840_000, Ordering::Relaxed);
+        shared.loop_range_pending.store(true, Ordering::Release);
+        renderer.render_chunk(MAX_BLOCK);
+
+        assert_eq!(
+            renderer.tracks[0].timeline.cursor(),
+            1,
+            "折回后应重新触发 tick 0；游标仍停在旧位置就会漏音"
+        );
+    }
+
+    #[test]
+    fn moving_loop_forward_does_not_emit_events_before_its_start() {
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
+        project.length = Tick(4 * 3_840);
+        project.loop_range = Some((Tick::ZERO, project.length));
+        let clip = &mut project.tracks[0].clips[0];
+        clip.length = project.length;
+        clip.notes = [0, 3_840]
+            .into_iter()
+            .map(|at| motiflow_core::project::Note {
+                at: Tick(at),
+                key: 60,
+                velocity: 100,
+                length: Tick(480),
+            })
+            .collect();
+        let (shared, mut renderer) = click_renderer(&project);
+        shared.metronome.store(false, Ordering::Relaxed);
+        for _ in 0..20 {
+            renderer.render_chunk(MAX_BLOCK);
+        }
+
+        // 跳到尚无音符的第 3 小节。旧的 note-off/on 不得被夹到块首聚发。
+        shared.loop_start_milli.store(7_680_000, Ordering::Relaxed);
+        shared.loop_end_milli.store(11_520_000, Ordering::Relaxed);
+        shared.loop_range_pending.store(true, Ordering::Release);
+        renderer.render_chunk(MAX_BLOCK);
+
+        let peak = renderer.mix_l[..MAX_BLOCK]
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak < 1e-6, "新区间前的事件被聚到块首：peak={peak}");
+        assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stop_requests_the_latest_loop_start() {
+        let shared = Shared::default();
+        shared.playing.store(true, Ordering::Relaxed);
+        shared.loop_start_milli.store(3_840_000, Ordering::Relaxed);
+        shared.loop_end_milli.store(7_680_000, Ordering::Relaxed);
+
+        Engine::request_stop(&shared);
+
+        assert!(!shared.playing.load(Ordering::Relaxed));
+        assert!(shared.seek_pending.load(Ordering::Relaxed));
+        assert_eq!(shared.seek_milli.load(Ordering::Relaxed), 3_840_000);
     }
 
     #[test]

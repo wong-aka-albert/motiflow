@@ -1,8 +1,8 @@
 # 基础功能补齐方案（第二版）
 
-> 状态：P0 / A / B / C / P1–P5 已完成；P6 进行中（速度点、拍号 core/edit/UI 与实时节拍器已完成，下一项 E4 集成验收）
+> 状态：P0 / A / B / C / P1–P6 与 E4 集成验收已完成；E5 首轮稳定性验收完成，剩余项见 `docs/E5_ACCEPTANCE.md`
 > 依据：2026-11-01 的代码核对 + 2026-11-02 的两轮评审（`review.md`）
-> 最近同步：2026-11-13（P6 E3 实时节拍器完整拍号表完成）
+> 最近同步：2026-11-13（E5 四轨压力、十分钟窗口与首轮稳定性修复完成）
 > 相关：`docs/MVP_PLAN.md`（产品范围）、`DEVLOG.md`（实际进度）、`AGENTS.md`（开发规范）
 >
 > **本版相对第一版的改动**：把「`Effect` + `App::commit`」换成「`ChangeSet` + `Session` + 静态编辑方法」；
@@ -1028,36 +1028,43 @@ egui drag-and-drop payload：拖起时 `data_mut(|d| d.insert_temp(Id::new("sfz_
 
 ## P6 速度与拍号变化点（5 d，可砍）
 
-### 6.1 数据
+### 6.1 数据（已完成）
 
-- `TempoMap::insert(at, bpm)` 已有（`core/time.rs:232`），`bpm_at`/`secs_per_tick_at`/`tick_to_sec` 都有；
-- `MeterMap` 已有 `segs: Vec<MeterSeg>`（含 `start`/`start_bar`/`ts`）和 `position`，但只有 `constant()` 构造；
-  需要 `insert(at, ts)` 并维护后续段的 `start_bar` 连续性（前缀和思路照 `TempoMap` 抄）。
+- `TempoMap` / `MeterMap` 都支持插入、覆盖、删除后续点与只读 `points()`；首段从 tick 0 开始。
+- `MeterMap` 维护后续 `start_bar` 连续性，段间隔不足一小节时向上取整；严格校验反序列化数据。
+- 小节位置、起点和 tick 区间换算都由完整表解释；删除点不移动音符、片段或速度点。
 
-### 6.2 音频线程
+### 6.2 音频线程（已完成）
 
-- `Transport` 目前只有标量 BPM（`motiflow-audio/src/timeline.rs::set_tempo`）→ 改成持有 `TempoMap` 副本 + `set_tempo_map(map)`；
-- 每块开头取 `bpm_at(current_tick)`，块内视为常量（512 帧 ≈ 10.7 ms，渐变速度听不出来）；
-- 循环回跳后按 `bpm_at(loop_start)` 重新算，不沿用上一段；
-- 传参走命令队列（和 mute/solo 同一条路），**不重建引擎**；`ChangeSet { tempo_map: true }` 由 `AudioController` 解释成这条命令。
+- `Transport` 持有 `TempoMap`，每段开头按当前 tick 计算推进速率；拍号表不进入音符调度。
+- `Metronome` 持有完整 `MeterMap`，拍距和小节重音跟随当前位置；跨点、seek、开关循环与回跳重新对齐。
+- 两张表都由控制线程预分配 `Arc`，以 generation + `try_lock` 在块边界热替换；旧表交还控制线程释放。
+- `ChangeSet::{tempo_map, meter_map}` 只走实时同步，不重建采样器；变拍前后的音符渲染逐采样一致。
 
-### 6.3 UI
+### 6.3 UI（已完成）
 
-- 标尺右键「在此设置速度…」→ 小输入框 → `tempo.insert(bar_tick, bpm)`；
-- 速度点在标尺下沿画 3px `ACCENT` 竖标，悬停显示 BPM；
-- 设置面板或检查器列出所有速度点（可删）；
-- 拍号先只做全局编辑（现状），变化点等速度点跑顺了再加。
+- 标尺右键可设/删速度点和拍号点，标记可点击修改；顶栏只改 tick 0，保留全部后续点。
+- 编排区与卷帘使用同一套连续小节坐标；每个屏幕小节等宽，但不代表固定 PPQ 拍数。
+- 片段/音符跨变拍拖动、粘贴、拆分、录音、播放头与循环均走 `MeterMap`；循环区间限制在工程内。
+- 拍号只能建在小节线；首段编辑、建点、删点各自形成独立 undo 层，工程可存盘重开。
+- 改首段或删点不会移动/重吸后续拍号点与循环端点；后续点独占新小节号，可能留下短小节，
+  循环端点也可能不再位于新小节线上。需要新网格对齐时由用户显式重设循环。
 
-### 6.4 因为 A 阶段冻结了接口
+### 6.4 兼容与事务（已完成）
 
-新编辑逻辑（P1 长度字段、P2 拖动）已经走 `MeterMap::bar_index_at` / `bar_start` / `ticks_per_bar_at`，
-P6 只扩 `MeterMap` 实现与 `Transport`，**不回改编辑函数**。
+- 编辑统一走 `Session::apply` / 手势事务和 `ChangeSet`；音频快照同步完整表，不直接写引擎内部状态。
+- `.motiflow` 保存全部速度/拍号点；旧 `.arranger` 可打开，另存为或 Ctrl+S 都写同名
+  `.motiflow` 新格式并切换当前路径，旧文件不被改写。
 
-### 6.5 测试与验收
+### 6.5 测试与验收（2026-11-13 通过）
 
-- core：`tick_to_sec` 在 120→60 分段上正确；`meter_insert_renumbers_following_bars`；
-- 音频：`--offline` 渲染 4 秒，断言第 2 秒后按新速度推进；
-- 实机：第 5 小节设 60 BPM，播放头经过明显变慢；循环跨速度点回跳不卡。
+- core/edit/音频覆盖分段换算、删点重排、实时换表、拍距/重音、seek 与循环回跳；旧表连续替换安全回收。
+- App 集成测试把多拍号点、速度点、循环、首段修改、真实 App 存盘重开、删点和 undo/redo 串成同一工程；
+  旧 `.arranger → .motiflow` 另存为与 Ctrl+S 迁移均有测试，打开入口另覆盖手势/录音收尾、失败和重叠提示。
+- 真实窗口完成建点、首段修改、编排区/卷帘检查、跨点播放、末尾 seek 循环回跳和删点 undo/redo；
+  最终读盘为 100→90 BPM、3/4 + 6/8 + 3/4、48 个音符。
+- 全工作区 424 项（423 通过 / 1 ignored）；offline peak 0.043、RMS 0.0062，headless device 1
+  播放 5 秒正常，停止后电平和声部均为 0。
 
 ---
 
@@ -1141,7 +1148,7 @@ P6 依赖 A + P1（时间接口与长度语义先到位）
 | P3 拆分/跨轨/排序 | ✅ 已完成 | 2026-11-07 | 拆分走 `edit::clips::split_clip` + `snapped_cut`（相对片段起点吸附、必须严格落在内部），右块拿新 ID、编辑目标跟到右块；跨轨拖动在 `apply_clip_drag` 里一次做完（目标轨重叠就挡住），`ClipDrag` 改存 `ClipId`/`TrackId`；轨道排序拖动中只画插入线、松手才 `move_track`。**偏差**：`move_track` 收 `TrackId` + 目标行号，不收两个下标（拖动期间删轨不会搬错轨）；`Meters::reorder` 跟着重排。**复审修复（第四轮）**：`ClipDrag` 改成精确 tick（半小节块不再一拖就跳回小节线），复制/粘贴/再制不再量化长度，`replace_project` 清 `track_drag` 且拖动中拦一次性命令 |
 | P4 卷帘手感 | ✅ 已完成 | 2026-11-07 | 试听（Note Off 由音频按帧数发，UI 卡也不挂音）/ 全选 / 量化选区；实机验收已过 |
 | P5 音源与设置 | ✅ 已完成 | 2026-11-08 | 搜索 / 拖拽分配 / 采样率 / 节拍器音量。**5.3 已改**：检查器「音色」行不再放「替换」按钮（那个按钮正好压在音色名上，且点了直接弹文件框），改成整行点开**已导入音源列表**，选一个就装到这条轨，「从文件导入…」降为菜单末项 |
-| P6 速度/拍号 | 🟡 进行中 | 2026-11-13 | 速度点、拍号 core/edit、标尺建改删、完整 UI 时间坐标、undo、存盘与实时节拍器完整 `MeterMap` 已完成；下一项 E4 集成验收 |
+| P6 速度/拍号 | ✅ 已完成 | 2026-11-13 | core/edit、标尺建改删、完整 UI 时间坐标、undo、存盘、实时节拍器与 E4 集成验收均完成；含真实窗口跨点播放/循环回跳和旧 `.arranger` 另存为验证 |
 
 > **App 级 RawInput 测试台（2026-11-08 已落地）**：`crates/motiflow-app/src/ui/bench.rs`。
 > 自己造 `egui::Context`、自己拼 `RawInput`，按帧喂进 `App::frame_ui`——绕开 winit，

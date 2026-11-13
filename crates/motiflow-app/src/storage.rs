@@ -14,7 +14,7 @@ pub const FORMAT: &str = "motiflow-project";
 pub const LEGACY_FORMAT: &str = "arranger-project";
 pub const VERSION: u32 = 2;
 pub const EXTENSION: &str = "motiflow";
-/// 改名前的扩展名。打开旧工程、另存为时都认它。
+/// 改名前的扩展名。打开旧工程时认它；保存时迁移为 [`EXTENSION`]，不原地覆盖旧文件。
 pub const LEGACY_EXTENSION: &str = "arranger";
 /// 最近工程列表保留的条数。
 pub const RECENT_LIMIT: usize = 8;
@@ -53,14 +53,17 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// 补上默认扩展名，避免用户输入 `demo` 时存成无后缀文件。
+///
+/// 旧 `.arranger` 路径保存到同名 `.motiflow`：新格式不原地写进旧扩展名，旧文件保留。
 pub fn with_extension(path: &Path) -> PathBuf {
-    if path
-        .extension()
-        .is_some_and(|ext| ext == EXTENSION || ext == LEGACY_EXTENSION)
-    {
+    if path.extension().is_some_and(|ext| ext == EXTENSION) {
         return path.to_path_buf();
     }
     let mut path = path.to_path_buf();
+    if path.extension().is_some_and(|ext| ext == LEGACY_EXTENSION) {
+        path.set_extension(EXTENSION);
+        return path;
+    }
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -199,11 +202,6 @@ pub fn recent_file() -> PathBuf {
 
 pub fn load_recent() -> Vec<PathBuf> {
     load_recent_from(&recent_file())
-}
-
-/// 把刚打开/保存的工程记到最近列表最前面。
-pub fn remember_recent(project: &Path) -> Vec<PathBuf> {
-    remember_in(&recent_file(), project)
 }
 
 pub fn load_recent_from(file: &Path) -> Vec<PathBuf> {
@@ -705,26 +703,72 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// 改名前的 `.arranger` / `arranger-project` 仍能打开，且保存不会叠成双后缀。
+    /// 改名前的 `.arranger` / `arranger-project` 仍能打开；保存迁移到同名新扩展名。
     #[test]
-    fn loads_legacy_arranger_projects_and_keeps_their_extension() {
+    fn loads_legacy_arranger_projects_and_save_migrates_their_extension() {
         let path = std::env::temp_dir().join(format!(
             "motiflow-storage-legacy-{}.arranger",
             std::process::id()
         ));
+        let converted = path.with_extension(EXTENSION);
         let value = serde_json::json!({
             "format": LEGACY_FORMAT,
             "version": VERSION,
             "project": sample_project(),
         });
         fs::write(&path, value.to_string()).unwrap();
-        assert_eq!(load(&path).unwrap(), sample_project());
+        let project = load(&path).unwrap();
+        assert_eq!(project, sample_project());
         assert_eq!(
             with_extension(&path),
-            path,
-            "旧扩展名不能再被追加成 .arranger.motiflow"
+            converted,
+            "保存旧工程要写同名 .motiflow，不能原地覆盖或叠成双后缀"
         );
-        let _ = fs::remove_file(&path);
+
+        save(&project, &path).expect("保存时迁移旧扩展名");
+        assert!(converted.is_file());
+        assert_eq!(load(&converted).unwrap(), project);
+        let old_value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(old_value["format"], LEGACY_FORMAT, "旧文件必须原样保留");
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(converted);
+    }
+
+    #[test]
+    fn legacy_project_can_be_saved_as_a_new_motiflow_file() {
+        let legacy = std::env::temp_dir().join(format!(
+            "motiflow-storage-convert-{}.arranger",
+            std::process::id()
+        ));
+        // 故意不给扩展名：实际落盘路径必须经过产品的 with_extension，而不是测试自己拼好后缀。
+        let converted_base =
+            std::env::temp_dir().join(format!("motiflow-storage-{}-converted", std::process::id()));
+        let converted = converted_base.with_extension(EXTENSION);
+        let legacy_value = serde_json::json!({
+            "format": LEGACY_FORMAT,
+            "version": VERSION,
+            "project": sample_project(),
+        });
+        fs::write(&legacy, legacy_value.to_string()).unwrap();
+        let project = load(&legacy).expect("打开旧 .arranger");
+
+        save(&project, &converted_base).expect("另存为 .motiflow");
+        assert!(converted.is_file(), "保存必须真正补上 .motiflow");
+        let converted_value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&converted).unwrap()).unwrap();
+        assert_eq!(converted_value["format"], FORMAT);
+        assert_eq!(
+            converted.extension().and_then(|ext| ext.to_str()),
+            Some(EXTENSION)
+        );
+        assert_eq!(load(&converted).unwrap(), project);
+        let old_value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(old_value["format"], LEGACY_FORMAT, "另存为不能改写旧文件");
+
+        let _ = fs::remove_file(legacy);
+        let _ = fs::remove_file(converted);
     }
 
     /// 旧配置目录只在新目录不存在时整体迁移；已有新目录时不许覆盖。

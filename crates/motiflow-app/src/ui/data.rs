@@ -157,7 +157,7 @@ pub fn snap_tick(ticks: Tick, grid: Tick) -> Tick {
 
 /// 吸附步长的显示名（1/16 · 1/8 · 1/4 拍）。
 ///
-/// 工具栏的吸附按钮和状态栏提示共用：两处各写一份的话，改档位时一定漏一边。
+/// 工具栏的网格档位和状态栏提示共用：两处各写一份的话，改档位时一定漏一边。
 pub fn snap_label(beats: f32) -> &'static str {
     if beats <= 0.25 {
         "1/16"
