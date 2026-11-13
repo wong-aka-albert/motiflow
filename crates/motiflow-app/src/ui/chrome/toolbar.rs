@@ -22,6 +22,8 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     let btn =
         |ui: &mut Ui, x: &mut f32, id: &'static str, icon: Icon, active: bool, tint: Color32| {
             let r = Rect::from_min_size(pos2(*x, btn_y), Vec2::splat(29.0));
+            #[cfg(test)]
+            crate::ui::probe::record_toolbar(id, r);
             let resp = widgets::icon_button(ui, r, id, icon, active, tint);
             *x += 31.0;
             resp
@@ -177,23 +179,31 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     );
     x += 11.0;
 
-    if btn(ui, &mut x, "magnet", Icon::Magnet, true, TEXT_DIM).clicked() {
-        app.snap_beats = match app.snap_beats {
-            value if value <= 0.25 => 0.5,
-            value if value <= 0.5 => 1.0,
-            _ => 0.25,
-        };
-        app.status_hint = format!("吸附：{} 拍", app.snap_beats);
+    let magnet = btn(
+        ui,
+        &mut x,
+        "magnet",
+        Icon::Magnet,
+        app.snap_enabled,
+        TEXT_DIM,
+    )
+    .on_hover_text(if app.snap_enabled {
+        "吸附已开启：点击关闭（拖动时保留精确位置）"
+    } else {
+        "吸附已关闭：点击开启"
+    });
+    if magnet.clicked() {
+        app.toggle_snap();
     }
     let snap_text = data::snap_label(app.snap_beats);
     let r = Rect::from_min_size(pos2(x + 2.0, fy), Vec2::new(52.0, fh));
-    if widgets::plain_field(ui, r, "snap", snap_text).clicked() {
-        app.snap_beats = match app.snap_beats {
-            value if value <= 0.25 => 0.5,
-            value if value <= 0.5 => 1.0,
-            _ => 0.25,
-        };
-        app.status_hint = format!("吸附：{} 拍", app.snap_beats);
+    #[cfg(test)]
+    crate::ui::probe::record_toolbar("snap", r);
+    if widgets::plain_field(ui, r, "snap", snap_text)
+        .on_hover_text("切换吸附网格：1/16 → 1/8 → 1/4；已有音符按 Q 量化")
+        .clicked()
+    {
+        app.cycle_snap_grid();
     }
     x += 54.0;
 

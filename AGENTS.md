@@ -50,7 +50,7 @@
 - 调性参与卷帘显示（音阶外压暗 + 键列 ACCENT），但仍不参与调度。
 - UI 仍不是完整产品：音阶高亮、编排区多选/框选已接；
   工程轨道树**不做**（轨头 + 检查器已覆盖选轨/换音源）。
-  剩下的按 `docs/BASELINE_PLAN.md` / `docs/EXECUTION_PLAN.md` 排期（P6 速度点、拍号 core/edit、标尺 UI 与实时节拍器已完成，下一项 E4 集成验收）。
+  剩下的按 `docs/BASELINE_PLAN.md` / `docs/EXECUTION_PLAN.md` 排期（P6 与 E4 集成验收已完成，下一项 E5：M4 稳定性与性能）。
 - 工程长度（P1）与片段边界/重叠（P2）已完成：长度字段非破坏（缩短不动数据，
   范围外虚线灰显）；拖动自动延长只增不减；**片段边界就是播放边界**，
   同轨禁止重叠——拖动是「挡住」（停在最后合法位置 + 红框），粘贴/录音落点被占直接拒绝。
@@ -85,8 +85,8 @@
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `motiflow.exe` 同目录，或设置 `MOTIFLOW_SFIZZ_DLL`。
 - UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `MOTIFLOW_PAD_SFZ` 覆盖；
   headless 默认钢琴音色用 `MOTIFLOW_SFZ` 覆盖。
-- 音源必须**先导入**才进列表：导入只登记路径，不复制采样；登记表在
-  `%APPDATA%/motiflow/instruments.json`（`MOTIFLOW_CONFIG_DIR` 可覆盖）。
+- 音源必须**先导入**才进列表：单文件导入登记路径并装到当前选中轨，目录扫描只建库；
+  都不复制采样。登记表在 `%APPDATA%/motiflow/instruments.json`（`MOTIFLOW_CONFIG_DIR` 可覆盖）。
   导入目录时递归最多 4 层、跳过 `Samples/`、最多 1000 个，不要在 UI 线程扫全盘。
   排查用 `motiflow --list-patches`。
 - **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。

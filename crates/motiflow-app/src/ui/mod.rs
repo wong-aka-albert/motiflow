@@ -465,6 +465,8 @@ pub struct App {
     /// 音符剪贴板。和 `clip_clipboard` 互斥：同一时刻只有一个剪贴板，
     /// 否则 Ctrl+V 该粘谁全靠猜。
     pub note_clipboard: Vec<core::Note>,
+    /// 编辑时是否吸到网格；网格档位独立保存，关闭后再开不会丢。
+    pub snap_enabled: bool,
     pub snap_beats: f32,
     /// 录音停止/预览时把音符量化到吸附网格。播放菜单里的开关，默认关
     /// （不改动用户实际弹出来的东西，想要对齐才自己打开）。
@@ -802,7 +804,11 @@ impl App {
             section_rects: Vec::new(),
             chord_rects: Vec::new(),
             arrange_lane: None,
-            recent: storage::load_recent(),
+            recent: if boot.disk {
+                storage::load_recent()
+            } else {
+                Vec::new()
+            },
             pending: None,
             save_then: None,
             allow_close: false,
@@ -889,6 +895,7 @@ impl App {
             loop_drag: None,
             clip_clipboard: None,
             note_clipboard: Vec::new(),
+            snap_enabled: true,
             snap_beats: 0.25,
             record_quantize: false,
             audio_options,
@@ -1416,9 +1423,46 @@ impl App {
         true
     }
 
+    /// 磁铁只开关编辑吸附；档位由旁边的 1/16、1/8、1/4 控件独立调整。
+    pub fn toggle_snap(&mut self) {
+        self.snap_enabled = !self.snap_enabled;
+        self.status_hint = format!(
+            "吸附：{} · {}",
+            if self.snap_enabled { "开" } else { "关" },
+            data::snap_label(self.snap_beats)
+        );
+    }
+
+    pub fn cycle_snap_grid(&mut self) {
+        self.snap_beats = match self.snap_beats {
+            value if value <= 0.25 => 0.5,
+            value if value <= 0.5 => 1.0,
+            _ => 0.25,
+        };
+        self.status_hint = format!(
+            "吸附网格：{}{}",
+            data::snap_label(self.snap_beats),
+            if self.snap_enabled {
+                ""
+            } else {
+                "（当前已关闭）"
+            }
+        );
+    }
+
+    /// 交互编辑使用的网格。关闭时返回 1 tick，保留精确落点；显式量化和
+    /// 录音后量化是用户单独发出的命令，仍使用 `snap_beats`，不受这个开关影响。
+    pub fn edit_snap_grid(&self) -> Tick {
+        if self.snap_enabled {
+            data::beats_to_ticks(self.snap_beats).max(Tick(1))
+        } else {
+            Tick(1)
+        }
+    }
+
     /// 把剪贴板里的音符粘到播放头位置（保持它们之间的相对间距）。
     ///
-    /// 落点对齐到吸附网格，和画音符是同一套规矩；超出片段右边界的位置钳在
+    /// 吸附开启时落点对齐到网格，和画音符是同一套规矩；超出片段右边界的位置钳在
     /// 最后一 tick，宁可挤在边上也不生成看不见的音符。
     pub fn paste_notes(&mut self) -> bool {
         if self.recording {
@@ -1442,7 +1486,7 @@ impl App {
         };
         let clip_len = clip.length.0.max(1);
         let clip_start = clip.start.0;
-        let grid = data::beats_to_ticks(self.snap_beats);
+        let grid = self.edit_snap_grid();
         let anchor = motiflow_core::quantize::quantize_tick(
             Tick((playhead_ticks - clip_start).max(0)),
             grid,
@@ -1627,7 +1671,7 @@ impl App {
         true
     }
 
-    /// 粘贴剪贴板里的片段：落在播放头位置（吸到吸附网格）。返回是否真的粘了。
+    /// 粘贴剪贴板里的片段：落在播放头位置（吸附开启时对齐网格）。返回是否真的粘了。
     pub fn paste_clip(&mut self) -> bool {
         let Some(source) = self.clip_clipboard.clone() else {
             self.status_hint = "剪贴板是空的".to_owned();
@@ -1635,7 +1679,7 @@ impl App {
         };
         let at = data::snap_tick(
             data::bars_to_ticks(self.project(), self.playhead),
-            data::beats_to_ticks(self.snap_beats),
+            self.edit_snap_grid(),
         );
         let last_bar = data::project_bars(self.project()).saturating_sub(1) as i64;
         let max_start = self
@@ -1758,7 +1802,7 @@ impl App {
             return false;
         };
         let desired = data::bars_to_ticks(self.project(), self.playhead);
-        let grid = data::beats_to_ticks(self.snap_beats);
+        let grid = self.edit_snap_grid();
         let Some(clip) = self.project().clip(at) else {
             self.status_hint = "没有可拆分的片段".to_owned();
             return false;
@@ -2844,11 +2888,20 @@ impl App {
 
     /// 「另存为…」：系统对话框选路径后直接写盘。
     pub fn save_as_dialog(&mut self) {
+        let name = self.project_name();
+        self.save_as_with_picker(|| crate::dialogs::pick_save_path(&name));
+    }
+
+    /// 把原生对话框结果接入保存；测试注入 `None`，走真实的取消分支。
+    fn save_as_with_picker(&mut self, pick: impl FnOnce() -> Option<PathBuf>) {
         if self.file_action_blocked() {
             return;
         }
-        if let Some(path) = crate::dialogs::pick_save_path(&self.project_name()) {
+        if let Some(path) = pick() {
             self.save_project_to(&path);
+        } else if self.save_then.take().is_some() {
+            // 取消的是「保存并继续」整件事，不能把旧 Quit/Open 留到下一次普通保存。
+            self.status_hint = "已取消保存，后续操作未执行".to_owned();
         }
     }
 
@@ -2963,6 +3016,15 @@ impl App {
     }
 
     pub fn save_project_to(&mut self, path: &std::path::Path) -> bool {
+        self.save_project_to_with_recent(path, &storage::recent_file())
+    }
+
+    /// 保存的完整实现；recent 路径可注入，测试不必碰开发者配置目录。
+    fn save_project_to_with_recent(
+        &mut self,
+        path: &std::path::Path,
+        recent_file: &std::path::Path,
+    ) -> bool {
         // 事务没收尾就存，会把「拖动到一半的内容」写进文件，然后把保存点记在
         // 拖动前那个状态号上——之后松手提交、撤销，星号全对不上。
         if self.file_action_blocked() {
@@ -2973,7 +3035,7 @@ impl App {
                 let path = storage::absolute(&storage::with_extension(path));
                 self.project_path = Some(path.clone());
                 self.session.mark_saved();
-                self.recent = storage::remember_recent(&path);
+                self.recent = storage::remember_in(recent_file, &path);
                 self.status_hint = format!("已保存：{}", path.display());
                 // 「保存并继续」：保存成功后接着执行用户原本要做的操作。
                 if let Some(action) = self.save_then.take() {
@@ -2990,6 +3052,15 @@ impl App {
 
     /// 读取工程文件。调用方负责处理「当前有未保存改动」这件事。
     pub fn open_project(&mut self, path: &std::path::Path) -> bool {
+        self.open_project_with_recent(path, &storage::recent_file())
+    }
+
+    /// 打开的完整实现；recent 路径可注入，集成测试也走这里的真实清理与失败分支。
+    fn open_project_with_recent(
+        &mut self,
+        path: &std::path::Path,
+        recent_file: &std::path::Path,
+    ) -> bool {
         self.cancel_gesture();
         self.drop_gesture_ui();
         match storage::load(path) {
@@ -3003,17 +3074,54 @@ impl App {
                 }
                 let path = storage::absolute(path);
                 self.replace_project(Some(path.clone()));
-                self.recent = storage::remember_recent(&path);
-                // 旧工程可能带着同轨重叠（P2 之前随手拖出来的）：
-                // 不崩、不偷偷改数据，如实报数量，让人自己去拆开。
+                self.recent = storage::remember_in(recent_file, &path);
+                // 「打开成功」只说明工程数据读到了，不能盖住音源/设备故障。
                 let overlaps = data::overlapping_clip_pairs(self.project());
-                self.status_hint = if overlaps > 0 {
-                    format!(
-                        "已打开：{} · 有 {overlaps} 处片段重叠，会同时发声",
-                        path.display()
-                    )
-                } else {
+                let mut notices = Vec::new();
+                if overlaps > 0 {
+                    notices.push(format!("有 {overlaps} 处片段重叠，会同时发声"));
+                }
+                let mut offline: Vec<String> = self
+                    .audio
+                    .as_ref()
+                    .map(|audio| {
+                        audio
+                            .engine
+                            .track_statuses()
+                            .iter()
+                            .filter_map(|status| match &status.source {
+                                SourceStatus::Offline { error } => {
+                                    Some(format!("{}: {error}", status.name))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // 无设备/测试台拿不到引擎状态时，至少把不存在的文件说清楚。
+                if offline.is_empty() {
+                    offline = self
+                        .project()
+                        .tracks
+                        .iter()
+                        .filter_map(|track| match &track.instrument {
+                            core::Instrument::Sfizz { sfz_path } if !sfz_path.is_file() => Some(
+                                format!("{}: 文件缺失（{}）", track.name, sfz_path.display()),
+                            ),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                if !offline.is_empty() {
+                    notices.push(format!("音色离线：{}", offline.join("；")));
+                }
+                if let Some(err) = &self.audio_error {
+                    notices.push(format!("音频未启动：{err}"));
+                }
+                self.status_hint = if notices.is_empty() {
                     format!("已打开：{}", path.display())
+                } else {
+                    format!("已打开：{} · {}", path.display(), notices.join(" · "))
                 };
                 true
             }
@@ -4057,7 +4165,13 @@ impl App {
         if let Some(err) = self.audio_error.clone() {
             self.settings.set_device(previous_device);
             self.audio_options.device_index = previous_index;
-            self.status_hint = format!("切到「{}」失败：{err}", device.name);
+            // 只还原字段不够：失败的那次重建已经把旧引擎卸掉了。
+            self.restart_audio();
+            self.status_hint = if self.audio_error.is_some() {
+                format!("切到「{}」失败：{err}；原设备也没能恢复", device.name)
+            } else {
+                format!("切到「{}」失败：{err}；已恢复原设备", device.name)
+            };
             return;
         }
         self.save_settings();
@@ -4076,7 +4190,12 @@ impl App {
         if let Some(err) = self.audio_error.clone() {
             self.settings.set_buffer_size(previous);
             self.audio_options.buffer_size = previous;
-            self.status_hint = format!("切缓冲失败：{err}");
+            self.restart_audio();
+            self.status_hint = if self.audio_error.is_some() {
+                format!("切缓冲失败：{err}；原配置也没能恢复")
+            } else {
+                format!("切缓冲失败：{err}；已恢复原配置")
+            };
             return;
         }
         self.save_settings();
@@ -5291,6 +5410,22 @@ mod tests {
         let notes = pair_recorded_notes(&events, Tick(500));
         assert_eq!(notes[0].at, Tick(100));
         assert_eq!(notes[0].length, Tick(400));
+    }
+
+    #[test]
+    fn snap_switch_does_not_disable_the_explicit_record_quantize_command() {
+        let mut app = App::for_test(egui::Context::default());
+        app.record_quantize = true;
+        app.snap_beats = 0.5;
+
+        app.toggle_snap();
+
+        assert_eq!(app.edit_snap_grid(), Tick(1), "自由编辑保留精确 tick");
+        assert_eq!(
+            app.record_quantize_grid(),
+            Some(Tick(480)),
+            "录音后量化是独立开关，仍使用用户选好的 1/8 网格"
+        );
     }
 
     #[test]

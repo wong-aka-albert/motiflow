@@ -1504,7 +1504,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if let Some((drag, ptr)) = pending_clip_drag {
         // 位移按 tick 算、吸到吸附网格上：和画音符/拆分用的是同一把尺子。
         // 片段的起点和长度都从手势快照重算，不从当前值累加。
-        let grid = data::beats_to_ticks(app.snap_beats).max(Tick(1));
+        let grid = app.edit_snap_grid();
         let delta_bars = (ptr.x - drag.start_pointer.x) / bar.max(1e-6);
         // 按被拖物的原位置反解目标，不用指针所在位置的 tick 差：跨变拍点时，
         // 后者会把「移动两小节」错误地变成当前拍号下的两倍 tick。
@@ -2635,7 +2635,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut delete_selected = false;
     let step = app.snap_beats.max(0.0625);
-    let snap_ticks = data::beats_to_ticks(step).max(Tick(1));
+    // 单击新建音符的默认长度仍跟随档位；关闭吸附只放开位置和改长精度，
+    // 不能把新音符变成几乎看不见的 1 tick。
+    let default_note_length = data::beats_to_ticks(step).max(Tick(1));
+    let snap_ticks = app.edit_snap_grid();
     let zoom_x = app.editor_zoom_x;
     let zoom_y = sem_h;
     let note_units: Vec<(f32, f32)> = notes
@@ -2928,8 +2931,10 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 scroll_x,
                 anchor.x,
             );
-            let at = (data::snap_tick(raw_abs, snap_ticks) - clip_start_ticks)
-                .clamp(Tick::ZERO, (clip_ticks - snap_ticks).max(Tick::ZERO));
+            let at = (data::snap_tick(raw_abs, snap_ticks) - clip_start_ticks).clamp(
+                Tick::ZERO,
+                (clip_ticks - default_note_length).max(Tick::ZERO),
+            );
             let beat = data::ticks_to_beats(at);
             let row = ((grid.bottom() - anchor.y) / zoom_y).floor() as i32;
             let pitch = (bottom_pitch + row).clamp(0, 127);
@@ -2939,7 +2944,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 at,
                 key: pitch.clamp(0, 127) as u8,
                 velocity,
-                length: snap_ticks,
+                length: default_note_length,
             };
             let created = app
                 .write_project(|project| {
@@ -2965,7 +2970,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                         start_tick: at,
                     });
                 }
-                // 单击（不是拖动）落一个吸附步长的音符，由帧末兜底提交这次手势；
+                // 单击（不是拖动）落一个当前档位长度的音符，由帧末兜底提交这次手势；
                 // 重建也在收尾时排队，这里只管把音符画出来。
                 ui.ctx().request_repaint();
             }
@@ -3540,8 +3545,8 @@ fn apply_clip_drag(
     {
         return DragOutcome::Blocked;
     }
-    // 两端的缩放下限：一格吸附步长，但不超过它现在的长度——本来就更短的块
-    // 不该被「缩放」反过来撑大。允许缩到 1 tick 的话片段会小到点不中。
+    // 两端的缩放下限：吸附开启时是一格，关闭时保留 1 tick 的自由精度；
+    // 同时不超过现在的长度——本来就更短的块不该被「缩放」反过来撑大。
     let min_len = grid.0.max(1).min(drag.len_tick.0.max(1));
     // 工程上限（`MAX_PROJECT_BARS`）按完整拍号表换算。
     let max_tick = project

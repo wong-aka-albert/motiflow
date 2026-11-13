@@ -284,6 +284,11 @@ impl Bench {
         probe::color_swatch(color).unwrap_or_else(|| panic!("颜色 {color:#x} 的色块这一帧没画出来"))
     }
 
+    /// 顶栏控件这一帧的真实交互矩形。
+    pub(crate) fn toolbar_rect(&self, name: &str) -> egui::Rect {
+        probe::toolbar_rect(name).unwrap_or_else(|| panic!("顶栏的 {name} 这一帧没画出来"))
+    }
+
     /// 编排区标尺（不含循环括号）这一帧的矩形。
     pub(crate) fn ruler_rect(&self) -> egui::Rect {
         probe::ruler().expect("标尺这一帧没画出来")
@@ -333,7 +338,7 @@ impl Bench {
 mod tests {
     use super::*;
     use egui::{Modifiers, vec2};
-    use motiflow_core::project::ClipRef;
+    use motiflow_core::project::{ClipId, ClipRef, Project, TrackId};
     use motiflow_core::time::Tick;
 
     /// demo 里 Pad 轨的第一块（`App::for_test` 用的就是 demo 工程）。
@@ -349,6 +354,20 @@ mod tests {
         bench.project().clip(at).expect("片段应该还在").start.0
     }
 
+    fn scheduled_note_ticks(project: &Project) -> Vec<(TrackId, ClipId, Tick, u8)> {
+        project
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                track.clips.iter().flat_map(move |clip| {
+                    clip.notes
+                        .iter()
+                        .map(move |note| (track.id, clip.id, clip.start + note.at, note.key))
+                })
+            })
+            .collect()
+    }
+
     /// 冒烟：两帧之后布局就位，片段被画出来了，测试才拿得到坐标。
     #[test]
     fn the_bench_draws_the_demo_project() {
@@ -359,6 +378,57 @@ mod tests {
             rect.width() > 1.0 && rect.height() > 1.0,
             "片段的交互矩形应该是实的：{rect:?}"
         );
+    }
+
+    #[test]
+    fn magnet_button_does_not_masquerade_as_the_grid_selector() {
+        let mut bench = Bench::new();
+        let grid = bench.app.snap_beats;
+        let magnet = bench.toolbar_rect("magnet").center();
+        assert!(bench.app.snap_enabled, "默认沿用此前的吸附开启行为");
+
+        bench.click_with(magnet, Modifiers::default());
+
+        assert!(!bench.app.snap_enabled, "点磁铁应该关闭吸附");
+        assert_eq!(
+            bench.app.snap_beats, grid,
+            "点磁铁不能偷偷把网格从 1/16 改成 1/8"
+        );
+
+        let selector = bench.toolbar_rect("snap").center();
+        bench.click_with(selector, Modifiers::default());
+        assert_eq!(bench.app.snap_beats, 0.5, "档位按钮才负责 1/16 → 1/8");
+        assert!(!bench.app.snap_enabled, "改档位不能顺手重新打开吸附");
+
+        bench.click_with(magnet, Modifiers::default());
+        assert!(bench.app.snap_enabled, "再点磁铁重新打开吸附");
+        assert_eq!(bench.app.snap_beats, 0.5, "开关要保留用户选好的档位");
+    }
+
+    #[test]
+    fn disabling_snap_allows_an_off_grid_clip_drag() {
+        let mut bench = Bench::new();
+        let magnet = bench.toolbar_rect("magnet").center();
+        bench.click_with(magnet, Modifiers::default());
+        assert!(!bench.app.snap_enabled);
+
+        let at = pad_clip(&bench);
+        let rect = bench.clip_rect(at);
+        let from = rect.center();
+        let drag_from = from + vec2(8.0, 0.0);
+        let to = drag_from + vec2(13.0, 0.0);
+        bench.press(from);
+        bench.drag_to(drag_from);
+        for step in 1..=6 {
+            bench.drag_to(drag_from + (to - drag_from) * (step as f32 / 6.0));
+        }
+        bench.release(to);
+
+        let after = start_of(&bench, at);
+        let expected =
+            super::super::data::bars_to_ticks(bench.project(), 13.0 / bench.app.bar_w.max(1e-6)).0;
+        assert_eq!(after, expected, "关闭吸附后应保留指针的精确落点");
+        assert_ne!(after % 240, 0, "这个落点必须确实不在 1/16 网格上");
     }
 
     #[test]
@@ -466,6 +536,8 @@ mod tests {
             "Ctrl+A 应该把整块都选上"
         );
 
+        // 磁铁只控制拖动/绘制时的自动吸附；Q 是显式命令，关闭吸附仍必须可用。
+        bench.app.snap_enabled = false;
         bench.key(egui::Key::Q, Modifiers::default());
         assert!(
             bench.app.status_hint.contains("量化"),
@@ -1067,6 +1139,43 @@ mod tests {
             !bench.app.session.can_undo(),
             "改设置不碰工程，不该占撤销层"
         );
+    }
+
+    /// E5 真机项：切到不存在的设备后，不只是还原设置字段，还要重新打开原输出。
+    #[test]
+    #[ignore = "会打开真实声卡；E5 设备回退手动验收"]
+    fn failed_device_switch_reopens_the_previous_output() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let mut app = App::create(
+            ctx,
+            crate::ui::Boot {
+                disk: false,
+                audio: true,
+            },
+        );
+        let Some(previous) = app
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.device_name().to_owned())
+        else {
+            eprintln!("跳过：本机没有可用输出设备");
+            return;
+        };
+
+        app.select_output_device(&motiflow_audio::OutputDeviceInfo {
+            index: usize::MAX,
+            name: "E5 不存在的输出设备".to_owned(),
+            is_default: false,
+        });
+
+        assert_eq!(
+            app.audio.as_ref().map(|audio| audio.engine.device_name()),
+            Some(previous.as_str()),
+            "切设备失败后原输出必须恢复"
+        );
+        assert!(app.audio_error.is_none(), "恢复成功后不能留着错误状态");
+        assert!(app.status_hint.contains("已恢复原设备"));
     }
 
     /// 设置面板整个画得出来（采样率 chip / 节拍器推子 / MIDI 设备行都在里面）。
@@ -1679,6 +1788,259 @@ mod tests {
         assert!((bench.app.playhead - actual).abs() < 1e-5);
         assert_eq!(crate::ui::data::project_bars(bench.project()), 10);
         assert!(bench.app.playhead < 10.0, "不能 seek 到工程 tick 末尾之外");
+    }
+
+    #[test]
+    fn p6_project_survives_reopen_meter_deletion_and_undo_redo() {
+        let mut bench = Bench::new();
+        let original_notes = scheduled_note_ticks(bench.project());
+        let fifth = bench.project().meter.bar_start(4).unwrap();
+        let third = bench.project().meter.bar_start(2).unwrap();
+
+        bench
+            .app
+            .set_time_signature_at_tick(fifth, motiflow_core::time::TimeSignature::new(6, 8));
+        // 后续点必须按新表取小节线，不能复用旧 4/4 的 tick。
+        let seventh = bench.project().meter.bar_start(6).unwrap();
+        bench
+            .app
+            .set_time_signature_at_tick(seventh, motiflow_core::time::TimeSignature::new(3, 4));
+        bench.app.set_tempo_at_tick(fifth, 90.0);
+        bench.app.begin_gesture(crate::ui::GestureKind::Realtime);
+        bench.app.set_loop_range(third, seventh);
+        assert!(bench.app.commit_gesture(), "循环区间应产生一层事务");
+        // 顶栏只改 tick 0，不能清掉后面两个拍号点，也不能移动音符。
+        bench
+            .app
+            .set_time_signature(motiflow_core::time::TimeSignature::new(3, 4));
+        assert_eq!(bench.project().meter.points().count(), 3);
+        assert_eq!(scheduled_note_ticks(bench.project()), original_notes);
+        assert_eq!(bench.project().loop_range, Some((third, seventh)));
+        // 首段改短不会重吸后续点或循环：6/8 点移到第 7 小节（0-based 6），
+        // 前一个屏幕小节只剩 2 拍；两个循环端点也都保持自己的绝对 tick。
+        assert_eq!(bench.project().meter.position(fifth).bar, 6);
+        assert_eq!(
+            fifth - bench.project().meter.bar_start(5).unwrap(),
+            Tick(2 * (motiflow_core::time::PPQ / 2))
+        );
+        let loop_start = bench.project().meter.position(third);
+        assert!(
+            loop_start.beat != 0 || loop_start.tick != 0,
+            "循环起点不重吸到新小节线：{loop_start:?}"
+        );
+        // 循环终点恰好也是显式 3/4 点；变化点按契约始终独占自己的新小节线。
+        let loop_end = bench.project().meter.position(seventh);
+        assert_eq!((loop_end.bar, loop_end.beat, loop_end.tick), (8, 0, 0));
+        bench.project().validate().expect("集成工程必须合法");
+
+        // 走 App 的真实保存/打开实现，只把 recent 列表指到临时文件。
+        let path = std::env::temp_dir().join(format!(
+            "motiflow-p6-integration-{}.motiflow",
+            std::process::id()
+        ));
+        let recent = std::env::temp_dir().join(format!(
+            "motiflow-p6-integration-recent-{}.json",
+            std::process::id()
+        ));
+        assert!(bench.app.save_project_to_with_recent(&path, &recent));
+        assert!(bench.app.open_project_with_recent(&path, &recent));
+        assert_eq!(
+            bench.app.project_path.as_deref(),
+            Some(path.as_path()),
+            "重开后当前路径必须指向这份工程"
+        );
+        assert_eq!(
+            crate::storage::load_recent_from(&recent),
+            vec![path.clone()]
+        );
+        bench.frame(Vec::new());
+        assert_eq!(bench.project().meter.points().count(), 3);
+        assert_eq!(bench.project().tempo.bpm_at(fifth), 90.0);
+        assert_eq!(bench.project().loop_range, Some((third, seventh)));
+        assert_eq!(scheduled_note_ticks(bench.project()), original_notes);
+
+        // 删除中间的 6/8：后续 3/4 点和所有事件 tick 保留，只重排小节。
+        bench.app.remove_time_signature_point(fifth);
+        assert_eq!(bench.project().meter.points().count(), 2);
+        assert_eq!(
+            bench.project().meter.ts_at(seventh),
+            motiflow_core::time::TimeSignature::new(3, 4)
+        );
+        assert_eq!(scheduled_note_ticks(bench.project()), original_notes);
+        bench.app.undo();
+        assert_eq!(bench.project().meter.points().count(), 3);
+        assert_eq!(
+            bench.project().meter.ts_at(fifth),
+            motiflow_core::time::TimeSignature::new(6, 8)
+        );
+        bench.app.redo();
+        assert_eq!(bench.project().meter.points().count(), 2);
+        assert_eq!(scheduled_note_ticks(bench.project()), original_notes);
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(recent);
+    }
+
+    #[test]
+    fn saving_an_opened_legacy_project_migrates_to_a_motiflow_file() {
+        let dir =
+            std::env::temp_dir().join(format!("motiflow-open-save-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("song.arranger");
+        let converted = dir.join("song.motiflow");
+        let recent = dir.join("recent.json");
+        let mut bench = Bench::new();
+        let value = serde_json::json!({
+            "format": crate::storage::LEGACY_FORMAT,
+            "version": crate::storage::VERSION,
+            "project": bench.project(),
+        });
+        std::fs::write(&legacy, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let legacy_before = std::fs::read_to_string(&legacy).unwrap();
+
+        assert!(bench.app.open_project_with_recent(&legacy, &recent));
+        assert_eq!(
+            bench.app.project_path,
+            Some(crate::storage::absolute(&legacy))
+        );
+        bench.app.set_tempo(123.0);
+        assert!(bench.app.is_dirty());
+
+        // 与 Ctrl+S 一样，把当前旧路径交给保存实现。
+        assert!(bench.app.save_project_to_with_recent(&legacy, &recent));
+        assert_eq!(
+            bench.app.project_path,
+            Some(crate::storage::absolute(&converted))
+        );
+        assert!(!bench.app.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            legacy_before,
+            "Ctrl+S 不能把旧 .arranger 原地升级成新格式"
+        );
+        let converted_value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&converted).expect("新 .motiflow 已落盘"),
+        )
+        .unwrap();
+        assert_eq!(converted_value["format"], crate::storage::FORMAT);
+        assert_eq!(crate::storage::load(&converted).unwrap(), *bench.project());
+        let recent_list = crate::storage::load_recent_from(&recent);
+        assert_eq!(
+            recent_list.first(),
+            Some(&crate::storage::absolute(&converted)),
+            "迁移后的新文件应排在最近列表最前"
+        );
+        assert!(recent_list.contains(&crate::storage::absolute(&legacy)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_project_finishes_transactions_and_preserves_state_on_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("motiflow-open-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("valid.motiflow");
+        let recent = dir.join("recent.json");
+        let mut bench = Bench::new();
+        crate::storage::save(bench.project(), &path).unwrap();
+
+        // 直接开着手势调用真实入口：先取消旧手势，再允许 Session reset。
+        bench.app.begin_gesture(crate::ui::GestureKind::Realtime);
+        let first_bar = bench.project().meter.bar_start(1).unwrap();
+        bench.app.set_loop_range(Tick::ZERO, first_bar);
+        assert!(bench.app.session.is_open());
+        assert!(bench.app.open_project_with_recent(&path, &recent));
+        assert!(!bench.app.in_gesture());
+        assert!(!bench.app.session.is_open());
+
+        // 无设备测试台不能真的 start_recording；搭出它的事务状态，验证打开会先收尾录音。
+        let txn = bench.app.session.begin(&bench.app.refs).expect("录音事务");
+        bench.app.record_txn = Some(txn);
+        bench.app.recording = true;
+        bench.app.record_start = Tick::ZERO;
+        assert!(bench.app.open_project_with_recent(&path, &recent));
+        assert!(!bench.app.recording);
+        assert!(bench.app.record_txn.is_none());
+        assert!(!bench.app.session.is_open());
+
+        let broken = dir.join("broken.motiflow");
+        std::fs::write(&broken, r#"{"format":"other","version":1}"#).unwrap();
+        let before = bench.project().clone();
+        let before_path = bench.app.project_path.clone();
+        assert!(!bench.app.open_project_with_recent(&broken, &recent));
+        assert_eq!(bench.project(), &before, "载入失败不能替换当前工程");
+        assert_eq!(bench.app.project_path, before_path);
+        assert!(bench.app.status_hint.contains("打开失败"));
+
+        // 旧工程允许带着同轨重叠打开，但必须把数量告诉用户。
+        let mut overlapping = before;
+        let mut clip = overlapping.tracks[0].clips[0].clone();
+        clip.id = crate::ui::data::next_clip_id(&overlapping);
+        overlapping.tracks[0].clips.push(clip);
+        let overlap_path = dir.join("overlap.motiflow");
+        crate::storage::save(&overlapping, &overlap_path).unwrap();
+        assert!(bench.app.open_project_with_recent(&overlap_path, &recent));
+        assert!(
+            bench.app.status_hint.contains("有 1 处片段重叠"),
+            "状态栏该报告真实重叠数：{}",
+            bench.app.status_hint
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_missing_sfz_keeps_the_error_visible_and_the_project_editable() {
+        let dir = std::env::temp_dir().join(format!("motiflow-missing-sfz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("missing.motiflow");
+        let recent = dir.join("recent.json");
+        let missing = dir.join("not-there.sfz");
+        let mut bench = Bench::new();
+        let mut project = bench.project().clone();
+        project.tracks[0].instrument = motiflow_core::project::Instrument::Sfizz {
+            sfz_path: missing.clone(),
+        };
+        crate::storage::save(&project, &path).unwrap();
+
+        assert!(bench.app.open_project_with_recent(&path, &recent));
+        assert!(
+            bench.app.status_hint.contains("音色离线")
+                && bench.app.status_hint.contains("文件缺失"),
+            "打开成功不能覆盖音源故障：{}",
+            bench.app.status_hint
+        );
+        bench.app.set_tempo(117.0);
+        assert!(bench.app.save_project_to_with_recent(&path, &recent));
+        let reopened = crate::storage::load(&path).unwrap();
+        assert_eq!(reopened.tempo.bpm_at(Tick::ZERO), 117.0);
+        assert_eq!(
+            reopened.tracks[0].instrument,
+            bench.project().tracks[0].instrument
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelling_save_as_clears_the_deferred_action() {
+        let mut bench = Bench::new();
+        bench.app.save_then = Some(crate::ui::PendingAction::Quit);
+        bench.app.save_as_with_picker(|| None);
+        assert!(bench.app.save_then.is_none(), "取消后不能还留着退出动作");
+        assert!(!bench.app.close_now && !bench.app.allow_close);
+
+        // 随后做一次不相干的普通保存，也不能把之前取消的退出补执行。
+        let path = std::env::temp_dir().join(format!(
+            "motiflow-cancelled-save-{}.motiflow",
+            std::process::id()
+        ));
+        let recent = path.with_extension("recent.json");
+        assert!(bench.app.save_project_to_with_recent(&path, &recent));
+        assert!(!bench.app.close_now && !bench.app.allow_close);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(recent);
     }
 
     #[test]

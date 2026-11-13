@@ -405,16 +405,17 @@ fn edit_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     ctx.request_repaint();
 }
 
-/// 视图菜单：三块面板的显隐 + 吸附档位 + 缩放。
+/// 视图菜单：三块面板的显隐 + 吸附开关/网格档位 + 缩放。
 fn view_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let snap_is = |value: f32| (app.snap_beats - value).abs() < 1e-3;
     let items = [
         MenuItem::tick("浏览器", app.sidebar_open),
         MenuItem::tick("检查器", app.inspector_open),
         MenuItem::tick("钢琴卷帘", app.editor_open),
-        MenuItem::tick("吸附 1/16", snap_is(0.25)).after_sep(),
-        MenuItem::tick("吸附 1/8", snap_is(0.5)),
-        MenuItem::tick("吸附 1/4", snap_is(1.0)),
+        MenuItem::tick("吸附", app.snap_enabled).after_sep(),
+        MenuItem::tick("网格 1/16", snap_is(0.25)),
+        MenuItem::tick("网格 1/8", snap_is(0.5)),
+        MenuItem::tick("网格 1/4", snap_is(1.0)),
         MenuItem::row("放大", "").after_sep(),
         MenuItem::row("缩小", ""),
     ];
@@ -425,10 +426,11 @@ fn view_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         0 => app.sidebar_open = !app.sidebar_open,
         1 => app.inspector_open = !app.inspector_open,
         2 => app.editor_open = !app.editor_open,
-        3 => app.snap_beats = 0.25,
-        4 => app.snap_beats = 0.5,
-        5 => app.snap_beats = 1.0,
-        6 => app.bar_w = (app.bar_w * 1.25).clamp(52.0, 200.0),
+        3 => app.toggle_snap(),
+        4 => app.snap_beats = 0.25,
+        5 => app.snap_beats = 0.5,
+        6 => app.snap_beats = 1.0,
+        7 => app.bar_w = (app.bar_w * 1.25).clamp(52.0, 200.0),
         _ => app.bar_w = (app.bar_w / 1.25).clamp(52.0, 200.0),
     }
     ctx.request_repaint();
