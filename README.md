@@ -4,7 +4,7 @@
 
 能跑回放的 MIDI 编曲工作台。
 
-**当前进度：M3 收口（菜单/弹层/快捷键/存盘/未保存确认/最近工程已接）；基础补齐 P0/A/B/C/P1/P2/P3/P4/P5 已完成，P6 速度点已接（拍号变化点待接）**
+**当前进度：M3 收口；基础补齐 P0/A/B/C/P1/P2/P3/P4/P5 已完成，P6 速度点、拍号 core/UI 与实时节拍器已接，进入集成验收**
 `design/autodemo.html` 的视觉稿已经用 egui 重画了一版：菜单栏、工具栏、浏览器、
 编排区、检查器、钢琴卷帘、88 键键盘、状态栏。主界面的播放/暂停/停止/回开头/
 跳结尾/循环/节拍器已经接真实音频引擎；播放头由音频线程拥有，UI 只读原子量。
@@ -35,8 +35,9 @@
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
 
-仍未接：拍号变化点的 UI/音频（`MeterMap::insert` 已就绪）。速度点、卷帘音阶高亮、
-编排区多选/框选都已接上。工程轨道树不做：编排区轨头 + 检查器已经覆盖选轨/换音源，
+拍号变化点已接 core、编辑事务、标尺 UI 和实时节拍器：拍距与小节重音都按当前位置的
+`MeterMap` 计算，播放中换表、seek 和循环回跳会重新对齐；音符的 tick 调度不变。
+速度点、卷帘音阶高亮、编排区多选/框选也都已接上。工程轨道树不做：编排区轨头 + 检查器已经覆盖选轨/换音源，
 侧栏再列一份只是重复状态。
 
 音源路线已从 Kontakt 改为 **sfizz + SFZ**。`motiflow-audio` 现在是多轨引擎：
@@ -55,7 +56,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 357 个测试（356 通过 / 1 ignored：core 55 / audio 45 / app 248 / architecture 7 / sfizz 1）
+cargo test --workspace                             # 420 个测试（419 通过 / 1 ignored：core 64 / audio 55 / app 293 / architecture 7 / sfizz 1）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -83,8 +84,7 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
   这套界面够用。真要抠高斯模糊再加。
 - **目标不是像素 1:1**：浏览器和 egui 的字形、行高、抗锯齿不同，追求像素级会陷进
   永远调不完的字距。目标是「同款」：远看和 `design/autodemo.html` 一致，近看能认出是 egui 的实现。
-- **已接**：卷帘音阶高亮、编排区 Ctrl/Shift 多选与 Shift+拖框选；
-- **未做**：拍号变化点的 UI/音频；
+- **已接**：卷帘音阶高亮、编排区 Ctrl/Shift 多选与 Shift+拖框选、实时节拍器完整拍号表；
   剩下的按 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md) 排期。
 
 ## 分层
@@ -151,14 +151,14 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，正在执行的补齐方案见
 [`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
 
-- **M1 剩余**：拍号变化点接进音频（速度点已完成：标尺右键设/删，音频线程按块边界换表）。
+- **M1 剩余**：无（速度点与拍号变化点均已接音频，块边界安全换表）。
 - **M2**：已完成（真实 MIDI 键盘 4 小节录音验收、录音量化、卷帘框选/复制粘贴、轨道改名/删除）。
 - **M3 剩余**：无（采样率、MIDI 输入、浏览器搜索/拖拽分配、调性音阶高亮都已接）。
 - **M4** 4 轨压力测试、打包、署名/许可。
 - **基础功能补齐**：P0/A/B/C/P1/P2/P3/P4/P5 已完成（文档校准、跨帧引用 ID 化、`Session` + `ChangeSet`、
   手势事务与引擎/写入收口、工程长度非破坏编辑、片段边界=播放边界与同轨禁止重叠、
   拆分片段/跨轨拖动/轨道排序、卷帘试听/全选/量化选区、浏览器搜索与拖拽分配/采样率/节拍器音量）；
-  P6 速度点已完成；拍号变化点只做了 `MeterMap::insert` + core 测试，UI/音频待接。附录 D 是唯一进度表。
+  P6 速度点、拍号 core/edit、标尺 UI 与实时节拍器已完成，下一项是 E4 集成验收。附录 D 是阶段进度表，`docs/EXECUTION_PLAN.md` 记录 E0–E7 执行清单。
 
 Kontakt 不再是 MVP 依赖；以后如果有 VST3 版 Kontakt，可作为可选音源另做宿主模块。
 SoundFont 不作为主线；内置合成器已删除，没有挂音源的轨道不发声（`Instrument::Unloaded`）。

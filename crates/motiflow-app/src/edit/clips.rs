@@ -22,9 +22,8 @@ pub fn add_clip(
     {
         let track_ref = p.track(track).expect("上面刚查过轨道存在");
         if let Some(other) = track_ref.clip_overlapping(clip.start, clip.end(), None) {
-            let bar_ticks = p.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
             return Err(EditError::ClipOverlap {
-                bar: clip.start.0.div_euclid(bar_ticks) + 1,
+                bar: p.meter.bar_index_at(clip.start) + 1,
                 name: track_ref
                     .clip(other)
                     .map(|existing| existing.name.clone())
@@ -288,6 +287,37 @@ mod tests {
                 Clip::new(ClipId(11), "new", Tick(3840), Tick(3840)),
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn overlap_error_uses_the_meter_map_for_its_bar_number() {
+        let mut project = project_with(TrackId(1), &[]);
+        let change = project.meter.bar_start(4).unwrap();
+        project
+            .meter
+            .insert(change, motiflow_core::time::TimeSignature::new(6, 8));
+        let at = project.meter.bar_start(5).unwrap();
+        add_clip(
+            &mut project,
+            TrackId(1),
+            Clip::new(ClipId(10), "existing", at, Tick(6 * 480)),
+        )
+        .unwrap();
+
+        let err = add_clip(
+            &mut project,
+            TrackId(1),
+            Clip::new(ClipId(11), "new", at, Tick(6 * 480)),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            EditError::ClipOverlap {
+                bar: 6,
+                name: "existing".to_owned()
+            }
         );
     }
 

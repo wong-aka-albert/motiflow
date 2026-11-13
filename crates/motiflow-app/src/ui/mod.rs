@@ -36,7 +36,7 @@ use motiflow_audio::{
     Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,
 };
 use motiflow_core::project::{self as core, TrackId};
-use motiflow_core::time::{PPQ, Tick, TimeSignature, parse_bpm};
+use motiflow_core::time::{MeterMap, Tick, TimeSignature, parse_bpm};
 
 use crate::midi::{LiveRelay, MidiState};
 
@@ -96,7 +96,8 @@ pub struct NoteDraw {
     pub track: usize,
     pub clip: usize,
     pub note: usize,
-    pub start_beat: f32,
+    /// 新音符在片段内的起点；拖画笔时用它钉住左沿。
+    pub start_tick: Tick,
 }
 
 /// 正在拖的循环括号：整体平移、改左端、改右端。
@@ -404,7 +405,11 @@ pub struct App {
     pub key_popup: Option<egui::Rect>,
     /// 拍号弹层的锚点矩形；`time_sig_text` 是分子输入框的草稿。
     pub time_sig_popup: Option<egui::Rect>,
+    /// 弹层编辑的变化点。tick 0 = 顶栏的起始拍号。
+    pub time_sig_tick: Tick,
     pub time_sig_text: String,
+    /// 只在打开弹层的第一帧全选原分子，随后把选区控制权还给用户。
+    time_sig_select_all: bool,
     /// 录音期间改了工程结构：UI 已经是新样子，音频引擎还停在旧快照上。
     pub audio_stale: bool,
     /// 本帧有待重建的音频（同一帧多次结构编辑只重建一次，帧末执行）。
@@ -841,7 +846,9 @@ impl App {
             value_edit: None,
             key_popup: None,
             time_sig_popup: None,
+            time_sig_tick: Tick::ZERO,
             time_sig_text: String::new(),
+            time_sig_select_all: false,
             audio_stale: false,
             audio_pending_rebuild: false,
             gesture_txn: None,
@@ -897,8 +904,7 @@ impl App {
         if let Some(audio) = &self.audio {
             self.playing = audio.engine.is_playing();
             let tick = audio.engine.position();
-            let bar_ticks = audio.snapshot().meter.ts_at(tick).ticks_per_bar().max(1) as f32;
-            self.playhead = tick.0 as f32 / bar_ticks;
+            self.playhead = data::tick_to_bars(self.project(), tick);
             // 验收用：声部数只在变化时记一行，用来判断「没声音」到底是引擎没发声，
             // 还是引擎在发声而耳朵听不到（设备/路由问题）。
             let voices = audio.engine.active_voices();
@@ -1424,8 +1430,7 @@ impl App {
             return false;
         }
         let (track_index, clip_index) = self.editor_index();
-        let bar_ticks = data::bar_ticks(self.project());
-        let playhead_ticks = (self.playhead * bar_ticks as f32).round() as i64;
+        let playhead_ticks = data::bars_to_ticks(self.project(), self.playhead).0;
         let Some(clip) = self
             .project()
             .tracks
@@ -1632,7 +1637,13 @@ impl App {
             data::bars_to_ticks(self.project(), self.playhead),
             data::beats_to_ticks(self.snap_beats),
         );
-        let at = paste_target(at, data::bar_ticks(self.project()), self.project().length);
+        let last_bar = data::project_bars(self.project()).saturating_sub(1) as i64;
+        let max_start = self
+            .project()
+            .meter
+            .bar_start(last_bar)
+            .unwrap_or(Tick::ZERO);
+        let at = paste_target(at, max_start);
         self.place_clip(source, at, "粘贴")
     }
 
@@ -1746,8 +1757,7 @@ impl App {
             self.status_hint = "没有可拆分的片段".to_owned();
             return false;
         };
-        let bar_ticks = data::bar_ticks(self.project());
-        let desired = Tick((self.playhead * bar_ticks as f32).round() as i64);
+        let desired = data::bars_to_ticks(self.project(), self.playhead);
         let grid = data::beats_to_ticks(self.snap_beats);
         let Some(clip) = self.project().clip(at) else {
             self.status_hint = "没有可拆分的片段".to_owned();
@@ -1792,7 +1802,7 @@ impl App {
         self.after_edit(&commit.changes);
         self.status_hint = format!(
             "已在第 {} 小节拆分片段（Ctrl+Z 可撤销）",
-            cut.0.div_euclid(bar_ticks.max(1)) + 1
+            self.project().meter.bar_index_at(cut) + 1
         );
         true
     }
@@ -1990,17 +2000,9 @@ impl App {
             self.refs.record_clip = None;
             return;
         };
-        let (end_at, bar_ticks) = match &self.audio {
-            Some(audio) => (
-                audio.engine.position(),
-                audio
-                    .snapshot()
-                    .meter
-                    .ts_at(self.record_start)
-                    .ticks_per_bar()
-                    .max(1),
-            ),
-            None => (self.record_start, (4 * PPQ).max(1)),
+        let (end_at, meter) = match &self.audio {
+            Some(audio) => (audio.engine.position(), &audio.snapshot().meter),
+            None => (self.record_start, &self.project().meter),
         };
         let Some(id) = self
             .project()
@@ -2016,7 +2018,7 @@ impl App {
             &self.recorded_events,
             self.record_start,
             end_at,
-            bar_ticks,
+            meter,
             data::project_bars(self.project()),
             id,
             self.record_quantize_grid(),
@@ -2052,11 +2054,8 @@ impl App {
         let p = self
             .playhead
             .clamp(0.0, data::project_bars(self.project()) as f32);
-        let bar = p.floor() as i64 + 1;
-        let beat_f = p.fract() * 4.0;
-        let beat = beat_f.floor() as i64 + 1;
-        let tick = ((beat_f.fract() * 960.0).floor() as i64).min(959);
-        format!("{bar}.{beat}.{tick:03}")
+        let tick = data::bars_to_ticks(self.project(), p);
+        self.project().meter.position(tick).to_string()
     }
 
     pub fn toggle_play(&mut self) {
@@ -2101,15 +2100,12 @@ impl App {
         if self.recording {
             self.stop_recording();
         }
-        let Some(audio) = &self.audio else {
-            self.playhead = bars.max(0.0);
-            return;
-        };
-        let ticks = (bars.max(0.0) as f64
-            * audio.snapshot().meter.ts_at(Tick::ZERO).ticks_per_bar() as f64)
-            .round() as i64;
-        audio.engine.seek(Tick(ticks));
-        self.playhead = bars.max(0.0);
+        let bars = bars.max(0.0);
+        let ticks = data::bars_to_ticks(self.project(), bars);
+        if let Some(audio) = &self.audio {
+            audio.engine.seek(ticks);
+        }
+        self.playhead = bars;
     }
 
     pub fn seek_end(&mut self) {
@@ -2121,7 +2117,7 @@ impl App {
             audio.engine.seek_unwrapped(audio.snapshot().length);
         }
         self.playing = false;
-        self.playhead = data::project_bars(self.project()) as f32;
+        self.playhead = data::tick_to_bars(self.project(), self.project().length);
     }
 
     /// 循环开关。开关本身是用户偏好（不进工程、不占撤销），但**区间**在工程里：
@@ -2148,16 +2144,26 @@ impl App {
         }
     }
 
-    /// 改循环区间。`start`/`end` 已经由调用方吸附到小节，这里只做合法性兜底。
+    /// 改循环区间。`start`/`end` 已经由调用方吸附到小节，这里再夹进工程范围；
+    /// 夹完 `end <= start` 就保持原区间，绝不把空段或工程外循环写进工程。
     ///
     /// 不重建引擎：`Engine::set_loop_range` 写原子量、音频线程在块边界生效，
     /// 所以拖循环括号时每帧调用也不会卡。撤销由调用方在拖动开始时压一次快照。
     pub fn set_loop_range(&mut self, start: Tick, end: Tick) {
-        let bar_ticks = data::bar_ticks(self.project());
-        let start = Tick(start.0.max(0) / bar_ticks * bar_ticks);
-        let end = Tick((end.0.max(start.0 + bar_ticks)) / bar_ticks * bar_ticks);
-        let end = end.min(Tick(self.project().length.0.max(bar_ticks)));
-        if end.0 <= start.0 || self.project().loop_range == Some((start, end)) {
+        let meter = &self.project().meter;
+        let floor_bar = |tick: Tick| {
+            let tick = tick.max(Tick::ZERO);
+            meter
+                .bar_start(meter.bar_index_at(tick))
+                .unwrap_or(Tick::ZERO)
+        };
+        let length = self.project().length;
+        // 先夹输入再取小节线：超出 MeterMap 可表达范围时不能靠哨兵回到 tick 0。
+        let start = floor_bar(start.max(Tick::ZERO).min(length)).min(length);
+        let min_end = start + Tick(meter.ticks_per_bar_at(start));
+        let end = floor_bar(end.max(min_end)).min(length);
+        let (a, b) = (meter.bar_index_at(start) + 1, meter.bar_index_at(end));
+        if end <= start || self.project().loop_range == Some((start, end)) {
             return;
         }
         // 只在循环括号拖动的事务里写；没有事务就什么也不改（见 `write_project`）。
@@ -2170,7 +2176,6 @@ impl App {
         if let Some(audio) = &mut self.audio {
             audio.set_loop_range(Some((start, end)));
         }
-        let (a, b) = (start.0 / bar_ticks + 1, end.0 / bar_ticks);
         self.status_hint = format!("循环区间：第 {a}–{b} 小节");
     }
 
@@ -2237,7 +2242,7 @@ impl App {
         if index >= self.project().tracks.len() {
             return;
         }
-        let (track_id, position, bar_ticks) = {
+        let (track_id, position, clip_start_tick, bar_ticks) = {
             let Some(audio) = &self.audio else {
                 let reason = self
                     .audio_error
@@ -2249,25 +2254,25 @@ impl App {
                 return;
             };
             let position = audio.engine.position();
+            let meter = &audio.snapshot().meter;
+            let clip_start = meter
+                .bar_start(meter.bar_index_at(position))
+                .unwrap_or(position);
             (
                 audio.snapshot().tracks[index].id,
                 position,
-                audio
-                    .snapshot()
-                    .meter
-                    .ts_at(position)
-                    .ticks_per_bar()
-                    .max(1),
+                clip_start,
+                meter.ticks_per_bar_at(clip_start).max(1),
             )
         };
         // 落点那一小节要是已经被占了，这段录音没地方放：直接拒绝，并说清是谁占的。
         // 覆盖录音（削掉旧片段一段）要定义削哪段、撤销怎么合并，MVP 不做。
         {
-            let start = Tick(position.0.div_euclid(bar_ticks) * bar_ticks);
+            let start = clip_start_tick;
             if let Some(track) = self.project().tracks.get(index)
                 && let Some(other) = track.clip_overlapping(start, start + Tick(bar_ticks), None)
             {
-                let bar = start.0.div_euclid(bar_ticks) + 1;
+                let bar = self.project().meter.bar_index_at(start) + 1;
                 let name = track
                     .clip(other)
                     .map(|clip| clip.name.clone())
@@ -2295,12 +2300,11 @@ impl App {
         }
         // 先把空 clip 放进工程（事务内的写，不进历史）。录音期间不重建引擎，
         // 所以它不会回放，但编排区和钢琴卷帘能立刻看到它，并随音符输入实时变长。
-        let clip_start_tick = position.0.div_euclid(bar_ticks) * bar_ticks;
         let clip_id = data::next_clip_id(self.project());
         let clip = core::Clip {
             id: clip_id,
             name: "录音".to_owned(),
-            start: Tick(clip_start_tick),
+            start: clip_start_tick,
             length: Tick(bar_ticks),
             notes: Vec::new(),
         };
@@ -2391,18 +2395,11 @@ impl App {
             self.request_audio_rebuild();
             return;
         }
-        let bar_ticks = self
+        let meter = self
             .audio
             .as_ref()
-            .map(|audio| {
-                audio
-                    .snapshot()
-                    .meter
-                    .ts_at(self.record_start)
-                    .ticks_per_bar()
-            })
-            .unwrap_or(4 * PPQ)
-            .max(1);
+            .map(|audio| &audio.snapshot().meter)
+            .unwrap_or(&self.project().meter);
         let clip_id = preview_index
             .and_then(|(ti, ci)| {
                 self.project()
@@ -2416,7 +2413,7 @@ impl App {
             &events,
             self.record_start,
             stop_at,
-            bar_ticks,
+            meter,
             data::project_bars(self.project()),
             clip_id,
             self.record_quantize_grid(),
@@ -2440,7 +2437,9 @@ impl App {
             }
             return;
         }
-        let len_bars = (clip.length.0 / bar_ticks).max(1);
+        let len_bars = data::tick_span_to_bars(self.project(), clip.start, clip.length)
+            .round()
+            .max(1.0) as i64;
         let note_count = clip.notes.len();
 
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
@@ -3040,6 +3039,10 @@ impl App {
         self.clip_marquee = None;
         self.clip_marquee_base.clear();
         self.tempo_menu_bar = None;
+        self.time_sig_popup = None;
+        self.time_sig_tick = Tick::ZERO;
+        self.time_sig_text.clear();
+        self.time_sig_select_all = false;
         // 轨道重排没有事务（松手才改工程），换工程时必须显式丢掉这只手：
         // 新工程通常会复用同一批 TrackId，靠「源位置还是同一个 ID」是区分不出来的。
         self.track_drag = None;
@@ -4198,6 +4201,44 @@ impl App {
         self.status_hint = format!("拍号：{ts}");
     }
 
+    /// 设置标尺上的拍号变化点。校验、撤销与实时同步都走同一个编辑入口。
+    pub fn set_time_signature_at_tick(&mut self, tick: Tick, ts: TimeSignature) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_time_signature_at(project, tick, ts).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            return;
+        }
+        self.after_edit(&commit.changes);
+        let bar = self.project().meter.bar_index_at(tick);
+        self.status_hint = format!("第 {} 小节拍号：{ts}", bar + 1);
+    }
+
+    /// 删除标尺上的拍号变化点；tick 0 由顶栏修改，不能删除。
+    pub fn remove_time_signature_point(&mut self, tick: Tick) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::remove_time_signature_at(project, tick).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            self.status_hint = "这一小节没有拍号点（或它是整首的起始拍号）".to_owned();
+            return;
+        }
+        self.after_edit(&commit.changes);
+        self.status_hint = "已删除拍号点".to_owned();
+    }
+
     /// 改调性（下拉选的完整值）。工程里存的是显示文本，结构化值见
     /// [`motiflow_core::project::Key`]；`None` = 清除。
     pub fn set_key_value(&mut self, key: Option<core::Key>) {
@@ -4248,17 +4289,25 @@ impl App {
         }
     }
 
-    /// 打开拍号弹层（分子输入 + 分母六选一）。
+    /// 打开顶栏的起始拍号弹层（分子输入 + 分母六选一）。
     pub fn open_time_signature_popup(&mut self, anchor: egui::Rect) {
-        if self.time_sig_popup.is_some() {
+        if self.time_sig_popup.is_some() && self.time_sig_tick == Tick::ZERO {
             self.time_sig_popup = None;
             return;
         }
+        self.open_time_signature_popup_at(Tick::ZERO, anchor);
+    }
+
+    /// 打开某个小节线上的拍号弹层。标尺标记与右键菜单共用。
+    pub fn open_time_signature_popup_at(&mut self, tick: Tick, anchor: egui::Rect) {
         self.menu_open = None;
         self.value_edit = None;
         self.key_popup = None;
-        let ts = self.project().meter.ts_at(Tick::ZERO);
+        self.inline_edit = None;
+        let ts = self.project().meter.ts_at(tick);
+        self.time_sig_tick = tick;
         self.time_sig_text = ts.numerator.to_string();
+        self.time_sig_select_all = true;
         self.time_sig_popup = Some(anchor);
     }
 
@@ -4516,17 +4565,17 @@ fn recording_clip_from_events(
     events: &[RecordedEvent],
     record_start: Tick,
     end_at: Tick,
-    bar_ticks: i64,
+    meter: &MeterMap,
     project_bars: usize,
     id: core::ClipId,
     quantize: Option<Tick>,
 ) -> core::Clip {
-    let bar_ticks = bar_ticks.max(1);
-    let start_bar = ((record_start.0.div_euclid(bar_ticks)).max(0) as usize)
-        .min(project_bars.saturating_sub(1));
-    let clip_start = Tick(start_bar as i64 * bar_ticks);
+    let start_bar =
+        (meter.bar_index_at(record_start).max(0) as usize).min(project_bars.saturating_sub(1));
+    let clip_start = meter.bar_start(start_bar as i64).unwrap_or(Tick::ZERO);
+    let first_bar_ticks = meter.ticks_per_bar_at(clip_start).max(1);
     let notes = pair_recorded_notes(events, end_at);
-    let mut end_tick = end_at.0.max(clip_start.0 + bar_ticks);
+    let mut end_tick = end_at.0.max(clip_start.0 + first_bar_ticks);
     let mut clip_notes = Vec::with_capacity(notes.len());
     for note in &notes {
         let at = (note.at.0 - clip_start.0).max(0);
@@ -4550,13 +4599,19 @@ fn recording_clip_from_events(
             end_tick = end_tick.max(clip_start.0 + last);
         }
     }
-    let bars = ((end_tick - clip_start.0 + bar_ticks - 1) / bar_ticks).max(1) as usize;
+    let end = Tick(end_tick);
+    let end_position = meter.position(end);
+    let end_bar = end_position.bar + i64::from(meter.bar_start(end_position.bar) != Some(end));
+    let bars = (end_bar - start_bar as i64).max(1) as usize;
     let len_bars = bars.min(project_bars.saturating_sub(start_bar).max(1));
+    let clip_end = meter
+        .bar_start(start_bar as i64 + len_bars as i64)
+        .unwrap_or(end);
     core::Clip {
         id,
         name: format!("录音 {}", id.0),
         start: clip_start,
-        length: Tick(len_bars as i64 * bar_ticks),
+        length: (clip_end - clip_start).max(Tick(1)),
         notes: clip_notes,
     }
 }
@@ -4702,9 +4757,8 @@ fn duplicate_target(clips: &[core::Clip], index: usize, length: Tick) -> Option<
 /// 只有粘贴用这条：落点是用户自己指的（播放头），拉回工程里比「粘到范围外、
 /// 一点声音都没有」好懂。再制不用它——再制的落点已经按空位算过，
 /// 往回拉只会正好压到邻居身上。
-fn paste_target(at: Tick, bar_ticks: i64, project_length: Tick) -> Tick {
-    let max_start = (project_length.0 - bar_ticks.max(1)).max(0);
-    Tick(at.0.clamp(0, max_start))
+fn paste_target(at: Tick, max_start: Tick) -> Tick {
+    at.clamp(Tick::ZERO, max_start.max(Tick::ZERO))
 }
 
 /// 落位前的校验：起点不早于 0、长度至少 1 tick、整块落在工程里。
@@ -4870,6 +4924,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use motiflow_core::time::PPQ;
 
     /// 松手时该挪到哪一行：前提变了就放弃（review 2.3 的兜底那一层）。
     #[test]
@@ -5025,14 +5080,14 @@ mod tests {
     #[test]
     fn paste_target_pulls_the_playhead_back_inside() {
         let bar = 4 * PPQ;
-        let project_length = Tick(8 * bar);
-        assert_eq!(paste_target(Tick(1920), bar, project_length), Tick(1920));
+        let last_bar = Tick(7 * bar);
+        assert_eq!(paste_target(Tick(1920), last_bar), Tick(1920));
         assert_eq!(
-            paste_target(Tick(99 * bar), bar, project_length),
+            paste_target(Tick(99 * bar), last_bar),
             Tick(7 * bar),
             "最多挪到最后一小节开头"
         );
-        assert_eq!(paste_target(Tick(-500), bar, project_length), Tick::ZERO);
+        assert_eq!(paste_target(Tick(-500), last_bar), Tick::ZERO);
     }
 
     /// 双击窗口要能容忍 Windows 默认的双击速度（500 ms 上下）。
@@ -5244,11 +5299,12 @@ mod tests {
             event(100, LiveEventKind::NoteOn, 60),
             event(500, LiveEventKind::NoteOff, 60),
         ];
+        let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
             Tick(0),
             Tick(1_920),
-            3_840,
+            &meter,
             4,
             core::ClipId(1),
             None,
@@ -5267,11 +5323,12 @@ mod tests {
             event(1_000, LiveEventKind::NoteOn, 64),
             event(1_300, LiveEventKind::NoteOff, 64),
         ];
+        let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
             Tick(0),
             Tick(1_920),
-            3_840,
+            &meter,
             4,
             core::ClipId(1),
             Some(Tick(240)),
@@ -5290,11 +5347,12 @@ mod tests {
     fn recording_clip_is_visible_while_note_is_still_held() {
         // 录音预览：note 还没松开时，也要以当前播放头为结尾出现在 clip 里。
         let events = [event(120, LiveEventKind::NoteOn, 60)];
+        let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
             Tick::ZERO,
             Tick(960),
-            3840,
+            &meter,
             8,
             core::ClipId(1),
             None,
@@ -5313,17 +5371,45 @@ mod tests {
             event(3840 + 240, LiveEventKind::NoteOn, 62),
             event(3840 + 480, LiveEventKind::NoteOff, 62),
         ];
+        let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
             Tick(3840 + 100),
             Tick(7680),
-            3840,
+            &meter,
             8,
             core::ClipId(2),
             None,
         );
         assert_eq!(clip.start, Tick(3840));
         assert_eq!(clip.length, Tick(3840));
+        assert_eq!(clip.notes[0].at, Tick(240));
+        assert_eq!(clip.notes[0].length, Tick(240));
+    }
+
+    #[test]
+    fn recording_clip_uses_the_meter_map_after_a_meter_change() {
+        let change = Tick(4 * 3840);
+        let mut meter = MeterMap::constant(TimeSignature::new(4, 4));
+        meter.insert(change, TimeSignature::new(6, 8));
+        let bar5 = change + Tick(6 * 480);
+        let events = [
+            event(bar5.0 + 240, LiveEventKind::NoteOn, 62),
+            event(bar5.0 + 480, LiveEventKind::NoteOff, 62),
+        ];
+
+        let clip = recording_clip_from_events(
+            &events,
+            Tick(bar5.0 + 100),
+            bar5 + Tick(2 * 6 * 480),
+            &meter,
+            8,
+            core::ClipId(2),
+            None,
+        );
+
+        assert_eq!(clip.start, bar5);
+        assert_eq!(clip.length, Tick(2 * 6 * 480));
         assert_eq!(clip.notes[0].at, Tick(240));
         assert_eq!(clip.notes[0].length, Tick(240));
     }

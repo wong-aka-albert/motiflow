@@ -20,7 +20,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::schedule::{EventKind, flatten_track};
-use motiflow_core::time::{TempoMap, Tick, TimeSignature};
+use motiflow_core::time::{MeterMap, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
 
 use crate::audition::{Auditions, HeldKeys, SLOTS as AUDITION_SLOTS};
@@ -194,10 +194,11 @@ struct Shared {
     limiter_on: AtomicBool,
     /// 自上次发布以来限幅器最多压了多少 dB（≤ 0，0 = 没压）。
     limiter_gr_db: AtomicU32,
-    /// 播放中改拍号：分子/分母，外加待应用标记。
-    meter_num: AtomicU32,
-    meter_den: AtomicU32,
-    meter_pending: AtomicBool,
+    /// 拍号点表：与速度表相同，UI 预分配 Arc，音频线程只按 generation 换取一次。
+    meter_map: Mutex<Option<Arc<MeterMap>>>,
+    meter_map_gen: AtomicU64,
+    /// 音频线程换下来的旧拍号表，由控制线程下一次换表时释放。
+    meter_retired: Mutex<Option<Arc<MeterMap>>>,
     /// 速度点表：UI 换 `Arc`，音频线程只在 generation 变化时取一次。
     tempo_map: Mutex<Option<Arc<TempoMap>>>,
     tempo_map_gen: AtomicU64,
@@ -238,9 +239,9 @@ impl Default for Shared {
             master_gain: AtomicU32::new(DEFAULT_MASTER_GAIN.to_bits()),
             limiter_on: AtomicBool::new(false),
             limiter_gr_db: AtomicU32::new(0.0f32.to_bits()),
-            meter_num: AtomicU32::new(4),
-            meter_den: AtomicU32::new(4),
-            meter_pending: AtomicBool::new(false),
+            meter_map: Mutex::new(None),
+            meter_map_gen: AtomicU64::new(0),
+            meter_retired: Mutex::new(None),
             tempo_map: Mutex::new(None),
             tempo_map_gen: AtomicU64::new(0),
             tempo_retired: Mutex::new(None),
@@ -540,6 +541,9 @@ struct Renderer {
     tempo_gen: u64,
     /// 刚换下来的旧速度表：等下一块交给 UI 线程释放，绝不在回调里 drop。
     tempo_retired: Option<Arc<TempoMap>>,
+    /// 拍号表使用同样的非阻塞交接与延迟回收。
+    meter_gen: u64,
+    meter_retired: Option<Arc<MeterMap>>,
 }
 
 impl Renderer {
@@ -601,15 +605,22 @@ impl Renderer {
             self.tempo_retired = Some(old);
             self.tempo_gen = tempo_gen;
         }
-        if self.shared.meter_pending.swap(false, Ordering::AcqRel) {
-            let ts = TimeSignature::new(
-                self.shared.meter_num.load(Ordering::Relaxed) as u8,
-                self.shared.meter_den.load(Ordering::Relaxed) as u8,
-            );
-            if ts.is_valid() {
-                let at = Tick(self.transport.tick_f64().round() as i64);
-                self.metronome.set_signature(ts, at);
-            }
+        if self.meter_retired.is_some()
+            && let Ok(mut slot) = self.shared.meter_retired.try_lock()
+            && slot.is_none()
+        {
+            *slot = self.meter_retired.take();
+        }
+        let meter_gen = self.shared.meter_map_gen.load(Ordering::Acquire);
+        if meter_gen != self.meter_gen
+            && self.meter_retired.is_none()
+            && let Ok(slot) = self.shared.meter_map.try_lock()
+            && let Some(map) = slot.as_ref()
+        {
+            let at = Tick(self.transport.tick_f64().round() as i64);
+            let old = self.metronome.replace_meter_map(Arc::clone(map), at);
+            self.meter_retired = Some(old);
+            self.meter_gen = meter_gen;
         }
     }
 
@@ -1013,6 +1024,8 @@ impl Engine {
         shared.playing.store(true, Ordering::Relaxed);
         shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
         shared.tempo_map_gen.store(1, Ordering::Relaxed);
+        shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
+        shared.meter_map_gen.store(1, Ordering::Relaxed);
         let shared = Arc::new(shared);
         shared
             .loop_enabled
@@ -1034,7 +1047,11 @@ impl Engine {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
+            metronome: Metronome::with_map(
+                sample_rate,
+                Arc::new(project.meter.clone()),
+                loop_start,
+            ),
             limiter: Limiter::new(sample_rate),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -1045,6 +1062,8 @@ impl Engine {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         let mut left = vec![0.0f32; frames];
@@ -1120,6 +1139,8 @@ impl Engine {
         shared.configure_tracks(&project.tracks, gains);
         shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
         shared.tempo_map_gen.store(1, Ordering::Relaxed);
+        shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
+        shared.meter_map_gen.store(1, Ordering::Relaxed);
         let shared = Arc::new(shared);
         shared
             .loop_enabled
@@ -1142,7 +1163,11 @@ impl Engine {
             recorded: Some(record_tx),
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(sample_rate, project.meter.ts_at(Tick::ZERO), loop_start),
+            metronome: Metronome::with_map(
+                sample_rate,
+                Arc::new(project.meter.clone()),
+                loop_start,
+            ),
             limiter: Limiter::new(sample_rate),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -1153,6 +1178,8 @@ impl Engine {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         let stream = match sample_format {
@@ -1405,18 +1432,28 @@ impl Engine {
         }
     }
 
-    /// 播放中改拍号：节拍器从当前位置按新拍号重新对齐拍点。
+    /// 播放中改成整首恒定拍号。保留旧调用方语义；有后续拍号点时必须走整表入口。
     pub fn set_time_signature(&self, ts: TimeSignature) {
-        if !ts.is_valid() {
+        if ts.is_valid() {
+            self.set_meter_map(&MeterMap::constant(ts));
+        }
+    }
+
+    /// 换一张拍号表。控制线程预分配并复制，音频线程在下一块以 try_lock 换取；
+    /// 旧表先交还共享回收槽，绝不在回调里释放最后一个 Arc。
+    pub fn set_meter_map(&self, map: &MeterMap) {
+        if !map.is_valid() {
             return;
         }
-        self.shared
-            .meter_num
-            .store(ts.numerator as u32, Ordering::Relaxed);
-        self.shared
-            .meter_den
-            .store(ts.denominator as u32, Ordering::Relaxed);
-        self.shared.meter_pending.store(true, Ordering::Release);
+        let Ok(mut slot) = self.shared.meter_map.lock() else {
+            return;
+        };
+        *slot = Some(Arc::new(map.clone()));
+        self.shared.meter_map_gen.fetch_add(1, Ordering::Release);
+        drop(slot);
+        if let Ok(mut retired) = self.shared.meter_retired.lock() {
+            retired.take();
+        }
     }
 
     pub fn metronome(&self) -> bool {
@@ -1690,7 +1727,7 @@ fn track_gains(volume: f32, gain: f32, pan: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motiflow_core::time::PPQ;
+    use motiflow_core::time::{MeterMap, PPQ};
 
     #[test]
     fn pan_center_is_equal_power() {
@@ -1793,7 +1830,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -1804,6 +1841,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         let mut peak = 0.0f32;
@@ -1851,7 +1890,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -1862,6 +1901,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         for _ in 0..8 {
@@ -1901,7 +1942,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -1912,6 +1953,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
         (shared, renderer)
     }
@@ -1920,6 +1963,23 @@ mod tests {
         renderer.mix_l[..MAX_BLOCK]
             .iter()
             .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    fn render_samples(renderer: &mut Renderer, frames: usize) -> Vec<f32> {
+        let mut rendered = vec![0.0; frames];
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(MAX_BLOCK);
+            renderer.render_chunk(n);
+            rendered[done..done + n].copy_from_slice(&renderer.mix_l[..n]);
+            done += n;
+        }
+        rendered
+    }
+
+    fn publish_meter_map(shared: &Shared, map: MeterMap) {
+        *shared.meter_map.lock().expect("测试里没人抢锁") = Some(Arc::new(map));
+        shared.meter_map_gen.fetch_add(1, Ordering::Release);
     }
 
     #[test]
@@ -1998,6 +2058,27 @@ mod tests {
     }
 
     #[test]
+    fn renderer_uses_the_meter_map_after_a_signature_change() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let change = Tick(4 * 3_840);
+        project.meter.insert(change, TimeSignature::new(6, 8));
+        project.length = Tick(30_000);
+        let (_shared, mut renderer) = click_renderer(&project);
+
+        // 从第 5 小节的 6/8 开始渲染。新表的第一拍之后 480 tick 就应有弱拍；
+        // 旧实现只拿 tick 0 的 4/4，会一直等到 960 tick 后才敲。
+        renderer.transport.seek(change);
+        renderer.metronome.reset(change);
+        let rendered = render_samples(&mut renderer, 12_200);
+        let weak_beat = 12_001; // 480 tick / 0.04 tick/frame，再取 click 的第 2 个采样。
+        assert!(
+            rendered[weak_beat].abs() > 0.005,
+            "6/8 的 480 tick 弱拍没有发声：sample={}",
+            rendered[weak_beat]
+        );
+    }
+
+    #[test]
     fn renderer_applies_tempo_change_at_block_boundary() {
         let project = Project::new(120.0, TimeSignature::new(4, 4), 4);
         let (shared, mut renderer) = click_renderer(&project);
@@ -2048,6 +2129,101 @@ mod tests {
     }
 
     #[test]
+    fn renderer_applies_a_meter_map_at_the_next_block() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let (shared, mut renderer) = click_renderer(&project);
+        renderer.render_chunk(MAX_BLOCK); // 当前位置 20.48 tick。
+        publish_meter_map(&shared, MeterMap::constant(TimeSignature::new(6, 8)));
+
+        let first = render_samples(&mut renderer, MAX_BLOCK);
+        assert_eq!(
+            renderer.metronome.meter_map().ts_at(Tick::ZERO),
+            TimeSignature::new(6, 8),
+            "下一块仍使用旧拍号表"
+        );
+        assert!(renderer.meter_retired.is_some(), "旧表不能在本块释放");
+        let mut rendered = first;
+        rendered.extend(render_samples(&mut renderer, 11_500 - MAX_BLOCK));
+        // 新表下一拍是 480 tick；距第二块起点 459.52 tick = 11488 frame。
+        assert!(
+            rendered[11_489].abs() > 0.005,
+            "播放中换 6/8 后，下一块没有按 480 tick 对齐：{}",
+            rendered[11_489]
+        );
+    }
+
+    #[test]
+    fn renderer_hands_consecutive_old_meter_maps_back_to_the_control_thread() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let (shared, mut renderer) = click_renderer(&project);
+        publish_meter_map(&shared, MeterMap::constant(TimeSignature::new(6, 8)));
+        renderer.render_chunk(MAX_BLOCK);
+        assert!(renderer.meter_retired.is_some());
+
+        renderer.render_chunk(MAX_BLOCK);
+        let retired = shared
+            .meter_retired
+            .lock()
+            .expect("测试里没人抢锁")
+            .take()
+            .expect("旧 4/4 表应交还控制线程");
+        assert_eq!(retired.ts_at(Tick::ZERO), TimeSignature::new(4, 4));
+        drop(retired); // 模拟 UI 线程回收。
+
+        publish_meter_map(&shared, MeterMap::constant(TimeSignature::new(3, 4)));
+        renderer.render_chunk(MAX_BLOCK);
+        let retired = renderer.meter_retired.as_ref().expect("第二张旧表也要回收");
+        assert_eq!(retired.ts_at(Tick::ZERO), TimeSignature::new(6, 8));
+        assert!(shared.meter_retired.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn loop_wrap_and_toggle_realign_to_the_local_meter() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let loop_start = Tick(3_840);
+        let loop_end = Tick(6_720);
+        project.meter.insert(loop_start, TimeSignature::new(6, 8));
+        project.loop_range = Some((loop_start, loop_end));
+        project.length = Tick(30_000);
+        let (shared, mut renderer) = click_renderer(&project);
+        renderer.transport.seek(loop_start);
+        renderer.metronome.reset(loop_start);
+
+        // 先关再开循环，控制块应重置到本地 6/8 小节，而不是沿用 4/4 网格。
+        shared.loop_enabled.store(false, Ordering::Relaxed);
+        shared.loop_pending.store(true, Ordering::Release);
+        renderer.handle_control();
+        shared.loop_enabled.store(true, Ordering::Relaxed);
+        shared.loop_pending.store(true, Ordering::Release);
+        renderer.handle_control();
+        assert_eq!(renderer.transport.tick_f64(), loop_start.0 as f64);
+
+        let rendered = render_samples(&mut renderer, 72_500);
+        // 从下一拍到下一次回跳，拍距必须全是 480 tick。
+        for (frame, accented) in [
+            (12_001, false),
+            (24_001, false),
+            (36_001, false),
+            (48_001, false),
+            (60_001, false),
+            // loop 尾按 frame 向上取整；回跳重音的第一个非零采样在 72002。
+            (72_002, true),
+        ] {
+            let level = rendered[frame].abs();
+            assert!(
+                level > 0.005,
+                "frame {frame} 缺少循环内拍点，邻域={:?}",
+                &rendered[frame - 3..=frame + 3]
+            );
+            assert_eq!(
+                level > 0.02,
+                accented,
+                "frame {frame} 的重音错误，level={level}"
+            );
+        }
+    }
+
+    #[test]
     fn zero_track_sentinel_does_not_underflow() {
         assert_eq!(decode_track_id(0), None);
         assert_eq!(decode_track_id(1), Some(TrackId(0)));
@@ -2086,7 +2262,7 @@ mod tests {
             recorded: Some(record_tx),
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -2097,6 +2273,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         live_tx.note_on(None, 60, 100);
@@ -2146,7 +2324,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -2157,6 +2335,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         renderer.apply_track_state();
@@ -2199,7 +2379,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -2210,6 +2390,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         renderer.apply_track_state();
@@ -2359,7 +2541,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -2370,6 +2552,8 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
 
         let mut peak = 0.0f32;
@@ -2406,7 +2590,7 @@ mod tests {
             recorded: None,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::new(48_000, project.meter.ts_at(Tick::ZERO), Tick::ZERO),
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
             limiter: Limiter::new(48_000),
             limiter_gr_db: 0.0,
             frames_since_publish: 0,
@@ -2417,12 +2601,57 @@ mod tests {
             held: HeldKeys::default(),
             tempo_gen: 0,
             tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
         };
         renderer.render_chunk(512);
         let peak = renderer.mix_l[..512]
             .iter()
             .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
         assert!(peak > 0.01, "节拍器没有混进总线，peak={peak}");
+    }
+
+    #[test]
+    fn meter_changes_do_not_move_note_scheduling() {
+        use motiflow_core::project::{Clip, ClipId, Note};
+
+        let Some(mut plain) = sounding_project() else {
+            return;
+        };
+        let change = Tick(15_360);
+        let mut late = Clip::new(ClipId(2), "After meter change", change, Tick(2_880));
+        late.notes.push(Note {
+            at: change,
+            key: 67,
+            velocity: 100,
+            length: Tick(480),
+        });
+        plain.tracks[0].clips.push(late);
+        plain.length = Tick(30_000);
+        let mut changed = plain.clone();
+        changed.meter.insert(change, TimeSignature::new(6, 8));
+
+        let plain = Engine::render_offline(&plain, 48_000, 8.1).expect("恒定拍号渲染");
+        let changed = Engine::render_offline(&changed, 48_000, 8.1).expect("变拍渲染");
+        assert!(plain.peak > 0.001, "测试必须真的渲染音符");
+        let mismatch = plain
+            .left
+            .iter()
+            .zip(&changed.left)
+            .position(|(a, b)| a != b);
+        assert!(
+            mismatch.is_none(),
+            "变拍不能移动左声道音符事件，首个差异 frame={mismatch:?}"
+        );
+        let mismatch = plain
+            .right
+            .iter()
+            .zip(&changed.right)
+            .position(|(a, b)| a != b);
+        assert!(
+            mismatch.is_none(),
+            "变拍不能移动右声道音符事件，首个差异 frame={mismatch:?}"
+        );
     }
 
     #[test]

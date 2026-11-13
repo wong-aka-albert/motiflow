@@ -13,26 +13,25 @@ use super::theme::{ACCENT, BLUE, CYAN, GREEN, PINK, PURPLE, RED, YELLOW};
 
 // ---------------------------------------------------------------- 换算 / 显示
 
-/// UI 目前固定按 4/4 排版；真正的小节边界仍以 core 的拍号表为准。
-pub fn bar_ticks(project: &core::Project) -> i64 {
-    project.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1)
-}
-
 /// 工程长度折成小节（向上取整：留了半小节也要显示成一整格）。
 pub fn project_bars(project: &core::Project) -> usize {
     bars_for_ticks(project, project.length).max(1)
 }
 
-/// 片段内容最靠右在第几小节结束。**不算段落/和弦**：
-/// 段落长度是从工程长度推出来的（缩小后会变陈旧），不能拿它反向撑长度。
-pub fn clip_content_bars(project: &core::Project) -> usize {
+/// 片段内容最靠右的 tick。**不算段落/和弦**。
+fn clip_content_end(project: &core::Project) -> Tick {
     let mut end = 0i64;
     for track in &project.tracks {
         for clip in &track.clips {
-            end = end.max(clip.start.0 + clip.length.0);
+            end = end.max(clip.start.0.saturating_add(clip.length.0));
         }
     }
-    bars_for_ticks(project, Tick(end))
+    Tick(end)
+}
+
+/// 片段内容最靠右在第几小节结束。
+pub fn clip_content_bars(project: &core::Project) -> usize {
+    bars_for_ticks(project, clip_content_end(project))
 }
 
 /// 拖动片段时工程长度取多少小节：**只增不减**，且只认正在拖的那一块。
@@ -54,12 +53,12 @@ pub fn drag_length_bars(current: usize, dragged_end_bars: usize) -> usize {
 /// 缩小工程长度之后，越界内容仍然要画出来——编排区的时间轴按
 /// `project_bars.max(content_bars)` 铺，才能看见「范围外」那块。
 pub fn content_bars(project: &core::Project) -> usize {
-    let mut end = clip_content_bars(project) as i64 * bar_ticks(project);
+    let mut end = clip_content_end(project).0;
     for section in &project.sections {
-        end = end.max(section.start.0 + section.length.0);
+        end = end.max(section.start.0.saturating_add(section.length.0));
     }
     for chord in &project.chords {
-        end = end.max(chord.at.0 + chord.length.0);
+        end = end.max(chord.at.0.saturating_add(chord.length.0));
     }
     bars_for_ticks(project, Tick(end))
 }
@@ -86,9 +85,10 @@ pub fn overlapping_clip_pairs(project: &core::Project) -> usize {
 }
 
 fn bars_for_ticks(project: &core::Project, ticks: Tick) -> usize {
-    let bar = bar_ticks(project);
-    let ticks = ticks.0.max(0);
-    (ticks.div_euclid(bar) + i64::from(ticks.rem_euclid(bar) > 0)) as usize
+    if ticks <= Tick::ZERO {
+        return 0;
+    }
+    tick_to_bars(project, ticks).ceil().max(0.0) as usize
 }
 
 /// 解析工程长度输入：`16`、`16 小节`、前后空白都接受。
@@ -100,12 +100,42 @@ pub fn parse_bars(text: &str) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
+/// tick → 连续小节坐标。每小节在屏幕上等宽，但 tick 长度可以随拍号段改变。
 pub fn tick_to_bars(project: &core::Project, tick: Tick) -> f32 {
-    tick.0 as f32 / bar_ticks(project) as f32
+    let meter = &project.meter;
+    let position = meter.position(tick);
+    let Some(bar_start) = meter.bar_start(position.bar) else {
+        return position.bar as f32;
+    };
+    let bar_len = meter.ticks_per_bar_at(bar_start).max(1);
+    let offset = tick.0.saturating_sub(bar_start.0);
+    position.bar as f32 + offset as f32 / bar_len as f32
 }
 
+/// 连续小节坐标 → tick，与 [`tick_to_bars`] 使用同一份 MeterMap。
+///
+/// 调用方必须先把 `bars` 夹在工程/内容需要的、`MeterMap::bar_start` 可表达的范围内。
+/// 超出时返回 `Tick(i64::MIN/MAX)` 作为夹取哨兵，不能直接用于编辑、存盘或音频；
+/// 非有限浮点输入返回 tick 0。
 pub fn bars_to_ticks(project: &core::Project, bars: f32) -> Tick {
-    Tick((bars * bar_ticks(project) as f32).round() as i64)
+    if !bars.is_finite() {
+        return Tick::ZERO;
+    }
+    let bars = f64::from(bars);
+    let whole = bars.floor();
+    let Some(start) = project.meter.bar_start(whole as i64) else {
+        return Tick(if bars < 0.0 { i64::MIN } else { i64::MAX });
+    };
+    let fraction = (bars - whole).clamp(0.0, 1.0);
+    let bar_len = project.meter.ticks_per_bar_at(start).max(1);
+    let offset = (fraction * bar_len as f64).round() as i64;
+    Tick(start.0.saturating_add(offset))
+}
+
+/// 一个 tick 区间在小节坐标里的宽度。必须用终点减起点，不能把长度当绝对位置。
+pub fn tick_span_to_bars(project: &core::Project, start: Tick, length: Tick) -> f32 {
+    let end = Tick(start.0.saturating_add(length.0));
+    tick_to_bars(project, end) - tick_to_bars(project, start)
 }
 
 pub fn beats_to_ticks(beats: f32) -> Tick {
@@ -450,11 +480,52 @@ mod tests {
     #[test]
     fn bar_and_beat_helpers_roundtrip() {
         let project = demo_project(None);
-        assert_eq!(bar_ticks(&project), 4 * PPQ);
+        assert_eq!(project.meter.ts_at(Tick::ZERO).ticks_per_bar(), 4 * PPQ);
         assert_eq!(project_bars(&project), 8);
         assert_eq!(tick_to_bars(&project, Tick(2 * 4 * PPQ)), 2.0);
         assert_eq!(bars_to_ticks(&project, 2.5), Tick(2 * 4 * PPQ + 2 * PPQ));
         assert!((ticks_to_beats(beats_to_ticks(0.25)) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn meter_aware_bar_coordinates_roundtrip() {
+        let mut project = core::Project::new(120.0, TimeSignature::new(4, 4), 12);
+        let change = Tick(4 * 4 * PPQ);
+        project.meter.insert(change, TimeSignature::new(6, 8));
+
+        assert_eq!(tick_to_bars(&project, Tick(2 * 4 * PPQ)), 2.0);
+        assert_eq!(tick_to_bars(&project, change), 4.0);
+        assert_eq!(tick_to_bars(&project, change + Tick(3 * 480)), 4.5);
+        assert_eq!(tick_to_bars(&project, change + Tick(6 * 480)), 5.0);
+        assert_eq!(bars_to_ticks(&project, 3.5), Tick(3 * 4 * PPQ + 2 * PPQ));
+        assert_eq!(bars_to_ticks(&project, 4.5), change + Tick(3 * 480));
+        for bars in [0.0, 0.5, 3.5, 4.0, 4.5, 5.75, 7.0] {
+            let tick = bars_to_ticks(&project, bars);
+            assert!(
+                (tick_to_bars(&project, tick) - bars).abs() < 1e-5,
+                "小节坐标 {bars} 经 {tick:?} 往返后变成 {}",
+                tick_to_bars(&project, tick)
+            );
+        }
+    }
+
+    #[test]
+    fn meter_aware_lengths_and_spans_use_their_actual_position() {
+        let mut project = core::Project::new(120.0, TimeSignature::new(4, 4), 12);
+        let change = Tick(4 * 4 * PPQ);
+        project.meter.insert(change, TimeSignature::new(6, 8));
+        project.set_length(change + Tick(2 * 6 * 480));
+        assert_eq!(project_bars(&project), 6);
+
+        // 从变化点前半个 4/4 小节开始，到变化点后 2/3 个 6/8 小节结束。
+        let start = change - Tick(2 * PPQ);
+        let length = Tick(4 * PPQ);
+        let span = tick_span_to_bars(&project, start, length);
+        assert!((span - (0.5 + 2.0 / 3.0)).abs() < 1e-5, "span={span}");
+        assert!(
+            (tick_to_bars(&project, start + length) - tick_to_bars(&project, start) - span).abs()
+                < 1e-6
+        );
     }
 
     #[test]

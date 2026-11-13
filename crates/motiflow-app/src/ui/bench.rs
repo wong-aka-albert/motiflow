@@ -289,6 +289,11 @@ impl Bench {
         probe::ruler().expect("标尺这一帧没画出来")
     }
 
+    /// 循环括号的整体、左把手、右把手。
+    pub(crate) fn loop_rects(&self) -> (egui::Rect, egui::Rect, egui::Rect) {
+        probe::loop_brace().expect("循环括号这一帧没画出来")
+    }
+
     /// 浏览器里第 `index` 条音源的名字区这一帧画在哪。
     pub(crate) fn browser_row(&self, index: usize) -> egui::Rect {
         probe::browser_row(index).unwrap_or_else(|| panic!("第 {index} 条音源这一帧没画出来"))
@@ -329,6 +334,7 @@ mod tests {
     use super::*;
     use egui::{Modifiers, vec2};
     use motiflow_core::project::ClipRef;
+    use motiflow_core::time::Tick;
 
     /// demo 里 Pad 轨的第一块（`App::for_test` 用的就是 demo 工程）。
     fn pad_clip(bench: &Bench) -> ClipRef {
@@ -353,6 +359,40 @@ mod tests {
             rect.width() > 1.0 && rect.height() > 1.0,
             "片段的交互矩形应该是实的：{rect:?}"
         );
+    }
+
+    #[test]
+    fn dragging_a_clip_across_a_meter_change_uses_the_real_bar_ticks() {
+        let mut bench = Bench::new();
+        let change = bench.project().meter.bar_start(4).unwrap();
+        bench
+            .app
+            .set_time_signature_at_tick(change, motiflow_core::time::TimeSignature::new(6, 8));
+        let at = pad_clip(&bench);
+        let rect = bench.clip_rect(at);
+        let from = rect.center();
+        // 先越过 egui 的拖动阈值；ClipDrag 的起点是这一帧，不是按下那一帧。
+        let drag_from = from + vec2(8.0, 0.0);
+        let to = drag_from + vec2(2.0 * bench.app.bar_w, 0.0);
+        bench.press(from);
+        bench.drag_to(drag_from);
+        for step in 1..=8 {
+            bench.drag_to(drag_from + (to - drag_from) * (step as f32 / 8.0));
+        }
+        bench.release(to);
+
+        let clip = bench.project().clip(at).expect("片段还在");
+        assert_eq!(clip.start, bench.project().meter.bar_start(2).unwrap());
+        assert_eq!(clip.end(), Tick(38400));
+        assert_eq!(bench.project().length, Tick(38400));
+        assert_eq!(
+            bench.project().length,
+            bench.project().meter.bar_start(12).unwrap()
+        );
+
+        bench.app.undo();
+        assert_eq!(start_of(&bench, at), 0);
+        assert_eq!(bench.project().length, Tick(8 * 3840));
     }
 
     /// 拖片段：起点跟着走，一整手拖动只占**一层**撤销。
@@ -726,6 +766,40 @@ mod tests {
             count,
             "拖动不改选择"
         );
+    }
+
+    #[test]
+    fn dragging_a_note_across_a_meter_change_targets_the_next_real_bar() {
+        let mut bench = Bench::new();
+        let change = bench.project().meter.bar_start(4).unwrap();
+        bench
+            .app
+            .set_time_signature_at_tick(change, motiflow_core::time::TimeSignature::new(6, 8));
+        bench.frame(Vec::new());
+        let clip = bench.app.editor_clip().expect("演示片段").clone();
+        let index = clip
+            .notes
+            .iter()
+            .position(|note| clip.start + note.at >= change)
+            .expect("找一只变化点后的音符");
+        let before = clip.notes[index];
+        let rect = bench.note_rect(index);
+        let drag_from = rect.center() + vec2(8.0, 0.0);
+        let to = drag_from + vec2(bench.app.editor_zoom_x * 4.0, 0.0);
+
+        bench.press(rect.center());
+        bench.drag_to(drag_from);
+        for step in 1..=8 {
+            bench.drag_to(drag_from + (to - drag_from) * (step as f32 / 8.0));
+        }
+        bench.release(to);
+
+        let expected = bench.project().meter.bar_start(5).unwrap() - clip.start;
+        let after = bench.app.editor_clip().unwrap().notes[index];
+        assert_eq!(after.at, expected);
+        assert_eq!(after.at, before.at + Tick(6 * 480));
+        bench.app.undo();
+        assert_eq!(bench.app.editor_clip().unwrap().notes[index].at, before.at);
     }
 
     /// 浏览器搜索：Ctrl+F 拿焦点 → 打字 → 按名字/路径过滤 → Esc 清空。
@@ -1507,6 +1581,167 @@ mod tests {
             1,
             "删掉后只剩起始速度"
         );
+    }
+
+    /// 拍号点从右键菜单建立，经弹层提交；可撤销，也能从同一菜单删除。
+    #[test]
+    fn the_ruler_menu_sets_undoes_and_deletes_a_meter_point() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let ruler = bench.ruler_rect();
+        let at = egui::pos2(ruler.left() + ruler.width() * 0.35, ruler.center().y);
+        bench.press_button(at, egui::PointerButton::Secondary);
+        bench.release_button(at, egui::PointerButton::Secondary);
+
+        let texts = texts_in_frame(&bench.frame_capture());
+        let bar_text = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("第 ") && text.ends_with(" 小节"))
+            .map(|(text, _)| text.clone())
+            .expect("标尺右键菜单里该有「第 N 小节」");
+        let bar: i64 = bar_text
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .expect("小节号");
+        let item = texts
+            .iter()
+            .find(|(text, _)| text == "在此设置拍号…")
+            .map(|(_, rect)| *rect)
+            .expect("菜单里该有「在此设置拍号…」");
+        bench.press(item.center());
+        bench.release(item.center());
+        // 弹层打开时已全选原分子，直接输入就是替换，而不是把 4 加成 46。
+        bench.type_text("6");
+        bench.key(egui::Key::Enter, egui::Modifiers::default());
+
+        let tick = bench.project().meter.bar_start(bar - 1).expect("小节起点");
+        assert_eq!(
+            bench.project().meter.ts_at(tick),
+            motiflow_core::time::TimeSignature::new(6, 4)
+        );
+        assert_eq!(bench.project().meter.points().count(), 2);
+        assert!(bench.app.session.can_undo());
+
+        bench.key(egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(bench.project().meter.points().count(), 1);
+        bench.key(egui::Key::Y, egui::Modifiers::COMMAND);
+        assert_eq!(bench.project().meter.points().count(), 2);
+
+        bench.press_button(at, egui::PointerButton::Secondary);
+        bench.release_button(at, egui::PointerButton::Secondary);
+        let texts = texts_in_frame(&bench.frame_capture());
+        let delete = texts
+            .iter()
+            .find(|(text, _)| text == "删除拍号点")
+            .map(|(_, rect)| *rect)
+            .expect("已存在的拍号点该能删");
+        bench.press(delete.center());
+        bench.release(delete.center());
+        assert_eq!(bench.project().meter.points().count(), 1);
+    }
+
+    #[test]
+    fn clicking_a_meter_marker_opens_its_own_popup() {
+        let mut bench = Bench::new();
+        let tick = bench.project().meter.bar_start(2).unwrap();
+        bench
+            .app
+            .set_time_signature_at_tick(tick, motiflow_core::time::TimeSignature::new(6, 8));
+        bench.frame(Vec::new());
+        let ruler = bench.ruler_rect();
+        let marker = egui::pos2(ruler.left() + 2.0 * bench.app.bar_w, ruler.bottom() - 13.5);
+
+        bench.press(marker);
+        bench.release(marker);
+
+        assert!(bench.app.time_sig_popup.is_some());
+        assert_eq!(bench.app.time_sig_tick, tick);
+        let texts = texts_in_frame(&bench.frame_capture());
+        assert!(
+            texts.iter().any(|(text, _)| text == "第 3 小节拍号"),
+            "弹层标题该指向被点击的小节：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn seeking_and_position_text_follow_the_meter_map() {
+        let mut bench = Bench::new();
+        let change = bench.project().meter.bar_start(4).unwrap();
+        bench
+            .app
+            .set_time_signature_at_tick(change, motiflow_core::time::TimeSignature::new(6, 8));
+
+        bench.app.seek_bars(4.5);
+        assert_eq!(bench.app.position_text(), "5.4.000");
+
+        bench.app.seek_end();
+        let actual = crate::ui::data::tick_to_bars(bench.project(), bench.project().length);
+        assert!((bench.app.playhead - actual).abs() < 1e-5);
+        assert_eq!(crate::ui::data::project_bars(bench.project()), 10);
+        assert!(bench.app.playhead < 10.0, "不能 seek 到工程 tick 末尾之外");
+    }
+
+    #[test]
+    fn replacing_the_project_clears_the_meter_popup() {
+        let mut bench = Bench::new();
+        let tick = bench.project().meter.bar_start(2).unwrap();
+        bench.app.open_time_signature_popup_at(
+            tick,
+            egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(64.0, 20.0)),
+        );
+        assert_eq!(bench.app.time_sig_tick, tick);
+        assert!(bench.app.time_sig_popup.is_some());
+
+        bench.app.replace_project(None);
+
+        assert!(bench.app.time_sig_popup.is_none());
+        assert_eq!(bench.app.time_sig_tick, motiflow_core::time::Tick::ZERO);
+        assert!(bench.app.time_sig_text.is_empty());
+        assert!(bench.app.tempo_menu_bar.is_none());
+    }
+
+    #[test]
+    fn dragging_the_loop_start_past_the_project_end_stays_in_bounds() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let ruler = bench.ruler_rect();
+        let (_, start_handle, _) = bench.loop_rects();
+        let playhead = bench.app.playhead;
+        let target_x = ruler.left()
+            + (crate::ui::data::project_bars(bench.project()) as f32 + 2.0) * bench.app.bar_w;
+        let from = start_handle.center();
+
+        bench.drag(from, egui::pos2(target_x, from.y), 16);
+
+        let (start, end) = bench.project().loop_range.expect("循环还在");
+        assert!(start < end, "循环不能为空：{start:?}..{end:?}");
+        assert!(start >= Tick::ZERO && end <= bench.project().length);
+        assert_eq!(bench.app.playhead, playhead, "越界拖拽不能搬播放头");
+        assert!(bench.app.loop_drag.is_none());
+    }
+
+    #[test]
+    fn wheel_zoom_and_middle_drag_scroll_the_real_arrangement() {
+        let mut bench = Bench::new();
+        let ruler = bench.ruler_rect();
+        let old_width = bench.app.bar_w;
+        let pointer = egui::pos2(ruler.left() + ruler.width() * 0.6, ruler.center().y);
+        bench.move_to(pointer);
+        bench.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 160.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::default(),
+        }]);
+        assert!(bench.app.bar_w > old_width, "标尺滚轮应该放大时间轴");
+
+        let from = egui::pos2(ruler.left() + 500.0, ruler.bottom() + 20.0);
+        let before = bench.app.scroll_x;
+        bench.press_button(from, egui::PointerButton::Middle);
+        bench.drag_to(from - vec2(160.0, 0.0));
+        bench.release_button(from - vec2(160.0, 0.0), egui::PointerButton::Middle);
+        assert!(bench.app.scroll_x > before, "中键左拖应该向右滚动内容");
     }
 
     /// 演示工程里所有片段引用。

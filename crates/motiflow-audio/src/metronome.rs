@@ -2,7 +2,9 @@
 //!
 //! 不参与工程数据，不开线程，也不分配；由音频线程在渲染段里调用。
 
-use motiflow_core::time::{Tick, TimeSignature};
+use std::sync::Arc;
+
+use motiflow_core::time::{MeterMap, Tick, TimeSignature};
 
 const CLICK_SEC: f32 = 0.035;
 const ACCENT_FREQ: f32 = 1_500.0;
@@ -10,8 +12,7 @@ const NORMAL_FREQ: f32 = 1_000.0;
 
 pub struct Metronome {
     sample_rate: f32,
-    ticks_per_beat: f64,
-    beats_per_bar: i64,
+    meter: Arc<MeterMap>,
     next_beat: f64,
     click_left: u32,
     phase: f32,
@@ -24,12 +25,15 @@ pub struct Metronome {
 
 impl Metronome {
     pub fn new(sample_rate: u32, ts: TimeSignature, start: Tick) -> Self {
+        Self::with_map(sample_rate, Arc::new(MeterMap::constant(ts)), start)
+    }
+
+    /// 用完整拍号表建节拍器。Arc 在控制线程预分配；回调里只换引用，不建表。
+    pub fn with_map(sample_rate: u32, meter: Arc<MeterMap>, start: Tick) -> Self {
         let sr = sample_rate.max(8_000) as f32;
-        let ticks_per_beat = ts.ticks_per_beat().max(1) as f64;
         let mut metronome = Self {
             sample_rate: sr,
-            ticks_per_beat,
-            beats_per_bar: ts.numerator.max(1) as i64,
+            meter,
             next_beat: 0.0,
             click_left: 0,
             phase: 0.0,
@@ -47,28 +51,69 @@ impl Metronome {
         self.gain = gain.clamp(0.0, 1.0);
     }
 
-    /// 换拍号：改「一拍多少 tick」和「一小节几拍」，然后从 `at` 重新对齐拍点。
-    ///
-    /// 只改字段、不分配内存，可以在音频线程的块边界直接调用。
+    /// 常量拍号兼容入口。音频回调应改用 [`Self::replace_meter_map`] 并接住旧表，
+    /// 否则最后一个 Arc 引用可能直接在实时线程释放。
     pub fn set_signature(&mut self, ts: TimeSignature, at: Tick) {
-        self.ticks_per_beat = ts.ticks_per_beat().max(1) as f64;
-        self.beats_per_bar = ts.numerator.max(1) as i64;
+        drop(self.replace_meter_map(Arc::new(MeterMap::constant(ts)), at));
+    }
+
+    /// 换成完整拍号表并重新对齐，返回旧表给调用方在非实时线程释放。
+    /// 本函数不分配、不克隆表，也不 drop 旧引用。
+    pub fn replace_meter_map(&mut self, meter: Arc<MeterMap>, at: Tick) -> Arc<MeterMap> {
+        let old = std::mem::replace(&mut self.meter, meter);
         self.reset(at);
+        old
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meter_map(&self) -> &Arc<MeterMap> {
+        &self.meter
     }
 
     /// 定位后同步到下一个拍点，避免跨段时漏拍/补拍。
     pub fn reset(&mut self, at: Tick) {
         self.click_left = 0;
         self.env = 0.0;
-        self.sync(at.0 as f64);
+        self.sync(at.0.max(0) as f64);
     }
 
     fn sync(&mut self, at_tick: f64) {
-        let beat = self.ticks_per_beat;
-        self.next_beat = (at_tick / beat).ceil() * beat;
-        if self.next_beat < at_tick {
-            self.next_beat = at_tick;
+        // 用 floor 找当前拍，不能 round：落在拍中间时 round 到拍点会把下一拍
+        // 错算成当前位置，造成 seek 后立即多敲一次。
+        let whole_tick = at_tick.floor().max(0.0) as i64;
+        let position = self.meter.position(Tick(whole_tick));
+        let beat = self.meter.ts_at(Tick(whole_tick)).ticks_per_beat().max(1) as f64;
+        let mut next = whole_tick as f64
+            + if position.tick == 0 {
+                0.0
+            } else {
+                beat - position.tick as f64
+            };
+        if next < at_tick - 1e-9 {
+            next += beat;
         }
+        self.next_beat = self.limit_to_next_change(next, at_tick);
+    }
+
+    /// 拍号变化点本身就是新小节线；若旧段的下一拍会跨过它，先在变化点敲重音。
+    fn limit_to_next_change(&self, mut next: f64, after: f64) -> f64 {
+        for (start, _) in self.meter.points() {
+            let start = start.0 as f64;
+            if start > after + 1e-9 {
+                if start < next {
+                    next = start;
+                }
+                break;
+            }
+        }
+        next
+    }
+
+    fn advance_beat(&mut self) {
+        let at = self.next_beat;
+        let tick = Tick(at.round().max(0.0) as i64);
+        let beat = self.meter.ts_at(tick).ticks_per_beat().max(1) as f64;
+        self.next_beat = self.limit_to_next_change(at + beat, at);
     }
 
     /// 在 `[start_tick, start_tick + frames*tps)` 内生成 click，并叠加到立体声。
@@ -93,7 +138,7 @@ impl Metronome {
             let tick = start_tick + i as f64 * ticks_per_sample;
             while self.next_beat <= tick + 1e-9 && self.next_beat < end_tick - 1e-9 {
                 self.trigger(self.next_beat);
-                self.next_beat += self.ticks_per_beat;
+                self.advance_beat();
             }
             if self.click_left == 0 {
                 continue;
@@ -111,8 +156,8 @@ impl Metronome {
     }
 
     fn trigger(&mut self, at_tick: f64) {
-        let beat_index = (at_tick / self.ticks_per_beat).round() as i64;
-        let accent = beat_index.rem_euclid(self.beats_per_bar) == 0;
+        let position = self.meter.position(Tick(at_tick.round().max(0.0) as i64));
+        let accent = position.beat == 0 && position.tick == 0;
         self.click_left = (CLICK_SEC * self.sample_rate) as u32;
         self.phase = 0.0;
         self.phase_inc = if accent {
@@ -127,6 +172,8 @@ impl Metronome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use motiflow_core::time::MeterMap;
+    use std::sync::Arc;
 
     /// 音量是**线性乘**：0 = 完全静音，1 = 比 0.5 响一倍。设置面板就靠它。
     #[test]
@@ -179,6 +226,56 @@ mod tests {
             left.iter().any(|sample| sample.abs() > 0.01),
             "6/8 的 480 tick 拍点没有 click"
         );
+    }
+
+    fn changing_meter() -> MeterMap {
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        map.insert(Tick(4 * 3_840), TimeSignature::new(6, 8));
+        map
+    }
+
+    fn click_level(samples: &[f32], tick: i64) -> f32 {
+        // 120 BPM 下每 frame 0.04 tick；click 的首个采样是 sin(0) = 0，取下一个。
+        let frame = (tick as f64 / 0.04).round() as usize;
+        samples[frame + 1].abs()
+    }
+
+    #[test]
+    fn meter_map_controls_beat_spacing_and_bar_accents() {
+        let map = changing_meter();
+        let mut metronome = Metronome::with_map(48_000, Arc::new(map), Tick::ZERO);
+        metronome.set_gain(0.5);
+        let frames = 470_000;
+        let mut left = vec![0.0; frames];
+        let mut right = vec![0.0; frames];
+        metronome.render(0.0, frames, 0.04, true, &mut left, &mut right);
+
+        for tick in [0, 3_840, 7_680, 11_520, 15_360, 18_240] {
+            assert!(
+                click_level(&left, tick) > 0.02,
+                "tick {tick} 应是所在小节的重音"
+            );
+        }
+        for tick in [
+            960, 1_920, 2_880, 14_400, 15_840, 16_320, 16_800, 17_280, 17_760,
+        ] {
+            let level = click_level(&left, tick);
+            assert!(
+                (0.005..0.02).contains(&level),
+                "tick {tick} 应是 6/8 或 4/4 的弱拍，level={level}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_uses_the_beat_grid_at_the_target_tick() {
+        let mut metronome = Metronome::with_map(48_000, Arc::new(changing_meter()), Tick::ZERO);
+        metronome.reset(Tick(15_841));
+        assert_eq!(metronome.next_beat, 16_320.0, "seek 不能沿用 4/4 拍点");
+        metronome.reset(Tick(15_360));
+        assert_eq!(metronome.next_beat, 15_360.0, "变化点本身就是新小节重音");
+        metronome.trigger(metronome.next_beat);
+        assert!(metronome.env > 0.3, "6/8 新小节不能用全局取模算重音");
     }
 
     #[test]

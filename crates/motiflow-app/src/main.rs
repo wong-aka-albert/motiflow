@@ -322,7 +322,7 @@ fn run_headless(cli: Cli) {
 }
 
 fn print_project(project: &Project, sfz_path: &Path) {
-    let bars = project.length.0 / project.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+    let bars = ui::data::project_bars(project);
     println!(
         "工程: {} 轨 / {} 小节 / {} BPM",
         project.tracks.len(),
