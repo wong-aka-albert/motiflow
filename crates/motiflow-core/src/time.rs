@@ -325,13 +325,26 @@ impl MeterMap {
             .saturating_sub(1)
     }
 
-    /// 反序列化后检查表结构；首段必须从 0 开始，段起点严格递增。
+    /// 反序列化后检查表结构：首段从 tick/bar 0 开始，拍号合法，段起点递增，
+    /// 且每段的 `start_bar` 都与前一段的实际小节长度一致。
     pub fn is_valid(&self) -> bool {
-        self.segs.first().is_some_and(|seg| seg.start == Tick::ZERO)
-            && self
-                .segs
-                .windows(2)
-                .all(|pair| pair[1].start > pair[0].start)
+        let Some(first) = self.segs.first() else {
+            return false;
+        };
+        if first.start != Tick::ZERO || first.start_bar != 0 || !first.ts.is_valid() {
+            return false;
+        }
+        self.segs.windows(2).all(|pair| {
+            let prev = &pair[0];
+            let next = &pair[1];
+            if next.start <= prev.start || !next.ts.is_valid() {
+                return false;
+            }
+            let Some(bars) = Self::bars_between(prev, next.start) else {
+                return false;
+            };
+            prev.start_bar.checked_add(bars) == Some(next.start_bar)
+        })
     }
 
     pub fn ts_at(&self, t: Tick) -> TimeSignature {
@@ -397,9 +410,9 @@ impl MeterMap {
     /// `at` 所在的小节会被当作**新段的第 0 小节**：正好落在小节线上时就是正常换拍号；
     /// 落在小节中间时，前一拍号的那一小节被截断（UI 只在小节线上插，正常不会碰到）。
     ///
-    /// 后续段保持自己的 `start` tick 不动，`start_bar` 按前一段的拍号向下取整重算：
-    /// 如果它不在新拍号的小节线上，它自己就从新的一小节开始——宁可让小节号连续，
-    /// 也不移动音频事件。
+    /// 后续段保持自己的 `start` tick 不动，`start_bar` 按前一段的拍号向上取整重算：
+    /// 如果它不在新拍号的小节线上，它自己就从新的一小节开始。每个段起点都独占一个
+    /// 小节号，否则 `bar_start` 的反解会撞号；音频事件的 tick 始终不动。
     pub fn insert(&mut self, at: Tick, ts: TimeSignature) {
         if !ts.is_valid() {
             return;
@@ -425,13 +438,42 @@ impl MeterMap {
         self.reflow_bars_from(1);
     }
 
+    /// 删除一个拍号点。`tick 0` 是首段（整首的起始拍号），删不掉。
+    /// 后续段保持自己的 tick 不动，只按删除后的前段重排小节号。
+    pub fn remove(&mut self, at: Tick) -> bool {
+        if at == Tick::ZERO {
+            return false;
+        }
+        let Some(index) = self.segs.iter().position(|seg| seg.start == at) else {
+            return false;
+        };
+        self.segs.remove(index);
+        self.reflow_bars_from(1);
+        true
+    }
+
+    /// 所有拍号点（含 tick 0），按时间顺序。标尺画标记和编辑弹层都用它。
+    pub fn points(&self) -> impl Iterator<Item = (Tick, TimeSignature)> + '_ {
+        self.segs.iter().map(|seg| (seg.start, seg.ts))
+    }
+
+    /// 前一拍号段到下一个段起点经过了多少小节。不足一小节也算新起一小节，
+    /// 从而保证段与段不会共用 `start_bar`。
+    fn bars_between(prev: &MeterSeg, next_start: Tick) -> Option<i64> {
+        if !prev.ts.is_valid() {
+            return None;
+        }
+        let delta = next_start.0.checked_sub(prev.start.0)?.max(0);
+        let bar = prev.ts.ticks_per_bar();
+        Some(delta.div_euclid(bar) + i64::from(delta.rem_euclid(bar) != 0))
+    }
+
     /// 从第 `from` 段起重排 `start_bar`：每段起点都当作小节线。
     fn reflow_bars_from(&mut self, from: usize) {
         for i in from..self.segs.len() {
-            let prev_bar = self.segs[i - 1].ts.ticks_per_bar().max(1);
-            let delta = self.segs[i].start.0 - self.segs[i - 1].start.0;
-            let bars = delta.div_euclid(prev_bar).max(0);
-            self.segs[i].start_bar = self.segs[i - 1].start_bar + bars;
+            let prev = self.segs[i - 1];
+            let bars = Self::bars_between(&prev, self.segs[i].start).unwrap_or(0);
+            self.segs[i].start_bar = prev.start_bar + bars;
         }
     }
 }
@@ -588,6 +630,84 @@ mod tests {
         let before = map.clone();
         map.insert(Tick(7680), TimeSignature::new(0, 4));
         assert_eq!(map, before, "非法拍号不该改动表");
+    }
+
+    /// 拍号点按时间列出；删除中间段只重排小节号，不移动后续段的 tick。
+    #[test]
+    fn meter_points_roundtrip_and_remove() {
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        let three_four_at = Tick(4 * 3840);
+        let six_eight_at = Tick(three_four_at.0 + 4 * 3 * 960);
+        map.insert(three_four_at, TimeSignature::new(3, 4));
+        map.insert(six_eight_at, TimeSignature::new(6, 8));
+        assert_eq!(
+            map.points().collect::<Vec<_>>(),
+            vec![
+                (Tick::ZERO, TimeSignature::new(4, 4)),
+                (three_four_at, TimeSignature::new(3, 4)),
+                (six_eight_at, TimeSignature::new(6, 8)),
+            ]
+        );
+        assert_eq!(map.position(six_eight_at).bar, 8);
+        assert!(!map.remove(Tick::ZERO), "首段是整首起始拍号，不能删");
+
+        assert!(map.remove(three_four_at));
+        assert_eq!(
+            map.points().collect::<Vec<_>>(),
+            vec![
+                (Tick::ZERO, TimeSignature::new(4, 4)),
+                (six_eight_at, TimeSignature::new(6, 8)),
+            ]
+        );
+        assert_eq!(six_eight_at, Tick(7 * 3840));
+        assert_eq!(map.position(six_eight_at).bar, 7);
+        assert_eq!(map.ts_at(six_eight_at), TimeSignature::new(6, 8));
+        assert!(!map.remove(three_four_at), "已经没有了");
+        assert!(map.remove(six_eight_at));
+        assert_eq!(
+            map.points().collect::<Vec<_>>(),
+            vec![(Tick::ZERO, TimeSignature::new(4, 4))]
+        );
+    }
+
+    /// 反序列化校验不只看段起点：拍号和小节前缀也必须自洽。
+    #[test]
+    fn meter_validation_checks_bar_prefixes_and_signatures() {
+        let mut valid = MeterMap::constant(TimeSignature::new(4, 4));
+        valid.insert(Tick(4 * 3840), TimeSignature::new(6, 8));
+        assert!(valid.is_valid());
+
+        let mut wrong_first_bar = valid.clone();
+        wrong_first_bar.segs[0].start_bar = 1;
+        assert!(!wrong_first_bar.is_valid());
+
+        let mut wrong_later_bar = valid.clone();
+        wrong_later_bar.segs[1].start_bar += 1;
+        assert!(!wrong_later_bar.is_valid());
+
+        let mut invalid_ts = valid;
+        invalid_ts.segs[1].ts = TimeSignature::new(0, 4);
+        assert!(!invalid_ts.is_valid());
+    }
+
+    /// 即使前一段被改得比后段间隔还长，后段也必须从新的小节开始；
+    /// 否则两段共用 start_bar，`bar_start(0)` 会反解到后面的段。
+    #[test]
+    fn meter_reflow_never_reuses_a_bar_number() {
+        let change = Tick(4 * 3840);
+        let back = change + Tick(6 * 480);
+        let mut map = MeterMap::constant(TimeSignature::new(4, 4));
+        map.insert(change, TimeSignature::new(6, 8));
+        map.insert(back, TimeSignature::new(4, 4));
+
+        map.insert(Tick::ZERO, TimeSignature::new(32, 1));
+
+        assert!(map.is_valid());
+        assert_eq!(map.bar_start(0), Some(Tick::ZERO));
+        assert_eq!(map.position(Tick::ZERO).bar, 0);
+        assert_eq!(map.position(change).bar, 1);
+        assert_eq!(map.bar_start(1), Some(change));
+        assert_eq!(map.position(back).bar, 2);
     }
 
     #[test]

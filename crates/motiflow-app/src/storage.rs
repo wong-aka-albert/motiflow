@@ -652,7 +652,7 @@ impl Settings {
 mod tests {
     use super::*;
     use motiflow_core::project as core;
-    use motiflow_core::time::{PPQ, Tick};
+    use motiflow_core::time::{PPQ, Tick, TimeSignature};
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -686,6 +686,22 @@ mod tests {
         save(&project, &path).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded, project);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_keeps_meter_changes() {
+        let path = temp_path("meter-changes");
+        let mut project = sample_project();
+        let at = project.meter.bar_start(4).unwrap();
+        project.meter.insert(at, TimeSignature::new(6, 8));
+
+        save(&project, &path).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded, project);
+        assert_eq!(loaded.meter.points().count(), 2);
+        assert_eq!(loaded.meter.ts_at(at), TimeSignature::new(6, 8));
         let _ = fs::remove_file(&path);
     }
 

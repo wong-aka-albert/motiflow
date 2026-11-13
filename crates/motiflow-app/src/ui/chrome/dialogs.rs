@@ -538,7 +538,16 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
     };
     let rect = Rect::from_min_size(pos2(anchor.left(), top), Vec2::new(WIDTH, height));
 
-    let ts = app.project().meter.ts_at(Tick::ZERO);
+    let target = app.time_sig_tick;
+    let ts = app.project().meter.ts_at(target);
+    let title = if target == Tick::ZERO {
+        "起始拍号".to_owned()
+    } else {
+        format!(
+            "第 {} 小节拍号",
+            app.project().meter.bar_index_at(target) + 1
+        )
+    };
     let id = egui::Id::new("time_sig_num");
     let mut draft = app.time_sig_text.clone();
     let mut num_commit = false;
@@ -568,7 +577,7 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
                 &p,
                 pos2(rect.left() + PAD, rect.top() + PAD + 8.0),
                 Align2::LEFT_CENTER,
-                "拍号",
+                &title,
                 fbd(9.5),
                 TEXT_FAINT,
                 0.8,
@@ -605,6 +614,15 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
             }
             if out.lost_focus() {
                 num_commit = true;
+            }
+            if app.time_sig_select_all {
+                app.time_sig_select_all = false;
+                let mut state =
+                    egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::select_all_str(&draft)));
+                state.store(ui.ctx(), id);
             }
             x = box_rect.right() + 8.0;
             text(
@@ -666,11 +684,19 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
         .clamp(1, 32);
     if let Some(denominator) = chip {
         let next = TimeSignature::new(numerator, denominator);
-        app.set_time_signature(next);
+        if target == Tick::ZERO {
+            app.set_time_signature(next);
+        } else {
+            app.set_time_signature_at_tick(target, next);
+        }
         app.time_sig_text = next.numerator.to_string();
     } else if num_commit {
         let next = TimeSignature::new(numerator, ts.denominator);
-        app.set_time_signature(next);
+        if target == Tick::ZERO {
+            app.set_time_signature(next);
+        } else {
+            app.set_time_signature_at_tick(target, next);
+        }
         app.time_sig_text = next.numerator.to_string();
     }
 

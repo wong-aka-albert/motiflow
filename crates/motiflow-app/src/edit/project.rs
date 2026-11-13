@@ -1,9 +1,9 @@
-//! 工程级的纯编辑：速度、拍号、调性这些「整份工程一个值」的东西。
+//! 工程级的纯编辑：速度、拍号、调性，以及速度/拍号变化点。
 //!
 //! 和 `notes` / `clips` / `tracks` 一样：只改工程、先校验后动手、返回事实。
 
 use motiflow_core::project::{LengthReport, MAX_PROJECT_BARS, MIN_PROJECT_BARS, Project};
-use motiflow_core::time::{BPM_MAX, BPM_MIN, MeterMap, Tick, TimeSignature};
+use motiflow_core::time::{BPM_MAX, BPM_MIN, Tick, TimeSignature};
 
 use super::{ChangeSet, EditError};
 
@@ -57,15 +57,52 @@ pub fn remove_tempo_at(p: &mut Project, at: Tick) -> Result<ChangeSet, EditError
     })
 }
 
-/// 改拍号。MVP 只有一段拍号（整首一个），所以直接换成常量表。
+/// 改整首的起始拍号。只覆盖 tick 0，后面的拍号变化点不动。
 pub fn set_time_signature(p: &mut Project, ts: TimeSignature) -> Result<ChangeSet, EditError> {
     if !ts.is_valid() {
         return Err(EditError::InvalidTimeSignature);
     }
-    if p.meter.ts_at(motiflow_core::time::Tick::ZERO) == ts {
+    if p.meter.ts_at(Tick::ZERO) == ts {
         return Ok(ChangeSet::default());
     }
-    p.meter = MeterMap::constant(ts);
+    p.meter.insert(Tick::ZERO, ts);
+    Ok(ChangeSet {
+        meter_map: true,
+        ..Default::default()
+    })
+}
+
+/// 在小节线上设置拍号变化点（同一 tick 视为覆盖）。
+///
+/// core 能表达小节中段的拍号表，但 UI 的产品语义只允许整小节换拍；这道校验放在
+/// 编辑层，所有入口都不能绕过。没有显式点时，即使拍号等于继承值也要插入锚点。
+pub fn set_time_signature_at(
+    p: &mut Project,
+    at: Tick,
+    ts: TimeSignature,
+) -> Result<ChangeSet, EditError> {
+    if !ts.is_valid() {
+        return Err(EditError::InvalidTimeSignature);
+    }
+    if at < Tick::ZERO || p.meter.bar_start(p.meter.bar_index_at(at)) != Some(at) {
+        return Err(EditError::MeterChangeOffBarLine);
+    }
+    let already = p.meter.points().any(|(point, _)| point == at);
+    if already && p.meter.ts_at(at) == ts {
+        return Ok(ChangeSet::default());
+    }
+    p.meter.insert(at, ts);
+    Ok(ChangeSet {
+        meter_map: true,
+        ..Default::default()
+    })
+}
+
+/// 删除一个拍号变化点。tick 0 是整首的起始拍号，删不掉（返回空 ChangeSet）。
+pub fn remove_time_signature_at(p: &mut Project, at: Tick) -> Result<ChangeSet, EditError> {
+    if at == Tick::ZERO || !p.meter.remove(at) {
+        return Ok(ChangeSet::default());
+    }
     Ok(ChangeSet {
         meter_map: true,
         ..Default::default()
@@ -79,10 +116,12 @@ pub fn set_length(p: &mut Project, bars: i64) -> Result<(LengthReport, ChangeSet
     if !(MIN_PROJECT_BARS..=MAX_PROJECT_BARS).contains(&bars) {
         return Err(EditError::InvalidProjectLength(bars));
     }
-    let bar = p.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
+    let Some(length) = p.meter.bar_start(bars) else {
+        return Err(EditError::InvalidProjectLength(bars));
+    };
     let before = p.length;
     let before_loop = p.loop_range;
-    let report = p.set_length(Tick(bars * bar));
+    let report = p.set_length(length);
     // `set_length` 同时管长度和循环区间：只按长度报事实会漏掉「长度没变、
     // 循环被夹」那种提交（载入的越界循环遇到同一个长度），`Session::apply`
     // 就会在调试版炸「工程变了但 ChangeSet 是空的」、发布版漏同步音频。
@@ -158,6 +197,18 @@ mod tests {
             Tick(6 * 3840),
             "缩短长度不许搬片段"
         );
+    }
+
+    #[test]
+    fn set_length_uses_the_bar_start_from_the_meter_map() {
+        let mut project = project();
+        let change = Tick(4 * 3840);
+        project.meter.insert(change, TimeSignature::new(6, 8));
+
+        let (_, changes) = set_length(&mut project, 6).unwrap();
+
+        assert!(changes.project_length);
+        assert_eq!(project.length, change + Tick(2 * 6 * 480));
     }
 
     #[test]
@@ -313,6 +364,91 @@ mod tests {
 
         assert!(changes.meter_map);
         assert_eq!(project.meter.ts_at(Tick::ZERO), TimeSignature::new(6, 8));
+    }
+
+    /// 顶栏改起始拍号只覆盖 tick 0，后面的变化点必须保留。
+    #[test]
+    fn set_time_signature_keeps_later_meter_points() {
+        let mut project = project();
+        let at = Tick(4 * 3840);
+        set_time_signature_at(&mut project, at, TimeSignature::new(3, 4)).unwrap();
+
+        let changes = set_time_signature(&mut project, TimeSignature::new(6, 8)).unwrap();
+
+        assert!(changes.meter_map);
+        assert_eq!(project.meter.ts_at(Tick::ZERO), TimeSignature::new(6, 8));
+        assert_eq!(project.meter.ts_at(at), TimeSignature::new(3, 4));
+        assert_eq!(project.meter.points().count(), 2);
+    }
+
+    /// 小节线上可以建点/覆盖；同值但没有显式点时也要建立锚点。
+    #[test]
+    fn set_time_signature_at_inserts_overwrites_and_anchors() {
+        let mut edited = project();
+        let at = Tick(2 * 3840);
+        let changes = set_time_signature_at(&mut edited, at, TimeSignature::new(3, 4)).unwrap();
+        assert!(changes.meter_map);
+        assert_eq!(edited.meter.ts_at(at), TimeSignature::new(3, 4));
+        assert_eq!(edited.meter.ts_at(Tick::ZERO), TimeSignature::new(4, 4));
+
+        set_time_signature_at(&mut edited, at, TimeSignature::new(6, 8)).unwrap();
+        assert_eq!(edited.meter.ts_at(at), TimeSignature::new(6, 8));
+        assert!(
+            set_time_signature_at(&mut edited, at, TimeSignature::new(6, 8))
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut anchored = project();
+        let before = anchored.meter.points().count();
+        let changes = set_time_signature_at(&mut anchored, at, TimeSignature::new(4, 4)).unwrap();
+        assert!(changes.meter_map, "同值但没点：必须插入并上报变化");
+        assert_eq!(anchored.meter.points().count(), before + 1);
+        assert!(
+            set_time_signature_at(&mut anchored, at, TimeSignature::new(4, 4))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn meter_changes_require_a_valid_signature_on_a_bar_line() {
+        let mut project = project();
+        let before = project.clone();
+        for at in [Tick(-1), Tick(960)] {
+            assert_eq!(
+                set_time_signature_at(&mut project, at, TimeSignature::new(3, 4)).unwrap_err(),
+                EditError::MeterChangeOffBarLine
+            );
+            assert_eq!(project, before);
+        }
+        assert_eq!(
+            set_time_signature_at(&mut project, Tick(3840), TimeSignature::new(0, 4)).unwrap_err(),
+            EditError::InvalidTimeSignature
+        );
+        assert_eq!(project, before);
+    }
+
+    /// 删拍号点：tick 0 删不掉，别的删了之后回到前一段拍号。
+    #[test]
+    fn remove_time_signature_at_only_deletes_real_points() {
+        let mut project = project();
+        let at = Tick(2 * 3840);
+        set_time_signature_at(&mut project, at, TimeSignature::new(3, 4)).unwrap();
+
+        assert!(
+            remove_time_signature_at(&mut project, Tick::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+        let changes = remove_time_signature_at(&mut project, at).unwrap();
+        assert!(changes.meter_map);
+        assert_eq!(project.meter.ts_at(at), TimeSignature::new(4, 4));
+        assert!(
+            remove_time_signature_at(&mut project, at)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

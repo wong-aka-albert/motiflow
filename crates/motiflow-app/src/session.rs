@@ -457,6 +457,73 @@ mod tests {
         assert_eq!(session.project().track(TrackId(1)).unwrap().name, "Kick");
     }
 
+    /// 建拍号点、改首段、删点各是一层；同值空操作不占历史。
+    #[test]
+    fn meter_point_edits_are_individually_undoable() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let at = Tick(4 * 3840);
+
+        let inserted = session
+            .apply(&mut refs, |project| {
+                edit::project::set_time_signature_at(project, at, TimeSignature::new(3, 4))
+                    .map(|changes| ((), changes))
+            })
+            .unwrap();
+        assert!(inserted.changed && inserted.changes.meter_map);
+        assert_eq!(session.undo_depth(), 1);
+
+        let noop = session
+            .apply(&mut refs, |project| {
+                edit::project::set_time_signature_at(project, at, TimeSignature::new(3, 4))
+                    .map(|changes| ((), changes))
+            })
+            .unwrap();
+        assert!(!noop.changed);
+        assert_eq!(session.undo_depth(), 1);
+
+        session
+            .apply(&mut refs, |project| {
+                edit::project::set_time_signature(project, TimeSignature::new(6, 8))
+                    .map(|changes| ((), changes))
+            })
+            .unwrap();
+        assert_eq!(session.undo_depth(), 2);
+        session
+            .apply(&mut refs, |project| {
+                edit::project::remove_time_signature_at(project, at).map(|changes| ((), changes))
+            })
+            .unwrap();
+        assert_eq!(session.undo_depth(), 3);
+        assert_eq!(session.project().meter.points().count(), 1);
+
+        assert!(session.undo(&mut refs).unwrap().project_replaced);
+        assert_eq!(
+            session.project().meter.ts_at(Tick::ZERO),
+            TimeSignature::new(6, 8)
+        );
+        assert_eq!(session.project().meter.ts_at(at), TimeSignature::new(3, 4));
+        session.undo(&mut refs).unwrap();
+        assert_eq!(
+            session.project().meter.ts_at(Tick::ZERO),
+            TimeSignature::new(4, 4)
+        );
+        assert_eq!(session.project().meter.ts_at(at), TimeSignature::new(3, 4));
+        session.undo(&mut refs).unwrap();
+        assert_eq!(session.project().meter.points().count(), 1);
+        assert!(!session.can_undo() && !session.is_dirty());
+
+        for _ in 0..3 {
+            session.redo(&mut refs).unwrap();
+        }
+        assert_eq!(
+            session.project().meter.ts_at(Tick::ZERO),
+            TimeSignature::new(6, 8)
+        );
+        assert_eq!(session.project().meter.points().count(), 1);
+        assert!(!session.can_redo());
+    }
+
     #[test]
     fn noop_does_not_push_undo_or_change_state() {
         let mut session = Session::new(project());

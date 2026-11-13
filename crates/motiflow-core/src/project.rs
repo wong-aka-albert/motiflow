@@ -321,15 +321,18 @@ impl Project {
             return Err("速度表为空或未从 0 开始".to_owned());
         }
         if !self.meter.is_valid() {
-            return Err("拍号表为空或未从 0 开始".to_owned());
+            return Err("拍号表结构、拍号或小节编号不合法".to_owned());
         }
         if self.length < Tick::ZERO {
             return Err("工程长度不能为负".to_owned());
         }
-        if let Some((start, end)) = self.loop_range
-            && end <= start
-        {
-            return Err("循环区间必须满足 end > start".to_owned());
+        if let Some((start, end)) = self.loop_range {
+            if end <= start {
+                return Err("循环区间必须满足 end > start".to_owned());
+            }
+            if start < Tick::ZERO || end > self.length {
+                return Err("循环区间必须位于工程范围内".to_owned());
+            }
         }
         Ok(())
     }
@@ -337,13 +340,16 @@ impl Project {
     /// 有效循环区间。没有设置循环时返回整个工程。
     pub fn loop_bounds(&self) -> (Tick, Tick) {
         match self.loop_range {
-            Some((start, end)) if end > start => (start, end),
+            Some((start, end)) if start >= Tick::ZERO && end > start && end <= self.length => {
+                (start, end)
+            }
             _ => (Tick::ZERO, self.length),
         }
     }
 
     pub fn is_looping(&self) -> bool {
-        self.loop_range.is_some_and(|(start, end)| end > start)
+        self.loop_range
+            .is_some_and(|(start, end)| start >= Tick::ZERO && end > start && end <= self.length)
     }
 
     /// 改工程长度：**只改边界，不搬数据**（`docs/BASELINE_PLAN.md` P1）。
@@ -356,10 +362,12 @@ impl Project {
     ///   UI 也没有重建区间的入口，而工具栏的循环开关是独立偏好、照样亮着；
     /// - **不调 [`Self::retime_sections`]**：那会把段落起点夹进新长度，等于搬数据。
     pub fn set_length(&mut self, length: Tick) -> LengthReport {
-        let bar = self.meter.ts_at(Tick::ZERO).ticks_per_bar().max(1);
-        let min = Tick(MIN_PROJECT_BARS * bar);
-        let max = Tick(MAX_PROJECT_BARS * bar);
-        let length = Tick(length.0.clamp(min.0, max.0));
+        let min = self.meter.bar_start(MIN_PROJECT_BARS).unwrap_or(Tick::ZERO);
+        let max = self
+            .meter
+            .bar_start(MAX_PROJECT_BARS)
+            .unwrap_or(Tick(i64::MAX));
+        let length = length.clamp(min, max);
         let old = self.length;
         if let Some((start, end)) = self.loop_range {
             if start == Tick::ZERO && end == old {
@@ -1116,6 +1124,17 @@ mod tests {
 
         project.set_length(Tick(9999 * bar));
         assert_eq!(project.length, Tick(MAX_PROJECT_BARS * bar));
+    }
+
+    #[test]
+    fn out_of_project_loop_is_rejected_and_never_used() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let outside = Tick(30 * 3840);
+        project.loop_range = Some((outside, outside + Tick(3840)));
+
+        assert!(project.validate().is_err());
+        assert_eq!(project.loop_bounds(), (Tick::ZERO, project.length));
+        assert!(!project.is_looping());
     }
 
     #[test]

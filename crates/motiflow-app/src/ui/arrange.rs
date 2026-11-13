@@ -42,7 +42,11 @@ const ZOOM_PER_POINT: f32 = 0.002;
 pub const MIN_BAR_W: f32 = 52.0;
 pub const MAX_BAR_W: f32 = 200.0;
 
-/// 钢琴卷帘横向的缩放范围（每拍多少 pt）。
+/// 卷帘的横向显示单位：每小节固定 4 单位，实际 tick 由 MeterMap 决定。
+/// `editor_zoom_x` 仍是每单位多少 pt，因此不用改既有缩放范围/手势。
+const EDITOR_UNITS_PER_BAR: f32 = 4.0;
+
+/// 钢琴卷帘横向的缩放范围（每显示单位多少 pt）。
 const MIN_EDITOR_ZOOM_X: f32 = 18.0;
 const MAX_EDITOR_ZOOM_X: f32 = 110.0;
 
@@ -86,7 +90,6 @@ fn track_name_band(head: Rect) -> Rect {
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let bars = data::view_bars(app.project());
-    let bar_ticks = data::bar_ticks(app.project());
     let mut delete_clip: Option<(usize, usize)> = None;
     let mut split_clip = false;
     let mut delete_selection = false;
@@ -342,8 +345,42 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.begin_tempo_edit(*tick, edit_rect);
         }
     }
+    // ---- 拍号点：与速度点错开一条纵向命中带，点击修改当前位置的拍号。
+    let meter_points: Vec<(Tick, motiflow_core::time::TimeSignature)> =
+        app.project().meter.points().collect();
+    for (tick, ts) in &meter_points {
+        let bar_pos = data::tick_to_bars(app.project(), *tick);
+        let x = lane_left + bar_pos * bar - scroll;
+        if x < lane_left - 6.0 || x > lane_right + 6.0 {
+            continue;
+        }
+        let bottom = ruler.bottom() - LOOP_STRIP_H;
+        let mark = Rect::from_min_max(pos2(x - 1.5, bottom - 17.0), pos2(x + 1.5, bottom - 10.0));
+        lane_p.rect_filled(mark, CornerRadius::ZERO, PURPLE);
+        let hit = Rect::from_center_size(pos2(x, bottom - 13.5), Vec2::new(11.0, 10.0));
+        let resp = ui.interact(
+            hit,
+            ui.scope_id().with(("meter_point", tick.0)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            resp.clone().on_hover_text(format!(
+                "{ts} · 第 {} 小节（点击修改）",
+                app.project().meter.bar_index_at(*tick) + 1
+            ));
+        }
+        if resp.clicked() {
+            let edit_rect =
+                Rect::from_min_size(pos2(x - 30.0, bottom - 28.0), Vec2::new(64.0, 22.0));
+            app.open_time_signature_popup_at(*tick, edit_rect);
+        }
+    }
+
     let mut open_tempo: Option<Tick> = None;
     let mut delete_tempo: Option<Tick> = None;
+    let mut open_meter: Option<Tick> = None;
+    let mut delete_meter: Option<Tick> = None;
     if ruler_resp.secondary_clicked()
         && let Some(pos) = ruler_resp.interact_pointer_pos()
     {
@@ -372,6 +409,16 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             delete_tempo = Some(tick);
             ui.close();
         }
+        ui.separator();
+        if ui.button("在此设置拍号…").clicked() {
+            open_meter = Some(tick);
+            ui.close();
+        }
+        let meter_exists = app.project().meter.points().any(|(at, _)| at == tick);
+        if tick != Tick::ZERO && meter_exists && ui.button("删除拍号点").clicked() {
+            delete_meter = Some(tick);
+            ui.close();
+        }
     });
     if let Some(tick) = open_tempo {
         let bar_pos = data::tick_to_bars(app.project(), tick);
@@ -381,6 +428,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some(tick) = delete_tempo {
         app.remove_tempo_point(tick);
+    }
+    if let Some(tick) = open_meter {
+        let bar_pos = data::tick_to_bars(app.project(), tick);
+        let x = lane_left + bar_pos * bar - scroll;
+        let rect = Rect::from_min_size(pos2(x + 2.0, ruler.top() + 2.0), Vec2::new(64.0, 20.0));
+        app.open_time_signature_popup_at(tick, rect);
+    }
+    if let Some(tick) = delete_meter {
+        app.remove_time_signature_point(tick);
     }
 
     // ---- 循环括号 ----
@@ -450,7 +506,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         .iter()
         .map(|sec| {
             let x = lane_left + data::tick_to_bars(app.project(), sec.start) * bar - scroll;
-            let w = data::tick_to_bars(app.project(), sec.length) * bar;
+            let w = data::tick_span_to_bars(app.project(), sec.start, sec.length) * bar;
             Rect::from_min_max(
                 pos2(x, section_row.top() + 3.0),
                 pos2(x + w, section_row.bottom() - 3.0),
@@ -464,7 +520,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         .map(|sec| {
             (
                 sec.name.clone(),
-                (data::tick_to_bars(app.project(), sec.start)).round() as i64,
+                app.project().meter.bar_index_at(sec.start),
             )
         })
         .collect();
@@ -640,7 +696,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         .iter()
         .map(|chord| {
             let x = lane_left + data::tick_to_bars(app.project(), chord.at) * bar - scroll;
-            let w = (data::tick_to_bars(app.project(), chord.length) * bar).max(1.0);
+            let w = (data::tick_span_to_bars(app.project(), chord.at, chord.length) * bar).max(1.0);
             Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + w, chord_row.bottom()))
         })
         .collect();
@@ -651,7 +707,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         .map(|chord| {
             (
                 chord.symbol.clone(),
-                (data::tick_to_bars(app.project(), chord.at)).round() as i64,
+                app.project().meter.bar_index_at(chord.at),
             )
         })
         .collect();
@@ -774,6 +830,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // 这一帧被画两次，两次都申请 `("clip", 片段 ID)` 这个交互 ID，egui 判成
     // ID 冲突并画一行白底红字的警告（实机：往下拖到空行时闪一下）。
     let mut pending_clip_drag: Option<(super::ClipDrag, egui::Pos2)> = None;
+    // 只铺可视区附近的小节线；长工程 × 多轨道不再重复遍历整份 MeterMap。
+    let bar_count = bars as i64;
+    let first_visible_bar = ((app.scroll_x / bar.max(1e-6)).floor() as i64 - 1).clamp(0, bar_count);
+    let last_visible_bar =
+        (((app.scroll_x + lane_right - lane_left) / bar.max(1e-6)).ceil() as i64 + 1)
+            .clamp(first_visible_bar, bar_count);
     for ti in 0..app.project().tracks.len() {
         let row = Rect::from_min_size(
             pos2(rect.left(), track_origin + ti as f32 * TRACK_H),
@@ -799,21 +861,27 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 alpha(ACCENT, 0.08),
             );
         }
-        let beats = bars * 4;
-        for b in 0..=beats {
-            let x = lane_left + b as f32 * (bar / 4.0) - scroll;
-            if x < lane_left || x > lane_right {
+        for bar_index in first_visible_bar..last_visible_bar {
+            let Some(bar_start) = app.project().meter.bar_start(bar_index) else {
                 continue;
-            }
-            let (color, w) = if b % 4 == 0 {
-                (BORDER_HI, 1.0)
-            } else {
-                (rgba(0xffffff, 0.05), 1.0)
             };
-            lane_p.line_segment(
-                [pos2(x, row.top()), pos2(x, row.bottom())],
-                Stroke::new(w, color),
-            );
+            let ts = app.project().meter.ts_at(bar_start);
+            for beat in 0..ts.numerator {
+                let at = bar_start + Tick(i64::from(beat) * ts.ticks_per_beat());
+                let x = lane_left + data::tick_to_bars(app.project(), at) * bar - scroll;
+                if x < lane_left || x > lane_right {
+                    continue;
+                }
+                let (color, w) = if beat == 0 {
+                    (BORDER_HI, 1.0)
+                } else {
+                    (rgba(0xffffff, 0.05), 1.0)
+                };
+                lane_p.line_segment(
+                    [pos2(x, row.top()), pos2(x, row.bottom())],
+                    Stroke::new(w, color),
+                );
+            }
         }
 
         // 片段
@@ -835,7 +903,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let tcolor = if audible { tcolor } else { alpha(tcolor, 0.30) };
         for (ci, clip) in tclips.iter().enumerate() {
             let x = lane_left + data::tick_to_bars(app.project(), clip.start) * bar - scroll;
-            let w = (data::tick_to_bars(app.project(), clip.length) * bar).max(1.0);
+            let w =
+                (data::tick_span_to_bars(app.project(), clip.start, clip.length) * bar).max(1.0);
             if x + w < lane_left || x > lane_right {
                 continue;
             }
@@ -1099,12 +1168,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 // 同时只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
                 // 也就不该飘到框外面去。完整内容在卷帘里看（越界那批 40% 淡显）。
                 let notes_p = lane_p.with_clip_rect(r.intersect(track_area));
-                let px_per_tick = bar / data::bar_ticks(app.project()).max(1) as f32;
                 for n in &clip.notes {
                     if n.at >= clip.length {
                         continue;
                     }
-                    let (note_x, nw) = mini_note_px(clip.start, n, px_per_tick);
+                    let (note_x, nw) = mini_note_px(app.project(), clip.start, n, bar);
                     let nx = lane_left + note_x - scroll;
                     let ny = pitch_y(n.key as i32, inner);
                     if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
@@ -1436,16 +1504,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if let Some((drag, ptr)) = pending_clip_drag {
         // 位移按 tick 算、吸到吸附网格上：和画音符/拆分用的是同一把尺子。
         // 片段的起点和长度都从手势快照重算，不从当前值累加。
-        let px_per_tick = (bar / bar_ticks.max(1) as f32).max(1e-6);
-        let grid = data::beats_to_ticks(app.snap_beats).0.max(1);
-        let raw = (ptr.x - drag.start_pointer.x) / px_per_tick;
-        let delta = Tick(((raw / grid as f32).round() as i64) * grid);
+        let grid = data::beats_to_ticks(app.snap_beats).max(Tick(1));
+        let delta_bars = (ptr.x - drag.start_pointer.x) / bar.max(1e-6);
+        // 按被拖物的原位置反解目标，不用指针所在位置的 tick 差：跨变拍点时，
+        // 后者会把「移动两小节」错误地变成当前拍号下的两倍 tick。
+        let anchor = match drag.mode {
+            super::NoteDragMode::Move | super::NoteDragMode::ResizeStart => drag.start_tick,
+            super::NoteDragMode::ResizeEnd => drag.start_tick + drag.len_tick,
+        };
+        let anchor_bars = data::tick_to_bars(app.project(), anchor);
+        let desired = data::bars_to_ticks(app.project(), anchor_bars + delta_bars);
+        let delta = data::snap_tick(desired, grid) - anchor;
         // 目标轨按**指针所在行**现算，传下去的是 `TrackId`：行号是当帧的，
         // 拖动期间插入/删除轨道会让它指到别人身上。
         let target = drop_track_at(app, ptr.y, track_origin).unwrap_or(drag.track);
-        let outcome = app.write_project(|project| {
-            apply_clip_drag(project, &drag, delta, target, bar_ticks, Tick(grid))
-        });
+        let outcome =
+            app.write_project(|project| apply_clip_drag(project, &drag, delta, target, grid));
         let mut moved_to = None;
         if let Some(outcome) = outcome
             && let Some(current) = &mut app.clip_drag
@@ -1773,9 +1847,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
     if let Some(bar_index) = add_section_at {
-        let ticks_per_bar = data::bar_ticks(app.project()).max(1);
-        let at = Tick(bar_index * ticks_per_bar);
-        if at.0 < 0 || at.0 >= app.project().length.0 {
+        let Some(at) = app.project().meter.bar_start(bar_index) else {
+            app.status_hint = "新建段落：小节位置无效".to_owned();
+            return;
+        };
+        if at < Tick::ZERO || at >= app.project().length {
             app.status_hint = "新建段落：播放头不在工程范围内".to_owned();
         } else if app
             .project()
@@ -1805,8 +1881,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(bar_index) = add_chord_at {
-        let ticks_per_bar = data::bar_ticks(app.project()).max(1);
-        let at = Tick(bar_index * ticks_per_bar);
+        let Some(at) = app.project().meter.bar_start(bar_index) else {
+            app.status_hint = "新建和弦：小节位置无效".to_owned();
+            return;
+        };
+        let ticks_per_bar = app.project().meter.ticks_per_bar_at(at);
         let overlaps =
             app.project().chords.iter().any(|chord| {
                 at.0 < chord.at.0 + chord.length.0 && chord.at.0 < at.0 + ticks_per_bar
@@ -1912,7 +1991,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         track_name,
         track_color,
         clip_name,
-        clip_beats,
+        clip_units,
         clip_start_ticks,
         clip_ticks,
         clip_id,
@@ -1928,7 +2007,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             track.name.clone(),
             data::color32(track.color),
             clip.name.clone(),
-            data::ticks_to_beats(clip.length),
+            data::tick_span_to_bars(app.project(), clip.start, clip.length) * EDITOR_UNITS_PER_BAR,
             clip.start,
             clip.length,
             clip.id.0,
@@ -1936,12 +2015,12 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         )
     };
     let note_count = notes.len();
-    // 片段起点在**工程小节**里的位置：P3 之后片段可以停在任意吸附点上，
-    // 所以卷帘的网格、标号、播放头都得按绝对小节算，不能把片段起点当小节线。
-    let bar_ticks = data::bar_ticks(app.project()).max(1);
-    let clip_start_bar = clip_start_ticks.0.div_euclid(bar_ticks);
-    let phase_ticks = clip_start_ticks.0.rem_euclid(bar_ticks);
-    let clip_start_beats = data::ticks_to_beats(clip_start_ticks);
+    // 片段起点在**工程小节**里的位置：网格、标号、播放头都按绝对小节算，
+    // 不能把片段起点当小节线。显示单位每小节固定 4 份，tick 由完整拍号表解释。
+    let clip_start_bar = app.project().meter.bar_index_at(clip_start_ticks);
+    let clip_start_units =
+        data::tick_to_bars(app.project(), clip_start_ticks) * EDITOR_UNITS_PER_BAR;
+    let phase_units = clip_start_units - clip_start_bar as f32 * EDITOR_UNITS_PER_BAR;
 
     p.rect_filled(
         Rect::from_min_size(
@@ -2010,16 +2089,21 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     };
     // 小节范围：落在小节线上时显示整数，偏了就显示两位小数——
     // 不然「第 4-9 小节」这种整数会把半个格子的偏移藏起来。
-    let start_bars = clip_start_ticks.0 as f64 / bar_ticks as f64 + 1.0;
-    let end_bars = start_bars + clip_ticks.0 as f64 / bar_ticks as f64;
-    let bar_span = if phase_ticks == 0 {
+    let start_bars = f64::from(data::tick_to_bars(app.project(), clip_start_ticks)) + 1.0;
+    let end_bars = f64::from(data::tick_to_bars(
+        app.project(),
+        clip_start_ticks + clip_ticks,
+    )) + 1.0;
+    let bar_span = if phase_units.abs() < 1e-4 {
         format!("{start_bars:.0}-{end_bars:.0}")
     } else {
         format!("{start_bars:.2}-{end_bars:.2}")
     };
     let meta = format!(
         "{} · 第 {bar_span} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
-        track_name, clip_beats, note_count
+        track_name,
+        data::ticks_to_beats(clip_ticks),
+        note_count
     );
     text_elided(
         &p,
@@ -2173,7 +2257,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     app.editor_pitch_offset = app.editor_pitch_offset.clamp(min_offset, max_offset);
     let center = auto_center + app.editor_pitch_offset.round() as i32;
     let bottom_pitch = center - rows / 2;
-    let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
+    let max_scroll_x = (clip_units * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
     // 滚轮按位置分三块：
     // - 顶部时间轴上：横向缩放（锚在指针下）；
@@ -2209,7 +2293,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         }
     }
     // 缩放改过 `editor_zoom_x`：滚动上限重算再夹。
-    let max_scroll_x = (clip_beats * app.editor_zoom_x - grid.width()).max(0.0);
+    let max_scroll_x = (clip_units * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
     // 中键拖动 = 平移视口，横竖都拖（相当于同时拽住两条滚动条）。
     // 只在主工作区（网格）里生效：顶部时间轴和左侧键盘列上不抢手势。
@@ -2266,17 +2350,17 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     if (timeline_resp.clicked() || timeline_resp.dragged_by(egui::PointerButton::Primary))
         && let Some(ptr) = timeline_resp.interact_pointer_pos()
     {
-        let beat = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
-            .clamp(0.0, clip_beats);
-        let bar = (clip_start_beats + beat) / 4.0;
+        let units = ((ptr.x - grid.left() + app.editor_scroll_x) / app.editor_zoom_x.max(1e-6))
+            .clamp(0.0, clip_units);
+        let bar = (clip_start_units + units) / EDITOR_UNITS_PER_BAR;
         let bars = bar.clamp(0.0, data::project_bars(app.project()) as f32);
         app.seek_bars(bars);
         ui.ctx().request_repaint();
     }
     let scroll_x = app.editor_scroll_x;
-    let bar_px = 4.0 * app.editor_zoom_x;
+    let bar_px = EDITOR_UNITS_PER_BAR * app.editor_zoom_x;
     // 片段起点在小节里的相位，换成像素：所有小节线整体右移这么多。
-    let phase_px = clip_phase_beats(clip_start_ticks, bar_ticks) * app.editor_zoom_x;
+    let phase_px = phase_units * app.editor_zoom_x;
     // 缩得很小时线会密到糊成一片：看不清，还白烧 GPU——一帧上万条线段会把
     // egui 的顶点缓冲顶爆（实机里就这么崩过一次：index count 83622）。
     // 两条下限：小节线 2px 以下不画，标签 26px 以上才写字。
@@ -2295,9 +2379,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     };
     if draw_bars {
         for local_bar in first_bar..=last_bar {
-            let x = grid.left()
-                + bar_line_beats(clip_start_ticks, bar_ticks, local_bar) * app.editor_zoom_x
-                - scroll_x;
+            let local_units = local_bar as f32 * EDITOR_UNITS_PER_BAR - phase_units;
+            let x = grid.left() + local_units * app.editor_zoom_x - scroll_x;
             if x < grid.left() - 1.0 || x > grid.right() {
                 continue;
             }
@@ -2306,7 +2389,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 Stroke::new(1.0, BORDER_HI),
             );
             // 标号是**工程里**的小节号：片段起点不在小节线上时，第一条线可能是上一小节。
-            let label = clip_start_bar + local_bar as i64 + 1;
+            let absolute_bar = clip_start_bar + local_bar as i64;
+            let label = absolute_bar + 1;
             if draw_labels && label >= 1 {
                 text(
                     &timeline_p,
@@ -2318,28 +2402,31 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                     0.0,
                 );
             }
-            // 小节内的拍线。
-            for beat in 1..4 {
-                if !draw_beats {
-                    break;
+            // 拍线使用该小节的实际拍号和拍长，不能固定四等分。
+            if draw_beats && let Some(bar_start) = app.project().meter.bar_start(absolute_bar) {
+                let ts = app.project().meter.ts_at(bar_start);
+                for beat in 1..ts.numerator {
+                    let at = bar_start + Tick(i64::from(beat) * ts.ticks_per_beat());
+                    let units = data::tick_to_bars(app.project(), at) * EDITOR_UNITS_PER_BAR;
+                    let bx =
+                        grid.left() + (units - clip_start_units) * app.editor_zoom_x - scroll_x;
+                    if bx <= grid.left() || bx >= grid.right() {
+                        continue;
+                    }
+                    timeline_p.line_segment(
+                        [
+                            pos2(bx, timeline.bottom() - 6.0),
+                            pos2(bx, timeline.bottom()),
+                        ],
+                        Stroke::new(1.0, rgba(0xffffff, 0.10)),
+                    );
                 }
-                let bx = x + beat as f32 * app.editor_zoom_x;
-                if bx <= grid.left() || bx >= grid.right() {
-                    continue;
-                }
-                timeline_p.line_segment(
-                    [
-                        pos2(bx, timeline.bottom() - 6.0),
-                        pos2(bx, timeline.bottom()),
-                    ],
-                    Stroke::new(1.0, rgba(0xffffff, 0.10)),
-                );
             }
         }
     }
     // 片段内容范围提示。
     let clip_x0 = grid.left() - scroll_x;
-    let clip_x1 = clip_x0 + clip_beats * app.editor_zoom_x;
+    let clip_x1 = clip_x0 + clip_units * app.editor_zoom_x;
     let clip_band = Rect::from_min_max(
         pos2(clip_x0.max(grid.left()), timeline.top()),
         pos2(clip_x1.min(grid.right()), timeline.bottom()),
@@ -2445,35 +2532,47 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         );
     }
 
-    // 竖线：按**工程的绝对小节**画。片段起点可能落在小节中间（P3 之后能停在
-    // 任意吸附点上），所以整个网格右移 `phase_px`；小节线用亮色单独画一遍，
-    // 位置和上面时间轴的标号一一对应。
-    let eighth_px = app.editor_zoom_x / 2.0;
-    if eighth_px >= 4.0 {
-        let first_eighth = ((scroll_x + phase_px) / eighth_px).floor() as i32 - 8;
-        let last_eighth = first_eighth + (grid.width() / eighth_px).ceil() as i32 + 16;
-        for e in first_eighth..=last_eighth {
-            let x = grid.left() + e as f32 * eighth_px - phase_px - scroll_x;
-            if x < grid.left() {
-                continue;
+    // 竖线：细分按真实八分音符 tick 网格，小节线按工程绝对小节。
+    // 变拍后两者在屏幕上的间距可以不同，不能继续按显示单位机械等分。
+    if app.editor_zoom_x / 2.0 >= 4.0 {
+        let minor_step = Tick(PPQ / 2);
+        let view_start = editor_absolute_tick_at(
+            app.project(),
+            clip_start_ticks,
+            grid.left(),
+            app.editor_zoom_x,
+            scroll_x,
+            grid.left(),
+        );
+        let view_end = editor_absolute_tick_at(
+            app.project(),
+            clip_start_ticks,
+            grid.left(),
+            app.editor_zoom_x,
+            scroll_x,
+            grid.right(),
+        );
+        let mut at = Tick(view_start.0.div_euclid(minor_step.0) * minor_step.0) - minor_step;
+        let last = view_end + minor_step;
+        while at <= last {
+            let units = data::tick_to_bars(app.project(), at) * EDITOR_UNITS_PER_BAR;
+            let x = grid.left() + (units - clip_start_units) * app.editor_zoom_x - scroll_x;
+            if x >= grid.left() && x <= grid.right() {
+                let color = if at.0.rem_euclid(PPQ) == 0 {
+                    rgba(0xffffff, 0.08)
+                } else {
+                    rgba(0xffffff, 0.04)
+                };
+                grid_p.line_segment(
+                    [pos2(x, grid.top()), pos2(x, grid.bottom())],
+                    Stroke::new(1.0, color),
+                );
             }
-            if x > grid.right() {
-                break;
-            }
-            let color = if e % 2 == 0 {
-                rgba(0xffffff, 0.08)
-            } else {
-                rgba(0xffffff, 0.04)
-            };
-            grid_p.line_segment(
-                [pos2(x, grid.top()), pos2(x, grid.bottom())],
-                Stroke::new(1.0, color),
-            );
+            at += minor_step;
         }
         for local_bar in first_bar..=last_bar {
-            let x = grid.left()
-                + bar_line_beats(clip_start_ticks, bar_ticks, local_bar) * app.editor_zoom_x
-                - scroll_x;
+            let local_units = local_bar as f32 * EDITOR_UNITS_PER_BAR - phase_units;
+            let x = grid.left() + local_units * app.editor_zoom_x - scroll_x;
             if x < grid.left() || x > grid.right() {
                 continue;
             }
@@ -2536,15 +2635,22 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut delete_selected = false;
     let step = app.snap_beats.max(0.0625);
+    let snap_ticks = data::beats_to_ticks(step).max(Tick(1));
     let zoom_x = app.editor_zoom_x;
     let zoom_y = sem_h;
-    let note_rect = |note: &core::Note| {
-        let nx = grid.left() + data::ticks_to_beats(note.at) * zoom_x - scroll_x;
-        let nw = (data::ticks_to_beats(note.length) * zoom_x).max(2.0);
+    let note_units: Vec<(f32, f32)> = notes
+        .iter()
+        .map(|note| editor_note_units(app.project(), clip_start_ticks, note))
+        .collect();
+    let note_rect = |index: usize| {
+        let note = &notes[index];
+        let (note_x, note_w) = note_units[index];
+        let nx = grid.left() + note_x * zoom_x - scroll_x;
+        let nw = (note_w * zoom_x).max(2.0);
         let ny = grid.bottom() - ((note.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
         Rect::from_min_max(pos2(nx, ny), pos2(nx + nw, ny + zoom_y))
     };
-    let note_hit = |ptr: egui::Pos2| notes.iter().any(|note| note_rect(note).contains(ptr));
+    let note_hit = |ptr: egui::Pos2| (0..notes.len()).any(|index| note_rect(index).contains(ptr));
     // 拖动开始时记下原值：整组移动是把**同一个** delta 加到各自的快照上，
     // 而不是每帧在当前值上累加（那样会越拖越快）。
     let snapshot = |index: usize| super::NoteSnapshot {
@@ -2557,9 +2663,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 音符
     for (index, n) in notes.iter().enumerate() {
         let note_beat = data::ticks_to_beats(n.at);
-        let note_len = data::ticks_to_beats(n.length);
-        let x = grid.left() + note_beat * zoom_x - scroll_x;
-        let w = (note_len * zoom_x).max(2.0);
+        let (note_x, note_w) = note_units[index];
+        let x = grid.left() + note_x * zoom_x - scroll_x;
+        let w = (note_w * zoom_x).max(2.0);
         let y0 = grid.bottom() - ((n.key as i32 - bottom_pitch + 1) as f32 * zoom_y);
         let h = (zoom_y - 1.0).max(2.0);
         if y0 + h < grid.top() || y0 > grid.bottom() || x + w < grid.left() {
@@ -2691,9 +2797,21 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             && drag.note == index
             && let Some(ptr) = resp.interact_pointer_pos()
         {
-            let delta_beats = ((ptr.x - drag.start_pointer.x) / zoom_x / step).round() * step;
+            let Some(item) = drag.group.iter().find(|item| item.index == drag.note) else {
+                continue;
+            };
+            let relative_anchor = match drag.mode {
+                super::NoteDragMode::Move | super::NoteDragMode::ResizeStart => Tick(item.at_ticks),
+                super::NoteDragMode::ResizeEnd => Tick(item.at_ticks + item.length_ticks),
+            };
+            let anchor = clip_start_ticks + relative_anchor;
+            let delta_bars =
+                (ptr.x - drag.start_pointer.x) / (zoom_x * EDITOR_UNITS_PER_BAR).max(1e-6);
+            let anchor_bars = data::tick_to_bars(app.project(), anchor);
+            let desired = data::bars_to_ticks(app.project(), anchor_bars + delta_bars);
+            let delta_ticks = data::snap_tick(desired, snap_ticks) - anchor;
             let delta_pitch = (-(ptr.y - drag.start_pointer.y) / zoom_y).round() as i32;
-            if drag_notes(app, &drag, delta_beats, delta_pitch, step, clip_beats)
+            if drag_notes(app, &drag, delta_ticks, delta_pitch, snap_ticks, clip_ticks)
                 && let Some(current) = &mut app.note_drag
             {
                 current.changed = true;
@@ -2759,7 +2877,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         let hit: Vec<usize> = notes
             .iter()
             .enumerate()
-            .filter(|(_, note)| note_rect(note).intersects(box_rect))
+            .filter(|(index, _)| note_rect(*index).intersects(box_rect))
             .map(|(index, _)| index)
             .collect();
         if marquee.additive {
@@ -2802,18 +2920,26 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         if !note_hit(anchor) {
             // 落点先换算到**工程绝对时间**再吸附：网格线是对着工程小节画的，
             // 片段起点偏了半个格子时，按相对拍吸附会落到线的旁边。
-            let raw_abs = clip_start_beats + (anchor.x - grid.left() + scroll_x) / zoom_x;
-            let beat =
-                (snap(raw_abs, step) - clip_start_beats).clamp(0.0, (clip_beats - step).max(0.0));
+            let raw_abs = editor_absolute_tick_at(
+                app.project(),
+                clip_start_ticks,
+                grid.left(),
+                zoom_x,
+                scroll_x,
+                anchor.x,
+            );
+            let at = (data::snap_tick(raw_abs, snap_ticks) - clip_start_ticks)
+                .clamp(Tick::ZERO, (clip_ticks - snap_ticks).max(Tick::ZERO));
+            let beat = data::ticks_to_beats(at);
             let row = ((grid.bottom() - anchor.y) / zoom_y).floor() as i32;
             let pitch = (bottom_pitch + row).clamp(0, 127);
             let velocity = app.note_velocity;
             app.begin_gesture(super::GestureKind::Structure);
             let note = core::Note {
-                at: data::beats_to_ticks(beat),
+                at,
                 key: pitch.clamp(0, 127) as u8,
                 velocity,
-                length: data::beats_to_ticks(step).max(Tick(1)),
+                length: snap_ticks,
             };
             let created = app
                 .write_project(|project| {
@@ -2836,7 +2962,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                         track: editor_ti,
                         clip: editor_ci,
                         note: index,
-                        start_beat: beat,
+                        start_tick: at,
                     });
                 }
                 // 单击（不是拖动）落一个吸附步长的音符，由帧末兜底提交这次手势；
@@ -2851,10 +2977,17 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         && let Some(draw) = app.note_draw.clone()
         && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
     {
-        let raw_end = ((ptr.x - grid.left() + scroll_x) / zoom_x).clamp(0.0, clip_beats);
-        let end = snap(raw_end, step);
-        let max_len = (clip_beats - draw.start_beat).max(step);
-        let len = (end - draw.start_beat).max(step).min(max_len);
+        let raw_end = editor_absolute_tick_at(
+            app.project(),
+            clip_start_ticks,
+            grid.left(),
+            zoom_x,
+            scroll_x,
+            ptr.x,
+        );
+        let min_end = draw.start_tick + snap_ticks;
+        let max_end = clip_ticks.max(min_end);
+        let end = (data::snap_tick(raw_end, snap_ticks) - clip_start_ticks).clamp(min_end, max_end);
         let _ = app.write_project(|project| {
             if let Some(note) = project
                 .tracks
@@ -2862,7 +2995,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .and_then(|track| track.clips.get_mut(draw.clip))
                 .and_then(|clip| clip.notes.get_mut(draw.note))
             {
-                note.length = data::beats_to_ticks(len).max(Tick(1));
+                note.length = (end - draw.start_tick).max(Tick(1));
             }
         });
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
@@ -2883,8 +3016,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     }
 
     // 卷帘内的播放头：相对片段起点的拍数（片段起点可能不在小节线上）。
-    let local = (app.playhead * 4.0 - clip_start_beats) * app.editor_zoom_x;
-    if local >= 0.0 && local <= clip_beats * app.editor_zoom_x {
+    let local = (app.playhead * EDITOR_UNITS_PER_BAR - clip_start_units) * app.editor_zoom_x;
+    if local >= 0.0 && local <= clip_units * app.editor_zoom_x {
         let x = grid.left() + local - scroll_x;
         grid_p.line_segment(
             [pos2(x, grid.top()), pos2(x, grid.bottom())],
@@ -2978,7 +3111,6 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
         // 轨道头不参与横向拖动。
         super::Marker::Track(_) => return,
     };
-    let ticks_per_bar = data::bar_ticks(app.project()).max(1);
     let delta_bars = ((pointer_x - drag.start_pointer_x) / bar.max(1.0)).round() as i64;
     let want = drag.start_bar + delta_bars;
     let (lower, upper) = if is_section {
@@ -2986,14 +3118,15 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
     } else {
         app.project().chord_start_bounds(index)
     };
-    let first_bar =
-        lower.div_euclid(ticks_per_bar) + i64::from(lower.rem_euclid(ticks_per_bar) != 0);
-    let last_bar = upper.div_euclid(ticks_per_bar);
+    let first_bar = data::tick_to_bars(app.project(), Tick(lower)).ceil() as i64;
+    let last_bar = data::tick_to_bars(app.project(), Tick(upper)).floor() as i64;
     if first_bar > last_bar {
         return;
     }
     let target_bar = want.clamp(first_bar, last_bar);
-    let target = Tick(target_bar * ticks_per_bar);
+    let Some(target) = app.project().meter.bar_start(target_bar) else {
+        return;
+    };
     let moved = app
         .write_project(|project| {
             if is_section {
@@ -3177,10 +3310,6 @@ fn hit_marker(
         .map(super::Marker::Track)
 }
 
-fn snap(value: f32, step: f32) -> f32 {
-    (value / step.max(1e-6)).round() * step
-}
-
 fn note_name(pitch: i32) -> String {
     const N: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -3221,16 +3350,15 @@ fn group_delta_pitch(group: &[super::NoteSnapshot], delta_pitch: i32) -> i32 {
 fn drag_notes(
     app: &mut App,
     drag: &super::NoteDrag,
-    delta_beats: f32,
+    delta: Tick,
     delta_pitch: i32,
-    step: f32,
-    clip_beats: f32,
+    grid: Tick,
+    clip_length: Tick,
 ) -> bool {
     let group = drag.group.as_slice();
     if group.is_empty() {
         return false;
     }
-    let clip_ticks = (clip_beats as f64 * PPQ as f64).round() as i64;
     app.write_project(|project| {
         let Some(clip) = project
             .tracks
@@ -3241,11 +3369,7 @@ fn drag_notes(
         };
         match drag.mode {
             super::NoteDragMode::Move => {
-                let delta_ticks = group_delta_ticks(
-                    group,
-                    (delta_beats as f64 * PPQ as f64).round() as i64,
-                    clip_ticks,
-                );
+                let delta_ticks = group_delta_ticks(group, delta.0, clip_length.0);
                 let pitch = group_delta_pitch(group, delta_pitch);
                 for item in group {
                     if let Some(note) = clip.notes.get_mut(item.index) {
@@ -3261,7 +3385,7 @@ fn drag_notes(
                     return false;
                 };
                 let (at, length) =
-                    resize_start_ticks(item.at_ticks, item.length_ticks, delta_beats, step);
+                    resize_start_ticks(item.at_ticks, item.length_ticks, delta, grid);
                 if let Some(note) = clip.notes.get_mut(item.index) {
                     note.at = at;
                     note.length = length;
@@ -3273,13 +3397,12 @@ fn drag_notes(
                 let Some(item) = group.first() else {
                     return false;
                 };
-                let start_beat = data::ticks_to_beats(Tick(item.at_ticks));
-                let desired = snap(
-                    data::ticks_to_beats(Tick(item.length_ticks)) + delta_beats,
-                    step,
-                );
-                let max_len = (clip_beats - start_beat).max(step);
-                let length = data::beats_to_ticks(desired.clamp(step, max_len)).max(Tick(1));
+                let start = Tick(item.at_ticks);
+                let original_end = start + Tick(item.length_ticks);
+                let min_end = start + grid;
+                let max_end = clip_length.max(min_end);
+                let end = data::snap_tick(original_end + delta, grid).clamp(min_end, max_end);
+                let length = (end - start).max(Tick(1));
                 if let Some(note) = clip.notes.get_mut(item.index) {
                     note.length = length;
                 }
@@ -3294,46 +3417,53 @@ fn drag_notes(
 ///
 /// 起点按吸附步长取整、长度反着算，所以「往右拖 = 缩短」「往左拖 = 加长」
 /// 都以不动的那一头为准；起点最左到 0，最短留一个吸附步长。
-fn resize_start_ticks(
-    at_ticks: i64,
-    length_ticks: i64,
-    delta_beats: f32,
-    step: f32,
-) -> (Tick, Tick) {
+fn resize_start_ticks(at_ticks: i64, length_ticks: i64, delta: Tick, grid: Tick) -> (Tick, Tick) {
     let end = Tick(at_ticks + length_ticks);
-    let end_beat = data::ticks_to_beats(end);
-    let desired = snap(data::ticks_to_beats(Tick(at_ticks)) + delta_beats, step);
-    let at = data::beats_to_ticks(desired.clamp(0.0, (end_beat - step).max(0.0)));
+    let desired = data::snap_tick(Tick(at_ticks) + delta, grid);
+    let at = desired.clamp(Tick::ZERO, (end - grid).max(Tick::ZERO));
     (at, Tick((end.0 - at.0).max(1)))
 }
 
-/// 片段起点在它所在小节里的偏移，单位「拍」。
-///
-/// 卷帘的时间轴按**工程的绝对小节**画：片段停在 1/16 上时，最近的小节线离
-/// 片段起点还差这么几拍，网格和标号整体按它右移。早先把片段起点直接当小节线，
-/// 拖动之后卷帘的小节就和音轨上的小节对不上了。
-fn clip_phase_beats(clip_start: Tick, bar_ticks: i64) -> f32 {
-    let bar_ticks = bar_ticks.max(1);
-    data::ticks_to_beats(Tick(clip_start.0.rem_euclid(bar_ticks)))
+/// 卷帘指针 x → 工程绝对 tick。先走连续小节坐标，再由 MeterMap 反解；
+/// 不能用一个固定 px/tick 比例跨过拍号变化点。
+fn editor_absolute_tick_at(
+    project: &core::Project,
+    clip_start: Tick,
+    grid_left: f32,
+    zoom: f32,
+    scroll: f32,
+    pointer_x: f32,
+) -> Tick {
+    let relative_units = (pointer_x - grid_left + scroll) / zoom.max(1e-6);
+    let clip_units = data::tick_to_bars(project, clip_start) * EDITOR_UNITS_PER_BAR;
+    data::bars_to_ticks(
+        project,
+        (clip_units + relative_units) / EDITOR_UNITS_PER_BAR,
+    )
 }
 
-/// 卷帘里第 `local_bar` 条小节线相对**片段起点**的拍数（可能是负数：
-/// 片段起点右边那段也有小节的左半截露出来）。
-fn bar_line_beats(clip_start: Tick, bar_ticks: i64, local_bar: i32) -> f32 {
-    let bar_ticks = bar_ticks.max(1);
-    local_bar as f32 * data::ticks_to_beats(Tick(bar_ticks))
-        - clip_phase_beats(clip_start, bar_ticks)
+/// 音符相对片段起点的显示位置和宽度（每小节 4 单位）。
+fn editor_note_units(project: &core::Project, clip_start: Tick, note: &core::Note) -> (f32, f32) {
+    let absolute = clip_start + note.at;
+    let clip_bars = data::tick_to_bars(project, clip_start);
+    (
+        (data::tick_to_bars(project, absolute) - clip_bars) * EDITOR_UNITS_PER_BAR,
+        data::tick_span_to_bars(project, absolute, note.length) * EDITOR_UNITS_PER_BAR,
+    )
 }
 
 /// 片段小视图里音符的横坐标（相对时间轴原点）和宽度。
-///
-/// **参数里没有片段长度**，这是故意的：音符按时间轴自己的比例摆，不跟着片段伸缩。
-/// 早先按「音符位置 / 片段长度 × 框宽」算，片段框两侧各 4px 的内边距被摊进比例里，
-/// 于是片段一改长，音符就轻微伸缩、和网格对不上（实机反馈）。
-fn mini_note_px(clip_start: Tick, note: &core::Note, px_per_tick: f32) -> (f32, f32) {
+/// 音符按工程时间轴定位，不跟片段框长度或整首起始拍号缩放。
+fn mini_note_px(
+    project: &core::Project,
+    clip_start: Tick,
+    note: &core::Note,
+    px_per_bar: f32,
+) -> (f32, f32) {
+    let absolute = clip_start + note.at;
     (
-        (clip_start.0 + note.at.0) as f32 * px_per_tick,
-        (note.length.0 as f32 * px_per_tick).max(1.0),
+        data::tick_to_bars(project, absolute) * px_per_bar,
+        (data::tick_span_to_bars(project, absolute, note.length) * px_per_bar).max(1.0),
     )
 }
 
@@ -3399,7 +3529,6 @@ fn apply_clip_drag(
     drag: &super::ClipDrag,
     delta: Tick,
     target_track: core::TrackId,
-    bar_ticks: i64,
     grid: Tick,
 ) -> DragOutcome {
     if project
@@ -3414,8 +3543,12 @@ fn apply_clip_drag(
     // 两端的缩放下限：一格吸附步长，但不超过它现在的长度——本来就更短的块
     // 不该被「缩放」反过来撑大。允许缩到 1 tick 的话片段会小到点不中。
     let min_len = grid.0.max(1).min(drag.len_tick.0.max(1));
-    // 工程上限（`MAX_PROJECT_BARS`）也要按 tick 换，不然拖到尽头时会被切回小节线。
-    let max_tick = core::MAX_PROJECT_BARS * bar_ticks;
+    // 工程上限（`MAX_PROJECT_BARS`）按完整拍号表换算。
+    let max_tick = project
+        .meter
+        .bar_start(core::MAX_PROJECT_BARS)
+        .map(|tick| tick.0)
+        .unwrap_or(i64::MAX);
     let (start, length, rebase) = match drag.mode {
         super::NoteDragMode::Move => {
             // 长度原样保留，只有起点动；不夹在工程长度里（拖出末尾就自动延长工程）。
@@ -3487,13 +3620,14 @@ fn apply_clip_drag(
     // `project_bars`（向上取整的显示值）无条件回写，等于「拍号改成 6/8、
     // 长度 10.67 小节」之后，一次没越界的拖动就把工程偷偷撑到 11 小节。
     if end > project.length {
-        // 工程长度字段本身是整小节，按 tick 向上取整；只增不减。
-        let end_bars = (end.0 + bar_ticks - 1).div_euclid(bar_ticks).max(1);
-        let length_bars =
-            data::drag_length_bars(data::project_bars(project), end_bars as usize) as i64;
+        // 工程长度字段本身是整小节，按连续小节坐标向上取整；只增不减。
+        let end_bars = data::tick_to_bars(project, end).ceil().max(1.0) as usize;
+        let length_bars = data::drag_length_bars(data::project_bars(project), end_bars) as i64;
         // 必须走 `set_length`：循环区间要跟着新长度走，否则声音会停在旧循环上
         // （实机：延长到 12 小节，播放还在 10 小节回绕）。
-        project.set_length(Tick(length_bars * bar_ticks));
+        if let Some(length) = project.meter.bar_start(length_bars) {
+            project.set_length(length);
+        }
     }
     DragOutcome::Applied {
         start,
@@ -3566,18 +3700,17 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
     // 否则把手永远被整块的拖动吃掉。
     let handle_w = (brace.width() / 3.0).clamp(3.0, 7.0);
     let body_resp = ui.interact(brace, ui.scope_id().with("loop_body"), Sense::drag());
+    let start_handle = Rect::from_min_max(brace.min, pos2(brace.left() + handle_w, brace.bottom()));
+    let end_handle = Rect::from_min_max(pos2(brace.right() - handle_w, brace.top()), brace.max);
+    #[cfg(test)]
+    crate::ui::probe::record_loop_brace(brace, start_handle, end_handle);
     let left_resp = ui.interact(
-        Rect::from_min_max(brace.min, pos2(brace.left() + handle_w, brace.bottom())),
+        start_handle,
         ui.scope_id().with("loop_start"),
         Sense::drag(),
     );
-    let right_resp = ui.interact(
-        Rect::from_min_max(pos2(brace.right() - handle_w, brace.top()), brace.max),
-        ui.scope_id().with("loop_end"),
-        Sense::drag(),
-    );
+    let right_resp = ui.interact(end_handle, ui.scope_id().with("loop_end"), Sense::drag());
 
-    let bar_ticks = data::bar_ticks(app.project());
     let bars_total = data::project_bars(app.project()) as i64;
     for (resp, mode) in [
         (&left_resp, super::LoopDragMode::Start),
@@ -3609,19 +3742,40 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
             && drag.mode == mode
         {
             // 位移永远相对「按下时的小节位置」取整，不在每帧结果上累加。
-            let delta = (bar_at(ptr.x) - drag.anchor_bar).round() as i64 * bar_ticks;
+            let delta_bars = (bar_at(ptr.x) - drag.anchor_bar).round() as i64;
+            let shifted = |tick: Tick| {
+                let bar = app.project().meter.bar_index_at(tick) + delta_bars;
+                app.project().meter.bar_start(bar.max(0)).unwrap_or(tick)
+            };
             match mode {
                 super::LoopDragMode::Start => {
-                    app.set_loop_range(Tick((drag.start.0 + delta).max(0)), drag.end);
+                    let max_start = app
+                        .project()
+                        .meter
+                        .bar_start((bars_total - 1).max(0))
+                        .unwrap_or(drag.start);
+                    app.set_loop_range(shifted(drag.start).min(max_start), drag.end);
                 }
                 super::LoopDragMode::End => {
-                    app.set_loop_range(drag.start, Tick(drag.end.0 + delta));
+                    let max_end = app
+                        .project()
+                        .meter
+                        .bar_start(bars_total)
+                        .unwrap_or(drag.end);
+                    app.set_loop_range(drag.start, shifted(drag.end).min(max_end));
                 }
                 super::LoopDragMode::Move => {
-                    let len = drag.end.0 - drag.start.0;
-                    let max_start = (bars_total * bar_ticks - len).max(0);
-                    let new_start = (drag.start.0 + delta).clamp(0, max_start);
-                    app.set_loop_range(Tick(new_start), Tick(new_start + len));
+                    let start_bar = app.project().meter.bar_index_at(drag.start);
+                    let end_bar = app.project().meter.bar_index_at(drag.end);
+                    let len_bars = (end_bar - start_bar).max(1);
+                    let target_bar =
+                        (start_bar + delta_bars).clamp(0, (bars_total - len_bars).max(0));
+                    if let (Some(new_start), Some(new_end)) = (
+                        app.project().meter.bar_start(target_bar),
+                        app.project().meter.bar_start(target_bar + len_bars),
+                    ) {
+                        app.set_loop_range(new_start, new_end);
+                    }
                 }
             }
             ui.ctx().request_repaint();
@@ -3693,14 +3847,7 @@ mod tests {
         target: core::TrackId,
     ) -> DragOutcome {
         let bar = 4 * PPQ;
-        apply_clip_drag(
-            project,
-            drag,
-            Tick(delta_bars * bar),
-            target,
-            bar,
-            Tick(GRID),
-        )
+        apply_clip_drag(project, drag, Tick(delta_bars * bar), target, Tick(GRID))
     }
 
     /// 两条轨、各自一块 1 小节片段（`[(轨 id, 片段 id, 起始小节)]`）。
@@ -3789,6 +3936,31 @@ mod tests {
     }
 
     /// 拍号不是 4/4 时，工程长度往往不是整数小节：显示用的整格数（向上取整）
+    #[test]
+    fn dragging_past_the_end_uses_the_meter_map_for_the_new_length() {
+        let mut project = project_with_clips(&[(1, 0, 1)]);
+        let change = Tick(4 * 3840);
+        project
+            .meter
+            .insert(change, motiflow_core::time::TimeSignature::new(6, 8));
+        project.set_length(project.meter.bar_start(6).unwrap());
+        let drag = clip_drag(
+            core::ClipId(1),
+            super::super::NoteDragMode::Move,
+            0,
+            4 * PPQ,
+        );
+        let target = project.meter.bar_start(5).unwrap();
+
+        let outcome = apply_clip_drag(&mut project, &drag, target, core::TrackId(1), Tick(GRID));
+
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        assert_eq!(project.tracks[0].clips[0].start, target);
+        assert_eq!(project.tracks[0].clips[0].end(), Tick(22080));
+        assert_eq!(project.length, project.meter.bar_start(7).unwrap());
+        assert_eq!(project.length, Tick(24000));
+    }
+
     /// 不能当成真实长度写回去，否则一次**没越界**的拖动会把工程悄悄撑大半格。
     #[test]
     fn a_drag_that_stays_inside_does_not_normalize_a_non_integer_bar_length() {
@@ -3800,7 +3972,7 @@ mod tests {
         assert_eq!(before, Tick(30720));
         assert_eq!(data::project_bars(&project), 11, "显示上是 11 个整格");
 
-        let bar = data::bar_ticks(&project);
+        let bar = project.meter.ts_at(Tick::ZERO).ticks_per_bar();
         let drag = clip_drag(
             core::ClipId(1),
             super::super::NoteDragMode::Move,
@@ -3809,14 +3981,7 @@ mod tests {
         );
         // 往右挪一小节（6/8 的 2880 tick）：终点 3840 + 2880 还在工程里。
         assert!(matches!(
-            apply_clip_drag(
-                &mut project,
-                &drag,
-                Tick(bar),
-                core::TrackId(1),
-                bar,
-                Tick(GRID)
-            ),
+            apply_clip_drag(&mut project, &drag, Tick(bar), core::TrackId(1), Tick(GRID)),
             DragOutcome::Applied { .. }
         ));
 
@@ -3829,7 +3994,6 @@ mod tests {
                 &drag,
                 Tick(before.0),
                 core::TrackId(1),
-                bar,
                 Tick(GRID)
             ),
             DragOutcome::Applied { .. }
@@ -3843,29 +4007,31 @@ mod tests {
     /// 当小节线。实机：片段拖到 1/16 的偏移后，卷帘的小节线和音轨对不上。
     #[test]
     fn the_roll_grid_stays_on_project_bars_when_a_clip_is_off_grid() {
+        let project = project_with_clips(&[]);
         let bar = 4 * PPQ;
-        // 片段起点 = 第 4 小节（下标 3）再往右一格 1/16（240 tick = 0.25 拍）。
+        // 片段起点 = 第 4 小节（下标 3）再往右一格 1/16（240 tick）。
         let start = Tick(3 * bar + PPQ / 4);
-        assert!((clip_phase_beats(start, bar) - 0.25).abs() < 1e-6);
+        let start_units = data::tick_to_bars(&project, start) * EDITOR_UNITS_PER_BAR;
+        let phase = start_units - 3.0 * EDITOR_UNITS_PER_BAR;
+        assert!((phase - 0.25).abs() < 1e-6);
 
-        // 下一条小节线（第 4 小节）在片段起点之后 3.75 拍；
-        // 上一条（第 3 小节）在片段起点之前 0.25 拍。
-        assert!((bar_line_beats(start, bar, 1) - 3.75).abs() < 1e-4);
-        assert!((bar_line_beats(start, bar, 0) + 0.25).abs() < 1e-4);
-        assert!((bar_line_beats(start, bar, 2) - 7.75).abs() < 1e-4);
+        // 每小节 4 个显示单位；下一条线 3.75，上一条 -0.25。
+        let line = |local_bar: i32| local_bar as f32 * EDITOR_UNITS_PER_BAR - phase;
+        assert!((line(1) - 3.75).abs() < 1e-4);
+        assert!((line(0) + 0.25).abs() < 1e-4);
+        assert!((line(2) - 7.75).abs() < 1e-4);
 
         // 起点正好在小节上时相位为 0，第一条线就在片段起点。
         let aligned = Tick(2 * bar);
-        assert_eq!(clip_phase_beats(aligned, bar), 0.0);
-        assert_eq!(bar_line_beats(aligned, bar, 0), 0.0);
-        assert_eq!(bar_line_beats(aligned, bar, 3), 12.0);
+        let aligned_units = data::tick_to_bars(&project, aligned) * EDITOR_UNITS_PER_BAR;
+        assert_eq!(aligned_units, 8.0);
     }
 
     /// 小视图里音符按时间轴比例摆：片段长短变了，音符位置和宽度一个像素都不动。
     #[test]
     fn mini_view_notes_do_not_scale_with_the_clip_length() {
         let bar_ticks = 4 * PPQ;
-        let px_per_tick = 120.0 / bar_ticks as f32; // 每小节 120px
+        let px_per_bar = 120.0;
         let note = core::Note {
             at: Tick(2 * bar_ticks),
             key: 60,
@@ -3873,14 +4039,39 @@ mod tests {
             length: Tick(960),
         };
 
-        let (x, w) = mini_note_px(Tick::ZERO, &note, px_per_tick);
+        let (x, w) = mini_note_px(&project_with_clips(&[]), Tick::ZERO, &note, px_per_bar);
         assert!((x - 240.0).abs() < 1e-3, "第 2 小节处的音符在 240px");
         assert!((w - 30.0).abs() < 1e-3, "1/4 小节长的音符就是 30px");
 
         // 片段整体右移一小节：音符跟着右移一小节，宽度不变（不随片段长度伸缩）。
-        let (x2, w2) = mini_note_px(Tick(bar_ticks), &note, px_per_tick);
+        let (x2, w2) = mini_note_px(&project_with_clips(&[]), Tick(bar_ticks), &note, px_per_bar);
         assert!((x2 - 360.0).abs() < 1e-3);
         assert_eq!(w, w2);
+    }
+
+    #[test]
+    fn mini_notes_and_editor_pointer_follow_meter_changes() {
+        let mut project = project_with_clips(&[]);
+        let change = Tick(4 * 4 * PPQ);
+        project
+            .meter
+            .insert(change, motiflow_core::time::TimeSignature::new(6, 8));
+        let clip_start = change - Tick(2 * PPQ);
+        let note = core::Note {
+            at: Tick(2 * PPQ),
+            key: 60,
+            velocity: 100,
+            length: Tick(6 * 480),
+        };
+
+        let (x, width) = mini_note_px(&project, clip_start, &note, 120.0);
+        assert!((x - 480.0).abs() < 1e-3, "变化点在工程第 4 小节线上");
+        assert!((width - 120.0).abs() < 1e-3, "音符横跨一个完整 6/8 小节");
+
+        let at_change = editor_absolute_tick_at(&project, clip_start, 40.0, 100.0, 0.0, 240.0);
+        assert_eq!(at_change, change, "片段后 2 个显示单位 = 半个小节");
+        let half_six_eight = editor_absolute_tick_at(&project, clip_start, 40.0, 100.0, 0.0, 440.0);
+        assert_eq!(half_six_eight, change + Tick(3 * 480));
     }
 
     /// 缩短片段只改 `clip.length`：音符一个 tick 都不许动。
@@ -3991,7 +4182,6 @@ mod tests {
             &drag,
             Tick::ZERO,
             core::TrackId(2),
-            bar,
             Tick(GRID),
         );
 
@@ -4022,7 +4212,6 @@ mod tests {
                 &drag,
                 Tick(GRID),
                 core::TrackId(1),
-                bar,
                 Tick(GRID)
             ),
             DragOutcome::Applied { .. }
@@ -4053,7 +4242,6 @@ mod tests {
                     &drag,
                     Tick::ZERO,
                     core::TrackId(1),
-                    bar,
                     Tick(GRID)
                 ),
                 DragOutcome::Applied { .. }
@@ -4081,7 +4269,6 @@ mod tests {
                 &drag,
                 Tick(-GRID),
                 core::TrackId(1),
-                bar,
                 Tick(GRID)
             ),
             DragOutcome::Applied { .. }
@@ -4103,7 +4290,6 @@ mod tests {
                 &drag,
                 Tick(GRID),
                 core::TrackId(1),
-                bar,
                 Tick(GRID)
             ),
             DragOutcome::Applied { .. }
@@ -4133,7 +4319,6 @@ mod tests {
 
     #[test]
     fn moving_a_clip_to_another_track_keeps_its_notes_and_id() {
-        let bar = 4 * PPQ;
         let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]);
         let at = core::ClipRef {
             track: core::TrackId(1),
@@ -4158,7 +4343,6 @@ mod tests {
             &drag,
             Tick::ZERO,
             core::TrackId(2),
-            bar,
             Tick(GRID),
         );
 
@@ -4179,7 +4363,6 @@ mod tests {
 
     #[test]
     fn cross_track_move_reports_source_and_target() {
-        let bar = 4 * PPQ;
         let mut project = project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]);
         let drag = clip_drag(
             core::ClipId(10),
@@ -4193,7 +4376,6 @@ mod tests {
             &drag,
             Tick::ZERO,
             core::TrackId(2),
-            bar,
             Tick(GRID),
         );
 
@@ -4221,14 +4403,7 @@ mod tests {
         );
 
         // 目标轨第 1 小节上已经有一块：挡住，两条轨都不许动。
-        let outcome = apply_clip_drag(
-            &mut project,
-            &drag,
-            Tick(bar),
-            core::TrackId(2),
-            bar,
-            Tick(GRID),
-        );
+        let outcome = apply_clip_drag(&mut project, &drag, Tick(bar), core::TrackId(2), Tick(GRID));
 
         assert!(matches!(outcome, DragOutcome::Blocked));
         assert_eq!(project, before, "挡住时一个 tick 都不写，也不换轨");
@@ -4252,7 +4427,6 @@ mod tests {
                 &drag,
                 Tick(2 * bar),
                 core::TrackId(2),
-                bar,
                 Tick(GRID)
             ),
             DragOutcome::Applied { .. }
@@ -4276,7 +4450,6 @@ mod tests {
     /// 撤一次，片段回到原轨。这条把「手势事务 + 跨轨 + 撤销」串起来验一遍。
     #[test]
     fn cross_track_drag_is_one_undo_layer() {
-        let bar = 4 * PPQ;
         let mut session =
             crate::session::Session::new(project_with_two_tracks(&[(1, 10, 0), (2, 20, 4)]));
         let mut refs = crate::refs::EditorRefs::default();
@@ -4292,14 +4465,7 @@ mod tests {
         for _ in 0..2 {
             session
                 .write(txn, |project| {
-                    apply_clip_drag(
-                        project,
-                        &drag,
-                        Tick::ZERO,
-                        core::TrackId(2),
-                        bar,
-                        Tick(GRID),
-                    )
+                    apply_clip_drag(project, &drag, Tick::ZERO, core::TrackId(2), Tick(GRID))
                 })
                 .expect("句柄对得上");
         }
@@ -4344,7 +4510,7 @@ mod tests {
         let txn = session.begin(&refs).expect("没有别的事务开着");
         session
             .write(txn, |project| {
-                apply_clip_drag(project, &drag, Tick(bar), core::TrackId(2), bar, Tick(GRID))
+                apply_clip_drag(project, &drag, Tick(bar), core::TrackId(2), Tick(GRID))
             })
             .expect("句柄对得上");
         assert!(!session.commit(txn), "挡住时工程没变，不该占一层撤销");
@@ -4576,19 +4742,19 @@ mod tests {
     /// 旧行为是往左一拉就整条平移 —— 想缩短反而把音符拖走了。
     #[test]
     fn left_edge_resize_keeps_the_note_tail_in_place() {
-        let step = 0.25;
-        let (at, len) = resize_start_ticks(PPQ, PPQ, 0.25, step);
+        let step = Tick(PPQ / 4);
+        let (at, len) = resize_start_ticks(PPQ, PPQ, Tick(PPQ / 4), step);
         assert_eq!(at.0, PPQ + PPQ / 4);
         assert_eq!(at.0 + len.0, 2 * PPQ);
-        let (at, len) = resize_start_ticks(PPQ, PPQ, -0.5, step);
+        let (at, len) = resize_start_ticks(PPQ, PPQ, Tick(-PPQ / 2), step);
         assert_eq!(at.0, PPQ / 2);
         assert_eq!(at.0 + len.0, 2 * PPQ);
         // 往左拖过头：夹在 0，尾巴仍然不动。
-        let (at, len) = resize_start_ticks(PPQ, PPQ, -8.0, step);
+        let (at, len) = resize_start_ticks(PPQ, PPQ, Tick(-8 * PPQ), step);
         assert_eq!(at.0, 0);
         assert_eq!(at.0 + len.0, 2 * PPQ);
         // 往右拖到底：最短留一个吸附步长。
-        let (at, len) = resize_start_ticks(PPQ, PPQ, 8.0, step);
+        let (at, len) = resize_start_ticks(PPQ, PPQ, Tick(8 * PPQ), step);
         assert_eq!(at.0, 2 * PPQ - PPQ / 4);
         assert_eq!(len.0, PPQ / 4);
     }
@@ -4608,7 +4774,7 @@ mod tests {
 
         // 往左一小节：起点跟着走，右沿仍在第 6 小节。
         let end = 6 * bar;
-        let outcome = apply_clip_drag(&mut project, &drag, Tick(-bar), core::TrackId(1), bar, grid);
+        let outcome = apply_clip_drag(&mut project, &drag, Tick(-bar), core::TrackId(1), grid);
         assert!(matches!(outcome, DragOutcome::Applied { .. }));
         let clip = project.track(core::TrackId(1)).unwrap().clips[0].clone();
         assert_eq!(clip.start, Tick(bar));
@@ -4616,14 +4782,7 @@ mod tests {
 
         // 往右拖到过头：最窄留一格吸附步长，右沿还是不动。
         let mut project = project_with_clips(&[(1, 2, 4)]);
-        let outcome = apply_clip_drag(
-            &mut project,
-            &drag,
-            Tick(99 * bar),
-            core::TrackId(1),
-            bar,
-            grid,
-        );
+        let outcome = apply_clip_drag(&mut project, &drag, Tick(99 * bar), core::TrackId(1), grid);
         assert!(matches!(outcome, DragOutcome::Applied { .. }));
         let clip = project.track(core::TrackId(1)).unwrap().clips[0].clone();
         assert_eq!(clip.length, grid, "最短缩到一格");

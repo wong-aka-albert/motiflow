@@ -22,6 +22,7 @@ thread_local! {
     static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static RULER: RefCell<Option<Rect>> = const { RefCell::new(None) };
+    static LOOP_BRACE: RefCell<Option<(Rect, Rect, Rect)>> = const { RefCell::new(None) };
     static COLOR_SWATCHES: RefCell<Vec<(u32, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -35,6 +36,7 @@ pub fn clear() {
     FADERS.with(|faders| faders.borrow_mut().clear());
     SETTINGS.with(|rows| rows.borrow_mut().clear());
     RULER.with(|rect| *rect.borrow_mut() = None);
+    LOOP_BRACE.with(|rect| *rect.borrow_mut() = None);
     COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
 }
 
@@ -158,6 +160,15 @@ pub fn record_ruler(rect: Rect) {
 
 pub fn ruler() -> Option<Rect> {
     RULER.with(|slot| *slot.borrow())
+}
+
+/// 循环括号的整体、左把手、右把手（都由真实布局记录）。
+pub fn record_loop_brace(body: Rect, start: Rect, end: Rect) {
+    LOOP_BRACE.with(|slot| *slot.borrow_mut() = Some((body, start, end)));
+}
+
+pub fn loop_brace() -> Option<(Rect, Rect, Rect)> {
+    LOOP_BRACE.with(|slot| *slot.borrow())
 }
 
 /// 轨道颜色色块（属性面板的当前色 + 调色板里的候选色）这一帧画在哪。

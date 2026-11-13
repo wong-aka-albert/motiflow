@@ -131,7 +131,8 @@ cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 | UI 轨道 M/S 接实时 mute/solo | ✅ 已完成 |
 | 默认 SFZ 路径跨 cwd 解析 / 缺失降级 | ✅ 已完成 |
 | 实机声卡确认 | ✅ 已完成：UI 默认输出设备直接出声 |
-| `TempoMap` 变速接调度 | ⬜ 未完成 |
+| `TempoMap` 变速接调度 | ✅ 已完成 |
+| `MeterMap` 拍号 core/edit、标尺 UI 与实时节拍器 | ✅ 已完成（含播放中安全换表、seek/loop 重对齐） |
 
 ## 3.2 M2 当前进度
 
@@ -246,7 +247,8 @@ enum Instrument {
 
 - [x] 未保存关闭提示 / 放弃确认、最近工程列表（`App::handle_close_request`、`storage::load_recent`、文件菜单「最近打开」）；
 - [x] 实机声卡听音确认（默认设备出声，4 轨 warm_pad 同时播放不爆音）；
-- [ ] `TempoMap` 变速接进音频调度（当前 Transport 固定 BPM；归到 `BASELINE_PLAN.md` 的 P6）。
+- [x] `TempoMap` 变速接进音频调度（Transport 持有完整表，块边界安全换表）。
+- [x] 实时节拍器读取完整 `MeterMap`（拍距/重音、播放中换表、seek 与循环回跳均有回归测试）。
 
 **出口**：`cargo run -p motiflow-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
 

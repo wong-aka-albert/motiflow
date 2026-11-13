@@ -103,8 +103,7 @@ impl AudioController {
         }
         if changes.meter_map {
             self.snapshot.meter = project.meter.clone();
-            self.engine
-                .set_time_signature(project.meter.ts_at(Tick::ZERO));
+            self.engine.set_meter_map(&project.meter);
         }
         if changes.loop_range {
             self.snapshot.loop_range = project.loop_range;
