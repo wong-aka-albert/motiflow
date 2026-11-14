@@ -36,8 +36,8 @@
   实机声卡已确认出声（UI 默认设备）。
 - 打开/另存为/导入音源用系统原生文件对话框（`src/dialogs.rs` + `rfd`），不再自绘路径输入框。
 - 音源走**导入登记**：浏览器只列已导入的 `.sfz`（配置目录 `instruments.json`），
-  入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（换音源会重建引擎：
-  `assign_instrument` → `after_edit` → `flush_audio` → `AudioController::open`）；
+  入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（换音源走后台构建：
+  `assign_instrument` → `after_edit` → `flush_audio` → `AudioLoader` worker → `AudioController::open`）；
   首次启动自动登记随程序自带的 `assets/pads/warm_pad/`。新轨道默认不带音源。
 - 设置面板（左下角齿轮）：输出设备、缓冲、采样率、主输出、节拍器音量、MIDI 输入、
   限幅器；存在 `%APPDATA%/motiflow/settings.json`（设备存名字不存下标，找不到回落系统默认）。
@@ -50,7 +50,7 @@
 - 调性参与卷帘显示（音阶外压暗 + 键列 ACCENT），但仍不参与调度。
 - UI 仍不是完整产品：音阶高亮、编排区多选/框选已接；
   工程轨道树**不做**（轨头 + 检查器已覆盖选轨/换音源）。
-  剩下的按 `docs/BASELINE_PLAN.md` / `docs/EXECUTION_PLAN.md` 排期（P6 与 E4 集成验收已完成，下一项 E5：M4 稳定性与性能）。
+  剩下的按 `docs/BASELINE_PLAN.md` / `docs/EXECUTION_PLAN.md` 排期（P6 与 E4 已完成；E5 稳定性与性能进行中，当前分支 `feature/p6-e5-stability`）。
 - 工程长度（P1）与片段边界/重叠（P2）已完成：长度字段非破坏（缩短不动数据，
   范围外虚线灰显）；拖动自动延长只增不减；**片段边界就是播放边界**，
   同轨禁止重叠——拖动是「挡住」（停在最后合法位置 + 红框），粘贴/录音落点被占直接拒绝。
@@ -73,7 +73,15 @@
 - 播放头由音频线程拥有；UI 只能读原子量，**禁止用 `dt` 推进播放头**。
 - 音频回调里禁止：堆分配、文件 IO、`println!`、阻塞锁、`unwrap` 锁、加载/释放 SFZ、panic。
 - 音频线程与 UI 之间用无锁队列/原子量；控制命令在块边界处理。
-- 停止、定位、循环回绕、切轨、换设备、关闭窗口都必须发 `all_sound_off`，不能留挂音。
+- 停止、定位、循环回绕、换设备、关闭窗口都必须按语义清音，不能留挂音。
+  全局 `AllSoundOff + None` 走独立原子标志，不占普通 MIDI 队列；通用单轨清音仍按事件顺序。
+  切轨只释放旧监听轨的实时键：`Engine::release_live_note` 写按轨 128 键原子 Note Off 位图，
+  音频线程在旧队列之后消费，队列饱和也不能丢；不要用全局清音误伤其它轨的时间线。
+- CPAL 流错误只发布给 `Engine::take_stream_error` 并唤醒 UI；恢复决策在 UI/控制线程做，
+  实际建流/SFZ 加载在 `AudioLoader` 后台 worker 做。优先按名字恢复原设备，回退后不自动续播。
+- UI 的所有引擎重建都走单个 `AudioLoader`：在途最多一份、pending 只保留最新快照；
+  旧引擎先 stop/全局清音再交 worker 销毁。加载期走带修改 `ResumeIntent`，关窗作废旧任务；
+  过期结果不得安装或触发旧设置回退。不要在 UI 线程直接 `AudioController::open`。
 - MIDI 事件要带块内 sample offset；同一 tick 的顺序：note off 在 note on 前。
 - 播放循环时，块要跨 loop 边界拆分；不要在回绕后用回绕后的 tick 当扫描基准。
 - 渲染缓冲在控制线程预分配，音频回调只复用；块大小不得超过 `sfizz_set_samples_per_block`。
@@ -89,7 +97,7 @@
   都不复制采样。登记表在 `%APPDATA%/motiflow/instruments.json`（`MOTIFLOW_CONFIG_DIR` 可覆盖）。
   导入目录时递归最多 4 层、跳过 `Samples/`、最多 1000 个，不要在 UI 线程扫全盘。
   排查用 `motiflow --list-patches`。
-- **SFZ 加载在控制线程**；加载完把 `SfizzSynth` 所有权移交给音频线程。
+- **SFZ 加载在专用后台控制 worker**（不是 UI 线程）；加载完把 `SfizzSynth` 所有权移交给音频线程。
 - 音频线程只做 `note_on/note_off/cc/render/all_sound_off`；不要在音频线程 `sfizz_load_file`。
 - 换音色/销毁时把旧 `SfizzSynth` 回传控制线程再释放；不要在回调里 `drop`。
 - 一个 track 一个 `SfizzSynth`，stereo 输出；MVP 不做多输出/多通道 rack。

@@ -3,6 +3,7 @@
 > 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.motiflow` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
 > 更新：2026-11-13（基础补齐 P0/A/B/C/P1–P6 与 E4 集成验收已完成，下一项 M4，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
+> 后续专项：表情功能补全（M5）已完成竞品调研与方案设计，见 [`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)；该工作包尚未实施，不改变上述 MVP 边界。
 
 ## 1. 目标
 
@@ -73,9 +74,9 @@ motiflow-app       egui UI + Session + MIDI + 工程文件
 ### 2.5 线程模型
 
 ```
-UI/控制线程 ──加载 SFZ / 创建 SfizzSynth──▶ 音频线程
-       ▲                                      │
-       └──── 原子量：位置/电平/声部数 ◀────────┘
+UI 线程 ──最新工程快照──▶ AudioLoader 后台 worker ──加载 SFZ / 创建 SfizzSynth──▶ 音频线程
+       ▲                                      │                              │
+       └──── 原子量：位置/电平/声部数 ◀────────┴──────────────────────────────┘
 
 MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offset
 ```
@@ -299,8 +300,9 @@ Ctrl+S 都迁移到同名 `.motiflow`，旧文件不被改写；首段编辑/删
 - portable zip / 安装包；
 - README、devlog、已知问题。
 
-2026-11-13 E5 首轮验收数据与剩余阻塞见 [`E5_ACCEPTANCE.md`](E5_ACCEPTANCE.md)：功能演示有条件通过，
-真实 MIDI、运行时设备断连、帧时间与人耳听音未闭环，暂不进入发布打包。
+2026-11-14 E5 最新验收见 [`E5_ACCEPTANCE.md`](E5_ACCEPTANCE.md) §10：真实 MIDI 与已测听感由用户
+确认通过；切轨使用独立按轨 Note Off 位图，大 SFZ 由单后台 worker 加载并合并连续编辑。
+性能采集按用户决定延后，不作为已通过项；性能与组合长跑关闭前不自动进入发布打包。
 
 ## 6. 工期
 

@@ -34,6 +34,10 @@
   标题报「N 个在片段外」；
 - 文件菜单新建/打开/保存/另存为（`.motiflow` JSON），`Ctrl+N/O/S/Shift+S`；打开旧 `.arranger` 后按 Ctrl+S 会保存到同名 `.motiflow`，不会原地改写旧文件；
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
+- 输出流运行中断会明确提示，并优先按名字恢复原设备、缺失时回退到可用输出；恢复后保持停止，不自动续播；
+- MIDI 断连、换音色/结构重建和关窗会显式全局清音；该请求走独立原子标志，不会被饱和的普通 MIDI 队列挤掉；
+- 切轨释放旧监听轨使用独立的按轨 128 键 Note Off 位图，普通事件队列塞满也不会丢松键；
+- 大 SFZ 在专用后台 worker 加载，旧引擎的销毁也不阻塞 UI；加载时显示状态、合并连续编辑，完成后按最新播放/定位意图恢复；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
 
 拍号变化点已接 core、编辑事务、标尺 UI 和实时节拍器：拍距与小节重音都按当前位置的
@@ -58,7 +62,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 433 个测试（431 通过 / 2 ignored：core 64 / audio 58 / app 303 / architecture 7 / sfizz 1）
+cargo test --workspace                             # 447 个测试（443 通过 / 4 ignored：core 64 / audio 64 / app 311 / architecture 7 / sfizz 1）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -73,6 +77,7 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 - [MVP 方案](docs/MVP_PLAN.md)
 - [基础功能补齐方案](docs/BASELINE_PLAN.md)
 - [E0–E7 执行计划](docs/EXECUTION_PLAN.md)
+- [表情功能补全方案（M5）](docs/EXPRESSION_PLAN.md)
 - [E5 验收方视角验收报告](docs/E5_ACCEPTANCE.md)
 - [开发日志](devlog.md)
 - [开发规范](AGENTS.md)
@@ -157,12 +162,12 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 - **M1 剩余**：无（速度点与拍号变化点均已接音频，块边界安全换表）。
 - **M2**：已完成（真实 MIDI 键盘 4 小节录音验收、录音量化、卷帘框选/复制粘贴、轨道改名/删除）。
 - **M3 剩余**：无（采样率、MIDI 输入、浏览器搜索/拖拽分配、调性音阶高亮都已接）。
-- **M4** E5 已完成 4 轨压力测试与首轮稳定性修复，功能演示有条件通过；设备断连、真实 MIDI、
-  帧时间/人耳听音和剩余体验项见 `docs/E5_ACCEPTANCE.md`，随后才是打包、署名/许可。
+- **M4** E5 已完成 4 轨压力、输出恢复、可靠清音、切轨饱和保护和大 SFZ 后台加载；
+  用户已确认 MIDI 与已测操作无爆音/挂音。性能采集按验收决定延后，详见 `docs/E5_ACCEPTANCE.md`。
 - **基础功能补齐**：P0/A/B/C/P1/P2/P3/P4/P5 已完成（文档校准、跨帧引用 ID 化、`Session` + `ChangeSet`、
   手势事务与引擎/写入收口、工程长度非破坏编辑、片段边界=播放边界与同轨禁止重叠、
   拆分片段/跨轨拖动/轨道排序、卷帘试听/全选/量化选区、浏览器搜索与拖拽分配/采样率/节拍器音量）；
-  P6 速度点、拍号 core/edit、标尺 UI、实时节拍器与 E4 集成验收已完成。附录 D 是阶段进度表，`docs/EXECUTION_PLAN.md` 记录 E0–E7 执行清单，下一项是 E5。
+  P6 速度点、拍号 core/edit、标尺 UI、实时节拍器与 E4 集成验收已完成。附录 D 是阶段进度表，`docs/EXECUTION_PLAN.md` 记录 E0–E7 执行清单，当前处于 E5。
 
 Kontakt 不再是 MVP 依赖；以后如果有 VST3 版 Kontakt，可作为可选音源另做宿主模块。
 SoundFont 不作为主线；内置合成器已删除，没有挂音源的轨道不发声（`Instrument::Unloaded`）。
