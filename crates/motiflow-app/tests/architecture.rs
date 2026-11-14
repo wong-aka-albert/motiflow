@@ -96,7 +96,7 @@ fn the_engine_is_created_in_one_place() {
 
 /// 重建引擎之后必须把**所有**应用级设置重新下发。
 ///
-/// 节拍器音量曾经漏在这里：`rebuild_engine` 手写了 master + limiter 两行，
+/// 节拍器音量曾经漏在这里：`install_audio` 手写了 master + limiter 两行，
 /// 换音源/改采样率之后节拍器回到 50%，设置面板还显示 80%。行为测试开不了声卡
 /// （测试台 `audio_enabled = false`），所以这里钉源码：重建只许走
 /// `SettingsController::apply_to`，不许再出现第二个手写清单。
@@ -105,12 +105,12 @@ fn engine_rebuild_reapplies_every_app_level_setting() {
     let path = crate_dir().join("src/ui/mod.rs");
     let text = fs::read_to_string(&path).expect("读 ui/mod.rs");
     let start = text
-        .find("fn rebuild_engine(")
-        .expect("找不到 rebuild_engine");
+        .find("fn install_audio(")
+        .expect("找不到 install_audio");
     let end = text[start..]
         .find("\n    }")
         .map(|offset| start + offset)
-        .expect("找不到 rebuild_engine 的结尾");
+        .expect("找不到 install_audio 的结尾");
     let body = &text[start..end];
     for banned in [
         "engine.set_master_gain(",
@@ -119,13 +119,13 @@ fn engine_rebuild_reapplies_every_app_level_setting() {
     ] {
         assert!(
             !body.contains(banned),
-            "rebuild_engine 又手写 {banned} 了：应用级设置只许走 settings.apply_to，\
+            "install_audio 又手写 {banned} 了：应用级设置只许走 settings.apply_to，\
              手写一份就一定会漏"
         );
     }
     assert!(
         body.contains("settings.apply_to("),
-        "rebuild_engine 建好新引擎后必须调 SettingsController::apply_to"
+        "install_audio 建好新引擎后必须调 SettingsController::apply_to"
     );
 }
 

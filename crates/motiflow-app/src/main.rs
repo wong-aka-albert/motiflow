@@ -4,6 +4,7 @@
 //! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
 
 mod audio_controller;
+mod audio_loader;
 mod demo;
 mod dialogs;
 mod edit;
@@ -289,6 +290,12 @@ fn run_headless(cli: Cli) {
     let mut last = String::new();
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        if let Some(error) = engine.take_stream_error() {
+            eprintln!("\n输出流中断：{error}");
+            engine.stop();
+            std::thread::sleep(Duration::from_millis(80));
+            std::process::exit(1);
+        }
         if let Some(seconds) = cli.seconds
             && started.elapsed().as_secs_f32() >= seconds
         {

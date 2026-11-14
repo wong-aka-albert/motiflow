@@ -137,6 +137,57 @@ impl std::error::Error for EngineError {
     }
 }
 
+/// CPAL 流错误回调到控制线程的通知。这里不是音频渲染回调：只保存第一条
+/// 尚未处理的错误并唤醒控制线程，不在回调里重建设备或加载音源。
+#[derive(Default)]
+struct StreamErrorState {
+    error: Mutex<Option<String>>,
+    wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl StreamErrorState {
+    fn report(&self, error: String) {
+        {
+            let Ok(mut slot) = self.error.lock() else {
+                return;
+            };
+            if slot.is_some() {
+                // 设备断开后常常紧跟一串 underrun；保留根因，恢复前不反复唤醒。
+                return;
+            }
+            *slot = Some(error);
+        }
+        let wakeup = self
+            .wakeup
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(wakeup) = wakeup {
+            wakeup();
+        }
+    }
+
+    fn set_wakeup(&self, wakeup: impl Fn() + Send + Sync + 'static) {
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(wakeup);
+        {
+            let Ok(mut slot) = self.wakeup.lock() else {
+                return;
+            };
+            *slot = Some(Arc::clone(&wakeup));
+        }
+        // stream.play() 到 App 注册唤醒器之间有一个很短的真实竞态窗口；
+        // 如果错误已经先到，注册本身就要补一次唤醒，不能等下一条错误。
+        let pending = self.error.lock().ok().is_some_and(|slot| slot.is_some());
+        if pending {
+            wakeup();
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.error.lock().ok()?.take()
+    }
+}
+
 /// 音频线程与 UI 线程之间唯一的共享面。
 struct Shared {
     playing: AtomicBool,
@@ -182,6 +233,9 @@ struct Shared {
     /// f32 以位模式存进原子量；空向量表示沿用构造时的增益。
     track_gain_l: Vec<AtomicU32>,
     track_gain_r: Vec<AtomicU32>,
+    /// 切轨时必须可靠送达的实时 Note Off：每轨 128 键，两个字各管 64 键。
+    /// 重复松同一键只会合并置位，不占普通事件队列，也不会误伤其它轨道。
+    track_note_off: Vec<[AtomicU64; 2]>,
     /// 当前监听轨（实时演奏落点），存 `TrackId + 1`，0 表示没有。
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
@@ -233,6 +287,7 @@ impl Default for Shared {
             track_solo: Vec::new(),
             track_gain_l: Vec::new(),
             track_gain_r: Vec::new(),
+            track_note_off: Vec::new(),
             monitor_track: AtomicU64::new(0),
             record_track: AtomicU64::new(0),
             silence_pending: AtomicBool::new(false),
@@ -284,6 +339,10 @@ impl Shared {
             })
             .collect();
         self.track_peak = tracks.iter().map(|_| AtomicU32::new(0)).collect();
+        self.track_note_off = tracks
+            .iter()
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
     }
 }
 
@@ -670,13 +729,21 @@ impl Renderer {
     /// 暂停/停止时立即静音。放在 `handle_live` 之后处理，保证暂停前已经
     /// 排队的 Note On 也不会留下尾音；暂停后新按下的 key 仍可正常发声。
     fn handle_silence(&mut self) {
-        if self.shared.silence_pending.swap(false, Ordering::AcqRel) {
+        // LiveSender 的全局清音走独立原子标志，不能被饱和的普通事件队列挤掉。
+        // 先由 handle_live 消费旧事件，再在这里清音，避免旧 Note On 清完后又起音。
+        let live_silence = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.take_all_sound_off());
+        let transport_silence = self.shared.silence_pending.swap(false, Ordering::AcqRel);
+        if transport_silence || live_silence {
             for track in &mut self.tracks {
                 track.all_sound_off();
             }
             // 全部静音 = 试听也该作废，别留着帧数表到期后又发 Note Off。
             self.auditions.clear();
             self.held.clear();
+            self.limiter.reset();
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
         }
@@ -779,6 +846,33 @@ impl Renderer {
         }
     }
 
+    /// 消费切轨写入的可靠 Note Off 位图。必须在普通事件之后执行：本块早已
+    /// 入队的 Note On 不能在松键之后重新起音。每轨每块只做两次原子 swap，
+    /// 置位的键用 trailing_zeros 遍历，不分配、不等待。
+    fn handle_track_note_offs(&mut self) {
+        if self.shared.track_note_off.len() != self.tracks.len() {
+            return;
+        }
+        let Self {
+            tracks,
+            shared,
+            held,
+            ..
+        } = self;
+        for (index, track) in tracks.iter_mut().enumerate() {
+            for (word, slot) in shared.track_note_off[index].iter().enumerate() {
+                let mut bits = slot.swap(0, Ordering::AcqRel);
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let key = (word * 64 + bit) as u8;
+                    held.release(track.id, key);
+                    track.source.note_off(0, key);
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+
     /// 试听到点：还按着就不发 Note Off（那是用户在弹，不是我们的尾巴）。
     fn release_audition(&mut self, track: TrackId, key: u8) {
         if self.held.contains(track, key) {
@@ -807,6 +901,7 @@ impl Renderer {
         self.handle_control();
         self.apply_track_state();
         self.handle_live();
+        self.handle_track_note_offs();
         self.handle_silence();
         // 试听按帧数收尾：放在 handle_live 之后，本块新登记的也能一起算。
         self.advance_auditions(frames);
@@ -952,6 +1047,7 @@ impl Renderer {
 
 pub struct Engine {
     _stream: cpal::Stream,
+    stream_errors: Arc<StreamErrorState>,
     shared: Arc<Shared>,
     live: LiveSender,
     recorded: RecordReceiver,
@@ -1195,31 +1291,64 @@ impl Engine {
             meter_retired: None,
         };
 
+        let stream_errors = Arc::new(StreamErrorState::default());
         let stream = match sample_format {
-            cpal::SampleFormat::F32 => {
-                Self::build_stream::<f32>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::F64 => {
-                Self::build_stream::<f64>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::I8 => {
-                Self::build_stream::<i8>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::I16 => {
-                Self::build_stream::<i16>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::I32 => {
-                Self::build_stream::<i32>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::U8 => {
-                Self::build_stream::<u8>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::U16 => {
-                Self::build_stream::<u16>(&device, config, renderer, channels as usize)
-            }
-            cpal::SampleFormat::U32 => {
-                Self::build_stream::<u32>(&device, config, renderer, channels as usize)
-            }
+            cpal::SampleFormat::F32 => Self::build_stream::<f32>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::F64 => Self::build_stream::<f64>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::I8 => Self::build_stream::<i8>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::I16 => Self::build_stream::<i16>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::I32 => Self::build_stream::<i32>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::U8 => Self::build_stream::<u8>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::U16 => Self::build_stream::<u16>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
+            cpal::SampleFormat::U32 => Self::build_stream::<u32>(
+                &device,
+                config,
+                renderer,
+                channels as usize,
+                Arc::clone(&stream_errors),
+            ),
             other => return Err(EngineError::UnsupportedSampleFormat(other)),
         }
         .map_err(|source| EngineError::Audio {
@@ -1234,6 +1363,7 @@ impl Engine {
 
         Ok(Self {
             _stream: stream,
+            stream_errors,
             shared,
             live: live_tx,
             recorded: record_rx,
@@ -1250,6 +1380,7 @@ impl Engine {
         config: cpal::StreamConfig,
         mut renderer: Renderer,
         channels: usize,
+        stream_errors: Arc<StreamErrorState>,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: Sample + SizedSample + FromSample<f32>,
@@ -1282,7 +1413,7 @@ impl Engine {
                     done += n;
                 }
             },
-            |e| eprintln!("[audio] 流错误: {e}"),
+            move |error| stream_errors.report(error.to_string()),
             None,
         )
     }
@@ -1299,6 +1430,27 @@ impl Engine {
         self.shared.playing.store(false, Ordering::Release);
         // 只停 transport 会留下 release 尾巴；暂停必须立即静音。
         self.shared.silence_pending.store(true, Ordering::Release);
+    }
+
+    fn request_live_note_off(shared: &Shared, track_index: usize, key: u8) -> bool {
+        if key > 127 {
+            return false;
+        }
+        let Some(words) = shared.track_note_off.get(track_index) else {
+            return false;
+        };
+        words[usize::from(key / 64)].fetch_or(1u64 << (key % 64), Ordering::Release);
+        true
+    }
+
+    /// 切轨时释放旧监听轨上的一个实时键。与普通 `LiveEvent::NoteOff` 不同，
+    /// 这里写每轨独立的 128 键原子位图；事件队列饱和也不会丢掉松键。
+    /// 返回 false 表示轨道已经不存在或键号非法。
+    pub fn release_live_note(&self, track: TrackId, key: u8) -> bool {
+        let Some(index) = self.statuses.iter().position(|status| status.id == track) else {
+            return false;
+        };
+        Self::request_live_note_off(&self.shared, index, key)
     }
 
     /// 试听一个音：响 `duration` 之后由音频线程收尾。
@@ -1318,6 +1470,9 @@ impl Engine {
         let start = shared.loop_start_milli.load(Ordering::Relaxed);
         shared.seek_wrap.store(true, Ordering::Relaxed);
         shared.seek_milli.store(start, Ordering::Relaxed);
+        // 实际 seek 仍在音频块边界执行，但发布位置必须立刻反映停止命令；
+        // 否则 UI 归零后下一帧会读到旧 pos_milli，把播放头拉回暂停位置。
+        shared.pos_milli.store(start, Ordering::Relaxed);
         shared.seek_pending.store(true, Ordering::Release);
     }
 
@@ -1586,6 +1741,16 @@ impl Engine {
         &self.device_name
     }
 
+    /// 取走一条尚未处理的运行时流错误。错误回调只发布消息，不在这里隐式重启。
+    pub fn take_stream_error(&self) -> Option<String> {
+        self.stream_errors.take()
+    }
+
+    /// 流错误到达时唤醒控制界面。回调不属于 UI 类型，audio crate 不需要知道 egui。
+    pub fn set_stream_error_wakeup(&self, wakeup: impl Fn() + Send + Sync + 'static) {
+        self.stream_errors.set_wakeup(wakeup);
+    }
+
     pub fn track_statuses(&self) -> &[TrackStatus] {
         &self.statuses
     }
@@ -1748,6 +1913,42 @@ fn track_gains(volume: f32, gain: f32, pan: f32) -> (f32, f32) {
 mod tests {
     use super::*;
     use motiflow_core::time::{MeterMap, PPQ};
+
+    #[test]
+    fn stream_errors_wake_the_controller_and_keep_the_first_cause() {
+        let state = StreamErrorState::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.set_wakeup({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        state.report("输出设备已断开".to_owned());
+        state.report("后续 underrun".to_owned());
+
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(state.take(), Some("输出设备已断开".to_owned()));
+        assert_eq!(state.take(), None, "同一个流错误不能反复触发恢复");
+    }
+
+    #[test]
+    fn stream_error_that_arrives_before_wakeup_registration_is_not_stranded() {
+        let state = StreamErrorState::default();
+        state.report("启动瞬间设备断开".to_owned());
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        state.set_wakeup({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(state.take(), Some("启动瞬间设备断开".to_owned()));
+    }
 
     #[test]
     fn pan_center_is_equal_power() {
@@ -2172,6 +2373,21 @@ mod tests {
     }
 
     #[test]
+    fn stop_publishes_its_target_before_the_audio_thread_runs() {
+        let shared = Shared::default();
+        shared.pos_milli.store(12_345_000, Ordering::Relaxed);
+        shared.loop_start_milli.store(3_840_000, Ordering::Relaxed);
+
+        Engine::request_stop(&shared);
+
+        assert_eq!(
+            shared.pos_milli.load(Ordering::Relaxed),
+            3_840_000,
+            "下一帧 UI 不能重新读到停止前的位置"
+        );
+    }
+
+    #[test]
     fn renderer_uses_the_meter_map_after_a_signature_change() {
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
         let change = Tick(4 * 3_840);
@@ -2410,6 +2626,93 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].kind, LiveEventKind::NoteOff);
         assert!(recorded[0].at > Tick::ZERO, "note-off 应带音频线程时间戳");
+
+        // MIDI 断连常发生在事件风暴之后：普通队列已满，全局清音仍必须生效，
+        // 而且要在这些已排队 Note On 之后执行，不能清完又被旧事件重新起音。
+        shared.record_track.store(0, Ordering::Relaxed);
+        assert!(live_tx.note_on(None, 60, 100));
+        for _ in 1..1024 {
+            assert!(live_tx.send(LiveEvent::control_change(None, 7, 100)));
+        }
+        assert!(live_tx.all_sound_off(None));
+        renderer.render_chunk(512);
+        let peak_after = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+        assert!(peak_after < 1e-6, "饱和队列后的清音残留：{peak_after}");
+        assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn track_switch_note_off_survives_a_saturated_live_queue() {
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
+        project.tracks[0].clips.clear();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (live_tx, live_rx) = crate::live::channel();
+        let mut shared = Shared::default();
+        shared.configure_tracks(&project.tracks, &InstrumentGains::new());
+        shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let shared = Arc::new(shared);
+        let mut renderer = Renderer {
+            transport: Transport::new(
+                Tick::ZERO,
+                project.loop_range,
+                project.length,
+                120.0,
+                48_000,
+            ),
+            tracks,
+            shared: Arc::clone(&shared),
+            live: Some(live_rx),
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
+            frames_since_publish: 0,
+            level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
+        };
+
+        assert!(live_tx.note_on(None, 60, 100));
+        renderer.render_chunk(512);
+        assert!(renderer.held.contains(TrackId(1), 60));
+        assert!(shared.voices.load(Ordering::Relaxed) > 0);
+        for _ in 0..1024 {
+            assert!(live_tx.send(LiveEvent::control_change(None, 7, 100)));
+        }
+
+        assert!(
+            !live_tx.note_off(None, 60),
+            "夹具必须真的塞满普通队列，否则测不到切轨侧通道"
+        );
+        assert!(Engine::request_live_note_off(&shared, 0, 60));
+        renderer.render_chunk(512);
+        assert!(
+            !renderer.held.contains(TrackId(1), 60),
+            "即使还有 release 尾音，实时按键状态也必须立即释放"
+        );
+        // Note Off 允许音源自己的 release 尾音；继续渲染，确认它不是挂音。
+        for _ in 0..128 {
+            renderer.render_chunk(512);
+        }
+        let peak = renderer.mix_l[..512]
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak < 1e-6, "切轨 release 结束后仍有声音：peak={peak}");
+        assert_eq!(shared.voices.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2753,9 +3056,10 @@ mod tests {
             .iter()
             .zip(&changed.left)
             .position(|(a, b)| a != b);
+        let detail = mismatch.map(|frame| (frame, plain.left[frame], changed.left[frame]));
         assert!(
             mismatch.is_none(),
-            "变拍不能移动左声道音符事件，首个差异 frame={mismatch:?}"
+            "变拍不能移动左声道音符事件，首个差异={detail:?}"
         );
         let mismatch = plain
             .right

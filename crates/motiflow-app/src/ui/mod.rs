@@ -22,9 +22,11 @@ mod widgets;
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio_controller::{AudioController, AudioSync};
+use crate::audio_loader::{AudioLoader, BuildRequest};
 use crate::edit;
 use crate::refs::EditorRefs;
 use crate::session::{Session, Txn};
@@ -268,10 +270,94 @@ pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputRecovery {
+    Original,
+    Fallback,
+}
+
+/// 优先按名字找回原输出；设备确实消失时才回退到系统默认或第一可用设备。
+/// 设备下标只在当次枚举里有效，不能拿断连前的旧下标猜。
+fn output_recovery<'a>(
+    devices: &'a [OutputDeviceInfo],
+    failed_name: &str,
+) -> Option<(&'a OutputDeviceInfo, OutputRecovery)> {
+    if let Some(device) = devices.iter().find(|device| device.name == failed_name) {
+        return Some((device, OutputRecovery::Original));
+    }
+    devices
+        .iter()
+        .find(|device| device.is_default)
+        .or_else(|| devices.first())
+        .map(|device| (device, OutputRecovery::Fallback))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ResumeIntent {
+    playing: bool,
+    position: Tick,
+}
+
+/// 一个后台构建完成以后要做什么。设备类操作必须在这里回退/落盘，
+/// 不能像同步实现那样在 `restart_audio()` 返回时立刻判断结果。
+#[derive(Clone, Debug)]
+enum AudioOperation {
+    Startup {
+        allow_rate_fallback: bool,
+        missing_device: Option<String>,
+        used_default_rate: bool,
+    },
+    Rebuild,
+    ManualRestart,
+    Instrument {
+        name: String,
+        track: TrackId,
+        track_name: String,
+    },
+    Output {
+        device: OutputDeviceInfo,
+        previous_device: Option<String>,
+        previous_index: Option<usize>,
+    },
+    Buffer {
+        size: Option<u32>,
+        previous: Option<u32>,
+    },
+    SampleRate {
+        rate: Option<u32>,
+        previous: Option<u32>,
+    },
+    Restore {
+        failure: String,
+        restored: String,
+    },
+    Recovery {
+        failure: String,
+        device: OutputDeviceInfo,
+        kind: OutputRecovery,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AudioJob {
+    generation: u64,
+    operation: AudioOperation,
+}
+
 pub struct App {
-    /// `None` 表示音频设备/引擎没起来；UI 仍然可浏览，但播放按钮会提示错误。
+    /// `None` 表示音频设备/引擎没起来或正在后台构建；UI 仍然可编辑。
     pub audio: Option<AudioController>,
     pub audio_error: Option<String>,
+    /// 音频流错误和 MIDI 回调共用的 UI 唤醒器；audio crate 不依赖 egui。
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    /// 单 worker：在途最多一份，pending 只保留最新一份，避免连续编辑堆积大 SFZ。
+    audio_loader: Option<AudioLoader>,
+    audio_next_generation: u64,
+    audio_pending_job: Option<AudioJob>,
+    audio_in_flight: Option<AudioJob>,
+    /// 旧引擎已经交出后，播放/停止/定位继续修改这份意图，完成时一次性应用。
+    audio_resume: ResumeIntent,
+    audio_closing: bool,
 
     /// 当前工程文件；`None` 表示还没保存过。
     pub project_path: Option<PathBuf>,
@@ -679,7 +765,7 @@ impl App {
 
         // 设置从配置目录读。输出设备存名字，启动时按名字找回下标：
         // 设备列表的顺序在插拔/换驱动后会变，存下标下次可能开到另一个设备。
-        let mut settings = if boot.disk {
+        let settings = if boot.disk {
             SettingsController::load()
         } else {
             SettingsController::defaults()
@@ -692,45 +778,38 @@ impl App {
             .device()
             .filter(|_| resolved.is_none())
             .map(str::to_owned);
-        let mut audio_options = EngineOptions {
+        let audio_options = EngineOptions {
             device_index: resolved.map(|device| device.index),
             // 采样率也跟设置：`None` = 让设备自己挑。
             sample_rate: settings.sample_rate(),
             buffer_size: settings.buffer_size(),
         };
-        let start_gains = instruments.engine_gains();
-        let mut used_default_rate = false;
-        let (audio, audio_error) = if boot.audio {
-            let attempt = AudioController::open(&project, &audio_options, &start_gains);
-            // 配置里存的采样率在这台设备上打不开（换过设备/驱动）：退回设备默认再开一次。
-            // 不这么做的话，启动就是「没有音频」+ 一行错误，用户得先进设置自己改回来。
-            let attempt = match attempt {
-                Err(_) if audio_options.sample_rate.is_some() => {
-                    audio_options.sample_rate = None;
-                    settings.set_sample_rate(None);
-                    if boot.disk {
-                        let _ = settings.save();
-                    }
-                    used_default_rate = true;
-                    AudioController::open(&project, &audio_options, &start_gains)
-                }
-                other => other,
-            };
-            match attempt {
-                Ok(audio) => {
-                    // 主输出/限幅/节拍器也是应用级设置，不存工程：每次建引擎都要重新下发。
-                    settings.apply_to(&audio.engine);
-                    (Some(audio), None)
-                }
-                Err(err) => (None, Some(err.to_string())),
+        // 启动也不能同步加载：大 SFZ 在 App::new 里卡住同样会表现为窗口假死。
+        let audio: Option<AudioController> = None;
+        let live = None;
+        let repaint: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        let (audio_loader, loader_error) = if boot.audio {
+            match AudioLoader::new({
+                let repaint = Arc::clone(&repaint);
+                move || repaint()
+            }) {
+                Ok(loader) => (Some(loader), None),
+                Err(err) => (None, Some(err)),
             }
         } else {
-            (None, Some("测试环境：不接声卡".to_owned()))
+            (None, None)
         };
-        let live = audio.as_ref().map(|audio| audio.engine.live_sender());
+        let audio_error = if boot.audio {
+            loader_error
+        } else {
+            Some("测试环境：不接声卡".to_owned())
+        };
         let midi = MidiState::new(LiveRelay::new(live.clone()), {
-            let ctx = ctx.clone();
-            move || ctx.request_repaint()
+            let repaint = Arc::clone(&repaint);
+            move || repaint()
         });
         // 默认选中带音源的那条轨（demo 里是 Pad）：一进来检查器就有东西可看、可弹。
         let selected_track = project
@@ -749,27 +828,10 @@ impl App {
         refs.selected_track = selected_track;
         refs.refresh(&project);
 
-        let mut status_hint = match (&audio_error, &audio) {
+        let mut status_hint = match (&audio_error, boot.audio) {
             (Some(err), _) => format!("音频未启动：{err}"),
-            (None, Some(audio)) => {
-                let offline: Vec<String> = audio
-                    .engine
-                    .track_statuses()
-                    .iter()
-                    .filter_map(|status| match &status.source {
-                        SourceStatus::Offline { error } => {
-                            Some(format!("{}: {error}", status.name))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if offline.is_empty() {
-                    "接 MIDI / 点虚拟键盘演奏 · 电脑键盘开关在左下角 · 空白处拖动画音符".to_owned()
-                } else {
-                    format!("音色离线：{}", offline.join("；"))
-                }
-            }
-            (None, None) => "音频未就绪".to_owned(),
+            (None, true) => "正在后台加载音频与音源…".to_owned(),
+            (None, false) => "音频未就绪".to_owned(),
         };
         // 没挂音源的轨道照常显示，但不会出声：启动时直接把下一步告诉用户。
         let unloaded = project
@@ -777,7 +839,7 @@ impl App {
             .iter()
             .filter(|track| !track.instrument.is_loaded())
             .count();
-        if unloaded > 0 {
+        if unloaded > 0 && !boot.audio {
             status_hint = if instruments.is_empty() {
                 format!(
                     "{unloaded} 轨没有音源 · 文件 → 导入音源…（找不到 warm_pad：{}）",
@@ -790,14 +852,18 @@ impl App {
         if let Some(name) = &missing_device {
             status_hint = format!("{status_hint} · 找不到上次的输出设备「{name}」，已用系统默认");
         }
-        if used_default_rate && audio.is_some() {
-            status_hint = format!("{status_hint} · 上次选的采样率打不开，已退回设备默认");
-        }
 
-        Self {
+        let mut app = Self {
             session,
             audio,
             audio_error,
+            repaint,
+            audio_loader,
+            audio_next_generation: 0,
+            audio_pending_job: None,
+            audio_in_flight: None,
+            audio_resume: ResumeIntent::default(),
+            audio_closing: false,
             project_path: None,
             menu_open: None,
             track_heads: Vec::new(),
@@ -901,12 +967,24 @@ impl App {
             audio_options,
             monitor_track,
             meters: Meters::default(),
+        };
+        if boot.audio && app.audio_loader.is_some() {
+            app.restart_audio_with(AudioOperation::Startup {
+                allow_rate_fallback: true,
+                missing_device,
+                used_default_rate: false,
+            });
         }
+        app
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
         // 上一帧的「拒绝提示」只保护它自己那一帧。
         self.hint_locked = false;
+        // 大 SFZ 在后台 worker 加载；这里只接收已经完成的拥有权，不做 I/O。
+        self.poll_audio_loader();
+        // 流错误回调只负责唤醒；停止、清音和设备恢复都在 UI/控制线程执行。
+        self.poll_stream_error();
         // 播放头归音频线程所有；UI 只读原子量，绝不再用 stable_dt 推进。
         if let Some(audio) = &self.audio {
             self.playing = audio.engine.is_playing();
@@ -1012,11 +1090,18 @@ impl App {
         };
         if id != self.monitor_track {
             // 切轨/换监听前把正在按住的实时音在旧轨上松掉，否则旧轨会挂音。
-            if let Some(old) = self.monitor_track
-                && let Some(live) = &self.live
-            {
+            // 这里不能依赖普通 FIFO：MIDI/CC 风暴塞满队列时，逐键 Note Off 会被丢弃。
+            // 引擎的按轨 128 键位图独立于事件队列，且只释放指定实时键。
+            if let Some(old) = self.monitor_track {
                 for key in &self.held_notes {
-                    live.note_off(Some(old), *key);
+                    let released = self
+                        .audio
+                        .as_ref()
+                        .is_some_and(|audio| audio.engine.release_live_note(old, *key));
+                    if !released && let Some(live) = &self.live {
+                        // 引擎已不存在时保留旧兜底；正常切轨必须走上面的可靠位图。
+                        live.note_off(Some(old), *key);
+                    }
                 }
             }
             // 保留 mouse_notes：鼠标仍按着时下一帧不能重新触发 Note On。
@@ -2107,6 +2192,16 @@ impl App {
             self.stop_recording();
             return;
         }
+        if self.audio.is_none() && self.audio_is_loading() {
+            self.audio_resume.playing = !self.audio_resume.playing;
+            self.playing = self.audio_resume.playing;
+            self.status_hint = if self.playing {
+                "将在后台加载完成后播放".to_owned()
+            } else {
+                "已取消加载后的播放".to_owned()
+            };
+            return;
+        }
         let Some(audio) = &self.audio else {
             trace::trace(format!(
                 "play: 被拒 · audio=None · error={:?}",
@@ -2132,12 +2227,24 @@ impl App {
             self.stop_recording();
             return;
         }
-        if let Some(audio) = &self.audio {
+        let stopped_at = if let Some(audio) = &self.audio {
             audio.engine.stop();
-        }
+            // stop() 会立即发布目标位置；UI 与引擎一起落到当前循环起点，
+            // 不先写一个可能被下一帧旧采样覆盖的临时 0。
+            audio.engine.position()
+        } else if self.audio_is_loading() {
+            let start = self.project().loop_bounds().0;
+            self.audio_resume = ResumeIntent {
+                playing: false,
+                position: start,
+            };
+            start
+        } else {
+            Tick::ZERO
+        };
         self.panic_live_notes();
         self.playing = false;
-        self.playhead = 0.0;
+        self.playhead = data::tick_to_bars(self.project(), stopped_at);
     }
 
     pub fn seek_bars(&mut self, bars: f32) {
@@ -2148,6 +2255,8 @@ impl App {
         let ticks = data::bars_to_ticks(self.project(), bars);
         if let Some(audio) = &self.audio {
             audio.engine.seek(ticks);
+        } else if self.audio_is_loading() {
+            self.audio_resume.position = ticks;
         }
         self.playhead = bars;
     }
@@ -2159,6 +2268,9 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.pause();
             audio.engine.seek_unwrapped(audio.snapshot().length);
+        } else if self.audio_is_loading() {
+            self.audio_resume.playing = false;
+            self.audio_resume.position = self.project().length;
         }
         self.playing = false;
         self.playhead = data::tick_to_bars(self.project(), self.project().length);
@@ -2288,11 +2400,14 @@ impl App {
         }
         let (track_id, position, clip_start_tick, bar_ticks) = {
             let Some(audio) = &self.audio else {
-                let reason = self
-                    .audio_error
-                    .clone()
-                    .map(|err| format!("无法录音：{err}"))
-                    .unwrap_or_else(|| "无法录音：音频未就绪".to_owned());
+                let reason = if self.audio_is_loading() {
+                    "音频与音源仍在后台加载，完成后才能录音".to_owned()
+                } else {
+                    self.audio_error
+                        .clone()
+                        .map(|err| format!("无法录音：{err}"))
+                        .unwrap_or_else(|| "无法录音：音频未就绪".to_owned())
+                };
                 trace::trace(format!("record: start 被拒（{reason}）"));
                 self.status_hint = reason;
                 return;
@@ -2673,34 +2788,73 @@ impl App {
         self.commit_gesture();
     }
 
-    /// 排队一次音频重建；真正执行在帧末的 [`App::flush_audio`]。
+    /// 排队一次音频重建；真正派发在帧末的 [`App::flush_audio`]。
+    /// 在途构建期间只保留最新 pending，不并行加载多份大 SFZ。
     fn request_audio_rebuild(&mut self) {
+        if self.audio_closing {
+            return;
+        }
         self.audio_pending_rebuild = true;
+        self.audio_stale = true;
+        if self.audio_pending_job.is_none() {
+            // 如果这次编辑发生在设备切换的在途阶段，最终构建仍要承担那次
+            // 设置操作的成功落盘/失败回退，不能把上下文降成普通 Rebuild。
+            let operation = self
+                .audio_in_flight
+                .as_ref()
+                .map(|job| job.operation.clone())
+                .unwrap_or(AudioOperation::Rebuild);
+            self.audio_next_generation += 1;
+            self.audio_pending_job = Some(AudioJob {
+                generation: self.audio_next_generation,
+                operation,
+            });
+        }
     }
 
-    /// 帧末统一重建。同一帧里改了几次结构，引擎只重装一次。
-    ///
-    /// 录音期间不能重建（会打断 transport），只记 `audio_stale`；
-    /// 停止录音的那一帧会重新排队，帧末补上。
+    /// 帧末统一派发。同一帧多次结构编辑只生成一个任务；录音期间继续守住
+    /// 旧行为，只记 `audio_stale`，停止后按最终快照构建。
     fn flush_audio(&mut self) {
-        if !std::mem::take(&mut self.audio_pending_rebuild) {
+        if self.audio_closing || !self.audio_pending_rebuild {
             return;
         }
         if self.recording {
             self.audio_stale = true;
             return;
         }
-        self.rebuild_engine();
-    }
-
-    /// 设置面板的「重启音频引擎」：立刻按当前设置重建一次。
-    pub fn restart_audio(&mut self) {
-        if !self.audio_enabled {
-            self.audio_pending_rebuild = false;
+        self.audio_pending_rebuild = false;
+        if self.audio_in_flight.is_some() {
             return;
         }
-        self.request_audio_rebuild();
+        if let Some(job) = self.audio_pending_job.take() {
+            self.dispatch_audio_build(job);
+        }
+    }
+
+    pub fn restart_audio(&mut self) {
+        self.restart_audio_with(AudioOperation::Rebuild);
+    }
+
+    fn restart_audio_with(&mut self, operation: AudioOperation) {
+        if !self.audio_enabled || self.audio_closing {
+            self.audio_pending_rebuild = false;
+            self.audio_pending_job = None;
+            return;
+        }
+        self.audio_next_generation += 1;
+        self.audio_pending_job = Some(AudioJob {
+            generation: self.audio_next_generation,
+            operation,
+        });
+        self.audio_pending_rebuild = true;
+        self.audio_stale = true;
         self.flush_audio();
+    }
+
+    pub fn audio_is_loading(&self) -> bool {
+        self.audio_pending_rebuild
+            || self.audio_pending_job.is_some()
+            || self.audio_in_flight.is_some()
     }
 
     pub fn undo(&mut self) {
@@ -2992,6 +3146,7 @@ impl App {
                 self.open_project(&path);
             }
             PendingAction::Quit => {
+                self.prepare_to_close();
                 // 真正关窗在 `ui()` 里发 Close，这里只放行下一次 close_requested。
                 self.allow_close = true;
                 self.close_now = true;
@@ -2999,13 +3154,33 @@ impl App {
         }
     }
 
+    fn prepare_to_close(&mut self) {
+        self.audio_closing = true;
+        if let Some(audio) = &self.audio {
+            audio.engine.pause();
+            audio.engine.stop();
+        }
+        self.playing = false;
+        self.audio_resume.playing = false;
+        self.audio_pending_rebuild = false;
+        self.audio_pending_job = None;
+        self.panic_live_notes();
+        // 主动断开 MIDI，既结束系统回调，也再发一次可靠的全局清音。
+        self.midi.disconnect();
+    }
+
     /// 关窗前拦一次：有未保存改动就先弹确认，用户确认后才真正退出。
     pub fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.allow_close {
+            self.prepare_to_close();
             return;
         }
         if !self.is_dirty() {
-            // 没改动就直接关，不必再弹一层。
+            // 没改动就直接关，不必再弹一层；输出和 MIDI 仍要显式收尾。
+            self.prepare_to_close();
             self.allow_close = true;
             return;
         }
@@ -3178,73 +3353,391 @@ impl App {
             .iter()
             .any(|track| !track.clips.is_empty());
         self.loop_on = self.project().is_looping();
-        // 换工程后引擎要立刻换掉：下面那行 seek 必须落在新引擎上。
-        self.restart_audio();
+        // 新工程不能继承旧工程的播放位置/续播状态。旧引擎交给后台退休，
+        // 新构建从停止的 tick 0 开始；不要对尚未安装的新引擎立即 seek。
         if let Some(audio) = &self.audio {
-            audio.engine.seek(Tick::ZERO);
+            audio.engine.stop();
         }
+        self.panic_live_notes();
+        if let Some(old) = self.audio.take()
+            && let Some(loader) = &self.audio_loader
+        {
+            loader.retire(old);
+        }
+        self.live = None;
+        self.midi.set_sender(None);
+        self.playing = false;
+        self.audio_resume = ResumeIntent::default();
+        self.restart_audio();
     }
 
-    /// 帧末重装引擎：结构性编辑后由 [`App::flush_audio`] 调用。
-    ///
-    /// 这里只做「抓当前播放状态 → 建新引擎 → 装回去」；
-    /// **该不该重建**由 `audio_controller::plan` 和 `flush_audio` 的录音守卫回答。
-    fn rebuild_engine(&mut self) {
-        // 测试台（audio_enabled = false）不碰设备：否则每个涉及换音源的测试
-        // 都会去开一次声卡、加载一遍采样。
+    /// 把一份拥有所有权的工程快照交给唯一后台 worker。旧引擎先停止/清音，
+    /// 再随请求交给 worker 销毁；UI 线程不执行 SFZ 加载、建流或等待释放。
+    fn dispatch_audio_build(&mut self, job: AudioJob) {
+        // 测试台不碰设备：只消费队列，保持既有纯内存交互测试。
         if !self.audio_enabled {
             self.audio_stale = false;
             self.audio = None;
             return;
         }
-        self.audio_stale = false;
-        let was_playing = self
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.engine.is_playing());
-        let position = self
-            .audio
-            .as_ref()
-            .map(|audio| audio.engine.position())
-            .unwrap_or(Tick::ZERO);
-        if let Some(audio) = &self.audio {
+        if self.audio_loader.is_none() {
+            let err = "音频后台加载线程不可用".to_owned();
+            self.audio_error = Some(err.clone());
+            self.status_hint = err;
+            self.playing = false;
+            return;
+        }
+
+        let old = self.audio.take();
+        if let Some(audio) = &old {
+            // 必须先于 stop 捕获；stop 会立即把公开位置改到循环起点。
+            self.audio_resume = ResumeIntent {
+                playing: audio.engine.is_playing(),
+                position: audio.engine.position(),
+            };
             audio.engine.stop();
         }
-        // 监听轨本来就存 ID，不用再绕 `audio.snapshot()` 的下标。
-        let monitor = self.selected_track_id();
-        let gains = self.instruments.engine_gains();
-        match AudioController::open(self.project(), &self.audio_options, &gains) {
-            Ok(audio) => {
-                audio.engine.set_loop_enabled(self.loop_on);
-                audio.engine.set_metronome(self.metro_on);
-                // 主输出 / 限幅 / 节拍器音量全部走 settings：这里手写过两行，
-                // 于是漏了节拍器——换音源之后它回到 50%。只留这一个入口。
-                self.settings.apply_to(&audio.engine);
-                audio.engine.set_monitor_track(monitor);
-                audio.engine.seek(position);
-                if was_playing {
-                    audio.engine.play();
-                }
-                self.live = Some(audio.engine.live_sender());
-                self.midi.set_sender(self.live.clone());
-                self.monitor_track = monitor;
-                trace::trace(format!(
-                    "rebuild: OK · monitor={monitor:?} · {:?}",
-                    audio.engine.track_statuses()
-                ));
-                self.audio = Some(audio);
-                self.audio_error = None;
+        self.panic_live_notes();
+        self.live = None;
+        self.midi.set_sender(None);
+        self.playing = false;
+        self.playhead = data::tick_to_bars(self.project(), self.audio_resume.position);
+        let plain_rebuild = matches!(&job.operation, AudioOperation::Rebuild);
+        let had_error = self.audio_error.is_some();
+        self.audio_error = None;
+        // 普通编辑/录音完成已经有更有用的业务提示；加载状态由状态栏尾部承担。
+        // 只有明确操作或从旧错误重试时才改写 status_hint。
+        if !plain_rebuild || had_error {
+            self.status_hint = Self::audio_loading_hint(&job.operation);
+        }
+
+        let request = BuildRequest {
+            generation: job.generation,
+            project: self.project().clone(),
+            options: self.audio_options.clone(),
+            gains: self.instruments.engine_gains(),
+            old,
+        };
+        let sent = self
+            .audio_loader
+            .as_ref()
+            .expect("上面已经检查 loader")
+            .build(request);
+        if let Err(err) = sent {
+            self.fail_audio_build(job, err);
+        } else {
+            self.audio_in_flight = Some(job);
+            trace::trace(format!(
+                "audio load: 派发 generation={} · {:?}",
+                self.audio_next_generation,
+                self.audio_in_flight.as_ref().map(|job| &job.operation)
+            ));
+        }
+    }
+
+    fn audio_loading_hint(operation: &AudioOperation) -> String {
+        match operation {
+            AudioOperation::Startup { .. } => "正在后台加载音频与音源…".to_owned(),
+            AudioOperation::Rebuild => "正在后台同步音频与音源…".to_owned(),
+            AudioOperation::ManualRestart => "正在后台重启音频引擎…".to_owned(),
+            AudioOperation::Instrument {
+                name, track_name, ..
+            } => format!("正在后台加载「{name}」→ {track_name}…"),
+            AudioOperation::Output { device, .. } => {
+                format!("正在后台切换到输出「{}」…", device.name)
             }
+            AudioOperation::Buffer { .. } => "正在后台切换音频缓冲…".to_owned(),
+            AudioOperation::SampleRate { .. } => "正在后台切换采样率…".to_owned(),
+            AudioOperation::Restore { restored, .. } => format!("正在恢复{restored}…"),
+            AudioOperation::Recovery { .. } => "正在后台恢复输出设备…".to_owned(),
+        }
+    }
+
+    fn retire_audio_result(&self, result: Result<AudioController, motiflow_audio::EngineError>) {
+        if let Ok(audio) = result
+            && let Some(loader) = &self.audio_loader
+        {
+            loader.retire(audio);
+        }
+    }
+
+    /// 后台完成后由 UI 线程接收。若有更新 pending，当前结果直接退休并立即派发
+    /// 最新快照；旧成功/失败都不能覆盖新一代的工程和设置。
+    fn poll_audio_loader(&mut self) {
+        if self.audio_closing {
+            return;
+        }
+        let received = self.audio_loader.as_ref().map(|loader| loader.try_recv());
+        let Some(received) = received else {
+            return;
+        };
+        let result = match received {
+            Ok(Some(result)) => result,
+            Ok(None) => return,
             Err(err) => {
-                trace::trace(format!("rebuild: ERR · {err}"));
-                self.audio = None;
-                self.live = None;
-                self.midi.set_sender(None);
-                self.audio_error = Some(err.to_string());
-                self.status_hint = format!("音频重建失败：{err}");
+                if let Some(job) = self.audio_in_flight.take() {
+                    self.fail_audio_build(job, err);
+                }
+                return;
+            }
+        };
+        let Some(job) = self.audio_in_flight.clone() else {
+            self.retire_audio_result(result.result);
+            return;
+        };
+        if job.generation != result.generation {
+            self.retire_audio_result(result.result);
+            return;
+        }
+        if self.audio_pending_job.is_some() {
+            self.audio_in_flight = None;
+            self.retire_audio_result(result.result);
+            self.audio_pending_rebuild = true;
+            self.flush_audio();
+            return;
+        }
+
+        self.audio_in_flight = None;
+        match result.result {
+            Ok(audio) => self.install_audio(job, audio),
+            Err(err) => self.fail_audio_build(job, err.to_string()),
+        }
+    }
+
+    /// 只安装最新一代成功结果。所有应用级设置仍由 SettingsController 一次下发。
+    fn install_audio(&mut self, job: AudioJob, audio: AudioController) {
+        let resume = self.audio_resume;
+        let monitor = self.selected_track_id();
+        let repaint = Arc::clone(&self.repaint);
+        audio.engine.set_stream_error_wakeup(move || repaint());
+        audio.engine.set_loop_enabled(self.loop_on);
+        audio.engine.set_metronome(self.metro_on);
+        self.settings.apply_to(&audio.engine);
+        audio.engine.set_monitor_track(monitor);
+        audio.engine.seek(resume.position);
+        if resume.playing {
+            audio.engine.play();
+        }
+        self.live = Some(audio.engine.live_sender());
+        self.midi.set_sender(self.live.clone());
+        self.monitor_track = monitor;
+        trace::trace(format!(
+            "audio load: 完成 generation={} · monitor={monitor:?} · {:?}",
+            job.generation,
+            audio.engine.track_statuses()
+        ));
+        self.audio = Some(audio);
+        self.audio_error = None;
+        self.audio_stale = false;
+        self.playing = resume.playing;
+        self.playhead = data::tick_to_bars(self.project(), resume.position);
+
+        match job.operation {
+            AudioOperation::Startup {
+                missing_device,
+                used_default_rate,
+                ..
+            } => {
+                self.status_hint = self.audio_ready_hint(missing_device, used_default_rate);
+            }
+            AudioOperation::Rebuild => {
+                let loading = Self::audio_loading_hint(&AudioOperation::Rebuild);
+                if self.status_hint == loading {
+                    self.status_hint = "音频与音源后台加载完成".to_owned();
+                }
+            }
+            AudioOperation::ManualRestart => {
+                self.status_hint = "音频引擎已重启".to_owned();
+            }
+            AudioOperation::Instrument {
+                name,
+                track,
+                track_name,
+            } => {
+                let source = self.audio.as_ref().and_then(|audio| {
+                    audio
+                        .engine
+                        .track_statuses()
+                        .iter()
+                        .find(|status| status.id == track)
+                        .map(|status| status.source.clone())
+                });
+                self.status_hint = match source {
+                    Some(SourceStatus::Sfizz { regions }) => {
+                        format!("「{name}」→ {track_name}（{regions} regions）")
+                    }
+                    Some(SourceStatus::Offline { error }) => {
+                        format!("「{name}」加载失败：{error}")
+                    }
+                    Some(SourceStatus::Unloaded) => {
+                        format!("{track_name}：未加载音源（不发声）")
+                    }
+                    None => format!("「{name}」→ {track_name}"),
+                };
+            }
+            AudioOperation::Output { device, .. } => {
+                self.save_settings();
+                self.status_hint = format!("输出设备：{}", device.name);
+            }
+            AudioOperation::Buffer { size, .. } => {
+                self.save_settings();
+                self.status_hint = match size {
+                    Some(frames) => format!("缓冲：{frames} 帧"),
+                    None => "缓冲：设备默认".to_owned(),
+                };
+            }
+            AudioOperation::SampleRate { rate, .. } => {
+                self.save_settings();
+                self.status_hint = match rate {
+                    Some(rate) => format!("采样率：{} kHz", rate as f32 / 1000.0),
+                    None => "采样率：设备默认".to_owned(),
+                };
+            }
+            AudioOperation::Restore { failure, restored } => {
+                self.save_settings();
+                self.status_hint = format!("{failure}；已恢复{restored}");
+            }
+            AudioOperation::Recovery {
+                failure,
+                device,
+                kind,
+            } => {
+                self.save_settings();
+                self.status_hint = match kind {
+                    OutputRecovery::Original => {
+                        format!("{failure}；已恢复原输出，播放保持停止")
+                    }
+                    OutputRecovery::Fallback => format!(
+                        "{failure}；已切换到可用输出「{}」，播放保持停止",
+                        device.name
+                    ),
+                };
             }
         }
-        self.playing = was_playing && self.audio.is_some();
+    }
+
+    fn audio_ready_hint(&self, missing_device: Option<String>, used_default_rate: bool) -> String {
+        let offline: Vec<String> = self
+            .audio
+            .as_ref()
+            .into_iter()
+            .flat_map(|audio| audio.engine.track_statuses())
+            .filter_map(|status| match &status.source {
+                SourceStatus::Offline { error } => Some(format!("{}: {error}", status.name)),
+                _ => None,
+            })
+            .collect();
+        let mut hint = if offline.is_empty() {
+            "接 MIDI / 点虚拟键盘演奏 · 电脑键盘开关在左下角 · 空白处拖动画音符".to_owned()
+        } else {
+            format!("音色离线：{}", offline.join("；"))
+        };
+        let unloaded = self
+            .project()
+            .tracks
+            .iter()
+            .filter(|track| !track.instrument.is_loaded())
+            .count();
+        if unloaded > 0 {
+            hint = if self.instruments.is_empty() {
+                format!(
+                    "{unloaded} 轨没有音源 · 文件 → 导入音源…（找不到 warm_pad：{}）",
+                    crate::demo::default_pad_sfz_path().display()
+                )
+            } else {
+                format!("{unloaded} 轨没有音源 · 在浏览器里双击一个已导入音色挂上")
+            };
+        }
+        if let Some(name) = missing_device {
+            hint = format!("{hint} · 找不到上次的输出设备「{name}」，已用系统默认");
+        }
+        if used_default_rate {
+            hint = format!("{hint} · 上次选的采样率打不开，已退回设备默认");
+        }
+        hint
+    }
+
+    fn fail_audio_build(&mut self, job: AudioJob, err: String) {
+        trace::trace(format!(
+            "audio load: 失败 generation={} · {err}",
+            job.generation
+        ));
+        self.audio = None;
+        self.live = None;
+        self.midi.set_sender(None);
+        self.playing = false;
+        self.audio_stale = true;
+        self.audio_resume.playing = false;
+
+        match job.operation {
+            AudioOperation::Startup {
+                allow_rate_fallback,
+                missing_device,
+                ..
+            } if allow_rate_fallback && self.audio_options.sample_rate.is_some() => {
+                self.audio_options.sample_rate = None;
+                self.settings.set_sample_rate(None);
+                self.save_settings();
+                self.audio_error = None;
+                self.restart_audio_with(AudioOperation::Startup {
+                    allow_rate_fallback: false,
+                    missing_device,
+                    used_default_rate: true,
+                });
+            }
+            AudioOperation::Output {
+                device,
+                previous_device,
+                previous_index,
+            } => {
+                self.settings.set_device(previous_device);
+                self.audio_options.device_index = previous_index;
+                let failure = format!("切到「{}」失败：{err}", device.name);
+                self.restart_audio_with(AudioOperation::Restore {
+                    failure,
+                    restored: "原设备".to_owned(),
+                });
+            }
+            AudioOperation::Buffer { previous, .. } => {
+                self.settings.set_buffer_size(previous);
+                self.audio_options.buffer_size = previous;
+                self.restart_audio_with(AudioOperation::Restore {
+                    failure: format!("切缓冲失败：{err}"),
+                    restored: "原缓冲配置".to_owned(),
+                });
+            }
+            AudioOperation::SampleRate { previous, .. } => {
+                self.settings.set_sample_rate(previous);
+                self.audio_options.sample_rate = previous;
+                self.restart_audio_with(AudioOperation::Restore {
+                    failure: format!("切采样率失败：{err}"),
+                    restored: "原采样率".to_owned(),
+                });
+            }
+            operation => {
+                let hint = match &operation {
+                    AudioOperation::Startup { .. } => {
+                        format!("音频后台启动失败：{err}")
+                    }
+                    AudioOperation::Rebuild => format!("音频后台重建失败：{err}"),
+                    AudioOperation::ManualRestart => format!("音频重启失败：{err}"),
+                    AudioOperation::Instrument { name, .. } => {
+                        format!("「{name}」已写入工程，但后台加载失败：{err}")
+                    }
+                    AudioOperation::Restore { failure, restored } => {
+                        format!("{failure}；恢复{restored}失败：{err}")
+                    }
+                    AudioOperation::Recovery { failure, .. } => {
+                        format!("{failure}；自动恢复失败：{err}。请在设置中选择其他输出")
+                    }
+                    AudioOperation::Output { .. }
+                    | AudioOperation::Buffer { .. }
+                    | AudioOperation::SampleRate { .. } => unreachable!("上面已经处理回退"),
+                };
+                self.audio_error = Some(err);
+                self.status_hint = hint;
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 音色库
@@ -3440,31 +3933,16 @@ impl App {
                 let _ = self.settings.save();
             }
         }
-        // `assign_instrument` 已经把重建排进队列；这里立刻出队，
-        // 因为下面要读引擎回报的 regions / 离线原因写状态栏。
-        self.flush_audio();
-        let source = self.audio.as_ref().and_then(|audio| {
-            audio
-                .engine
-                .track_statuses()
-                .iter()
-                .find(|status| status.id == track_id)
-                .map(|status| status.source.clone())
+        // 完成后的 regions / 离线原因由对应 generation 的安装路径回报；
+        // 这里只派发后台任务，绝不在 UI 线程等待 sfizz_load_file。
+        self.restart_audio_with(AudioOperation::Instrument {
+            name: name.to_owned(),
+            track: track_id,
+            track_name: track_name.clone(),
         });
         trace::trace(format!(
-            "instrument: {name} → #{index} {track_name} · source={source:?}"
+            "instrument: {name} → #{index} {track_name} · 后台加载"
         ));
-        self.status_hint = match source {
-            Some(SourceStatus::Sfizz { regions }) => {
-                format!("「{name}」→ {track_name}（{regions} regions）")
-            }
-            Some(SourceStatus::Offline { error }) => format!("「{name}」加载失败：{error}"),
-            Some(SourceStatus::Unloaded) => format!("{track_name}：未加载音源（不发声）"),
-            _ => match &self.audio_error {
-                Some(err) => format!("「{name}」已写入工程，但音频没起来：{err}"),
-                None => format!("「{name}」→ {track_name}"),
-            },
-        };
     }
 
     pub fn toggle_track_mute(&mut self, index: usize) {
@@ -4093,6 +4571,9 @@ impl App {
     }
 
     pub fn audio_status_text(&self) -> String {
+        if self.audio_is_loading() {
+            return "后台加载中".to_owned();
+        }
         match &self.audio {
             Some(audio) => format!(
                 "{} kHz / {} ch",
@@ -4106,11 +4587,81 @@ impl App {
     // ---------------------------------------------------------------- 设置
 
     /// 重新枚举输出设备。设备插拔后设置面板能看到最新列表。
-    pub fn refresh_output_devices(&mut self) {
+    pub fn refresh_output_devices(&mut self) -> bool {
         match Engine::output_devices() {
-            Ok(devices) => self.out_devices = devices,
-            Err(err) => self.status_hint = format!("枚举输出设备失败：{err}"),
+            Ok(devices) => {
+                self.out_devices = devices;
+                true
+            }
+            Err(err) => {
+                self.status_hint = format!("枚举输出设备失败：{err}");
+                false
+            }
         }
+    }
+
+    fn poll_stream_error(&mut self) {
+        let fault = self.audio.as_ref().and_then(|audio| {
+            audio
+                .engine
+                .take_stream_error()
+                .map(|error| (audio.engine.device_name().to_owned(), error))
+        });
+        if let Some((device, error)) = fault {
+            self.handle_stream_error(&device, &error);
+        }
+    }
+
+    /// 运行时输出流失败：先停止和清音，再按设备名恢复原输出；原设备已消失才
+    /// 回退到系统默认/第一可用输出。恢复后不自动继续播放，避免声音突然换到
+    /// 另一个设备上。真正的设备重建只在 UI/控制线程做，绝不在 CPAL 错误回调里做。
+    fn handle_stream_error(&mut self, failed_device: &str, error: &str) {
+        let failure = format!("输出设备「{failed_device}」的音频流中断：{error}");
+        if let Some(audio) = &self.audio {
+            audio.engine.pause();
+        }
+        self.playing = false;
+        self.panic_live_notes();
+        if self.recording {
+            // 保住已经收到的音符并结束录音事务；重建请求由下面的恢复统一消费。
+            self.stop_recording();
+        }
+
+        if !self.audio_enabled {
+            self.audio_pending_rebuild = false;
+            self.audio_error = Some(failure.clone());
+            self.status_hint = failure;
+            return;
+        }
+        if !self.refresh_output_devices() {
+            let detail = self.status_hint.clone();
+            self.audio = None;
+            self.live = None;
+            self.midi.set_sender(None);
+            self.audio_pending_rebuild = false;
+            self.audio_error = Some(format!("{failure}；{detail}"));
+            self.status_hint = format!("{failure}；{detail}。请重新连接输出后重启音频");
+            return;
+        }
+        let recovery = output_recovery(&self.out_devices, failed_device)
+            .map(|(device, kind)| (device.clone(), kind));
+        let Some((device, kind)) = recovery else {
+            self.audio = None;
+            self.live = None;
+            self.midi.set_sender(None);
+            self.audio_pending_rebuild = false;
+            self.audio_error = Some(failure.clone());
+            self.status_hint = format!("{failure}；没有可用输出，请重新连接后在设置中重启音频");
+            return;
+        };
+
+        self.audio_options.device_index = Some(device.index);
+        self.settings.set_device(Some(device.name.clone()));
+        self.restart_audio_with(AudioOperation::Recovery {
+            failure,
+            device,
+            kind,
+        });
     }
 
     /// 主输出推子。拖动时每帧都会调，下发原子量很便宜；落盘由调用方在松手时做。
@@ -4161,21 +4712,11 @@ impl App {
         let previous_index = self.audio_options.device_index;
         self.settings.set_device(Some(device.name.clone()));
         self.audio_options.device_index = Some(device.index);
-        self.restart_audio();
-        if let Some(err) = self.audio_error.clone() {
-            self.settings.set_device(previous_device);
-            self.audio_options.device_index = previous_index;
-            // 只还原字段不够：失败的那次重建已经把旧引擎卸掉了。
-            self.restart_audio();
-            self.status_hint = if self.audio_error.is_some() {
-                format!("切到「{}」失败：{err}；原设备也没能恢复", device.name)
-            } else {
-                format!("切到「{}」失败：{err}；已恢复原设备", device.name)
-            };
-            return;
-        }
-        self.save_settings();
-        self.status_hint = format!("输出设备：{}", device.name);
+        self.restart_audio_with(AudioOperation::Output {
+            device: device.clone(),
+            previous_device,
+            previous_index,
+        });
     }
 
     /// 切缓冲。`None` = 设备默认。
@@ -4186,23 +4727,7 @@ impl App {
         let previous = self.settings.buffer_size();
         self.settings.set_buffer_size(size);
         self.audio_options.buffer_size = size;
-        self.restart_audio();
-        if let Some(err) = self.audio_error.clone() {
-            self.settings.set_buffer_size(previous);
-            self.audio_options.buffer_size = previous;
-            self.restart_audio();
-            self.status_hint = if self.audio_error.is_some() {
-                format!("切缓冲失败：{err}；原配置也没能恢复")
-            } else {
-                format!("切缓冲失败：{err}；已恢复原配置")
-            };
-            return;
-        }
-        self.save_settings();
-        self.status_hint = match size {
-            Some(frames) => format!("缓冲：{frames} 帧"),
-            None => "缓冲：设备默认".to_owned(),
-        };
+        self.restart_audio_with(AudioOperation::Buffer { size, previous });
     }
 
     /// 切采样率。失败（`UnsupportedConfig` 之类）**回退到上一个能用的值**。
@@ -4215,22 +4740,7 @@ impl App {
         let previous = self.settings.sample_rate();
         self.settings.set_sample_rate(rate);
         self.audio_options.sample_rate = rate;
-        self.restart_audio();
-        if self.audio_enabled
-            && let Some(err) = self.audio_error.clone()
-        {
-            self.settings.set_sample_rate(previous);
-            self.audio_options.sample_rate = previous;
-            // 回退之后要把老配置重新打开，否则引擎就停在「没起来」的状态里。
-            self.restart_audio();
-            self.status_hint = format!("切采样率失败，已回到上一个：{err}");
-            return;
-        }
-        self.save_settings();
-        self.status_hint = match rate {
-            Some(rate) => format!("采样率：{} kHz", rate as f32 / 1000.0),
-            None => "采样率：设备默认".to_owned(),
-        };
+        self.restart_audio_with(AudioOperation::SampleRate { rate, previous });
     }
 
     /// 节拍器音量（0..=1）。和应用级设置一样：不进撤销层。
@@ -5596,5 +6106,139 @@ mod tests {
             meters.tracks.iter().map(|m| m.level).collect::<Vec<_>>(),
             vec![0.1, 0.2, 0.3]
         );
+    }
+
+    fn output(index: usize, name: &str, is_default: bool) -> OutputDeviceInfo {
+        OutputDeviceInfo {
+            index,
+            name: name.to_owned(),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn stream_recovery_restores_the_original_or_falls_back_to_a_real_device() {
+        let devices = vec![output(0, "Speakers", true), output(1, "HDMI", false)];
+        let (device, kind) = output_recovery(&devices, "HDMI").expect("原设备还在");
+        assert_eq!(device.name, "HDMI");
+        assert_eq!(kind, OutputRecovery::Original);
+
+        let (device, kind) = output_recovery(&devices, "Unplugged USB").expect("回退默认输出");
+        assert_eq!(device.name, "Speakers");
+        assert_eq!(kind, OutputRecovery::Fallback);
+
+        let without_default = vec![output(4, "Only USB", false)];
+        let (device, kind) = output_recovery(&without_default, "Missing").expect("唯一输出");
+        assert_eq!(device.index, 4);
+        assert_eq!(kind, OutputRecovery::Fallback);
+        assert!(output_recovery(&[], "Missing").is_none());
+    }
+
+    #[test]
+    fn confirmed_quit_releases_live_notes_before_closing() {
+        let mut app = App::for_test(egui::Context::default());
+        app.playing = true;
+        app.held_notes.insert(60);
+        app.pc_notes.insert(60);
+        app.midi_notes.insert(60);
+        app.audio_pending_rebuild = true;
+        app.audio_pending_job = Some(AudioJob {
+            generation: 1,
+            operation: AudioOperation::Rebuild,
+        });
+
+        app.perform_action(PendingAction::Quit);
+
+        assert!(app.allow_close && app.close_now);
+        assert!(app.audio_closing);
+        assert!(!app.playing);
+        assert!(!app.audio_pending_rebuild, "退出前不能再把引擎重建起来");
+        assert!(app.audio_pending_job.is_none(), "退出必须丢弃待建快照");
+        app.audio_enabled = true;
+        app.restart_audio();
+        assert!(
+            !app.audio_pending_rebuild,
+            "closing 后 restart 也不能重新派发"
+        );
+        assert!(app.held_notes.is_empty());
+        assert!(app.pc_notes.is_empty());
+        assert!(app.midi_notes.is_empty());
+    }
+
+    #[test]
+    fn audio_builds_keep_only_the_latest_pending_operation() {
+        let mut app = App::for_test(egui::Context::default());
+        app.audio_next_generation = 7;
+        app.audio_in_flight = Some(AudioJob {
+            generation: 7,
+            operation: AudioOperation::Buffer {
+                size: Some(128),
+                previous: Some(64),
+            },
+        });
+
+        app.request_audio_rebuild();
+        let generation = app
+            .audio_pending_job
+            .as_ref()
+            .map(|job| job.generation)
+            .expect("在途时应留下一个 pending");
+        app.request_audio_rebuild();
+        app.request_audio_rebuild();
+
+        let pending = app.audio_pending_job.as_ref().expect("最新 pending");
+        assert_eq!(pending.generation, generation, "连续编辑应合并，不堆积任务");
+        assert_eq!(generation, 8);
+        assert!(
+            matches!(&pending.operation, AudioOperation::Buffer { .. }),
+            "最终任务仍需承担在途设备操作的成功/失败处理"
+        );
+        assert_eq!(app.audio_next_generation, 8);
+    }
+
+    #[test]
+    fn loading_transport_intent_obeys_seek_stop_and_play() {
+        let mut app = App::for_test(egui::Context::default());
+        app.audio_pending_rebuild = true;
+        app.audio_pending_job = Some(AudioJob {
+            generation: 1,
+            operation: AudioOperation::Rebuild,
+        });
+        app.audio_resume.playing = true;
+
+        app.seek_bars(2.0);
+        assert_eq!(
+            app.audio_resume.position,
+            data::bars_to_ticks(app.project(), 2.0),
+            "加载期 seek 不能被旧的恢复位置覆盖"
+        );
+        app.stop();
+        assert!(!app.audio_resume.playing);
+        assert_eq!(app.audio_resume.position, app.project().loop_bounds().0);
+        assert!(!app.playing);
+
+        app.toggle_play();
+        assert!(app.audio_resume.playing, "用户明确按播放后，完成时才应恢复");
+        assert!(app.status_hint.contains("加载完成后播放"));
+    }
+
+    #[test]
+    fn stream_error_is_explicit_and_releases_input_state_without_hardware() {
+        let mut app = App::for_test(egui::Context::default());
+        app.playing = true;
+        app.held_notes.insert(60);
+        app.pc_notes.insert(60);
+        app.midi_notes.insert(60);
+
+        app.handle_stream_error("HDMI", "设备已断开");
+
+        assert!(!app.playing);
+        assert!(app.held_notes.is_empty());
+        assert!(app.pc_notes.is_empty());
+        assert!(app.midi_notes.is_empty());
+        let error = app.audio_error.as_deref().unwrap_or_default();
+        assert!(error.contains("HDMI") && error.contains("设备已断开"));
+        assert!(app.status_hint.contains("音频流中断"));
+        assert!(!app.audio_pending_rebuild, "测试台不能借机碰声卡");
     }
 }

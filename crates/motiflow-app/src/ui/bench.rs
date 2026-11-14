@@ -1141,6 +1141,20 @@ mod tests {
         );
     }
 
+    /// 真机异步用例的显式泵：测试台没有 eframe 自动重绘，必须主动接收 worker 结果。
+    fn wait_for_audio(app: &mut App) {
+        let started = std::time::Instant::now();
+        while app.audio_is_loading() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "等待后台音频构建超时：{}",
+                app.status_hint
+            );
+            app.poll_audio_loader();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// E5 真机项：切到不存在的设备后，不只是还原设置字段，还要重新打开原输出。
     #[test]
     #[ignore = "会打开真实声卡；E5 设备回退手动验收"]
@@ -1154,6 +1168,7 @@ mod tests {
                 audio: true,
             },
         );
+        wait_for_audio(&mut app);
         let Some(previous) = app
             .audio
             .as_ref()
@@ -1168,6 +1183,7 @@ mod tests {
             name: "E5 不存在的输出设备".to_owned(),
             is_default: false,
         });
+        wait_for_audio(&mut app);
 
         assert_eq!(
             app.audio.as_ref().map(|audio| audio.engine.device_name()),
@@ -1176,6 +1192,86 @@ mod tests {
         );
         assert!(app.audio_error.is_none(), "恢复成功后不能留着错误状态");
         assert!(app.status_hint.contains("已恢复原设备"));
+    }
+
+    /// E5 真机项：注入应用层流错误，验证真实输出能重新打开，而且不会自动续播。
+    #[test]
+    #[ignore = "会重开真实声卡；E5 流错误恢复手动验收"]
+    fn stream_error_reopens_the_same_output_without_auto_resuming() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let mut app = App::create(
+            ctx,
+            crate::ui::Boot {
+                disk: false,
+                audio: true,
+            },
+        );
+        wait_for_audio(&mut app);
+        let Some(previous) = app
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.device_name().to_owned())
+        else {
+            eprintln!("跳过：本机没有可用输出设备");
+            return;
+        };
+
+        app.audio.as_ref().expect("原输出").engine.play();
+        app.playing = true;
+        app.held_notes.insert(60);
+        app.handle_stream_error(&previous, "E5 注入：输出流中断");
+        wait_for_audio(&mut app);
+
+        let audio = app.audio.as_ref().expect("原输出应重新打开");
+        assert_eq!(audio.engine.device_name(), previous);
+        assert!(!audio.engine.is_playing(), "恢复后不能突然续播");
+        assert!(!app.playing);
+        assert!(app.held_notes.is_empty());
+        assert!(app.audio_error.is_none(), "恢复成功后不能留着错误状态");
+        assert!(app.status_hint.contains("已恢复原输出"));
+    }
+
+    /// 大 SFZ 的控制权必须在加载完成前返回；安装后再从原位置恢复播放。
+    #[test]
+    #[ignore = "会打开真实声卡并加载 Headroom 大采样库"]
+    fn large_sfz_build_is_async_and_resumes_after_install() {
+        let sfz = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/pianos/headroom/Headroom Piano (NoFX).sfz");
+        if !sfz.is_file() {
+            eprintln!("跳过：找不到 {}", sfz.display());
+            return;
+        }
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let mut app = App::create(
+            ctx,
+            crate::ui::Boot {
+                disk: false,
+                audio: true,
+            },
+        );
+        wait_for_audio(&mut app);
+        if app.audio.is_none() {
+            eprintln!("跳过：本机没有可用输出设备");
+            return;
+        }
+        app.toggle_play();
+
+        app.load_patch(&sfz);
+
+        assert!(app.audio.is_none(), "旧引擎应已停止并交给 worker");
+        assert!(
+            app.audio_in_flight.is_some(),
+            "load_patch 返回时大 SFZ 必须仍在后台构建，而不是同步完成"
+        );
+        assert!(app.audio_resume.playing, "完成后应恢复之前的播放意图");
+        assert!(app.status_hint.contains("后台加载"));
+        wait_for_audio(&mut app);
+        assert!(app.audio.is_some(), "大 SFZ 构建完成后必须安装新引擎");
+        assert!(app.playing, "安装后应恢复播放");
+        assert!(app.audio_error.is_none(), "加载成功后不能留下错误");
+        app.stop();
     }
 
     /// 设置面板整个画得出来（采样率 chip / 节拍器推子 / MIDI 设备行都在里面）。

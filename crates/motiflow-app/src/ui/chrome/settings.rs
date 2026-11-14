@@ -13,7 +13,7 @@ use std::path::Path;
 use crate::storage;
 use crate::ui::theme::*;
 use crate::ui::widgets;
-use crate::ui::{App, data};
+use crate::ui::{App, AudioOperation, data};
 
 const WIDTH: f32 = 452.0;
 const PAD: f32 = 14.0;
@@ -324,6 +324,9 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                         None => "设备默认".to_owned(),
                     }
                 ),
+                None if app.audio_is_loading() => {
+                    "正在后台加载音源并重建引擎；界面可以继续操作".to_owned()
+                }
                 None => "音频引擎没打开".to_owned(),
             };
             text_elided(
@@ -376,11 +379,7 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 0.0,
             );
             if resp.clicked() {
-                app.restart_audio();
-                app.status_hint = match &app.audio_error {
-                    Some(err) => format!("音频重启失败：{err}"),
-                    None => "音频引擎已重启".to_owned(),
-                };
+                app.restart_audio_with(AudioOperation::ManualRestart);
             }
             y += BTN_H + SEP;
 

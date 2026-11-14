@@ -17,6 +17,8 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
     let led = pos2(rect.left() + 13.5, cy);
     let status_text = if app.recording {
         "录音中"
+    } else if app.audio.is_none() && app.audio_is_loading() {
+        "加载中"
     } else if app.playing {
         "播放中"
     } else {
@@ -24,6 +26,8 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
     };
     let status_color = if app.recording {
         REC
+    } else if app.audio.is_none() && app.audio_is_loading() {
+        YELLOW
     } else if app.playing {
         ACCENT
     } else {
@@ -72,7 +76,9 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
         .map(|audio| format!("v={}", audio.engine.active_voices()))
         .unwrap_or_else(|| "v=0".to_owned());
     // 尾部状态：音频没起来 / 录音期间改了工程导致音频落后（真实状态，不写死版本号）。
-    let (tail_text, tail_color) = if app.audio.is_none() {
+    let (tail_text, tail_color) = if app.audio_is_loading() {
+        ("音频加载中", YELLOW)
+    } else if app.audio.is_none() {
         ("NO AUDIO", REC)
     } else if app.audio_stale {
         ("音频待同步", YELLOW)
