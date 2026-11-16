@@ -1,5 +1,6 @@
 //! 片段的纯编辑。
 
+use motiflow_core::performance::split_at;
 use motiflow_core::project::{Clip, ClipId, ClipRef, Note, Project, TrackId};
 use motiflow_core::time::Tick;
 
@@ -46,29 +47,21 @@ pub fn add_clip(
     Ok((at, changes))
 }
 
-/// 用一份新音符替换片段内容（录音收尾：预览块原地变成成品块）。
+/// 用一份新音符替换片段内容（只换音符，演奏事件原样保留）。
 ///
-/// 只换音符和长度，ID / 起点 / 名字都不动——撤销之后引用还能指回同一块。
-/// 长度由录音内容决定，所以这里不拿它跟旧值比。
+/// ID / 起点 / 名字 / CC 都不动——撤销之后引用还能指回同一块。
+/// 录音收尾需要连 CC 一起换，走 `edit::performance::set_clip_content`。
 pub fn replace_notes(
     p: &mut Project,
     at: ClipRef,
     notes: Vec<Note>,
     length: Tick,
 ) -> Result<ChangeSet, EditError> {
-    let Some(clip) = p.clip_mut(at) else {
-        return Err(EditError::ClipMissing(at));
-    };
-    clip.notes = notes;
-    clip.length = length;
-    Ok(ChangeSet {
-        notes: vec![NoteChange {
-            clip: at.clip,
-            // 整块内容换掉，录音前选中的音符下标已经不可信。
-            selection_invalidated: true,
-        }],
-        ..Default::default()
-    })
+    let performance = p
+        .clip(at)
+        .map(|clip| clip.performance.clone())
+        .ok_or(EditError::ClipMissing(at))?;
+    super::performance::set_clip_content(p, at, notes, performance, length)
 }
 
 /// 删掉一块片段。轨道还在、片段没了——只删片段，不碰轨道。
@@ -197,12 +190,14 @@ pub fn split_clip(
     }
     let cut_rel = cut - clip.start;
     let (left_notes, right_notes) = split_notes(&clip.notes, cut_rel);
+    let (left_performance, right_performance) = split_at(&clip.performance, cut_rel);
     let right = Clip {
         id: right_id,
         name: clip.name.clone(),
         start: cut,
         length: clip.end() - cut,
         notes: right_notes,
+        performance: right_performance,
     };
 
     let track = p.track_mut(at.track).expect("上面刚查过轨道存在");
@@ -210,6 +205,7 @@ pub fn split_clip(
         let clip = &mut track.clips[index];
         clip.length = cut_rel;
         clip.notes = left_notes;
+        clip.performance = left_performance;
     }
     track.clips.insert(index + 1, right);
 

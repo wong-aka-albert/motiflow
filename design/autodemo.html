@@ -17,7 +17,9 @@
   --menubar-h:33px;--toolbar-h:45px;--activity-w:45px;--sidebar-w:188px;--inspector-w:212px;
   --ruler-h:25px;--header-w:184px;--status-h:23px;--keyboard-h:72px;
   --side-w:232px;--bar-w:88px;
-  --ce-h:284px;
+  /* 284 = 原来的卷帘高度；+59 是默认那条力度车道（栏头 23 + 车道 36），
+     这样打开车道之后卷帘可视高度和以前一致，既有 fixture 的 scrollTop 仍然成立。 */
+  --ce-h:343px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%;overflow:hidden}
@@ -266,6 +268,84 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
   background:rgba(0,0,0,.38)}
 .ce-note .g:hover{background:rgba(255,255,255,.45)}
 .ce-note.draft{background:var(--accent);opacity:.85}
+/* 选中的音：白描边。和「多选调力度 / 量化 / 复制」共用同一份选区 */
+.ce-note.sel{outline:1.5px solid #f4f5f8;outline-offset:-1px;filter:brightness(1.14)}
+.ce-marquee{position:absolute;border:1px solid var(--accent);background:rgba(240,138,62,.12);
+  pointer-events:none;z-index:7}
+/* 顶部力度滑杆：有选区才出现，多选时一起改（当前版本已实现） */
+.ce-vel{display:none;align-items:center;gap:5px;flex:none;color:var(--text-faint);font-size:9.5px}
+.ce-vel.on{display:flex}
+.ce-vel input[type=range]{width:58px}
+.ce-vel .num{min-width:20px;text-align:right;color:var(--text-dim);
+  font-variant-numeric:tabular-nums}
+
+/* ===== 卷帘下方表情车道（M5 方案 X2/X3 的设计预览） ===== */
+.ce-lanes{flex:none;display:flex;flex-direction:column;background:var(--bg-1);
+  border-top:1px solid var(--border-hi);position:relative}
+/* 车道和卷帘共用同一个播放头：编排区那个指针进到片段里时，这里也有一条 */
+.lane-playhead{position:absolute;top:23px;bottom:0;width:1px;background:var(--accent);
+  opacity:.9;pointer-events:none;display:none;z-index:3}
+.lane-bar{height:23px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;
+  border-bottom:1px solid var(--border);background:var(--bg-1);overflow:hidden}
+.lane-bar .lb-title{font-size:8.5px;letter-spacing:.7px;text-transform:uppercase;
+  color:var(--text-faint);margin-right:2px;flex:none}
+.lane-chip{height:17px;padding:0 7px;border-radius:9px;font-size:9.5px;flex:none;
+  color:var(--text-faint);border:1px solid var(--border);background:transparent;
+  display:flex;align-items:center;gap:4px;cursor:pointer;transition:all .15s}
+.lane-chip:hover{border-color:var(--border-hi);color:var(--text-dim)}
+.lane-chip.on{background:var(--accent-soft);border-color:rgba(240,138,62,.45);color:var(--accent)}
+.lane-chip .dot{width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.6}
+.lane-bar .lb-note{margin-left:auto;font-size:8.5px;color:var(--cyan);opacity:.75;flex:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lane-row{display:flex;height:36px;flex:none;border-bottom:1px solid var(--border);
+  position:relative}
+/* 车道高度抓手：只在悬停时露出来，但一直可拖 */
+.lane-grip{position:absolute;left:0;width:42px;bottom:0;height:6px;cursor:ns-resize;z-index:6}
+.lane-grip::after{content:"";position:absolute;left:50%;top:2px;width:26px;height:2px;
+  margin-left:-13px;border-radius:1px;background:var(--border-hi);opacity:.55}
+.lane-grip:hover::after{background:var(--accent);opacity:1}
+/* CC 事件点：可点选、可拖、双击改数值 */
+.lane-dot{position:absolute;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;
+  background:#0d0e10;border:1.5px solid currentColor;cursor:grab;z-index:2}
+.lane-dot::after{content:"";position:absolute;inset:-4px;border-radius:50%}
+.lane-dot:hover{transform:scale(1.25)}
+.lane-dot.sel{background:#f4f5f8;border-color:#f4f5f8;box-shadow:0 0 0 1px rgba(0,0,0,.6)}
+.lane-input{position:fixed;z-index:600;width:58px;height:20px;font:inherit;font-size:10px;
+  color:var(--text);background:var(--bg-0);border:1px solid var(--accent);
+  border-radius:4px;padding:0 4px;outline:none}
+
+/* ===== Track 音量自动化（X4 预览）：挂在轨道行下面，不塞进片段 ===== */
+.auto-row{height:34px;background:var(--bg-0)}
+.auto-row .row-head{font-size:9px;color:var(--text-faint);gap:5px}
+.auto-lane{width:calc(var(--bar-w)*8);flex:none;position:relative;cursor:crosshair;
+  background:rgba(0,0,0,.18);border-top:1px solid rgba(255,255,255,.04)}
+.auto-lane svg{position:absolute;left:0;top:0;pointer-events:none}
+.auto-empty{position:absolute;left:8px;top:50%;transform:translateY(-50%);
+  font-size:8.5px;color:var(--text-faint);pointer-events:none}
+.auto-dot{position:absolute;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;
+  background:#0d0e10;border:1.5px solid var(--accent);cursor:grab;z-index:2}
+.auto-dot:hover{transform:scale(1.25)}
+.track-head .mini.on{color:var(--accent);background:var(--accent-soft)}
+.lane-row:last-child{border-bottom:none}
+.lane-head{width:42px;flex:none;display:flex;flex-direction:column;justify-content:center;
+  gap:1px;padding:0 4px;border-right:1px solid var(--border-hi);background:var(--bg-1);
+  font-size:8.5px;line-height:1.15;color:var(--text-faint);overflow:hidden}
+.lane-head .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lane-head .vv{font-variant-numeric:tabular-nums;color:var(--text-dim);font-size:9px}
+.lane-canvas{flex:1;position:relative;overflow:hidden;background:rgba(0,0,0,.18);
+  cursor:crosshair}
+.lane-inner{position:absolute;top:0;bottom:0;left:0;will-change:transform}
+.lane-inner svg{display:block}
+.lane-canvas .vbar{position:absolute;bottom:3px;width:3px;border-radius:1px;
+  background:var(--clip-color);cursor:ns-resize;box-shadow:inset 0 0 0 1px rgba(0,0,0,.25)}
+.lane-canvas .vbar:hover{filter:brightness(1.3)}
+.lane-canvas .vbar.sel{background:#f4f5f8}
+.lane-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  font-size:8.5px;color:var(--text-faint);pointer-events:none}
+
+.statusbar .item.warn{color:var(--yellow)}
+.statusbar .item.ok{color:var(--green)}
+.statusbar .item.err{color:var(--red)}
 
 .keyboard{height:var(--keyboard-h);flex:none;display:flex;background:var(--bg-1);
   border-top:1px solid var(--border-hi)}
@@ -509,6 +589,24 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
 }
 .keycap.mouse{font-family:-apple-system,"Segoe UI",sans-serif;font-size:11.5px;letter-spacing:.5px}
 
+/* 拖动轨迹：从按下点连到当前点，配一个实时数值牌。
+   光有 mousemove 事件、光标不跟着走，看起来就只是「比划一下」。 */
+.drag-trail{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;
+  z-index:8800;opacity:0;transition:opacity .12s}
+.drag-trail.on{opacity:1}
+.drag-trail line{stroke:var(--accent);stroke-width:1;stroke-dasharray:4 4;
+  stroke-linecap:round;opacity:.85}
+.drag-trail #drag-origin{fill:none;stroke:var(--accent);stroke-width:1.5;opacity:.9}
+.drag-tag{position:fixed;left:0;top:0;z-index:8900;pointer-events:none;opacity:0;
+  transition:opacity .1s;padding:5px 10px;border-radius:7px;
+  background:rgba(18,19,23,.94);border:1px solid var(--accent);color:var(--accent);
+  font:600 11.5px/1.2 ui-monospace,Consolas,"SF Mono",monospace;
+  white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.55)}
+.drag-tag.show{opacity:1}
+.demo-grabbed{outline:2px solid var(--accent);outline-offset:1px;
+  box-shadow:0 0 10px rgba(240,138,62,.55);z-index:5}
+.lane-grip.demo-grabbed{background:rgba(240,138,62,.22)}
+
 /* 高亮 */
 .hl{position:relative;z-index:60;border-radius:5px;animation:hlpulse 1.7s ease-in-out infinite}
 @keyframes hlpulse{
@@ -566,10 +664,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
     <button class="tbtn" id="btn-rew"><svg class="ico"><use href="#i-start"/></svg></button>
     <button class="tbtn" id="btn-play"><svg class="ico"><use href="#i-play"/></svg></button>
     <button class="tbtn" id="btn-stop"><svg class="ico"><use href="#i-stop"/></svg></button>
-    <button class="tbtn rec"><svg class="ico"><use href="#i-rec"/></svg></button>
+    <button class="tbtn rec" id="btn-rec"><svg class="ico"><use href="#i-rec"/></svg></button>
     <button class="tbtn"><svg class="ico"><use href="#i-end"/></svg></button>
-    <button class="tbtn on"><svg class="ico"><use href="#i-loop"/></svg></button>
-    <button class="tbtn"><svg class="ico"><use href="#i-metro"/></svg></button>
+    <button class="tbtn on" id="btn-loop"><svg class="ico"><use href="#i-loop"/></svg></button>
+    <button class="tbtn" id="btn-metro"><svg class="ico"><use href="#i-metro"/></svg></button>
   </div>
   <div class="vsep"></div>
   <div class="field pos"><span class="label">位置</span><span class="value num">1.1.000</span></div>
@@ -583,8 +681,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
   </div>
   <div class="vsep"></div>
   <div class="tgroup">
-    <button class="tbtn on"><svg class="ico"><use href="#i-magnet"/></svg></button>
-    <div class="field" style="padding:0 8px"><span class="value num" style="font-size:10.5px">1/4</span></div>
+    <button class="tbtn on" id="btn-snap"><svg class="ico"><use href="#i-magnet"/></svg></button>
+    <div class="field" id="el-snap" style="padding:0 8px;cursor:pointer" title="切换吸附网格：1/16 → 1/8 → 1/4；已有音符按 Q 量化"><span class="value num" style="font-size:10.5px">1/16</span></div>
   </div>
   <div class="spacer"></div>
   <div class="zoom">
@@ -647,6 +745,11 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
       <span class="ce-title" id="ce-title">片段</span>
       <span class="ce-meta" id="ce-meta"></span>
       <span class="spacer"></span>
+      <div class="ce-vel" id="ce-vel" title="选中音符的力度：多选时一起改">
+        <span>力度</span>
+        <input type="range" id="ce-vel-range" min="1" max="127" value="100">
+        <span class="num" id="ce-vel-v">100</span>
+      </div>
       <div class="ce-zoom" title="横向缩放：每拍多宽">
         <svg class="ico"><use href="#i-zh"/></svg>
         <input type="range" id="ce-zx" min="18" max="110" value="46">
@@ -663,6 +766,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
       <div class="ce-keys" id="ce-keys"></div>
       <div class="ce-grid" id="ce-grid"></div>
     </div>
+    <!-- 表情车道：和卷帘共用时间缩放与横向滚动，放在 body 外面才不会跟着纵向滚 -->
+    <div class="ce-lanes" id="ce-lanes"></div>
   </div>
   </div>
 
@@ -685,7 +790,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
     <div class="side-head">
       <span class="t">操作演示</span>
       <span style="display:flex;align-items:center;gap:6px">
-        <span class="stepnum" id="stepnum">0 / 27</span>
+        <span class="stepnum" id="stepnum">0 / 45</span>
         <button id="collapse-demo" title="收起演示面板"
           style="color:var(--text-faint);font-size:12px;line-height:1;padding:2px 4px">×</button>
       </span>
@@ -728,8 +833,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
   <div class="item"><span class="led" id="status-led"></span><b id="status-text">就绪</b></div>
   <div class="item" id="status-hint">按「下一步」开始演示</div>
   <div class="spacer"></div>
-  <div class="item num">48 kHz / 24 bit</div>
-  <div class="item num">1.1.000</div>
+  <div class="item num" id="audio-state">48 kHz / 24 bit</div>
+  <div class="item num" id="status-pos">1.1.000</div>
   <div class="item num" id="build" style="color:var(--accent);font-weight:700">BUILD …</div>
 </footer>
 
@@ -744,6 +849,12 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
   </svg>
 </div>
 <div class="keycap" id="keycap"></div>
+<svg class="drag-trail" id="drag-trail" aria-hidden="true">
+  <line id="drag-v" x1="0" y1="0" x2="0" y2="0"/>
+  <line id="drag-h" x1="0" y1="0" x2="0" y2="0"/>
+  <circle id="drag-origin" cx="0" cy="0" r="3.5"/>
+</svg>
+<div class="drag-tag" id="drag-tag"></div>
 
 <script>
 /* ============================================================
@@ -773,6 +884,54 @@ let ceDrag = null;         /* 卷帘里正在进行的拖动 {mode:'move'|'len',
 let ceJustAdded = -1;      /* 刚写进去的音符下标，用来播一次 pop 动画 */
 let playToken = 0;        // 用于中断动画
 let draining = false;     // 调度循环/演示是否在跑
+
+/* ------------------------------------------------------------
+   吸附：磁铁只管「开不开」，网格档位只管「多粗」
+   ------------------------------------------------------------
+   E4 把这两件事拆开了：点磁铁不换档位，点档位不改开关。
+   显式量化（Q）和录音后量化仍然按档位走，和磁铁无关。
+   ------------------------------------------------------------ */
+const SNAP_STEPS = [0.25, 0.5, 1];          /* 1/16 → 1/8 → 1/4（拍），和工具栏的循环顺序一致 */
+let snapOn = true;
+let snapBeats = 0.25;      /* 和 app 默认一致：1/16 */
+const snapLabel = b => b === 1 ? '1/4' : b === 0.5 ? '1/8' : '1/16';
+const editGrid = () => snapOn ? snapBeats : 0.0625;
+const snapTo = (beat, grid) => Math.round(beat / grid) * grid;
+
+/* ---- 走带：播放头位置（拍），循环开关 ---- */
+let playheadBeat = 0;
+let loopOn = false;
+
+/* ---- 卷帘：选区、框选、表情车道、剪贴板、撤销栈 ---- */
+let ceSel = new Set();
+let ceMarquee = null;
+let lanePaint = null;
+let recordQuantize = true;
+let recording = false, recordStart = 0, recordNotes = [];
+let clipboardNotes = null;
+let histStack = [], redoStack = [];
+
+const LANE_DEFS = [
+  { k:'velocity', name:'力度',      short:'力度', def:100, color:'var(--accent)' },
+  { k:'cc64',     name:'延音 CC64', short:'延音', def:0,   color:'var(--blue)'   },
+  { k:'cc1',      name:'调制 CC1',  short:'调制', def:0,   color:'var(--green)'  },
+  { k:'cc11',     name:'表情 CC11', short:'CC11', def:127, color:'var(--purple)' },
+  { k:'bend',     name:'弯音',      short:'弯音', def:0,   color:'var(--pink)'   },
+];
+let ceLanes = ['velocity'];
+const laneDef = k => LANE_DEFS.find(l => l.k === k);
+
+/* 车道高度：每条独立，默认 36。拖动车道底部的抓手改。 */
+const LANE_DEF_H = 36;
+let laneHeights = {};
+const laneH = k => laneHeights[k] ?? LANE_DEF_H;
+
+/* CC 事件的选区：存对象引用，排序/重建之后仍然指得准 */
+let ceEventSel = new Set();
+
+/* Track 音量自动化（X4 预览）：打开的车道 + 正在拖的断点 */
+let autoOpen = [];
+let autoDrag = null;
 
 const COLORS = ['var(--accent)','var(--blue)','var(--purple)','var(--green)','var(--pink)'];
 const INSTR_DEFS = [
@@ -833,6 +992,58 @@ function renderFields(){
     f.querySelector('.value').textContent = val ?? '—';
   };
   set('el-bpm', S.bpm); set('el-ts', S.ts); set('el-key', S.key);
+}
+
+/* 工具栏上的吸附/循环/录音状态，和状态栏的播放位置。
+   这些都是「一眼就能看见」的东西，任何一次重渲染都要和真实状态对齐 ——
+   否则跳步过来会看见上一步的档位。 */
+function renderSnapLoop(){
+  $('btn-snap').classList.toggle('on', snapOn);
+  $('el-snap').querySelector('.value').textContent = snapLabel(snapBeats);
+  $('btn-loop').classList.toggle('on', loopOn);
+  $('btn-rec').classList.toggle('on', recording);
+}
+
+function playheadText(){
+  const bar = Math.floor(playheadBeat / 4) + 1;
+  const beat = Math.floor(playheadBeat % 4) + 1;
+  const tick = Math.round((playheadBeat % 1) * 960);
+  return `${bar}.${beat}.${String(tick).padStart(3, '0')}`;
+}
+
+function updatePlayheadUI(){
+  $('playhead').style.left = `${playheadBeat / 4 * barW()}px`;
+  document.querySelector('.field.pos .value').textContent = playheadText();
+  $('status-pos').textContent = playheadText();
+  updateLanePlayhead();
+}
+
+/* 车道里的播放头：只在播放头落进当前片段时画 */
+function updateLanePlayhead(){
+  const el = document.getElementById('lane-playhead');
+  const c = curClip();
+  if(!el || !c || !$('clip-editor').classList.contains('open')){
+    if(el) el.style.display = 'none';
+    return;
+  }
+  const rel = playheadBeat - c.bar * 4;
+  const left = 42 + rel * ceBeatW() - ($('ce-body').scrollLeft || 0);
+  if(rel < 0 || rel > c.len * 4 || left < 42){ el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.style.left = `${left}px`;
+}
+
+function setPlayhead(beat, snap){
+  const grid = snap ? editGrid() : 0;
+  playheadBeat = Math.max(0, Math.min(BARS * 4, grid ? snapTo(beat, grid) : beat));
+  updatePlayheadUI();
+}
+
+/* 状态栏的音频状态：加载中 / 就绪 / 流中断。E5 的异步构建就是在这里说话的。 */
+function audioState(text, kind){
+  const el = $('audio-state');
+  el.textContent = text;
+  el.className = 'item num' + (kind ? ' ' + kind : '');
 }
 
 /* 全量重建 DOM 时，如果给每个元素都挂 animation，每次重渲染整个区域都会闪一下。
@@ -963,7 +1174,7 @@ function wireSectionName(inp){
 
 /* 在结构轨上按下开始划线 */
 $('section-lane').addEventListener('mousedown', e => {
-  if(draining) return;
+  if(draining && e.isTrusted) return;
   if(e.target.closest('.section-block')) return;
   const rect = e.currentTarget.getBoundingClientRect();
   const bar = Math.max(0, Math.min(BARS-1, Math.floor((e.clientX - rect.left) / barW())));
@@ -1040,6 +1251,7 @@ function renderTracks(){
   /* 1) 删掉已经不存在的行 */
   [...box.children].forEach(el => {
     if(el.dataset.track && !ids.includes(el.dataset.track)) el.remove();
+    if(el.dataset.auto && !ids.includes(el.dataset.auto)) el.remove();
   });
 
   /* 2) 逐行复用（只更新，不重建） */
@@ -1052,14 +1264,124 @@ function renderTracks(){
       row.innerHTML = `<div class="track-head"></div><div class="lane"></div>`;
     }
     if(newTracks.has(tr.id)) row.classList.add('is-new');
-    const at = box.children[ti];
+    /* 自动化行是额外兄弟节点，不能再用 children[ti] 定位轨道行 */
+    const trackRows = [...box.querySelectorAll(':scope > .track-row')];
+    const at = trackRows[ti];
     if(at !== row) box.insertBefore(row, at || null);
 
     paintHead(row.firstElementChild, tr, ti);
     paintLane(row.lastElementChild, tr, ti, newClips);
+    paintAutoRow(row, tr);
   });
 
   paintClipDraft();
+}
+
+/* 点在自动化车道上：换算成 (小节, 音量)，音量按 5% 量化 */
+function autoPointAt(e, lane){
+  const tr = S.tracks.find(t => t.id === lane.dataset.track);
+  const r = lane.getBoundingClientRect();
+  const h = 30;
+  const bar = Math.max(0, Math.min(BARS, snapTo((e.clientX - r.left) / barW(), 0.25)));
+  const y = Math.max(0, Math.min(h, e.clientY - r.top));
+  const v = Math.max(0, Math.min(100, Math.round(((h - 3 - y) / (h - 6) * 100) / 10) * 10));
+  return { tr, bar, v };
+}
+
+function addAutoPoint(e, lane){
+  const { tr, bar, v } = autoPointAt(e, lane);
+  if(!tr) return;
+  const guard = gestureGuard();          /* 先记现场，再压历史：Esc 才退得回去 */
+  pushHist('加自动化点');
+  if(!tr.automation) tr.automation = [];
+  const near = tr.automation.findIndex(p => Math.abs(p.bar - bar) < 0.25);
+  if(near >= 0) tr.automation[near].v = v;
+  else tr.automation.push({ bar, v });
+  tr.automation.sort((a, b) => a.bar - b.bar);
+  paintAutoLane(lane, tr);
+  const point = tr.automation.find(p => Math.abs(p.bar - bar) < 0.25);
+  autoDrag = { ...guard, tr, point, startX:e.clientX, startY:e.clientY, bar0:bar, lane };
+  document.body.style.cursor = 'grabbing';
+  $('status-hint').textContent = `音量自动化 · 第 ${bar + 1} 小节 · ${v}%`;
+  e.preventDefault();
+}
+
+function startAutoDrag(e, dot){
+  const lane = dot.closest('.auto-lane');
+  const tr = S.tracks.find(t => t.id === lane.dataset.track);
+  const point = tr && tr.automation && tr.automation[+dot.dataset.idx];
+  if(!tr || !point) return;
+  const guard = gestureGuard();          /* 点没拖动而被 Esc 取消时，要能退回原位 */
+  pushHist('移自动化点');
+  autoDrag = { ...guard, tr, point, startX:e.clientX, startY:e.clientY, bar0:point.bar, lane };
+  document.body.style.cursor = 'grabbing';
+  e.preventDefault();
+}
+
+function extendAutoDrag(e){
+  const d = autoDrag;
+  if(!d) return;
+  const bar = Math.max(0, Math.min(BARS,
+    snapTo(d.bar0 + (e.clientX - d.startX) / barW(), 0.25)));
+  const r = d.lane.getBoundingClientRect();
+  const h = 30;
+  const y = Math.max(0, Math.min(h, e.clientY - r.top));
+  const v = Math.max(0, Math.min(100, Math.round(((h - 3 - y) / (h - 6) * 100) / 10) * 10));
+  d.point.bar = bar;
+  d.point.v = v;
+  d.tr.automation.sort((a, b) => a.bar - b.bar);
+  paintAutoLane(d.lane, d.tr);
+  $('status-hint').textContent = `音量自动化 · 第 ${bar + 1} 小节 · ${v}%`;
+}
+
+function finishAutoDrag(){
+  if(!autoDrag) return;
+  const { tr, lane } = autoDrag;
+  autoDrag = null;
+  document.body.style.cursor = '';
+  paintAutoLane(lane, tr);
+  $('status-hint').textContent = '音量自动化已更新（Ctrl+Z 可撤销）';
+}
+
+/* Track 音量自动化：打开的车道挂在轨道行后面。
+   数据属于 Track（project 绝对小节），不进 Clip 的 perf。 */
+function paintAutoRow(row, tr){
+  let auto = document.querySelector(`.row.auto-row[data-auto="${CSS.escape(tr.id)}"]`);
+  if(!autoOpen.includes(tr.id)){
+    if(auto) auto.remove();
+    return;
+  }
+  if(!auto){
+    auto = document.createElement('div');
+    auto.className = 'row auto-row';
+    auto.dataset.auto = tr.id;
+    auto.innerHTML = `<div class="row-head"><span class="tag">自动</span>音量</div>` +
+                     `<div class="auto-lane" data-track="${tr.id}"></div>`;
+  }
+  if(auto.previousElementSibling !== row) row.after(auto);
+  paintAutoLane(auto.querySelector('.auto-lane'), tr);
+}
+
+function paintAutoLane(lane, tr){
+  const bw = barW(), h = 30, w = BARS * bw;
+  const pts = (tr.automation || []).slice().sort((a, b) => a.bar - b.bar);
+  const x = p => p.bar * bw;
+  const y = p => h - 3 - (p.v / 100) * (h - 6);
+  lane.style.height = `${h}px`;
+  lane.innerHTML = pts.length
+    ? `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+         <path d="M0,${y(pts[0]).toFixed(1)} L${pts.map(p => `${x(p).toFixed(1)},${y(p).toFixed(1)}`).join(' L')} L${w},${y(pts[pts.length - 1]).toFixed(1)}"
+               fill="none" stroke="var(--accent)" stroke-width="1.5"/>
+       </svg>`
+    : `<div class="auto-empty">点一下加断点（M5 方案 X4 预览）</div>`;
+  pts.forEach((p, i) => {
+    const dot = document.createElement('div');
+    dot.className = 'auto-dot';
+    dot.dataset.idx = String(i);
+    dot.style.left = `${x(p)}px`;
+    dot.style.top = `${y(p)}px`;
+    lane.appendChild(dot);
+  });
 }
 
 function paintHead(head, tr, ti){
@@ -1076,6 +1398,8 @@ function paintHead(head, tr, ti){
           ? `<input class="track-name-input" data-ti="${ti}" value="${tr.name}">`
           : `<span class="tname" data-ti="${ti}">${tr.name}</span>`}
         <button class="mini m">M</button><button class="mini s">S</button>
+        <button class="mini a${autoOpen.includes(tr.id) ? ' on' : ''}"
+                title="音量自动化（M5 方案 X4 预览）">A</button>
       </div>
       <div class="instr">${tr.instr}</div>
       <div class="vol"><i style="width:${tr.vol}%;background:${tr.color}"></i></div>
@@ -1121,7 +1445,23 @@ function paintLane(lane, tr, ti, newClips){
    而委托只有一份，和 DOM 的生死完全解耦。
    ------------------------------------------------------------ */
 $('tracks').addEventListener('mousedown', e => {
-  if(draining) return;
+  if(draining && e.isTrusted) return;
+  const autoBtn = e.target.closest('.mini.a');
+  if(autoBtn){
+    const trackId = autoBtn.closest('.track-row').dataset.track;
+    autoOpen = autoOpen.includes(trackId)
+      ? autoOpen.filter(x => x !== trackId)
+      : [...autoOpen, trackId];
+    renderTracks();
+    $('status-hint').textContent = autoOpen.includes(trackId)
+      ? '显示音量自动化（M5 方案 X4 预览）'
+      : '隐藏音量自动化';
+    return;
+  }
+  const autoDot = e.target.closest('.auto-dot');
+  if(autoDot){ startAutoDrag(e, autoDot); return; }
+  const autoLane = e.target.closest('.auto-lane');
+  if(autoLane){ addAutoPoint(e, autoLane); return; }
   /* 轨道头：选中 */
   const head = e.target.closest('.track-head');
   if(head && !e.target.closest('.mini') && !e.target.closest('.track-name-input')){
@@ -1164,6 +1504,18 @@ $('tracks').addEventListener('mousedown', e => {
 });
 
 $('tracks').addEventListener('dblclick', e => {
+  const lane = e.target.closest('.auto-lane');
+  if(lane){
+    const { tr, bar } = autoPointAt(e, lane);
+    const idx = tr ? tr.automation.findIndex(p => Math.abs(p.bar - bar) < 0.25) : -1;
+    if(idx >= 0){
+      pushHist('删自动化点');
+      tr.automation.splice(idx, 1);
+      paintAutoLane(lane, tr);
+      $('status-hint').textContent = '已删除自动化点（Ctrl+Z 可撤销）';
+    }
+    return;
+  }
   const name = e.target.closest('.tname');
   if(name){
     const ti = +name.dataset.ti;
@@ -1320,25 +1672,47 @@ function nowSec(){
   return (AC && AC.state === 'running') ? AC.currentTime : performance.now() / 1000;
 }
 
-function stopSong(){
-  songPlaying = false;
-  if(songRaf){ cancelAnimationFrame(songRaf); songRaf = 0; }
+function stopVoices(){
   /* 已经排进队列的音要立刻掐掉，否则跳到下一步之后上一步的声音还在飘 */
   liveVoices.forEach(v => { try{ v.stop(); }catch(e){} });
   liveVoices = [];
-  const pb = $('btn-play'); if(pb) pb.classList.remove('on');
-  const ph = $('playhead'); if(ph) ph.style.left = '0px';
+}
+
+/* 停止 = 回到循环起点（没有循环就是 0）。
+   位置在这里一次写死，UI 不再自己写一个 0 等着被下一帧的旧采样覆盖。 */
+function stopSong(){
+  songPlaying = false;
+  if(songRaf){ cancelAnimationFrame(songRaf); songRaf = 0; }
+  stopVoices();
+  $('btn-play')?.classList.remove('on');
+  setPlayhead(0, false);
+  renderSnapLoop();
+}
+
+/* 暂停 = 停在原地。和「停止」是两条命令、两个结果。 */
+function pauseSong(){
+  if(!songPlaying) return;
+  songPlaying = false;
+  if(songRaf){ cancelAnimationFrame(songRaf); songRaf = 0; }
+  stopVoices();
+  $('btn-play')?.classList.remove('on');
+  renderSnapLoop();
+  $('status-hint').textContent = `暂停在 ${playheadText()}（空格继续）`;
 }
 
 /* 返回这次要播多少秒，方便调用方知道该等多久 */
-function playSong(){
-  stopSong();
+function startPlayback(fromBeat){
+  stopVoices();
+  if(songRaf){ cancelAnimationFrame(songRaf); songRaf = 0; }
   const ev = collectEvents();
   if(!ev.length){ $('status-hint').textContent = '还没有音符可以播'; return 0; }
 
   songSpb = 60 / (S.bpm || 100);
   const lastBeat = Math.max(...ev.map(e => e.t + e.d));
   const beats = Math.max(4, Math.ceil(lastBeat / 4) * 4);   /* 播到最后一个音所在的整小节 */
+  const from = Math.max(0, Math.min(beats, fromBeat));
+  songFrom = from;
+  songTo = beats;
 
   const ctx = ensureAC();
   const silent = !ctx || ctx.state !== 'running';
@@ -1346,36 +1720,171 @@ function playSong(){
 
   if(!silent){
     ev.forEach(e => {
-      if(e.t >= beats) return;
-      scheduleVoice(ctx, songT0 + e.t * songSpb, e.d * songSpb, e.p, 0.05);
+      const noteEnd = e.t + e.d;
+      if(noteEnd <= from || e.t >= beats) return;
+      /* 从中间开始播：只补这一拍之后的部分，别把整句从头再排一遍 */
+      const start = Math.max(e.t, from);
+      scheduleVoice(ctx, songT0 + (start - from) * songSpb,
+                    Math.max(0.05, noteEnd - start) * songSpb, e.p, 0.05);
     });
   }
-  songEnd = songT0 + beats * songSpb;
+  songEnd = songT0 + (beats - from) * songSpb;
   songPlaying = true;
   $('btn-play').classList.add('on');
   leadTick();
-  return beats * songSpb;
+  return (beats - from) * songSpb;
 }
+
+/* 兼容旧调用：从当前位置开始播 */
+function playSong(){ return startPlayback(playheadBeat); }
 
 function leadTick(){
   if(!songPlaying) return;
   const t = nowSec();
   if(t >= songEnd){
+    if(loopOn){ startPlayback(0); return; }        /* 整首循环：从头再来一轮 */
     stopSong();
     $('status-hint').textContent = '播放结束';
     return;
   }
-  const beat = Math.max(0, (t - songT0) / songSpb);
-  const ph = $('playhead');
-  if(ph) ph.style.left = `${beat / 4 * barW()}px`;
-  $('status-hint').textContent =
-    `播放中 ${Math.floor(beat/4)+1}.${Math.floor(beat%4)+1}.000`;
+  const beat = songFrom + Math.max(0, (t - songT0) / songSpb);
+  playheadBeat = Math.min(songTo, beat);
+  updatePlayheadUI();
+  $('status-hint').textContent = `播放中 ${playheadText()}`;
   songRaf = requestAnimationFrame(leadTick);
 }
 
-$('btn-play').addEventListener('click', () => { if(songPlaying) stopSong(); else playSong(); });
+$('btn-play').addEventListener('click', () => {
+  ensureAC();
+  if(songPlaying) pauseSong(); else startPlayback(playheadBeat);
+});
 $('btn-stop').addEventListener('click', stopSong);
 $('btn-rew').addEventListener('click', stopSong);
+
+/* ------------------------------------------------------------
+   录音：R 开始，空格停止。录进来的音先记成「拍」，
+   停止时按录音后量化开关对齐到吸附档位。
+   ------------------------------------------------------------ */
+function toggleRecord(){ if(recording) stopRecording(); else startRecording(); }
+
+function startRecording(){
+  const tr = S.tracks.find(t => t.id === selected);
+  if(!tr){ $('status-hint').textContent = '先选中一条轨道再录音'; return false; }
+  if(recording) return false;
+  recording = true;
+  recordStart = playheadBeat;
+  recordNotes = [];
+  renderSnapLoop();
+  startPlayback(playheadBeat);
+  $('status-hint').textContent = `录音中 · ${tr.name}（空格停止）`;
+  return true;
+}
+
+function recordPitch(p){
+  if(!recording) return;
+  recordNotes.push({ b: Math.max(0, playheadBeat - recordStart), p, d: 0.5, v: 100 });
+  flashKey(p);
+  beep(p, 0.16);
+  $('status-hint').textContent =
+    `录音中 · 收到 ${pitchName(p)}（${recordNotes.length} 个音）`;
+}
+
+function stopRecording(){
+  if(!recording) return false;
+  recording = false;
+  const tr = S.tracks.find(t => t.id === selected);
+  stopSong();
+  renderSnapLoop();
+  if(!tr || !recordNotes.length){
+    $('status-hint').textContent = '录音结束：没有收到音符';
+    return false;
+  }
+  const startBar = Math.floor(recordStart / 4);
+  const grid = recordQuantize ? snapBeats : 0.0625;
+  /* 先量化，再按量化后的终止位置决定片段长度：
+     反过来的话，一个 0.05 拍的余量会凭空多出整整一小节 */
+  const notes = recordNotes.map(n => {
+    const b = snapTo(recordStart - startBar * 4 + n.b, grid);
+    const d = Math.max(grid, snapTo(n.d, grid));
+    return { b, d, p: n.p, v: n.v };
+  });
+  const lastEnd = Math.max(...notes.map(n => n.b + n.d));
+  const bars = Math.max(1, Math.ceil(lastEnd / 4));
+  const beats = bars * 4;
+  notes.forEach(n => { n.b = Math.max(0, Math.min(beats - n.d, n.b)); });
+  const clash = tr.clips.some(c => c.bar < startBar + bars && c.bar + c.len > startBar);
+  if(clash){
+    $('status-hint').textContent = `录音落点与已有片段重叠（第 ${startBar + 1} 小节），未写入`;
+    return false;
+  }
+  pushHist('录音');
+  tr.clips.push({ bar: startBar, len: bars, name: '', notes });
+  tr.clips.sort((a, b) => a.bar - b.bar);
+  renderTracks();
+  $('status-hint').textContent =
+    `录音完成：${notes.length} 个音符 · 已量化到 ${snapLabel(grid)}（Ctrl+Z 可撤销）`;
+  return true;
+}
+
+/* ------------------------------------------------------------
+   工具栏：吸附、网格、循环、录音；标尺定位；保存
+   ------------------------------------------------------------ */
+$('btn-snap').addEventListener('click', () => {
+  snapOn = !snapOn;
+  renderSnapLoop();
+  $('status-hint').textContent = snapOn
+    ? `吸附开启：拖动按 ${snapLabel(snapBeats)} 对齐`
+    : '吸附关闭：拖动保留精确位置（Q 量化仍然可用）';
+});
+
+$('el-snap').addEventListener('click', () => {
+  const i = SNAP_STEPS.indexOf(snapBeats);
+  snapBeats = SNAP_STEPS[(i + 1) % SNAP_STEPS.length];
+  renderSnapLoop();
+  $('status-hint').textContent = `吸附网格：${snapLabel(snapBeats)}（磁铁开关不变）`;
+});
+
+$('btn-loop').addEventListener('click', () => {
+  loopOn = !loopOn;
+  renderSnapLoop();
+  $('status-hint').textContent = loopOn ? '循环开启：整首循环' : '循环关闭';
+});
+
+$('btn-rec').addEventListener('click', toggleRecord);
+
+$('ruler').addEventListener('mousedown', e => {
+  const r = $('ruler').getBoundingClientRect();
+  const beat = Math.max(0, Math.min(BARS, (e.clientX - r.left) / barW())) * 4;
+  setPlayhead(beat, true);
+  $('status-hint').textContent = `定位到 ${playheadText()}`;
+});
+
+function saveProject(){
+  $('status-hint').textContent = '已保存 · motiflow-demo.motiflow（Ctrl+S）';
+  $('status-hint').classList.add('ok');
+  setTimeout(() => $('status-hint').classList.remove('ok'), 1400);
+}
+
+/* 后台构建音源：状态栏黄字，UI 照样能点 —— E5 的异步加载 */
+async function simulateAudioBuild(label, ms = 1200){
+  audioState('音频加载中…', 'warn');
+  $('status-hint').textContent = `后台加载音源：${label}（UI 不阻塞，可继续编辑）`;
+  await sleep(ms);
+  audioState('48 kHz / 24 bit', '');
+  $('status-hint').textContent = `已安装：${label} · 后台构建完成`;
+}
+
+/* 输出流中断 → 按名字恢复设备；恢复后保持停止，不自动续播 */
+async function simulateStreamRecovery(){
+  audioState('输出流中断', 'err');
+  $('status-hint').textContent = '输出流中断：停止播放并清音';
+  await sleep(650);
+  audioState('正在恢复…', 'warn');
+  $('status-hint').textContent = '正在按名字恢复原设备：虚拟/板载声卡 扬声器';
+  await sleep(900);
+  audioState('已恢复 · 保持停止', 'ok');
+  $('status-hint').textContent = '已恢复 48 kHz / 128 frames，未自动续播';
+}
 
 function curClip(){
   if(!clipEdit) return null;
@@ -1389,6 +1898,8 @@ function openClip(ti, ci, scrollTop){
   if(!c) return;
   if(!c.notes) c.notes = [];
   clipEdit = { ti, ci };
+  /* 换片段就换选区：旧下标对新片段没有意义，留着会让力度滑杆改错音符 */
+  ceSel = new Set();
   renderClipEditor();
   $('clip-editor').classList.add('open');
   const body = $('ce-body');
@@ -1402,10 +1913,16 @@ function closeClip(){
   clipEdit = null;
   ceDrag = null;
   ceJustAdded = -1;
+  ceSel = new Set();
+  ceMarquee = null;
+  lanePaint = null;
+  document.getElementById('ce-marquee')?.remove();
   $('clip-editor').classList.remove('open');
   /* 关掉就把格子清空：留着上一段的内容，下次打开别的片段会看见「别人家的音符」 */
   $('ce-keys').innerHTML = '';
   $('ce-grid').innerHTML = '';
+  $('ce-lanes').innerHTML = '';
+  $('ce-vel').classList.remove('on');
   $('ce-meta').textContent = '';
   $('ce-body').scrollTop = 0;
   $('ce-body').scrollLeft = 0;
@@ -1416,10 +1933,24 @@ function closeClip(){
 const CE_ZOOM_DEF = { x: 46, y: 10 };
 function applyClipUI(ui){
   ui = ui || {};
+  /* 吸附/循环/播放头/车道也是「现场」：跳步过来必须和演过来一模一样 */
+  snapOn = ui.snapOn ?? true;
+  snapBeats = ui.snapBeats ?? 0.25;
+  loopOn = ui.loopOn ?? false;
+  ceLanes = Array.isArray(ui.lanes) ? [...ui.lanes] : ['velocity'];
+  laneHeights = ui.laneH ? { ...ui.laneH } : {};
+  autoOpen = Array.isArray(ui.autoOpen) ? [...ui.autoOpen] : [];
+  ceEventSel = new Set();
+  closeLaneInput();
+  playheadBeat = ui.playhead ?? 0;
   ceBw = ui.zoomX ?? CE_ZOOM_DEF.x;
   ceSh = ui.zoomY ?? CE_ZOOM_DEF.y;
   $('ce-zx').value = ceBw; $('ce-zx-v').textContent = ceBw;
   $('ce-zy').value = ceSh; $('ce-zy-v').textContent = ceSh;
+  document.documentElement.style.setProperty('--ce-h', `${ui.ceH ?? 343}px`);
+  renderSnapLoop(); updatePlayheadUI();
+  /* autoOpen 影响编排区的行，必须在 openClip 之前重画一次 */
+  renderTracks();
   if(!ui.clipEdit){ closeClip(); return; }
   openClip(ui.clipEdit[0], ui.clipEdit[1], ui.scrollTop);
 }
@@ -1491,7 +2022,7 @@ function renderClipEditor(){
   c.notes.forEach((n, i) => {
     if(n.p < CE_LOW || n.p >= CE_HIGH) return;      /* 音域外不画，免得画到别人身上 */
     const el = document.createElement('div');
-    el.className = 'ce-note' + (i === ceJustAdded ? ' is-new' : '');
+    el.className = 'ce-note' + (i === ceJustAdded ? ' is-new' : '') + (ceSel.has(i) ? ' sel' : '');
     el.dataset.ni = i;
     el.style.setProperty('--clip-color', tr.color);
     el.style.left   = `${n.b * bw}px`;
@@ -1503,15 +2034,23 @@ function renderClipEditor(){
 
     el.addEventListener('mousedown', e => {
       e.stopPropagation();
+      /* Ctrl/Cmd+点 = 加减选，这是框选之外第二常用的选择手势 */
+      if(e.ctrlKey || e.metaKey){
+        if(ceSel.has(i)) ceSel.delete(i); else ceSel.add(i);
+        renderClipEditor(); renderLanes();
+        return;
+      }
+      if(!ceSel.has(i)) ceSel = new Set([i]);
       if(e.target.classList.contains('g')){
-        ceDrag = { mode:'len', ni:i, startX:e.clientX, startY:e.clientY,
+        ceDrag = { ...gestureGuard(), mode:'len', ni:i, startX:e.clientX, startY:e.clientY,
                    rightX0:(n.b + n.d) * ceBeatW() };
         document.body.style.cursor = 'ew-resize';
       } else {
-        ceDrag = { mode:'move', ni:i, startX:e.clientX, startY:e.clientY,
+        ceDrag = { ...gestureGuard(), mode:'move', ni:i, startX:e.clientX, startY:e.clientY,
                    origB:n.b, origP:n.p };
         document.body.style.cursor = 'grabbing';
       }
+      renderClipEditor(); renderLanes();
     });
     el.addEventListener('dblclick', e => {
       e.stopPropagation();
@@ -1524,22 +2063,34 @@ function renderClipEditor(){
   });
 
   ceJustAdded = -1;
+  renderLanes();
+  renderVelControl();
 }
 
-/* 点空白格 = 写一个音，写进去马上进入「拖长度」，可以顺手拉长 */
+/* 点空白格 = 写一个音，写进去马上进入「拖长度」，可以顺手拉长。
+   Shift+拖 = 框选（和编排区同一套手势）：画笔让位给框，不用切工具模式。 */
 $('ce-grid').addEventListener('mousedown', e => {
   if(e.target.closest('.ce-note')) return;
   const c = curClip();
   if(!c) return;
+  if(e.shiftKey){
+    ceMarquee = { x0:e.clientX, y0:e.clientY, x1:e.clientX, y1:e.clientY };
+    paintMarquee(ceMarquee);
+    document.body.style.cursor = 'crosshair';
+    return;
+  }
   const r = e.currentTarget.getBoundingClientRect();
   const bw = ceBeatW(), sh = semH();
-  const b = Math.max(0, Math.min(c.len * 4 - 0.25, snap16((e.clientX - r.left) / bw)));
+  const grid = editGrid();
+  const b = Math.max(0, Math.min(c.len * 4 - 0.25, snapTo((e.clientX - r.left) / bw, grid)));
   const p = CE_HIGH - 1 - Math.floor((e.clientY - r.top) / sh);
   if(p < CE_LOW || p >= CE_HIGH) return;
 
+  pushHist('写音符');
   const note = { b, d:1, p, v:100 };
   c.notes.push(note);
   ceJustAdded = c.notes.length - 1;
+  ceSel = new Set([c.notes.length - 1]);
   renderClipEditor();
   renderTracks();                  /* 片段缩略图同时更新 */
 
@@ -1548,22 +2099,74 @@ $('ce-grid').addEventListener('mousedown', e => {
     `写入 ${pitchName(p)} · 1 拍长，拖右边缘可以拉长`;
   /* 新建之后允许顺手往右拖长（走 3px 阈值才真正开始改），
      但只是点一下、手抖两下，音符长度一动不动。 */
-  ceDrag = { mode:'len', ni: c.notes.length - 1, startX: e.clientX, startY: e.clientY,
+  ceDrag = { ...gestureGuard(), mode:'len', ni: c.notes.length - 1,
+             startX: e.clientX, startY: e.clientY,
              rightX0: (b + 1) * bw, moved:false };
   document.body.style.cursor = 'ew-resize';
 });
 
+/* 框选：画一个和编排区一样的半透明矩形，松手才结算选区 */
+function paintMarquee(m){
+  let el = document.getElementById('ce-marquee');
+  const grid = $('ce-grid');
+  if(!m){ if(el) el.remove(); return; }
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'ce-marquee';
+    el.className = 'ce-marquee';
+    grid.appendChild(el);
+  }
+  const r = grid.getBoundingClientRect();
+  el.style.left = `${Math.min(m.x0, m.x1) - r.left}px`;
+  el.style.top = `${Math.min(m.y0, m.y1) - r.top}px`;
+  el.style.width = `${Math.abs(m.x1 - m.x0)}px`;
+  el.style.height = `${Math.abs(m.y1 - m.y0)}px`;
+}
+
+function commitMarquee(){
+  const m = ceMarquee;
+  ceMarquee = null;
+  paintMarquee(null);
+  document.body.style.cursor = '';
+  const c = curClip();
+  const grid = $('ce-grid');
+  if(!c || !m){ renderClipEditor(); return; }
+  const r = grid.getBoundingClientRect();
+  const x0 = Math.min(m.x0, m.x1) - r.left, x1 = Math.max(m.x0, m.x1) - r.left;
+  const y0 = Math.min(m.y0, m.y1) - r.top,  y1 = Math.max(m.y0, m.y1) - r.top;
+  const bw = ceBeatW(), sh = semH();
+  ceSel = new Set();
+  c.notes.forEach((n, i) => {
+    const nx0 = n.b * bw, nx1 = (n.b + n.d) * bw;
+    const ny0 = (CE_HIGH - 1 - n.p) * sh, ny1 = ny0 + sh;
+    if(nx1 >= x0 && nx0 <= x1 && ny1 >= y0 && ny0 <= y1) ceSel.add(i);
+  });
+  renderClipEditor();
+  $('status-hint').textContent = ceSel.size
+    ? `框选 ${ceSel.size} 个音符 · 顶部力度滑杆一起改，Q 量化`
+    : '框选：没有碰到音符';
+}
+
 document.addEventListener('mousemove', e => {
-  if(draining) return;
-  if(!ceDrag) return;
-  /* 鼠标已经松开了（可能松在窗口外，mouseup 没收到）：别继续改数据 */
-  if(e.buttons === 0){
-    document.body.style.cursor = '';
-    ceDrag = null;
-    hideKey();
-    renderClipEditor(); renderTracks();
+  /* 合成的 mousemove 就是演示里的「鼠标在动」。不把可见光标同步过去，
+     画面上就只剩事件在跑、箭头不动——看起来像在比划。
+     真实鼠标（isTrusted）不接管，别和用户抢指针。 */
+  if(!e.isTrusted) setCursor(e.clientX, e.clientY, 'drag');
+  if(draining && e.isTrusted) return;
+  /* 松手可能发生在窗口外（那一帧的 mouseup 收不到）。重进页面后的第一帧
+     buttons 一定是 0：所有手势都在这一帧收尾，这一帧起不再往 S 里写任何东西。 */
+  if(e.buttons === 0 && pointerGestureActive()){
+    finishPointerGestures();
     return;
   }
+  if(autoDrag){ extendAutoDrag(e); return; }
+  if(ceMarquee){
+    ceMarquee.x1 = e.clientX; ceMarquee.y1 = e.clientY;
+    paintMarquee(ceMarquee);
+    return;
+  }
+  if(lanePaint){ extendLanePaint(e); return; }
+  if(!ceDrag) return;
   const c = curClip();
   if(!c) { ceDrag = null; return; }
   const n = c.notes[ceDrag.ni];
@@ -1577,20 +2180,22 @@ document.addEventListener('mousemove', e => {
   if(!ceDrag.moved){
     if(Math.abs(dx) <= 3 && Math.abs(dy) <= 3) return;
     ceDrag.moved = true;
+    pushHist(ceDrag.mode === 'len' ? '改长度' : '移音符');
   }
 
+  const grid = editGrid();
   if(ceDrag.mode === 'len'){
     /* 拖的是「右边缘」这个位置本身，不是加一个增量 —— 否则从音符左端
        按下时，右缘会和鼠标差出一整个音符长度。 */
     const rightPx = ceDrag.rightX0 + dx;
     const limit = c.len * 4 - n.b;
-    n.d = Math.max(0.25, Math.min(limit, snap16(rightPx / bw) - n.b));
+    n.d = Math.max(grid, Math.min(limit, snapTo(rightPx / bw, grid) - n.b));
     $('status-hint').textContent = n.d >= limit
       ? `长度 ${n.d} 拍（已经顶到片段末尾）`
       : `长度 ${n.d} 拍`;
     if(ceDrag.lastD !== n.d){ ceDrag.lastD = n.d; showKey(`${n.d} 拍`, true); }
   } else {
-    n.b = Math.max(0, Math.min(c.len * 4 - n.d, snap16(ceDrag.origB + dx / bw)));
+    n.b = Math.max(0, Math.min(c.len * 4 - n.d, snapTo(ceDrag.origB + dx / bw, grid)));
     n.p = Math.max(CE_LOW, Math.min(CE_HIGH - 1,
              ceDrag.origP - Math.round((e.clientY - ceDrag.startY) / sh)));
     $('status-hint').textContent = `移到 ${pitchName(n.p)} · 第 ${n.b} 拍`;
@@ -1620,6 +2225,835 @@ function commitNoteDrag(){
   if(moved){ renderClipEditor(); renderTracks(); }
   if(wasLen && moved) $('status-hint').textContent =
     `${pitchName(n.p)} · 第 ${n.b+1} 拍起，长 ${n.d} 拍`;
+}
+
+/* ============================================================
+   表情车道（M5 方案：力度 / CC64 / CC1 / CC11 / 弯音）
+   ------------------------------------------------------------
+   数据归属和 docs/EXPRESSION_PLAN.md 一致：
+     · 力度属于单个音符（note.v）
+     · CC 和弯音属于片段的时间事件流（clip.perf，t 以拍为单位、相对片段起点）
+   车道与卷帘共用同一套时间缩放和横向滚动。这里只画、只收集手势，
+   数据仍然落在 S 上，撤销走同一份快照。
+   ============================================================ */
+function laneEvents(c, kind){
+  return (c.perf || []).filter(e => e.k === kind).sort((a, b) => a.t - b.t);
+}
+
+/* 车道上的“当前值”：CC 取最后一个事件；力度取选中的第一个音 */
+function laneCurrentValue(c, def){
+  if(def.k === 'velocity'){
+    if(lanePaint?.mode === 'velocity'){
+      const n = c.notes[lanePaint.i];
+      if(n) return n.v;
+    }
+    const idx = [...ceSel][0];
+    if(idx !== undefined && c.notes[idx]) return c.notes[idx].v;
+    return c.notes.length ? c.notes[0].v : def.def;
+  }
+  /* 有选中的事件就显示它；没有才退到「最后一个事件」。
+     否则拖第 4 拍的点、头里显示的是第 6 拍的值，看着像没生效 */
+  const sel = [...ceEventSel].find(x => x.k === def.k);
+  if(sel) return sel.v;
+  if(lanePaint && lanePaint.kind === def.k && lanePaint.items?.length){
+    return lanePaint.items[0].e.v;
+  }
+  const evs = laneEvents(c, def.k);
+  return evs.length ? evs[evs.length - 1].v : def.def;
+}
+
+function laneValueText(def, v){
+  if(def.k === 'bend') return v > 0 ? `+${v}` : String(v);
+  return String(v);
+}
+
+function laneY(kind, v, h){
+  if(kind === 'bend') return h / 2 - (v / 8192) * (h / 2 - 3);
+  /* CC 用满整条高度：顶部 = 127、底部 = 0。留 3px 内边距的话，
+     画到顶也只能存成 120，「127 画不出来」是假精度 */
+  return h - (v / 127) * h;
+}
+
+/* 断点线性段 / 离散阶梯 / 零中心双极曲线，三种显示按数据语义分开画。
+   cc64 是开关，画成阶梯；cc1/cc11 画成折线；弯音永远有一条中心线。 */
+function paintLaneInner(c, def, inner, w, h){
+  inner.innerHTML = '';
+  if(def.k === 'velocity'){
+    const bw = ceBeatW();
+    /* 轨道色是挂在 .clip 上的 CSS 变量，车道这里不在片段里，得直接取色 */
+    const color = S.tracks[clipEdit.ti]?.color || 'var(--accent)';
+    /* 柱子必须落在音符的真实起点上：时间轴不能为了“看得清和弦”撒谎。
+       同一拍起的和弦柱会重叠，这是所有 DAW 都接受的事实；
+       区分靠卷帘里的选区——选中的柱子变白，其余半透明。 */
+    /* 选中的柱子最后画，压在最上面：和弦柱重叠时，
+       先选好要改的那个音，它的柱子才抢得到鼠标 */
+    const order = [...c.notes.keys()].sort((a, b) =>
+      (ceSel.has(a) ? 1 : 0) - (ceSel.has(b) ? 1 : 0));
+    order.forEach(i => {
+      const n = c.notes[i];
+      const bar = document.createElement('div');
+      const sel = ceSel.has(i);
+      const dragging = lanePaint?.mode === 'velocity' && lanePaint.i === i;
+      bar.className = 'vbar' + (sel ? ' sel' : '') + (dragging ? ' demo-grabbed' : '');
+      bar.dataset.ni = i;
+      bar.style.left = `${n.b * bw - 1.5}px`;
+      bar.style.height = `${Math.max(2, (n.v / 127) * (h - 6))}px`;
+      /* 内联色会盖掉 .vbar.sel，选中的柱子在这里直接换成白色 */
+      bar.style.background = sel ? '#f4f5f8' : color;
+      bar.style.opacity = (ceSel.size && !sel) ? '.5' : '1';
+      bar.title = `${pitchName(n.p)} · 力度 ${n.v}`;
+      inner.appendChild(bar);
+    });
+    return;
+  }
+
+  const evs = laneEvents(c, def.k);
+  const yAt = t => {
+    let v = def.def;
+    for(const e of evs){ if(e.t <= t) v = e.v; else break; }
+    return laneY(def.k, v, h);
+  };
+  let d = `M0,${yAt(0).toFixed(2)}`;
+  let lastT = 0;
+  for(const e of evs){
+    if(e.t < 0 || e.t > c.len * 4) continue;
+    if(def.k === 'cc64'){
+      d += ` L${e.t * ceBeatW()},${yAt(lastT).toFixed(2)} L${e.t * ceBeatW()},${laneY(def.k, e.v, h).toFixed(2)}`;
+    } else {
+      d += ` L${e.t * ceBeatW()},${laneY(def.k, e.v, h).toFixed(2)}`;
+    }
+    lastT = e.t;
+  }
+  d += ` L${w},${yAt(c.len * 4).toFixed(2)}`;
+
+  const fill = def.k === 'cc64'
+    ? `M0,${h} L${d.slice(1)} L${w},${h} Z`
+    : '';
+  const center = def.k === 'bend'
+    ? `<line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}"
+             stroke="rgba(255,255,255,.18)" stroke-width="1" stroke-dasharray="3 3"/>`
+    : '';
+  inner.innerHTML =
+    `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+       ${center}
+       ${fill ? `<path d="${fill}" fill="${def.color}" opacity=".14"/>` : ''}
+       <path d="${d}" fill="none" stroke="${def.color}" stroke-width="1.6"
+             stroke-linejoin="round"/>
+     </svg>`;
+
+  /* 事件点：点选、拖动、双击改数值都靠它 */
+  evs.forEach((ev, i) => {
+    const dot = document.createElement('div');
+    dot.className = 'lane-dot' + (ceEventSel.has(ev) ? ' sel' : '');
+    dot.dataset.kind = def.k;
+    dot.dataset.idx = String(i);
+    dot.style.left = `${ev.t * ceBeatW()}px`;
+    /* 圆点本身夹在车道内，否则 127/0 的点会被上下边框切掉一半，看不见也难点；
+       折线仍然贴边，表示真实值 */
+    dot.style.top = `${Math.max(3.5, Math.min(h - 3.5, laneY(def.k, ev.v, h)))}px`;
+    dot.style.color = def.color;
+    dot.title = `${def.name} · ${laneValueText(def, ev.v)}`;
+    inner.appendChild(dot);
+  });
+}
+
+function buildLaneRow(c, def, w){
+  const h = laneH(def.k);
+  const row = document.createElement('div');
+  row.className = 'lane-row';
+  row.dataset.lane = def.k;
+  row.style.height = `${h}px`;
+
+  const head = document.createElement('div');
+  head.className = 'lane-head';
+  head.innerHTML = `<span class="nm">${def.short}</span>` +
+                   `<span class="vv" data-v="${def.k}">${laneValueText(def, laneCurrentValue(c, def))}</span>`;
+
+  const canvas = document.createElement('div');
+  canvas.className = 'lane-canvas';
+  canvas.dataset.lane = def.k;
+  /* 小节线：和卷帘的小节线对齐，读谱不用来回数 */
+  const bw = ceBeatW();
+  canvas.style.backgroundImage =
+    `repeating-linear-gradient(to right,rgba(255,255,255,.10) 0 1px,transparent 1px ${bw * 4}px)`;
+  const inner = document.createElement('div');
+  inner.className = 'lane-inner';
+  inner.style.width = `${w}px`;
+  inner.style.height = `${h}px`;
+  canvas.appendChild(inner);
+  paintLaneInner(c, def, inner, w, h);
+
+  /* 高度抓手挂在整行底部，左边让出车道头 */
+  const grip = document.createElement('div');
+  grip.className = 'lane-grip' +
+    (lanePaint?.mode === 'resize' && lanePaint.kind === def.k ? ' demo-grabbed' : '');
+  grip.dataset.lane = def.k;
+  grip.title = '拖动调整车道高度（M5 方案 X2）';
+
+  row.appendChild(head);
+  row.appendChild(canvas);
+  row.appendChild(grip);
+  return row;
+}
+
+/* 车道占的空间不能把卷帘挤没：加车道时自动把编辑器抬高，封顶 520px */
+function curCeH(){
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ce-h')) || 343;
+}
+function setCeH(v){ document.documentElement.style.setProperty('--ce-h', `${Math.round(v)}px`); }
+function ensureLaneSpace(){
+  const need = 35 + 23 + ceLanes.reduce((sum, k) => sum + laneH(k), 0) + 120;
+  if(curCeH() < need) setCeH(Math.min(560, need));
+}
+function maxLaneHeight(kind){
+  const others = ceLanes.filter(k => k !== kind).reduce((sum, k) => sum + laneH(k), 0);
+  const avail = curCeH() - 35 - 23 - 80 - others;
+  return Math.max(24, Math.min(72, avail));
+}
+
+function renderLanes(){
+  const host = $('ce-lanes');
+  const c = curClip();
+  if(!c){ host.innerHTML = ''; return; }
+  const beats = c.len * 4;
+  const w = beats * ceBeatW();
+  host.innerHTML = '';
+
+  const bar = document.createElement('div');
+  bar.className = 'lane-bar';
+  bar.innerHTML = `<span class="lb-title">力度与表情</span>` +
+    LANE_DEFS.map(def =>
+      `<button class="lane-chip${ceLanes.includes(def.k) ? ' on' : ''}" data-lane="${def.k}">` +
+      `<span class="dot"></span>${def.short}</button>`).join('') +
+    `<span class="lb-note">M5 车道已实现 · 原型仅示意</span>`;
+  host.appendChild(bar);
+
+  LANE_DEFS.filter(def => ceLanes.includes(def.k))
+    .forEach(def => host.appendChild(buildLaneRow(c, def, w)));
+
+  const ph = document.createElement('div');
+  ph.id = 'lane-playhead';
+  ph.className = 'lane-playhead';
+  host.appendChild(ph);
+
+  syncLaneScroll();
+  updateLanePlayhead();
+}
+
+/* 车道的横向滚动跟着卷帘走：同一个时间窗，不另开一套滚动条 */
+function syncLaneScroll(){
+  const sl = $('ce-body').scrollLeft || 0;
+  document.querySelectorAll('.lane-inner').forEach(el => {
+    el.style.transform = `translateX(${-sl}px)`;
+  });
+  updateLanePlayhead();
+}
+$('ce-body').addEventListener('scroll', syncLaneScroll);
+
+function repaintLane(kind){
+  const c = curClip();
+  const inner = document.querySelector(`.lane-row[data-lane="${kind}"] .lane-inner`);
+  const def = laneDef(kind);
+  if(!c || !inner || !def) return;
+  paintLaneInner(c, def, inner, c.len * 4 * ceBeatW(), laneH(kind));
+  const head = document.querySelector(`.lane-head .vv[data-v="${kind}"]`);
+  if(head) head.textContent = laneValueText(def, laneCurrentValue(c, def));
+  syncLaneScroll();
+}
+
+/* 车道头的「力度」滑杆：当前版本已经实现的多选力度编辑 */
+function renderVelControl(){
+  const box = $('ce-vel');
+  const c = curClip();
+  const idx = [...ceSel][0];
+  if(!c || idx === undefined || !c.notes[idx]){ box.classList.remove('on'); return; }
+  box.classList.add('on');
+  const v = c.notes[idx].v;
+  $('ce-vel-range').value = v;
+  $('ce-vel-v').textContent = v;
+}
+
+function applyVelocity(v, record = true){
+  const c = curClip();
+  if(!c || !ceSel.size) return;
+  if(record) pushHist('改力度');
+  v = Math.max(1, Math.min(127, Math.round(v)));
+  ceSel.forEach(i => { if(c.notes[i]) c.notes[i].v = v; });
+  $('ce-vel-range').value = v;
+  $('ce-vel-v').textContent = v;
+  renderLanes();
+  $('status-hint').textContent = `力度 ${v} · ${ceSel.size} 个音`;
+}
+/* 滑杆拖动只记一层撤销：按下推一次快照，松手（change）再解锁 */
+let velHistPushed = false;
+$('ce-vel-range').addEventListener('input', e => {
+  if(!velHistPushed){ pushHist('改力度'); velHistPushed = true; }
+  applyVelocity(+e.target.value, false);
+});
+$('ce-vel-range').addEventListener('change', () => { velHistPushed = false; });
+
+/* 点一下车道：加车道 / 拉高度 / 拖力度 / 选事件 / 画事件 */
+$('ce-lanes').addEventListener('mousedown', e => {
+  const chip = e.target.closest('.lane-chip');
+  if(chip){
+    const k = chip.dataset.lane;
+    ceLanes = ceLanes.includes(k)
+      ? ceLanes.filter(x => x !== k)
+      : LANE_DEFS.map(d => d.k).filter(x => x === k || ceLanes.includes(x));
+    if(!ceLanes.includes(k)) ceEventSel = new Set([...ceEventSel].filter(x => x.k !== k));
+    ensureLaneSpace();
+    renderLanes();
+    $('status-hint').textContent = ceLanes.includes(k)
+      ? `显示车道：${laneDef(k).name}`
+      : `隐藏车道：${laneDef(k).name}`;
+    return;
+  }
+  const grip = e.target.closest('.lane-grip');
+  if(grip){ startLaneResize(e, grip); return; }
+  const bar = e.target.closest('.vbar');
+  if(bar){ startVelocityDrag(e, bar); return; }
+  const dot = e.target.closest('.lane-dot');
+  if(dot){ startEventDrag(e, dot); return; }
+  const canvas = e.target.closest('.lane-canvas');
+  if(canvas) startLanePaint(e, canvas);
+});
+
+/* 手势在第一次真正移动时才记撤销：点一下不产生无意义的历史 */
+function laneHist(label){
+  if(!lanePaint || lanePaint.pushed) return;
+  pushHist(label);
+  lanePaint.pushed = true;
+}
+
+/* 拉高车道：写进 laneHeights，外部/跳步由 fixture 的 laneH 还原 */
+function startLaneResize(e, grip){
+  const kind = grip.dataset.lane;
+  lanePaint = { ...gestureGuard(), mode:'resize', kind, y0:e.clientY, h0:laneH(kind), pushed:false };
+  document.body.style.cursor = 'ns-resize';
+  e.preventDefault();
+}
+
+/* 事件选区：Ctrl 加减选，普通点击只留一个；拖动整组 */
+function startEventDrag(e, dot){
+  const c = curClip();
+  const kind = dot.dataset.kind;
+  const ev = laneEvents(c, kind)[+dot.dataset.idx];
+  if(!c || !ev) return;
+  const multi = e.ctrlKey || e.metaKey;
+  if(!ceEventSel.has(ev)){
+    if(!multi) ceEventSel = new Set();
+    ceEventSel.add(ev);
+  } else if(multi){
+    ceEventSel.delete(ev);
+    renderLanes();
+    return;
+  }
+  /* 跨车道选中的事件语义不同（CC 和弯音的值域都不是一回事），
+     拖动只带同一种，别把 CC64 的 127 拖成弯音的 127 */
+  ceEventSel = new Set([...ceEventSel].filter(x => x.k === kind));
+  lanePaint = {
+    ...gestureGuard(),
+    mode:'events', kind, pushed:false,
+    startX:e.clientX, startY:e.clientY,
+    h:laneH(kind),
+    items:[...ceEventSel].map(x => ({ e:x, t0:x.t, v0:x.v })),
+  };
+  document.body.style.cursor = 'grabbing';
+  renderLanes();
+  e.preventDefault();
+}
+
+function clampEventValue(kind, v){
+  if(kind === 'cc64') return v > 0 ? 127 : 0;
+  if(kind === 'bend') return Math.max(-8192, Math.min(8192, Math.round(v)));
+  return Math.max(0, Math.min(127, Math.round(v)));
+}
+
+function deleteSelectedEvents(){
+  const c = curClip();
+  if(!c || !ceEventSel.size) return;
+  pushHist('删事件');
+  c.perf = (c.perf || []).filter(x => !ceEventSel.has(x));
+  ceEventSel = new Set();
+  renderLanes();
+  $('status-hint').textContent = '已删除选中的事件（Ctrl+Z 可撤销）';
+}
+
+/* 双击事件点/力度柱 = 精确数值输入。车道只有几十像素高，画不出 127 档精度，
+   但用户可以手输一个准确值；Enter 或失焦提交，Esc 取消。 */
+let laneInput = null;
+function closeLaneInput(){
+  /* 先摘引用再 remove：remove 会同步触发 blur，blur 里还会再调一次 */
+  if(laneInput){ const el = laneInput; laneInput = null; el.remove(); }
+}
+
+function openLaneInput(rect, value, onCommit){
+  closeLaneInput();
+  const inp = document.createElement('input');
+  inp.className = 'lane-input';
+  inp.value = String(value);
+  inp.style.left = `${Math.max(6, Math.min(window.innerWidth - 70, rect.left + 6))}px`;
+  inp.style.top = `${Math.max(6, rect.top - 24)}px`;
+  document.body.appendChild(inp);
+  inp.focus(); inp.select();
+  laneInput = inp;
+  let done = false;
+  const commit = () => {
+    if(done || laneInput !== inp) return;
+    done = true;
+    const raw = inp.value;
+    laneInput = null;
+    inp.remove();
+    onCommit(raw);
+  };
+  inp.addEventListener('keydown', evt => {
+    if(evt.key === 'Enter') commit();
+    else if(evt.key === 'Escape'){ done = true; closeLaneInput(); }
+  });
+  inp.addEventListener('blur', commit);
+}
+
+function openEventInput(dot){
+  const c = curClip();
+  const kind = dot.dataset.kind;
+  const ev = laneEvents(c, kind)[+dot.dataset.idx];
+  if(!c || !ev) return;
+  openLaneInput(dot.getBoundingClientRect(), ev.v, raw => {
+    const num = Number(raw);
+    if(!Number.isFinite(num)) return;
+    pushHist('改事件数值');
+    ev.v = clampEventValue(kind, num);
+    ceEventSel = new Set([ev]);
+    renderLanes();
+    $('status-hint').textContent =
+      `${laneDef(kind).name} · ${laneValueText(laneDef(kind), ev.v)}`;
+  });
+}
+
+function openVelocityInput(bar){
+  const c = curClip();
+  const i = +bar.dataset.ni;
+  const n = c && c.notes[i];
+  if(!n) return;
+  openLaneInput(bar.getBoundingClientRect(), n.v, raw => {
+    const num = Number(raw);
+    if(!Number.isFinite(num)) return;
+    pushHist('改力度');
+    n.v = Math.max(1, Math.min(127, Math.round(num)));
+    ceSel = new Set([i]);
+    renderLanes();
+    renderClipEditor();
+    $('status-hint').textContent = `${pitchName(n.p)} · 力度 ${n.v}`;
+  });
+}
+function startVelocityDrag(e, bar){
+  const c = curClip();
+  const i = +bar.dataset.ni;
+  if(!c || !c.notes[i]) return;
+  if(!ceSel.has(i)){
+    ceSel = new Set([i]);
+    renderClipEditor();
+  }
+  /* 力度按「从按下的那一点移动了多少」算，不按绝对高度：
+     柱子本身有高度，用绝对坐标会把起点算高一整根柱子 */
+  lanePaint = { ...gestureGuard(), mode:'velocity', i, startY:e.clientY, v0:c.notes[i].v,
+                targets:[...ceSel], pushed:false };
+  document.body.style.cursor = 'ns-resize';
+  e.preventDefault();
+}
+
+function startLanePaint(e, canvas){
+  if(!curClip()) return;
+  /* 先不落点：没移动的单击 = 取消选区，拖动才算画笔 */
+  lanePaint = { ...gestureGuard(), mode:'pending', kind:canvas.dataset.lane, canvas,
+                x0:e.clientX, y0:e.clientY, pushed:false };
+  e.preventDefault();
+}
+
+function addLanePoint(e, canvas){
+  const c = curClip();
+  const kind = lanePaint.kind;
+  const inner = canvas.querySelector('.lane-inner');
+  const def = laneDef(kind);
+  if(!c || !inner || !def) return;
+  const r = inner.getBoundingClientRect();
+  const bw = ceBeatW();
+  /* 手工画点也用当前网格：磁铁关着时保留 1/64 拍的精细落点 */
+  const t = Math.max(0, Math.min(c.len * 4, snapTo((e.clientX - r.left) / bw, editGrid())));
+  const h = laneH(kind);
+  const y = Math.max(0, Math.min(1, (e.clientY - r.top) / h));
+  /* 车道只有几十像素高，127 个值不可能靠鼠标像素逐个命中：
+     CC 按 8 一档、弯音按 256 一档量化，拖出来的仍是整数，
+     但不会出现「画到 96 却存成 99」这种假精度。 */
+  let v;
+  if(kind === 'cc64') v = y < 0.5 ? 127 : 0;
+  else if(kind === 'bend') v = Math.max(-8192, Math.min(8192,
+      Math.round(((0.5 - y) * 2 * 8192) / 256) * 256));
+  else v = Math.max(0, Math.min(127, Math.round(((1 - y) * 127) / 8) * 8));
+
+  if(!c.perf) c.perf = [];
+  /* 同一个位置只留一个事件：反复拖画不会堆出一串重复点 */
+  const near = c.perf.findIndex(x => x.k === kind && Math.abs(x.t - t) < 0.0625);
+  let ev;
+  if(near >= 0){
+    ev = c.perf[near];
+    ev.v = v;
+  } else {
+    /* 离散开关只记「变化」：踏板按住不放的那一段不该每 1/16 拍堆一个事件 */
+    if(kind === 'cc64'){
+      const before = c.perf.filter(x => x.k === kind && x.t < t)
+        .sort((a, b) => b.t - a.t)[0];
+      const lastVal = before ? before.v : def.def;
+      if(v === lastVal) return;
+    }
+    ev = { k: kind, t, v };
+    c.perf.push(ev);
+  }
+  c.perf.sort((a, b) => a.t - b.t);
+  /* 新点直接选中：车道头跟着变，点也是白的，不用再补一次点击 */
+  ceEventSel = new Set([ev]);
+  if(lanePaint){ lanePaint.lastT = t; lanePaint.lastV = v; }
+
+  repaintLane(kind);
+  $('status-hint').textContent =
+    `${def.name} · 第 ${(c.bar * 4 + t) / 4 + 1} 小节 · ${laneValueText(def, v)}`;
+}
+
+function extendLanePaint(e){
+  const c = curClip();
+  if(!c || !lanePaint) return;
+  if(lanePaint.mode === 'pending'){
+    if(Math.abs(e.clientX - lanePaint.x0) < 3 && Math.abs(e.clientY - lanePaint.y0) < 3) return;
+    laneHist('画' + laneDef(lanePaint.kind).short);
+    lanePaint.mode = 'cc';
+    lanePaint.lastT = -1;
+    /* 用按下的那一点补第一个点，不是用现在这点 */
+    addLanePoint({ clientX:lanePaint.x0, clientY:lanePaint.y0 }, lanePaint.canvas);
+  }
+  if(lanePaint.mode === 'resize'){
+    /* 高度是视图状态，不写数据，也不该占一层撤销 */
+    const h = Math.max(24, Math.min(maxLaneHeight(lanePaint.kind),
+      lanePaint.h0 + (e.clientY - lanePaint.y0)));
+    laneHeights[lanePaint.kind] = Math.round(h);
+    renderLanes();
+    $('status-hint').textContent = `车道高度 ${Math.round(h)}px`;
+    return;
+  }
+  if(lanePaint.mode === 'events'){
+    laneHist('移事件');
+    const bw = ceBeatW();
+    const grid = editGrid();
+    const dt = Math.round((e.clientX - lanePaint.startX) / bw / grid) * grid;
+    const step = lanePaint.kind === 'bend' ? 256 : 8;
+    let dv = 0;
+    if(lanePaint.kind !== 'cc64'){
+      const raw = (lanePaint.startY - e.clientY) / lanePaint.h;
+      dv = lanePaint.kind === 'bend'
+        ? Math.round(raw * 16384 / step) * step
+        : Math.round(raw * 127 / step) * step;
+    }
+    lanePaint.items.forEach(it => {
+      it.e.t = Math.max(0, Math.min(c.len * 4, it.t0 + dt));
+      if(lanePaint.kind !== 'cc64') it.e.v = clampEventValue(lanePaint.kind, it.v0 + dv);
+    });
+    (c.perf || []).sort((a, b) => a.t - b.t);
+    repaintLane(lanePaint.kind);
+    $('status-hint').textContent = `移动 ${lanePaint.items.length} 个事件`;
+    return;
+  }
+  if(lanePaint.mode === 'velocity'){
+    laneHist('改力度');
+    const note = c.notes[lanePaint.i];
+    if(!note) return;
+    /* 1px = 2 力度：鼠标坐标是整数像素，按整条车道高度换算会让
+       50 这种整数值永远落不到（1px 差 4.2 个力度单位） */
+    const dv = Math.round((lanePaint.startY - e.clientY) / 2);
+    const v = Math.max(1, Math.min(127, lanePaint.v0 + dv));
+    lanePaint.targets.forEach(i => { if(c.notes[i]) c.notes[i].v = v; });
+    $('ce-vel-v').textContent = v;
+    $('ce-vel-range').value = v;
+    renderLanes();
+    $('status-hint').textContent =
+      `力度 ${v}${lanePaint.targets.length > 1 ? `（${lanePaint.targets.length} 个音）` : ''}`;
+    return;
+  }
+  const canvas = lanePaint.canvas;
+  if(!canvas) return;
+  const inner = canvas.querySelector('.lane-inner');
+  const r = inner.getBoundingClientRect();
+  const t = Math.max(0, Math.min(c.len * 4, snapTo((e.clientX - r.left) / ceBeatW(), editGrid())));
+  if(Math.abs(t - lanePaint.lastT) < 0.0624) return;
+  addLanePoint(e, canvas);
+}
+
+function finishLanePaint(){
+  const was = lanePaint;
+  lanePaint = null;
+  document.body.style.cursor = '';
+  if(!was) return;
+  if(was.mode === 'pending'){
+    /* 没拖动：把单击当成取消选区，而不是悄悄加一个事件 */
+    if(ceEventSel.size){
+      ceEventSel = new Set();
+      renderLanes();
+      $('status-hint').textContent = '已取消事件选区';
+    }
+    return;
+  }
+  if(was.mode === 'velocity'){ renderLanes(); renderVelControl(); }
+  else if(was.mode === 'resize'){
+    renderLanes();
+    $('status-hint').textContent = `车道高度 ${laneH(was.kind)}px（M5 方案 X2）`;
+  }
+  else if(was.mode === 'events'){
+    renderLanes();
+    $('status-hint').textContent = '事件已移动（Ctrl+Z 可撤销）';
+  }
+  else {
+    const kind = was.kind;
+    repaintLane(kind);
+    $('status-hint').textContent = `${laneDef(kind).name} 已更新（Ctrl+Z 可撤销）`;
+  }
+}
+
+/* 双击事件点/力度柱 = 输入精确数值；删除走 Delete 键 */
+$('ce-lanes').addEventListener('dblclick', e => {
+  const dot = e.target.closest('.lane-dot');
+  if(dot){ openEventInput(dot); return; }
+  const bar = e.target.closest('.vbar');
+  if(bar) openVelocityInput(bar);
+});
+
+/* ============================================================
+   编辑命令：量化 / 复制粘贴 / 拆分 / 撤销
+   ============================================================ */
+function pushHist(label){
+  histStack.push({
+    s: JSON.parse(JSON.stringify(S)),
+    clip: clipEdit ? { ti: clipEdit.ti, ci: clipEdit.ci } : null,
+    label,
+  });
+  if(histStack.length > 60) histStack.shift();
+  redoStack = [];
+}
+
+function restoreSnapshot(snap){
+  S = JSON.parse(JSON.stringify(snap.s));
+  clipEdit = snap.clip ? { ti: snap.clip.ti, ci: snap.clip.ci } : null;
+  ceSel = new Set();
+  ceEventSel = new Set();
+  autoDrag = null;
+  closeLaneInput();
+  ceMarquee = null; lanePaint = null;
+  renderAll();
+  if(clipEdit && S.tracks[clipEdit.ti]?.clips[clipEdit.ci]) openClip(clipEdit.ti, clipEdit.ci);
+  else closeClip();
+}
+
+function undo(){
+  if(!histStack.length){ $('status-hint').textContent = '没有可撤销的操作'; return; }
+  const curSnap = { s: JSON.parse(JSON.stringify(S)),
+                    clip: clipEdit ? { ti: clipEdit.ti, ci: clipEdit.ci } : null };
+  const snap = histStack.pop();
+  redoStack.push(curSnap);
+  restoreSnapshot(snap);
+  $('status-hint').textContent = `撤销：${snap.label}`;
+}
+
+function redo(){
+  if(!redoStack.length){ $('status-hint').textContent = '没有可重做的操作'; return; }
+  const curSnap = { s: JSON.parse(JSON.stringify(S)),
+                    clip: clipEdit ? { ti: clipEdit.ti, ci: clipEdit.ci } : null };
+  const snap = redoStack.pop();
+  histStack.push(curSnap);
+  restoreSnapshot(snap);
+  $('status-hint').textContent = '已重做';
+}
+
+/* ------------------------------------------------------------
+   手势的「现场」与 Esc 取消
+   ------------------------------------------------------------
+   所有拖动都是「按下 → 第一次真正改动时 pushHist → 之后逐帧写 S」。
+   所以按下去那一刻的数据，正好就是撤销栈里比手势多出来的那一层快照：
+   取消时把这一层弹掉、restoreSnapshot，不另存第二份 S，
+   也不会在历史里留下「取消了一半」的空层。
+   ------------------------------------------------------------ */
+function gestureGuard(){
+  /* pushHist 会清空 redoStack；手势被取消后要把它原样还回去 */
+  return { histLen: histStack.length, redo: redoStack };
+}
+
+function gestureCancel(g){
+  if(!g) return null;
+  const pushed = g.histLen != null && histStack.length > g.histLen;
+  const snap = pushed ? histStack[g.histLen] : null;
+  if(g.histLen != null) histStack.length = Math.min(histStack.length, g.histLen);
+  if(g.redo) redoStack = g.redo;
+  /* 先摘引用：后面万一还有 mouseup / mousemove 摸进来，也只是空跑 */
+  if(autoDrag === g) autoDrag = null;
+  if(lanePaint === g) lanePaint = null;
+  if(ceDrag === g) ceDrag = null;
+  /* 车道高度是视图状态、本来就不占撤销层：单独退回按下时的值 */
+  if(g.mode === 'resize' && g.kind) laneHeights[g.kind] = g.h0;
+  document.body.style.cursor = '';
+  hideKey();
+  dragEnd();
+  if(snap) restoreSnapshot(snap);        /* 数据、选区、卷帘一起回到手势前 */
+  else { renderClipEditor(); renderLanes(); renderTracks(); }
+  return { pushed };
+}
+
+/* 量化用档位、不用磁铁：Q 是显式命令，和「拖动时吸不吸」是两件事 */
+function quantizeSelected(){
+  const c = curClip();
+  if(!c){ $('status-hint').textContent = '没有打开的片段'; return 0; }
+  const grid = snapBeats;
+  const idx = ceSel.size ? [...ceSel] : c.notes.map((_, i) => i);
+  if(!idx.length){ $('status-hint').textContent = '这个片段还没有音符'; return 0; }
+  pushHist('量化');
+  const beats = c.len * 4;
+  let changed = 0;
+  idx.forEach(i => {
+    const n = c.notes[i];
+    if(!n) return;
+    let b = snapTo(n.b, grid);
+    let e = snapTo(n.b + n.d, grid);
+    let d = Math.max(grid, e - b);
+    b = Math.max(0, Math.min(beats - d, b));
+    if(b !== n.b || d !== n.d){ n.b = b; n.d = d; changed++; }
+  });
+  renderClipEditor(); renderTracks();
+  $('status-hint').textContent = changed
+    ? `已量化 ${changed} 个音符到 ${snapLabel(grid)}（Ctrl+Z 可撤销）`
+    : `已经在 ${snapLabel(grid)} 网格上`;
+  return changed;
+}
+
+function copyNotes(){
+  const c = curClip();
+  if(!c){ $('status-hint').textContent = '没有打开的片段'; return false; }
+  const idx = ceSel.size ? [...ceSel] : c.notes.map((_, i) => i);
+  if(!idx.length){ $('status-hint').textContent = '先选中音符'; return false; }
+  clipboardNotes = idx.map(i => ({ ...c.notes[i] }));
+  $('status-hint').textContent = `已复制 ${clipboardNotes.length} 个音符`;
+  return true;
+}
+
+function pasteNotes(){
+  const c = curClip();
+  if(!c){ $('status-hint').textContent = '没有打开的片段'; return false; }
+  if(!clipboardNotes || !clipboardNotes.length){
+    $('status-hint').textContent = '剪贴板是空的';
+    return false;
+  }
+  const beats = c.len * 4;
+  const anchor = snapTo(Math.max(0, playheadBeat - c.bar * 4), editGrid());
+  const base = Math.min(...clipboardNotes.map(n => n.b));
+  pushHist('粘贴');
+  const pasted = clipboardNotes.map(n => {
+    const copy = { ...n };
+    copy.b = Math.max(0, Math.min(beats - 0.25, anchor + (n.b - base)));
+    return copy;
+  });
+  const startIndex = c.notes.length;
+  c.notes.push(...pasted);
+  ceSel = new Set(pasted.map((_, k) => startIndex + k));
+  renderClipEditor(); renderTracks();
+  $('status-hint').textContent = `粘贴 ${pasted.length} 个音符 · 落点第 ${(c.bar * 4 + anchor) / 4 + 1} 小节`;
+  return true;
+}
+
+/* 拆分时把表情事件流一分为二：**每一侧都拿到新建的事件对象**，绝不共享同一条
+   （共享之后拖左边的事件会顺手把右边也改了）。
+   持续型控制按产品语义在切点保留状态：右侧从 t=0 起就是「切点当时的值」，
+   折线型（CC1 / CC11 / 弯音）在切点补一个插值点，左右两段的曲线都和原曲线重合。 */
+function splitPerfEvents(perf, cut){
+  const src = perf || [];
+  const left  = src.filter(e => e.t <  cut).map(e => ({ k:e.k, t:e.t,        v:e.v }));
+  const right = src.filter(e => e.t >= cut).map(e => ({ k:e.k, t:e.t - cut, v:e.v }));
+  const kinds = [...new Set(src.map(e => e.k))];
+  kinds.forEach(k => {
+    const evs = src.filter(e => e.k === k).sort((a, b) => a.t - b.t);
+    let before = null, after = null;
+    evs.forEach(e => {
+      if(e.t < cut) before = e;
+      else if(!after) after = e;
+    });
+    if(!before) return;                       /* 切点前没有事件：右侧从默认值起，不用补 */
+    if(after && after.t === cut){
+      /* 切点上本来就有事件：右侧 t=0 就是它；左段末尾补同一个值，
+         尾巴那一段才和原曲线一致（开关量的状态属于右段起点，左段不补） */
+      if(k !== 'cc64') left.push({ k, t:cut, v:after.v });
+      return;
+    }
+    /* 离散开关取「保持值」，连续量取切点处的线性插值 */
+    const atCut = (k === 'cc64' || !after)
+      ? before.v
+      : Math.round(before.v + (after.v - before.v) * ((cut - before.t) / (after.t - before.t)));
+    const def = laneDef(k);
+    if(!after && def && atCut === def.def) return;   /* 本来就是默认值：别写多余事件 */
+    right.push({ k, t:0, v:atCut });
+    /* 左段右端也补一个切点值：尾巴那一段的斜率才和原曲线一致 */
+    if(k !== 'cc64' && after) left.push({ k, t:cut, v:atCut });
+  });
+  left.sort((a, b) => a.t - b.t);
+  right.sort((a, b) => a.t - b.t);
+  return { left, right };
+}
+
+/* Ctrl+E：在播放头处把当前片段切成两半，跨切点的音一分为二 */
+function splitAtPlayhead(){
+  if(!clipEdit){ $('status-hint').textContent = '先打开要拆分的片段'; return false; }
+  const { ti, ci } = clipEdit;
+  const c = S.tracks[ti]?.clips[ci];
+  if(!c) return false;
+  const start = c.bar * 4, end = start + c.len * 4;
+  const cutAbs = snapTo(playheadBeat, editGrid());
+  if(cutAbs <= start || cutAbs >= end){
+    $('status-hint').textContent = '播放头不在片段内部';
+    return false;
+  }
+  pushHist('拆分片段');
+  const cut = cutAbs - start;
+  /* 两侧各自深拷贝一份：除了 bar/len 之外的字段（notes、perf、以后加的别的）
+     都是独立对象，任何嵌套引用都不共享 */
+  const copyClip = () => JSON.parse(JSON.stringify(c));
+  const left  = { ...copyClip(), len: cut / 4, notes: [], perf: [] };
+  const right = { ...copyClip(), bar: c.bar + cut / 4,
+                  len: (end - cutAbs) / 4, notes: [], perf: [] };
+  const cloneNote = n => JSON.parse(JSON.stringify(n));
+  (c.notes || []).forEach(n => {
+    const nb = n.b, ne = n.b + n.d;
+    if(ne <= cut) left.notes.push(cloneNote(n));
+    else if(nb >= cut) right.notes.push({ ...cloneNote(n), b: nb - cut });
+    else {
+      left.notes.push({ ...cloneNote(n), d: cut - nb });
+      right.notes.push({ ...cloneNote(n), b: 0, d: ne - cut });
+    }
+  });
+  const perfSplit = splitPerfEvents(c.perf, cut);
+  left.perf = perfSplit.left;
+  right.perf = perfSplit.right;
+  const track = S.tracks[ti];
+  track.clips.splice(ci, 1, left, right);
+  track.clips.sort((a, b) => a.bar - b.bar);
+  clipEdit = { ti, ci: track.clips.indexOf(left) };
+  /* 选区存的是下标和事件对象引用，拆分后两边都换成了新对象：
+     不清掉就会指向已经不在这条片段里的事件 */
+  ceSel = new Set();
+  ceEventSel = new Set();
+  renderClipEditor(); renderTracks();
+  $('status-hint').textContent =
+    `已在第 ${cutAbs / 4 + 1} 小节拆分片段（两块，Ctrl+Z 可撤销）`;
+  return true;
+}
+
+function selectAllNotes(){
+  const c = curClip();
+  if(!c) return;
+  ceSel = new Set(c.notes.map((_, i) => i));
+  renderClipEditor();
+  $('status-hint').textContent = `已全选 ${ceSel.size} 个音符`;
 }
 
 /* 拖动卷帘上沿改高度 */
@@ -1734,7 +3168,10 @@ function renderInspector(){
     </div>`;
 }
 
-function renderAll(){ renderFields(); renderSections(); renderChords(); renderTracks(); renderBrowser(); renderInspector(); }
+function renderAll(){
+  renderFields(); renderSections(); renderChords(); renderTracks(); renderBrowser(); renderInspector();
+  renderSnapLoop(); updatePlayheadUI();
+}
 
 /* ============================================================
    和弦 / 段落 内联编辑
@@ -1799,14 +3236,11 @@ document.addEventListener('mousemove', e => {
   /* 演示动画正在播的时候，真实鼠标的移动不算数 ——
      否则动画中途鼠标轻微移动（e.buttons===0）会把脚本正在拖拽的草稿提前收尾写入轨道，
      造成未完成实体片段与补间草稿框重叠。 */
-  if(draining) return;
+  if(draining && e.isTrusted) return;
 
-  /* 鼠标已经松开了（可能松在窗口外）：所有拖动一律收尾 */
-  if(e.buttons === 0 && (sectionDraft || clipDraft || dragState || ceDrag)){
-    if(sectionDraft && !naming){ naming = true; renderSections(); }
-    else if(clipDraft){ commitClipDraft(); }
-    else if(dragState){ commitClipDrag(); }
-    else if(ceDrag){ commitNoteDrag(); }
+  /* 鼠标已经松开了（可能松在窗口外）：所有拖动一律收尾，且只收尾一次 */
+  if(e.buttons === 0 && pointerGestureActive()){
+    finishPointerGestures();
     return;
   }
 
@@ -1916,15 +3350,34 @@ function commitClipDrag(){
   document.body.style.cursor = '';
 }
 
+/* 指针手势的唯一收尾入口：mouseup 走这里，「鼠标已经松开却还收到 mousemove」
+   也走这里。以前这两条路各写一份收尾逻辑，卷帘/车道/自动化那三种手势只在
+   mouseup 里收，松手在窗口外就没人数得着它们了。 */
+function pointerGestureActive(){
+  return !!(autoDrag || ceMarquee || lanePaint || ceDrag ||
+            sectionDraft || clipDraft || dragState);
+}
+
+function finishPointerGestures(e){
+  if(autoDrag)     return finishAutoDrag();
+  if(ceMarquee)    return commitMarquee();
+  if(lanePaint)    return finishLanePaint();
+  if(sectionDraft){
+    /* 段落草稿松手 = 定长进入命名，不落库（和原来一样） */
+    if(!naming){ naming = true; renderSections(); }
+    return;
+  }
+  if(clipDraft)    return commitClipDraft(e);
+  if(dragState)    return commitClipDrag();
+  if(ceDrag)       return commitNoteDrag();
+}
+
 document.addEventListener('mouseup', e => {
   /* 演示动画正在播的时候，真实鼠标的松手不算数 ——
      否则用户在动画中途点一下，就会把脚本正在拖的东西提前收尾，
      数据被置空、动画踩空。这正是「拖到一半卡住」的来源之一。 */
-  if(draining) return;
-  if(sectionDraft) return commitSectionDraft(e);
-  if(clipDraft)    return commitClipDraft(e);
-  if(dragState)    return commitClipDrag();
-  if(ceDrag)       return commitNoteDrag();
+  if(draining && e.isTrusted) return;
+  finishPointerGestures(e);
 });
 
 /* ============================================================
@@ -1938,11 +3391,54 @@ function advancePhase(){
 }
 
 const vcur = $('vcur'), keycap = $('keycap');
+const dragTrail = $('drag-trail'), dragTag = $('drag-tag');
+const dragV = $('drag-v'), dragH = $('drag-h'), dragOrigin = $('drag-origin');
+let grabbedEl = null;
+let dragBox = null;
 let curX = 640, curY = 400;
 
-function setCursor(x, y, instant){
+/* 拖动时的准星：竖线标时间、横线标数值，线被夹在车道矩形里。
+   不画从按下点到光标的对角线——那条线既不是笔迹也不是坐标轴，看起来只会“没对齐”。 */
+function dragStart(el, x, y, text, rect){
+  dragEnd();
+  grabbedEl = el || null;
+  if(grabbedEl) grabbedEl.classList.add('demo-grabbed');
+  dragBox = rect || { left:x - 40, right:x + 40, top:y - 20, bottom:y + 20 };
+  dragOrigin.setAttribute('cx', x);
+  dragOrigin.setAttribute('cy', y);
+  dragTrail.classList.add('on');
+  dragUpdate(x, y, text);
+}
+function dragUpdate(x, y, text){
+  const b = dragBox;
+  const cx = Math.max(b.left, Math.min(b.right, x));
+  const cy = Math.max(b.top, Math.min(b.bottom, y));
+  dragV.setAttribute('x1', cx); dragV.setAttribute('y1', b.top);
+  dragV.setAttribute('x2', cx); dragV.setAttribute('y2', b.bottom);
+  dragH.setAttribute('x1', b.left); dragH.setAttribute('y1', cy);
+  dragH.setAttribute('x2', b.right); dragH.setAttribute('y2', cy);
+  dragTag.textContent = text || '';
+  dragTag.style.transform = `translate(${x + 18}px, ${Math.min(window.innerHeight - 36, y + 18)}px)`;
+  dragTag.classList.add('show');
+}
+function dragEnd(){
+  if(grabbedEl) grabbedEl.classList.remove('demo-grabbed');
+  grabbedEl = null;
+  dragBox = null;
+  dragTrail.classList.remove('on');
+  dragTag.classList.remove('show');
+}
+
+function setCursor(x, y, mode){
+  /* 参数只有两种语义：'instant' = 立刻定位（旧代码里的 true 就是它），
+     'drag' = 拖动中，用 50ms 线性过渡跟手；不传 = CSS 默认的缓动。
+     以前旧调用传 true 落进 else 分支，光标反而带上了一整段缓动，
+     拖动开始时它会从上一个位置慢慢飘过来。 */
+  if(mode === true) mode = 'instant';
   curX = x; curY = y;
-  if(instant) vcur.style.transition = 'opacity .2s';
+  if(mode === 'instant') vcur.style.transition = 'opacity .2s';
+  /* 拖动时用短线性过渡：默认的 .42s 缓动会让光标明显落在 mousemove 后面 */
+  else if(mode === 'drag') vcur.style.transition = 'transform .05s linear,opacity .2s';
   else vcur.style.transition = '';
   vcur.style.transform = `translate(${x}px, ${y}px)`;
   keycap.style.left = x + 'px';
@@ -2057,6 +3553,23 @@ async function pressKey(name){
   hideKey();
 }
 
+/* 组合键/功能键：空格、Q、R、Ctrl+C…
+   必须走 scriptedKeys：演示动画期间用户乱按不生效，但脚本自己按的
+   快捷键要能进到工程命令里，否则「按 R 录音」演不出来。 */
+async function pressCombo(key, label, mods){
+  advancePhase();
+  showKey(label);
+  await sleep(160);
+  scriptedKeys++;
+  /* 快捷键一律从 body 派发：焦点在输入框里时，快捷键本来就该被忽略 */
+  document.body.dispatchEvent(new KeyboardEvent('keydown',
+    Object.assign({ key, bubbles:true }, mods || {})));
+  await sleep(170);
+  scriptedKeys--;
+  await sleep(260);
+  hideKey();
+}
+
 /* 拖动一个已有片段改位置：同样是「一个数在驱动」——
    clip.bar 每一帧由光标位置算出来，最后一帧精确落在目标小节。 */
 async function dragBy(sel, dx, ms = 520, token){
@@ -2084,7 +3597,7 @@ async function dragBy(sel, dx, ms = 520, token){
     { at: 480, dur: 520, run: p => {                    /* 拖动 */
         clip.bar = fromBar + (toBar - fromBar) * p;
         el.style.left = `calc(var(--bar-w) * ${clip.bar} + 2px)`;
-        setCursor(laneRect.left + clip.bar * bw + 20, y, true);
+        setCursor(laneRect.left + clip.bar * bw + 20, y, 'instant');
       } },
     { at: 1000, dur: 0, run: () => {                    /* 松开 */
         advancePhase();
@@ -2172,7 +3685,7 @@ async function dragSection(startBar, endBar, token){
     { at: 540, dur: 460, run: p => {                     /* 拖动 */
         draft.end = startBar + 1 + (endBar - startBar - 1) * p;
         paintSectionDraft(undefined, draft);
-        setCursor(rect.left + draft.end * bw, y, true);
+        setCursor(rect.left + draft.end * bw, y, 'instant');
       } },
     { at: 1000, dur: 0, run: () => {                     /* 松开 */
         advancePhase();
@@ -2211,7 +3724,7 @@ async function dragOnLane(ti, startBar, endBar, token){
     { at: 540, dur: 480, run: p => {                     /* 拖动 */
         draft.end = startBar + 1 + (endBar - startBar - 1) * p;
         paintClipDraft(draft);
-        setCursor(rect.left + draft.end * bw, y, true);
+        setCursor(rect.left + draft.end * bw, y, 'instant');
       } },
     { at: 1020, dur: 0, run: () => {                     /* 松开：长度写死 */
         advancePhase();
@@ -2232,9 +3745,230 @@ async function dragOnLane(ti, startBar, endBar, token){
   await wait(300);
 }
 
-/* ============================================================
-   步骤定义
-   ============================================================ */
+/* ------------------------------------------------------------
+   进阶演示用的小动作：打开片段、拖音符、框选、定位、画车道
+   ------------------------------------------------------------ */
+async function openClipOf(trackId){
+  const sel = `.track-row[data-track="${trackId}"] .clip:not(.draft)`;
+  await moveTo(sel);
+  await doClick(sel, 2);
+  await wait(420);
+}
+
+/* 拖某一个音符：dx/dy 用像素，落点由 editGrid 决定 */
+async function dragNoteIndex(ni, dx, dy){
+  const el = document.querySelector(`.ce-note[data-ni="${ni}"]`);
+  if(!el) return;
+  const r = el.getBoundingClientRect();
+  const x = r.left + Math.min(8, r.width / 2), y = r.top + r.height / 2;
+  advancePhase(); setCursor(x, y); await wait(300);
+  advancePhase(); vcur.classList.add('press'); showKey('按住', true);
+  el.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y }));
+  await wait(160);
+  for(let i = 1; i <= 8; i++){
+    document.dispatchEvent(new MouseEvent('mousemove',
+      { buttons:1, bubbles:true, clientX:x + dx * i / 8, clientY:y + dy * i / 8 }));
+    await wait(45);
+  }
+  vcur.classList.remove('press'); hideKey();
+  document.dispatchEvent(new MouseEvent('mouseup',
+    { bubbles:true, clientX:x + dx, clientY:y + dy }));
+  await wait(300);
+}
+
+/* Shift+拖框选：b0/p0 是起点（拍 / MIDI 音高），b1/p1 是终点 */
+async function dragMarquee(b0, p0, b1, p1){
+  const grid = $('ce-grid');
+  const gr = grid.getBoundingClientRect();
+  const bw = ceBeatW(), sh = semH();
+  const x0 = gr.left + b0 * bw, x1 = gr.left + b1 * bw;
+  const y0 = gr.top + (CE_HIGH - 1 - p0) * sh + sh / 2;
+  const y1 = gr.top + (CE_HIGH - 1 - p1) * sh + sh / 2;
+  advancePhase(); setCursor(x0, y0); await wait(280);
+  advancePhase(); vcur.classList.add('press'); showKey('Shift+拖', true);
+  grid.dispatchEvent(new MouseEvent('mousedown',
+    { bubbles:true, shiftKey:true, clientX:x0, clientY:y0 }));
+  for(let i = 1; i <= 6; i++){
+    document.dispatchEvent(new MouseEvent('mousemove',
+      { buttons:1, shiftKey:true, bubbles:true,
+        clientX:x0 + (x1 - x0) * i / 6, clientY:y0 + (y1 - y0) * i / 6 }));
+    await wait(45);
+  }
+  document.dispatchEvent(new MouseEvent('mouseup',
+    { bubbles:true, clientX:x1, clientY:y1 }));
+  vcur.classList.remove('press'); hideKey();
+  await wait(300);
+}
+
+/* 单击标尺定位：bar 从 0 起 */
+async function clickRulerAt(bar){
+  const r = $('ruler').getBoundingClientRect();
+  const x = r.left + bar * barW(), y = r.top + r.height / 2;
+  advancePhase(); setCursor(x, y); await wait(240);
+  vcur.classList.add('press'); showKey('定位', true);
+  $('ruler').dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y }));
+  await wait(140);
+  vcur.classList.remove('press'); hideKey();
+  await wait(300);
+}
+
+/* 不拖泥带水的单击：doClick 的收尾动画有 800ms，录音这种按时间对齐的动作
+   不能等它，否则第一个音就被推后一整拍 */
+async function quickClick(sel){
+  const el = document.querySelector(sel);
+  if(!el) return;
+  const r = el.getBoundingClientRect();
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  setCursor(x, y);
+  vcur.classList.add('press'); showKey('单击', true);
+  el.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y }));
+  el.dispatchEvent(new MouseEvent('mouseup',   { bubbles:true, clientX:x, clientY:y }));
+  el.dispatchEvent(new MouseEvent('click',     { bubbles:true, clientX:x, clientY:y }));
+  await wait(70);
+  vcur.classList.remove('press'); hideKey();
+}
+
+/* 立刻生效的按键：录音这类按时间对齐的动作不能等展示动画 */
+async function quickKey(key, label, mods){
+  showKey(label);
+  scriptedKeys++;
+  document.body.dispatchEvent(new KeyboardEvent('keydown',
+    Object.assign({ key, bubbles:true }, mods || {})));
+  scriptedKeys--;
+  await wait(60);
+  hideKey();
+}
+
+/* 把顶部力度滑杆拖到目标值（滑杆本身是当前版本已经实现的控件） */
+async function setVelocityTo(v){
+  const box = $('ce-vel-range');
+  if(!$('ce-vel').classList.contains('on')) return;
+  await moveTo(box);
+  advancePhase(); vcur.classList.add('press'); showKey(`力度 ${v}`, true);
+  applyVelocity(v);
+  await wait(240);
+  vcur.classList.remove('press'); hideKey();
+  await wait(260);
+}
+
+/* 拖车道底部的抓手改高度：脚本按像素走，落点就是 laneH */
+async function dragLaneGrip(kind, dy){
+  const grip = document.querySelector(`.lane-grip[data-lane="${kind}"]`);
+  if(!grip) return;
+  const r = grip.getBoundingClientRect();
+  const x = r.left + r.width / 2, y = r.top + 2;
+  const h0 = laneH(kind);
+  advancePhase(); setCursor(x, y); await wait(260);
+  advancePhase(); vcur.classList.add('press'); showKey('拉高车道', true);
+  dragStart(grip, x, y, `${h0}px`, grip.closest('.lane-row').getBoundingClientRect());
+  grip.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y }));
+  await wait(120);
+  for(let i = 1; i <= 5; i++){
+    const yy = y + dy * i / 5;
+    setCursor(x, yy, 'drag');
+    document.dispatchEvent(new MouseEvent('mousemove',
+      { buttons:1, bubbles:true, clientX:x, clientY:yy }));
+    dragUpdate(x, yy, `${h0}px → ${laneH(kind)}px`);
+    await wait(45);
+  }
+  const yEnd = y + dy;
+  setCursor(x, yEnd, 'drag');
+  document.dispatchEvent(new MouseEvent('mouseup', { bubbles:true, clientX:x, clientY:yEnd }));
+  dragEnd();
+  vcur.classList.remove('press'); hideKey();
+  await wait(300);
+}
+
+/* 拖某一根力度柱：dy 由目标力度反推，落点就是 targetV */
+async function dragVelocityBar(ni, targetV){
+  const bar = document.querySelector(`.lane-canvas .vbar[data-ni="${ni}"]`);
+  if(!bar) return;
+  const c = curClip();
+  const v0 = c.notes[ni].v;
+  const rect = bar.getBoundingClientRect();
+  const x = rect.left + 1.5;
+  const y0 = rect.bottom - 2;
+  const dy = (v0 - targetV) * 2;
+  advancePhase(); setCursor(x, y0); await wait(300);
+  advancePhase(); vcur.classList.add('press'); showKey('拖力度', true);
+  dragStart(bar, x, y0, `力度 ${v0}`, bar.closest('.lane-row').getBoundingClientRect());
+  bar.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y0 }));
+  await wait(160);
+  for(let i = 1; i <= 6; i++){
+    const yy = y0 + dy * i / 6;
+    setCursor(x, yy, 'drag');
+    document.dispatchEvent(new MouseEvent('mousemove',
+      { buttons:1, bubbles:true, clientX:x, clientY:yy }));
+    dragUpdate(x, yy, `${v0} → ${curClip().notes[ni].v}`);
+    await wait(50);
+  }
+  const yEnd = y0 + dy;
+  setCursor(x, yEnd, 'drag');
+  document.dispatchEvent(new MouseEvent('mouseup', { bubbles:true, clientX:x, clientY:yEnd }));
+  dragEnd();
+  vcur.classList.remove('press'); hideKey();
+  await wait(320);
+}
+
+function lanePointY(kind, v, h){
+  if(kind === 'bend') return (0.5 - v / 16384) * h;
+  return (1 - v / 127) * h;
+}
+
+/* 在 Track 自动化车道上点出断点：每个点一次完整点击 */
+async function drawAutomation(trackId, pts){
+  for(const [bar, v] of pts){
+    const lane = document.querySelector(`.auto-lane[data-track="${trackId}"]`);
+    if(!lane) return;
+    const r = lane.getBoundingClientRect();
+    const h = 30;
+    const x = r.left + Math.min(bar * barW(), r.width - 1);
+    const y = r.top + (h - 3 - (v / 100) * (h - 6));
+    advancePhase(); setCursor(x, y); await wait(280);
+    advancePhase(); vcur.classList.add('press'); showKey(`${v}%`, true);
+    lane.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, clientX:x, clientY:y }));
+    await wait(90);
+    document.dispatchEvent(new MouseEvent('mouseup', { bubbles:true, clientX:x, clientY:y }));
+    vcur.classList.remove('press'); hideKey();
+    await wait(300);
+  }
+}
+
+/* 在车道上画一串点：第一个点按下，其余每个点一次移动，最后松开 */
+async function drawLane(kind, pts){
+  const canvas = document.querySelector(`.lane-canvas[data-lane="${kind}"]`);
+  if(!canvas) return;
+  const inner = canvas.querySelector('.lane-inner');
+  const r = inner.getBoundingClientRect();
+  const bw = ceBeatW();
+  const h = laneH(kind);
+  const at = (beat, v) => ({ x: r.left + beat * bw, y: r.top + lanePointY(kind, v, h) });
+  const first = at(pts[0][0], pts[0][1]);
+  const head = () => document.querySelector(`.lane-head .vv[data-v="${kind}"]`)?.textContent || '';
+  advancePhase(); setCursor(first.x, first.y); await wait(280);
+  advancePhase(); vcur.classList.add('press'); showKey('画', true);
+  dragStart(canvas.closest('.lane-row'), first.x, first.y, `画笔 ${head()}`,
+    canvas.closest('.lane-row').getBoundingClientRect());
+  canvas.dispatchEvent(new MouseEvent('mousedown',
+    { bubbles:true, clientX:first.x, clientY:first.y }));
+  await wait(140);
+  for(const [beat, v] of pts.slice(1)){
+    const p = at(beat, v);
+    setCursor(p.x, p.y, 'drag');
+    document.dispatchEvent(new MouseEvent('mousemove',
+      { buttons:1, bubbles:true, clientX:p.x, clientY:p.y }));
+    dragUpdate(p.x, p.y, `画笔 ${head()}`);
+    await wait(160);
+  }
+  const last = at(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+  setCursor(last.x, last.y, 'drag');
+  document.dispatchEvent(new MouseEvent('mouseup',
+    { bubbles:true, clientX:last.x, clientY:last.y }));
+  dragEnd();
+  vcur.classList.remove('press'); hideKey();
+  await wait(320);
+}
+
 const STEPS = [
 
 /* 0 */ { phase:'准备', title:'空工程',
@@ -2542,7 +4276,7 @@ const STEPS = [
       { at: 560, dur: 540, run: p => {                    /* 拖动 */
           clip.len = fromLen + (toLen - fromLen) * p;
           lead.style.width = `calc(var(--bar-w) * ${clip.len} - 5px)`;
-          setCursor(r.left + clip.len * bw, gy, true);
+          setCursor(r.left + clip.len * bw, gy, 'instant');
         } },
       { at: 1100, dur: 0, run: () => {                    /* 松开：长度写死 */
           advancePhase();
@@ -2791,6 +4525,181 @@ const STEPS = [
       check(t);
     }
     advancePhase();                                  /* 听完 */
+    await wait(400);
+  }},
+
+/* 33 */ { phase:'⑨ 吸附与量化', title:'磁铁和网格是两回事',
+  desc:'双击 Pad 片段打开卷帘。先点<b>磁铁</b>关掉吸附，再把网格档位从 <code>1/16</code> 切到 <code>1/8</code>——<b>磁铁只开关吸附，档位只改步长</b>，两者互不代劳。',
+  label:[['双击','打开 Pad 片段'],['单击','关闭磁铁'],['单击','网格切到 1/8']],
+  run: async () => {
+    await openClipOf('pad');
+    /* 放大到 60px/拍：后面要拖「格与格之间」的位置，1px 不至于占掉大半个格子 */
+    $('ce-zx').value = '60';
+    $('ce-zx').dispatchEvent(new Event('input', { bubbles:true }));
+    await wait(260);
+    await doClick('#btn-snap');
+    await doClick('#el-snap');
+    await wait(320);
+  }},
+
+/* 34 */ { phase:'⑨ 吸附与量化', title:'关掉吸附，音符落在格与格之间',
+  desc:'把 <b>C4</b> 往右拖半格多一点。没有吸附，它就停在 <code>0.4375</code> 拍这种位置上——精确位置被保留下来。',
+  label:[['移动','光标移到 C4'],['按住','开始拖'],['拖动','往右半格'],['松开','停在格间']],
+  run: async () => {
+    /* 0.45 拍：鼠标坐标是整数像素，取 0.45 而不是贴着 0.4375，
+       才不会因为半像素的舍入落到前一格 */
+    await dragNoteIndex(1, 0.45 * ceBeatW(), 0);
+    await wait(360);
+  }},
+
+/* 35 */ { phase:'⑨ 吸附与量化', title:'Q 量化：和磁铁无关',
+  desc:'按 <code>Q</code>。<b>量化是显式命令，按档位（1/8）走</b>，即使磁铁关着也照样对齐——刚才的 <code>0.4375</code> 现在落在 <code>0.5</code> 拍上。',
+  label:[['按 Q','量化整块'],['结果','C4 对齐 1/8 网格']],
+  run: async () => {
+    await pressCombo('q', 'Q');
+    await wait(420);
+  }},
+
+/* 36 */ { phase:'⑨ 吸附与量化', title:'Shift 框选，三个音一起改力度',
+  desc:'按住 <b>Shift</b> 在空白处拖一个框，框到 C4 · E4 · G4；再拖顶部的<b>力度滑杆</b>，三个音一起从 100 降到 64。<b>多选调力度是画和弦最常用的动作</b>。',
+  label:[['Shift+拖','框住三个和弦音'],['移动','顶部力度滑杆'],['拖动','100 → 64']],
+  run: async () => {
+    await dragMarquee(0.05, 69, 3.9, 53);
+    await setVelocityTo(64);
+    await wait(320);
+  }},
+
+/* 37 */ { phase:'⑩ 复制与拆分', title:'复制三个音到 Lead 片段',
+  desc:'<b>Ctrl+C</b> 复制选中；双击 Lead 片段，把播放头点到第 5 小节，<b>Ctrl+V</b> 粘贴——<b>落点是播放头，音与音的间距原样保留</b>。',
+  label:[['Shift+拖','重新框住三个音'],['Ctrl+C','复制选区'],['双击','打开 Lead 片段'],
+         ['单击','播放头到第 5 小节'],['Ctrl+V','粘贴']],
+  run: async () => {
+    await dragMarquee(0.05, 69, 3.9, 53);
+    await pressCombo('c', 'Ctrl+C', { ctrlKey:true });
+    await openClipOf('lead');
+    await clickRulerAt(4);
+    await pressCombo('v', 'Ctrl+V', { ctrlKey:true });
+    await wait(360);
+  }},
+
+/* 38 */ { phase:'⑩ 复制与拆分', title:'拆分片段，再撤销',
+  desc:'回到 Pad：把播放头点到第 3 小节，<b>Ctrl+E</b> 在播放头处拆分，一块变两块；<b>Ctrl+Z</b> 撤销，又合回一块。<b>每一步编辑都是一层撤销</b>。',
+  label:[['双击','打开 Pad 片段'],['单击','播放头到第 3 小节'],['Ctrl+E','拆分片段'],['Ctrl+Z','撤销拆分']],
+  run: async () => {
+    await openClipOf('pad');
+    await clickRulerAt(2);
+    await pressCombo('e', 'Ctrl+E', { ctrlKey:true });
+    await wait(520);
+    await pressCombo('z', 'Ctrl+Z', { ctrlKey:true });
+    await wait(420);
+  }},
+
+/* 39 */ { phase:'⑪ 走带', title:'循环、暂停、停止',
+  desc:'打开<b>循环</b>，播放；按空格<b>暂停</b>——播放头停在原地；再按空格继续；最后按<b>停止</b>，播放头回到循环起点。<b>暂停停住、停止归零</b>，这是两条命令。',
+  label:[['单击','打开循环'],['单击','播放'],['空格','暂停在原处'],['空格','继续'],['单击','停止 → 回到起点']],
+  run: async () => {
+    await doClick('#btn-loop');
+    await doClick('#btn-play');
+    await wait(1100);
+    await pressCombo(' ', '空格');
+    await wait(600);
+    await pressCombo(' ', '空格');
+    await wait(700);
+    await doClick('#btn-stop');
+    await wait(320);
+  }},
+
+/* 40 */ { phase:'⑫ 录音', title:'按 R 录音，停止后按网格量化',
+  desc:'选中 Lead 轨，按 <code>R</code> 开始录音，随手弹四个音；空格停止。开了<b>录音后量化</b>，录进来的音按 1/8 网格对齐后落进新片段。',
+  label:[['关闭','关掉卷帘'],['单击','选中 Lead 轨'],['按 R','开始录音'],['弹奏','A4 · C5 · E5 · G5'],['空格','停止并量化']],
+  run: async () => {
+    await moveTo('#ce-close');
+    $('ce-close').dispatchEvent(new MouseEvent('click', { bubbles:true }));
+    await wait(360);
+    await moveTo('.track-head[data-ti="3"]');
+    await doClick('.track-head[data-ti="3"]');
+    await quickKey('r', 'R');
+    await wait(330);
+    recordPitch(69); await wait(600);
+    recordPitch(72); await wait(600);
+    recordPitch(76); await wait(600);
+    recordPitch(79); await wait(500);
+    await pressCombo(' ', '空格');
+    await wait(420);
+  }},
+
+/* 41 */ { phase:'⑬ 表情车道', title:'力度车道与延音 CC64',
+  desc:'打开 Pad 片段。下方是<b>力度与表情车道</b>（M5 方案的设计预览）：先拖车道头下沿<b>把力度车道拉高</b>，再加一条<b>延音 CC64</b>，把 C4 的力度柱往下拖；最后在 CC64 车道上画一段踏板——按下 127、松开 0。',
+  label:[['双击','打开 Pad 片段'],['拖动','拉高力度车道'],['单击','添加延音车道'],
+         ['拖','C4 力度 → 50'],['画','踏板 4–6 拍']],
+  run: async () => {
+    await openClipOf('pad');
+    await dragLaneGrip('velocity', 8);
+    await doClick('.lane-chip[data-lane="cc64"]');
+    await dragVelocityBar(1, 50);
+    await drawLane('cc64', [[4, 127], [6, 0]]);
+    await wait(360);
+  }},
+
+/* 42 */ { phase:'⑬ 表情车道', title:'CC1 曲线与弯音',
+  desc:'再加<b>调制 CC1</b>、<b>弯音</b>和<b>表情 CC11</b>。CC1/CC11 是断点折线；弯音以零为中心，<code>+4096</code> 表示向上一个半音（默认音域 ±2 半音）——<b>显示方式跟着数据语义走</b>，不是一律画折线。横向卷到第 4 小节再画弯音，车道跟着卷帘一起滚。',
+  label:[['单击','添加调制车道'],['单击','添加弯音车道'],['画','CC1：0 → 64 → 96'],
+         ['滚动','卷到第 4 小节'],['画','弯音：0 → +4096 → 0'],
+         ['单击','添加 CC11 车道'],['画','CC11：127 → 64']],
+  run: async () => {
+    await doClick('.lane-chip[data-lane="cc1"]');
+    await doClick('.lane-chip[data-lane="bend"]');
+    await drawLane('cc1', [[0, 0], [4, 64], [8, 96]]);
+    /* 横向滚到第 4 小节：车道和卷帘共用一个时间窗，滚卷帘就是滚车道 */
+    $('ce-body').scrollLeft = 8 * ceBeatW();
+    syncLaneScroll();
+    await wait(360);
+    await drawLane('bend', [[12, 0], [14, 4096], [16, 0]]);
+    /* 再加一条 CC11：五条车道同时开，把卷帘抬高一档 */
+    document.documentElement.style.setProperty('--ce-h', '390px');
+    await doClick('.lane-chip[data-lane="cc11"]');
+    await drawLane('cc11', [[8, 127], [10, 64]]);
+    await wait(360);
+  }},
+
+/* 43 */ { phase:'⑬ 表情车道', title:'Track 音量自动化（X4 预览）',
+  desc:'Pad 轨头上有一个 <b>A</b>：点开就是这条轨的<b>音量自动化</b>。它属于 Track、用工程小节定位，<b>不塞进片段的 CC 列表</b>。点三下画出 0 小节 100%、4 小节 60%、8 小节 100%。',
+  label:[['单击','选中 Pad 轨'],['单击','打开音量自动化'],['画','0→100 · 4→60 · 8→100']],
+  run: async () => {
+    await moveTo('.track-row[data-track="pad"] .track-head');
+    await doClick('.track-row[data-track="pad"] .track-head');
+    await doClick('.track-row[data-track="pad"] .mini.a');
+    await drawAutomation('pad', [[0, 100], [4, 60], [8, 100]]);
+    await wait(360);
+  }},
+
+/* 44 */ { phase:'⑭ 收尾', title:'保存、后台换音源、输出恢复',
+  desc:'<b>Ctrl+S</b> 保存。再点一次 Warm Pad：音源在<b>后台 worker</b> 里加载，状态栏黄字提示、UI 不卡；最后演示输出流中断——<b>按名字恢复原设备，恢复后保持停止</b>。',
+  label:[['Ctrl+S','保存工程'],['单击','再次挂 Warm Pad'],['等待','后台构建完成'],['演示','输出流中断与恢复']],
+  run: async () => {
+    await pressCombo('s', 'Ctrl+S', { ctrlKey:true });
+    await moveTo('.track-head[data-ti="2"]');
+    await doClick('.track-head[data-ti="2"]');
+    await moveTo('.node[data-instr="Warm Pad"]');
+    await doClick('.node[data-instr="Warm Pad"]');
+    await simulateAudioBuild('Warm Pad');
+    await simulateStreamRecovery();
+    await wait(300);
+  }},
+
+/* 45 */ { phase:'完成', title:'关掉循环，完整听一遍',
+  desc:'关掉循环，按播放，让整首跑到尾：Pad 铺满四个和弦，Lead 有复制来的和弦骨架和刚录下的四个音。<b>停止后播放头回到起点</b>。',
+  label:[['单击','关闭循环'],['单击','播放'],['听完','播放头走到最后']],
+  _after:{ clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+           playhead:0, loopOn:false, lanes:['velocity','cc64','cc1','cc11','bend'],
+           laneH:{ velocity:44 }, ceH:390, autoOpen:['pad'] },
+  run: async () => {
+    await doClick('#btn-loop');
+    await doClick('#btn-play');
+    let waited = 0;
+    while(songPlaying && waited < 40000){
+      await wait(240); waited += 240;
+    }
     await wait(400);
   }},
 ];
@@ -3062,12 +4971,131 @@ const FIXTURES = [
                       _ui:{ clipEdit:[2,0], zoomX:30, zoomY:10, scrollTop:400 } },
 ];
 
+/* ============================================================
+   33 步之后的新增现场
+   ------------------------------------------------------------
+   不再手抄整份曲子：从「播放结束」那一份按顺序 clone 出来，
+   每步只写它自己改变的那一小块。写错了一眼就能看出来。
+   ============================================================ */
+(function buildAdvancedFixtures(){
+  const clone = x => JSON.parse(JSON.stringify(x));
+
+  /* 33：播放结束（卷帘关着，缩放 30）→ 进入吸附演示 */
+  const f33 = clone(FIXTURES[32]);
+  f33._ui = { zoomX:30, zoomY:10 };
+  FIXTURES.push(f33);
+
+  /* 34：磁铁关闭、网格 1/8，卷帘打开 */
+  const f34 = clone(f33);
+  f34._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5 };
+  FIXTURES.push(f34);
+
+  /* 35：C4 被拖到 0.4375 拍 —— 关掉吸附后的精确落点 */
+  const f35 = clone(f34);
+  f35.tracks[2].clips[0].notes[1] = { b:0.4375, d:4, p:60, v:100 };
+  FIXTURES.push(f35);
+
+  /* 36：Q 量化到 1/8 → 0.5 拍 */
+  const f36 = clone(f35);
+  f36.tracks[2].clips[0].notes[1] = { b:0.5, d:4, p:60, v:100 };
+  FIXTURES.push(f36);
+
+  /* 37：框选三个和弦音，力度一起降到 64 */
+  const f37 = clone(f36);
+  [1, 2, 3].forEach(i => { f37.tracks[2].clips[0].notes[i].v = 64; });
+  FIXTURES.push(f37);
+
+  /* 38：三个音粘贴到 Lead（第 5 小节起），播放头也在第 5 小节 */
+  const f38 = clone(f37);
+  f38.tracks[3].clips[0].notes = [
+    { b:0.5, d:4, p:60, v:64 },
+    { b:0,   d:4, p:64, v:64 },
+    { b:0,   d:4, p:67, v:64 },
+  ];
+  f38._ui = { clipEdit:[3,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5, playhead:16 };
+  FIXTURES.push(f38);
+
+  /* 39：拆分后又撤销（数据不变），播放头停在第 3 小节 */
+  const f39 = clone(f38);
+  f39._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5, playhead:8 };
+  FIXTURES.push(f39);
+
+  /* 40：循环打开，停止把播放头送回起点 */
+  const f40 = clone(f39);
+  f40._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+              playhead:0, loopOn:true };
+  FIXTURES.push(f40);
+
+  /* 41：录音落进 Lead 第 1 小节（1/8 量化，4 个音），卷帘关着 */
+  const f41 = clone(f40);
+  f41.tracks[3].clips.unshift({
+    bar:0, len:1, name:'',
+    notes:[
+      { b:0.5, d:0.5, p:69, v:100 },
+      { b:1.5, d:0.5, p:72, v:100 },
+      { b:2.5, d:0.5, p:76, v:100 },
+      { b:3.5, d:0.5, p:79, v:100 },
+    ],
+  });
+  f41._ui = { zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5, playhead:0, loopOn:true };
+  FIXTURES.push(f41);
+
+  /* 42：C4 力度 50 + 踏板（CC64 在 4 拍按下、6 拍松开） */
+  const f42 = clone(f41);
+  f42.tracks[2].clips[0].notes[1].v = 50;
+  f42.tracks[2].clips[0].perf = [
+    { k:'cc64', t:4, v:127 },
+    { k:'cc64', t:6, v:0 },
+  ];
+  f42._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+              playhead:0, loopOn:true, lanes:['velocity','cc64'], laneH:{ velocity:44 } };
+  FIXTURES.push(f42);
+
+  /* 43：CC1 曲线与弯音（保持时间顺序，同 tick 按插入顺序） */
+  const f43 = clone(f42);
+  f43.tracks[2].clips[0].perf = [
+    { k:'cc1',  t:0,  v:0 },
+    { k:'cc64', t:4,  v:127 },
+    { k:'cc1',  t:4,  v:64 },
+    { k:'cc64', t:6,  v:0 },
+    { k:'cc1',  t:8,  v:96 },
+    { k:'cc11', t:8,  v:127 },
+    { k:'cc11', t:10, v:64 },
+    { k:'bend', t:12, v:0 },
+    { k:'bend', t:14, v:4096 },
+    { k:'bend', t:16, v:0 },
+  ];
+  f43._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+              playhead:0, loopOn:true, lanes:['velocity','cc64','cc1','cc11','bend'],
+              laneH:{ velocity:44 }, ceH:390 };
+  FIXTURES.push(f43);
+
+  /* 44：Pad 有了音量自动化，A 车道保持打开 */
+  const f44 = clone(f43);
+  f44.tracks[2].automation = [
+    { bar:0, v:100 },
+    { bar:4, v:60 },
+    { bar:8, v:100 },
+  ];
+  f44._ui = { ...f43._ui, autoOpen:['pad'] };
+  FIXTURES.push(f44);
+
+  /* 45：保存 / 后台加载 / 输出恢复都不改曲子数据，现场原样交给最后一步 */
+  FIXTURES.push(clone(f44));
+})();
+
 /* 片段现在多了 notes 字段。老 fixture 里没有它，赋现场时统一补空数组，
    免得「undefined」和「[]」被当成数据不一致。 */
 function normalizeNotes(s){
   (s.tracks || []).forEach(t => (t.clips || []).forEach(c => {
     if(!Array.isArray(c.notes)) c.notes = [];
+    /* 演奏事件（CC / 弯音）和音符一样：老 fixture 没有这个字段，统一补空数组，
+       免得 undefined 和 [] 被当成数据不一致。 */
+    if(!Array.isArray(c.perf)) c.perf = [];
   }));
+  (s.tracks || []).forEach(t => {
+    if(!Array.isArray(t.automation)) t.automation = [];
+  });
   return s;
 }
 
@@ -3082,6 +5110,19 @@ function resetEphemeral(){
   dragState = null;
   editChord = null;
   selected = null;
+  recording = false; recordNotes = [];
+  ceSel = new Set();
+  ceEventSel = new Set();
+  closeLaneInput();
+  autoOpen = [];
+  autoDrag = null;
+  dragEnd();
+  ceMarquee = null; paintMarquee(null);
+  lanePaint = null;
+  /* 撤销栈不跨步：每一步都是「新现场」，跳步过来不该还能撤到上一步的曲子 */
+  histStack = []; redoStack = [];
+  audioState('48 kHz / 24 bit', '');
+  $('status-hint').classList.remove('ok');
   closeClip();                  /* 卷帘也是「演到一半」的东西，每步重置 */
   stopSong();                   /* 播放也停掉，别让上一步的声音串到这里 */
   /* 「新增」动画的去重基线也要清。不清的话，从后面跳回前面再往前走，
@@ -3346,15 +5387,28 @@ async function verifySteps(from = 1, to = STEPS.length - 1){
       clip: w.clipEdit ? `${w.clipEdit[0]},${w.clipEdit[1]}` : null,
       zx: w.zoomX ?? CE_ZOOM_DEF.x,
       zy: w.zoomY ?? CE_ZOOM_DEF.y,
+      snapOn: w.snapOn ?? true,
+      snapBeats: w.snapBeats ?? 0.25,
+      playhead: w.playhead ?? 0,
+      loop: !!w.loopOn,
+      lanes: (w.lanes ?? ['velocity']).join('+'),
+      laneH: LANE_DEFS.map(d => `${d.k}:${w.laneH && w.laneH[d.k] != null ? w.laneH[d.k] : 36}`).join(','),
+      autoOpen: (w.autoOpen ?? []).join('+'),
     };
     const got = {
       open: $('clip-editor').classList.contains('open'),
       clip: clipEdit ? `${clipEdit.ti},${clipEdit.ci}` : null,
       zx: ceBw,
       zy: ceSh,
+      snapOn,
+      snapBeats,
+      playhead: Math.round(playheadBeat * 1000) / 1000,
+      loop: loopOn,
+      lanes: ceLanes.join('+'),
+      laneH: LANE_DEFS.map(d => `${d.k}:${laneH(d.k)}`).join(','),
+      autoOpen: autoOpen.join('+'),
     };
-    if(got.open !== want.open || got.clip !== want.clip ||
-       got.zx !== want.zx || got.zy !== want.zy){
+    if(JSON.stringify(got) !== JSON.stringify(want)){
       bad.push({ kind:'ui', step:i, title:STEPS[i].title, got, want });
     }
   }
@@ -3373,13 +5427,19 @@ function sceneSnapshot(){
   return JSON.stringify({
     data: {
       bpm:S.bpm, ts:S.ts, key:S.key, sections:S.sections, chords:S.chords,
-      tracks: S.tracks.map(t => ({ id:t.id, clips:(t.clips||[]).map(c =>
-        ({ bar:c.bar, len:c.len, name:c.name, notes:c.notes||[] })) })),
+      tracks: S.tracks.map(t => ({ id:t.id, automation:t.automation||[],
+        clips:(t.clips||[]).map(c =>
+        ({ bar:c.bar, len:c.len, name:c.name, notes:c.notes||[], perf:c.perf||[] })) })),
     },
     ui: {
       open: $('clip-editor').classList.contains('open'),
       clip: clipEdit ? `${clipEdit.ti},${clipEdit.ci}` : null,
       zx: ceBw, zy: ceSh,
+      snapOn, snapBeats, loop: loopOn,
+      playhead: Math.round(playheadBeat * 1000) / 1000,
+      lanes: ceLanes.join('+'),
+      laneH: LANE_DEFS.map(d => `${d.k}:${laneH(d.k)}`).join(','),
+      autoOpen: autoOpen.join('+'),
     },
     chrome: {
       demo: $('demo-panel').classList.contains('collapsed'),
@@ -3404,7 +5464,7 @@ async function verifyIsolation(){
   }
 
   /* 拿各种前驱去撞每一步：正向、反向、远跨度 */
-  const prevs = [1, 5, 12, 20, 24, 27, 28, 29, 30, 31, 32];
+  const prevs = [1, 5, 12, 20, 24, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 41];
   for(let n = 0; n < N; n++){
     for(const p of prevs){
       if(p === n) continue;
@@ -3437,7 +5497,8 @@ async function verifyRaces(){
   /* ② 连续猛点：全部塞进队列，最终只能剩下最后一个的样子 */
   const seq = [5, 12, 27, 3, 30, 8, 32, 29];
   for(const n of seq) goto(n, true);
-  await gotoQueue;
+  /* 调度器重写之后没有 gotoQueue 了：等到「没有在播、也没有排队」 */
+  await waitIdle();
   await sleep(60);
   const got = sceneSnapshot();
 
@@ -3510,6 +5571,69 @@ document.addEventListener('keydown', e => {
   else if(e.key === 'PageDown'){ e.preventDefault(); goto(cur + 5); }
   else if(e.key === 'PageUp'){ e.preventDefault(); goto(cur - 5); }
   else if(e.key === 'Escape') closeJump();
+});
+
+/* ------------------------------------------------------------
+   工程快捷键：空格 / R / Q / Ctrl+C·V·E·Z·Y·A·S
+   ------------------------------------------------------------
+   演示动画期间用户乱按不生效（和上面的方向键一致），但脚本自己派发的
+   按键要能进来：scriptedKeys 就是这一层区分，不然「按 R 录音」这一步
+   永远演不出来。
+   ------------------------------------------------------------ */
+let scriptedKeys = 0;
+
+document.addEventListener('keydown', e => {
+  if(e.target.matches?.('input,textarea')) return;
+  if(playing && !scriptedKeys) return;
+
+  const cmd = e.ctrlKey || e.metaKey;
+  if((e.key === 'Delete' || e.key === 'Backspace') && ceEventSel.size){
+    e.preventDefault();
+    deleteSelectedEvents();
+    return;
+  }
+  if(e.key === ' ' || e.key === 'Spacebar'){
+    e.preventDefault();
+    if(recording) stopRecording();
+    else if(songPlaying) pauseSong();
+    else startPlayback(playheadBeat);
+    return;
+  }
+  if(cmd && (e.key === 'c' || e.key === 'C')){ copyNotes(); return; }
+  if(cmd && (e.key === 'v' || e.key === 'V')){ pasteNotes(); return; }
+  if(cmd && (e.key === 'e' || e.key === 'E')){ splitAtPlayhead(); return; }
+  if(cmd && (e.key === 'z' || e.key === 'Z')){ undo(); return; }
+  if(cmd && (e.key === 'y' || e.key === 'Y')){ redo(); return; }
+  if(cmd && (e.key === 'a' || e.key === 'A')){ selectAllNotes(); return; }
+  if(cmd && (e.key === 's' || e.key === 'S')){ saveProject(); return; }
+  if(!cmd && (e.key === 'q' || e.key === 'Q')){ quantizeSelected(); return; }
+  if(!cmd && (e.key === 'r' || e.key === 'R')){ toggleRecord(); return; }
+  if(e.key === 'Escape'){
+    /* Esc = 取消当前手势。
+       写数据的手势（音符移动/改长、CC 事件、力度、画笔、Track 自动化）从
+       「按下那一刻」的撤销快照退回：已经落进 S 的改动一起还原，这一层历史
+       也一并弹掉 —— 不额外压层、也不留空历史。
+       纯 UI 的手势（框选、草稿块、片段预览）只收干净，不碰 S。 */
+    const cancelled = gestureCancel(autoDrag || lanePaint || ceDrag);
+    if(ceMarquee){ ceMarquee = null; paintMarquee(null); }
+    if(dragState) dragState = null;
+    if(sectionDraft){ sectionDraft = null; naming = false; }
+    if(clipDraft) clipDraft = null;
+    paintSectionDraft(null);
+    paintClipDraft();
+    document.body.style.cursor = '';
+    dragEnd(); hideKey();
+    ceSel = new Set();
+    ceEventSel = new Set();
+    closeLaneInput();
+    renderTracks();
+    if(clipEdit){ renderClipEditor(); renderLanes(); }
+    $('status-hint').textContent = cancelled
+      ? (cancelled.pushed
+          ? '已取消手势：数据回到按下之前，撤销历史没有多一层'
+          : '已取消手势：这次还没有写进数据')
+      : '已取消当前操作';
+  }
 });
 
 /* 缩放 */
@@ -3727,7 +5851,7 @@ setInterval(() => {
 
 /* BUILD 标记：这个字符串跟着文件内容变。界面上显示出来，
    就能一眼分辨浏览器加载的是新文件还是缓存里的旧文件。 */
-$('build').textContent = 'BUILD 1042-DRAFT1';
+$('build').textContent = 'BUILD 1100-M5PREVIEW';
 
 buildRuler();
 initZoom();
@@ -3735,7 +5859,15 @@ renderAll();
 renderProgress();
 renderNarration();
 renderActions();
-setCursor(640, 420, true);
+setCursor(640, 420, 'instant');
+
+/* ?step=N：直接把演示落到第 N 步。
+   「视觉稿在哪」这种问题，最好的回答是一条能点开的链接，而不是让人从 0 开始点 41 次。 */
+try{
+  const qs = new URLSearchParams(location.search);
+  const n = Number(qs.get('step'));
+  if(Number.isInteger(n) && n > 0 && n < STEPS.length) goto(n, false);
+}catch(e){ /* file:// 下也允许，读不到参数就当没传 */ }
 </script>
 </body>
 </html>

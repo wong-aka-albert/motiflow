@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use motiflow_core::performance::ExpressionTarget;
 use motiflow_core::schedule::TimedEvent;
 use motiflow_core::time::{PPQ, TempoMap, Tick};
 
@@ -118,6 +119,24 @@ impl Transport {
 
     pub fn ticks_per_sample(&self) -> f64 {
         self.ticks_per_sample
+    }
+
+    /// 建 transport 时的采样率。音频线程换算块内 sample offset 要用。
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// 下一段最多会渲染多少帧（**不推进播放头**）。
+    ///
+    /// 实时演奏事件的块内偏移必须按这个上限夹取：一个块里如果撞上循环终点，
+    /// 第一段会比整块短，偏移超过段长就落到了不存在的采样上。
+    pub fn peek_segment_frames(&self, max_frames: u32) -> u32 {
+        if max_frames == 0 {
+            return 0;
+        }
+        let to_end = (self.end_tick() - self.tick).max(0.0) / self.ticks_per_sample;
+        let frames_to_end = (to_end.ceil() as u32).max(1);
+        max_frames.min(frames_to_end)
     }
 
     pub fn loop_start(&self) -> f64 {
@@ -236,17 +255,43 @@ impl Transport {
     }
 }
 
+fn target_index(target: ExpressionTarget) -> usize {
+    match target {
+        ExpressionTarget::Sustain => 0,
+        ExpressionTarget::Modulation => 1,
+        ExpressionTarget::Expression => 2,
+        ExpressionTarget::PitchBend => 3,
+    }
+}
+
 /// 一轨的事件游标。事件本身由 `motiflow-core::schedule` 排好序。
+///
+/// 除了按 tick 前进的事件队列，还预计算了四条表情车道的 chase 索引：
+/// seek / loop 回绕时用二分查找取「当前位置之前最近的值」，O(log n)、
+/// 不分配、不扫描整条事件流（音频线程安全）。
 pub struct TrackTimeline {
     events: Arc<[TimedEvent]>,
     cursor: usize,
+    chase: [Vec<(Tick, i16)>; 4],
 }
 
 impl TrackTimeline {
     pub fn new(events: Vec<TimedEvent>) -> Self {
+        let mut chase: [Vec<(Tick, i16)>; 4] = std::array::from_fn(|_| Vec::new());
+        for event in &events {
+            let Some(target) = event.kind.target() else {
+                continue;
+            };
+            let Some(value) = event.kind.target_value(target) else {
+                continue;
+            };
+            let index = target_index(target);
+            chase[index].push((event.at, value));
+        }
         Self {
             events: Arc::from(events),
             cursor: 0,
+            chase,
         }
     }
 
@@ -259,6 +304,24 @@ impl TrackTimeline {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// 当前位置的四条表情状态（含默认值）。
+    ///
+    /// `at_tick` 上的事件算**已经生效**：seek 到某条 CC 的正上方时，游标从
+    /// 它之后开始，不会再触发这条事件，因此必须由 chase 补上，否则会漏掉状态。
+    pub fn chase_values(&self, at_tick: f64) -> [(ExpressionTarget, i16); 4] {
+        let tick = Tick(at_tick.floor() as i64);
+        std::array::from_fn(|index| {
+            let target = ExpressionTarget::ALL[index];
+            let points = &self.chase[index];
+            let position = points.partition_point(|(at, _)| *at <= tick);
+            let value = position
+                .checked_sub(1)
+                .and_then(|prev| points.get(prev))
+                .map_or(target.default_value(), |(_, value)| *value);
+            (target, value)
+        })
     }
 
     /// 遍历落在 `[start_tick, start_tick + frames * ticks_per_sample)` 的事件。
@@ -359,6 +422,29 @@ mod tests {
         let s2 = segment(&mut t, 1000);
         assert_eq!(s.frames, s2.frames);
         assert!((t.tick_f64() - after_first - 80.0).abs() < 1e-9);
+    }
+
+    /// 实时事件的偏移上限：peek 只算不改播放头，并且和真正的段长一致。
+    #[test]
+    fn peek_segment_frames_never_advances_the_playhead() {
+        let mut t = Transport::new(
+            Tick(0),
+            Some((Tick(0), Tick(3_840))),
+            Tick(3_840),
+            120.0,
+            48_000,
+        );
+        // 120 BPM @48k：一个 512 帧块走 20.48 tick，离循环终点还很远。
+        assert_eq!(t.peek_segment_frames(512), 512);
+        assert_eq!(t.tick_f64(), 0.0, "peek 不能推进播放头");
+
+        // 贴着循环终点：一段只剩 96_000-95_999 = 1 帧。
+        t.seek(Tick(3_839));
+        let peeked = t.peek_segment_frames(512);
+        assert!(peeked < 512, "块里撞上循环终点时第一段应该更短：{peeked}");
+        let segment = t.next_segment(512);
+        assert_eq!(segment.frames, peeked, "peek 必须等于真正的段长");
+        assert_eq!(t.peek_segment_frames(0), 0);
     }
 
     #[test]
@@ -513,15 +599,14 @@ mod tests {
         let events = vec![
             TimedEvent {
                 at: Tick(0),
-                kind: EventKind::NoteOn,
-                key: 60,
-                velocity: 100,
+                kind: EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
             },
             TimedEvent {
                 at: Tick(960),
-                kind: EventKind::NoteOff,
-                key: 60,
-                velocity: 0,
+                kind: EventKind::NoteOff { key: 60 },
             },
         ];
         let mut timeline = TrackTimeline::new(events);
@@ -530,11 +615,64 @@ mod tests {
             got.push((event.kind, off));
         });
         // 960 tick / 0.04 = 24000 frame，不在这个 480 frame 段内
-        assert_eq!(got, vec![(EventKind::NoteOn, 0)]);
+        assert_eq!(
+            got,
+            vec![(
+                EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100
+                },
+                0
+            )]
+        );
         timeline.reset(0.0);
         timeline.for_each_in_segment(0.0, 48_000, 0.04, |event, off| {
             got.push((event.kind, off));
         });
-        assert!(got.contains(&(EventKind::NoteOff, 24_000)));
+        assert!(got.contains(&(EventKind::NoteOff { key: 60 }, 24_000)));
+    }
+
+    #[test]
+    fn chase_indexes_the_last_control_values_without_scanning() {
+        let events = vec![
+            TimedEvent {
+                at: Tick(0),
+                kind: EventKind::ControlChange {
+                    controller: 64,
+                    value: 127,
+                },
+            },
+            TimedEvent {
+                at: Tick(480),
+                kind: EventKind::PitchBend { value: 2048 },
+            },
+            TimedEvent {
+                at: Tick(960),
+                kind: EventKind::ControlChange {
+                    controller: 64,
+                    value: 0,
+                },
+            },
+        ];
+        let timeline = TrackTimeline::new(events);
+        let at_100 = timeline.chase_values(100.0);
+        assert_eq!(
+            at_100,
+            [
+                (ExpressionTarget::Sustain, 127),
+                (ExpressionTarget::Modulation, 0),
+                (ExpressionTarget::Expression, 127),
+                (ExpressionTarget::PitchBend, 0),
+            ]
+        );
+        let at_960 = timeline.chase_values(960.0);
+        assert_eq!(
+            at_960[0],
+            (ExpressionTarget::Sustain, 0),
+            "seek 点上的事件算已生效"
+        );
+        assert_eq!(at_960[3], (ExpressionTarget::PitchBend, 2048));
+        // 超过所有事件：保持最后值。
+        assert_eq!(timeline.chase_values(5000.0)[3].1, 2048);
     }
 }

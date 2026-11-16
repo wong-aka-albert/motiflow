@@ -273,6 +273,7 @@ fn clip(
         start: Tick(start_bar * bar_ticks),
         length: Tick(len_bars.max(1) * bar_ticks),
         notes,
+        performance: Vec::new(),
     }
 }
 

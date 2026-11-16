@@ -304,6 +304,17 @@ impl Bench {
         probe::browser_row(index).unwrap_or_else(|| panic!("第 {index} 条音源这一帧没画出来"))
     }
 
+    /// 浏览器列表的视口矩形（滚动裁区）。半可见行的交互只在这个范围里生效。
+    pub(crate) fn browser_list(&self) -> egui::Rect {
+        probe::browser_list().expect("浏览器列表这一帧没画出来")
+    }
+
+    /// 第 `index` 条音源的命中矩形（已裁到列表视口）。
+    pub(crate) fn browser_row_hit(&self, index: usize) -> egui::Rect {
+        probe::browser_row_hit(index)
+            .unwrap_or_else(|| panic!("第 {index} 条音源的命中区这一帧没登记"))
+    }
+
     /// 卷帘里第 `index` 只音符这一帧画在哪。
     pub(crate) fn note_rect(&self, index: usize) -> egui::Rect {
         probe::note_rect(index).unwrap_or_else(|| panic!("第 {index} 只音符这一帧没画出来"))
@@ -338,8 +349,18 @@ impl Bench {
 mod tests {
     use super::*;
     use egui::{Modifiers, vec2};
+    use motiflow_audio::LiveDropStats;
     use motiflow_core::project::{ClipId, ClipRef, Project, TrackId};
     use motiflow_core::time::Tick;
+
+    /// 造一批实时 FIFO 丢弃计数（参数顺序：音符 / CC 与弯音 / 其它）。
+    fn live(note: u64, control: u64, other: u64) -> LiveDropStats {
+        LiveDropStats {
+            note_events: note,
+            control_events: control,
+            other_events: other,
+        }
+    }
 
     /// demo 里 Pad 轨的第一块（`App::for_test` 用的就是 demo 工程）。
     fn pad_clip(bench: &Bench) -> ClipRef {
@@ -957,6 +978,129 @@ mod tests {
             other => panic!("音源没装上去：{other:?}"),
         }
         assert!(bench.app.browser_drag.is_none(), "松手之后拖动状态要清掉");
+    }
+
+    /// 半可见行留在视口外的那半截不许截获交互（review #2）。
+    ///
+    /// `painter.with_clip_rect` 只裁绘制；命中矩形不裁的话，滚出去的那半截照样
+    /// 会截获点击（选中/双击加载）、拖动（开始一次音源拖动）和删除（×）。
+    #[test]
+    fn a_partially_visible_browser_row_only_answers_inside_the_viewport() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = (0..40)
+            .map(|index| crate::storage::Entry {
+                name: format!("patch_{index:02}"),
+                path: format!("C:/sfz/patch_{index:02}.sfz").into(),
+                gain_db: 0.0,
+            })
+            .collect();
+        bench.frame(Vec::new());
+        let list = bench.browser_list();
+        let content_h = 40.0 * 23.0;
+        let max_scroll = content_h - list.height();
+        assert!(max_scroll > 20.0, "40 条音源应该撑出滚动条");
+
+        // ---- 上半边界：第一行的下半截在视口里，上半截滚出去了 ----
+        bench.app.browser_scroll = 20.0;
+        bench.app.selected_browser = None;
+        bench.frame(Vec::new());
+        let list = bench.browser_list();
+        let row = bench.browser_row(0);
+        let hit = bench.browser_row_hit(0);
+        assert!(
+            row.top() < list.top() && row.bottom() > list.top(),
+            "第一行应该只露出一截：行 {row:?} · 视口 {list:?}"
+        );
+        assert!(
+            hit.top() >= list.top() - 0.01 && hit.bottom() <= list.bottom() + 0.01,
+            "命中矩形必须裁到视口里：命中 {hit:?} · 视口 {list:?}"
+        );
+
+        // 视口外（行内、但在视口之上）不选中、不开始拖动、不删除。
+        let outside = egui::pos2(row.left() + 5.0, row.top() + 3.0);
+        assert!(
+            row.contains(outside) && outside.y < list.top() - 5.0,
+            "取样点要在行内、视口外（超出 egui 的 5px 就近命中半径）：{outside:?}"
+        );
+        bench.click_with(outside, Modifiers::default());
+        assert!(
+            bench.app.selected_browser.is_none(),
+            "点到滚出去的那半截不能选中这一行：{:?}",
+            bench.app.selected_browser
+        );
+
+        // 从视口外按下再拖到轨头：不能开始一次音源拖动，也不能装上音色。
+        let drums = bench.project().tracks[0].id;
+        let head = bench.track_header(drums);
+        let before = bench.project().tracks[0].instrument.clone();
+        bench.drag(outside, head.center(), 8);
+        assert!(bench.app.browser_drag.is_none(), "视口外按下不该开始拖音源");
+        assert_eq!(
+            bench.project().track(drums).unwrap().instrument,
+            before,
+            "视口外的拖动不该把音源装到轨上"
+        );
+
+        // × 也在这半截里（整块都在视口外）：点它不能取消登记。
+        let close = egui::pos2(row.right() - 12.0, row.center().y);
+        assert!(
+            close.y < list.top(),
+            "这一行的 × 应该整块在视口外：{close:?} · 视口 {list:?}"
+        );
+        let entries_before = bench.app.instruments.entries.len();
+        bench.click_with(close, Modifiers::default());
+        assert_eq!(
+            bench.app.instruments.entries.len(),
+            entries_before,
+            "视口外的 × 不该取消登记"
+        );
+
+        // 视口内的那一小截照常响应：这一行还是能点中。
+        let inside = egui::pos2(row.left() + 5.0, list.top() + 1.5);
+        assert!(hit.contains(inside), "取样点要在裁过的命中区里：{hit:?}");
+        bench.click_with(inside, Modifiers::default());
+        assert_eq!(
+            bench.app.selected_browser,
+            Some((0, 0)),
+            "视口内的点击必须照常选中"
+        );
+
+        // ---- 下半边界：最后一行只有上沿在视口里 ----
+        bench.app.browser_scroll = max_scroll - 12.0;
+        bench.app.selected_browser = None;
+        bench.frame(Vec::new());
+        let list = bench.browser_list();
+        let last = bench.browser_row(39);
+        let hit = bench.browser_row_hit(39);
+        assert!(
+            last.bottom() > list.bottom() && last.top() < list.bottom(),
+            "最后一行应该只露出上沿：行 {last:?} · 视口 {list:?}"
+        );
+        assert!(
+            hit.bottom() <= list.bottom() + 0.01,
+            "命中矩形必须裁到视口下沿：命中 {hit:?} · 视口 {list:?}"
+        );
+        let below = egui::pos2(last.left() + 5.0, last.bottom() - 2.0);
+        assert!(
+            last.contains(below) && below.y > list.bottom() + 5.0,
+            "取样点要在行内、视口下沿之外：{below:?}"
+        );
+        bench.click_with(below, Modifiers::default());
+        assert!(
+            bench.app.selected_browser.is_none(),
+            "点到视口下沿之外不能选中最后一行：{:?}",
+            bench.app.selected_browser
+        );
+
+        // 同一条行在视口里的那部分照常可点。
+        let visible = egui::pos2(last.left() + 5.0, list.bottom() - 3.0);
+        assert!(hit.contains(visible), "取样点要在裁过的命中区里：{hit:?}");
+        bench.click_with(visible, Modifiers::default());
+        assert_eq!(
+            bench.app.selected_browser,
+            Some((0, 39)),
+            "视口内的那一小截必须照常选中"
+        );
     }
 
     /// 拖音源到一半按 Esc：这次拖动作废，松手也不许装上去。
@@ -2084,6 +2228,121 @@ mod tests {
             bench.app.status_hint
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 录音丢失统计：三个**互斥**来源精确相加、同一条事件不重复计数、旧账不污染下一段。
+    ///
+    /// 测试台开不了声卡，所以引擎侧的两个 take 计数由 `absorb_record_drops`
+    /// 的入参模拟——`drain_recorded_events` 每帧就是拿这三个数喂它的。
+    ///
+    /// 口径是互斥的：实时 FIFO 饱和由引擎的队列计数负责（`LiveRelay` 不再重复
+    /// 计），MIDI 侧只数「引擎队列看不见的彻底失败」（没有 sender / 锁中毒）。
+    /// 所以同一批里 fifo=3 加上独立的 midi=2 就是 5——旧实现取 `max` 只报 3。
+    #[test]
+    fn record_drops_merge_three_sources_without_double_counting() {
+        let mut bench = Bench::new();
+        bench.app.recording = true;
+        // 起录：录音队列的累计值当前是 7，之前的丢弃不算这一段。
+        bench.app.record_drops.begin(7);
+        assert!(bench.app.record_drops.is_empty(), "刚起录时应该是干净的");
+
+        // 同一批里两笔不同的账：FIFO 丢了 3 条，另有 2 条 MIDI 彻底没送出去。
+        bench.app.absorb_record_drops(live(3, 0, 0), 2, 7);
+        assert_eq!(
+            bench.app.record_drops.total(),
+            5,
+            "两个互斥来源必须精确相加（取 max 会少报那 2 条）"
+        );
+        assert_eq!(bench.app.record_drops.fifo(), 3);
+        assert_eq!(bench.app.record_drops.midi(), 2);
+
+        // UI 键盘/试听也丢了两条，MIDI 侧没有：每条事件只算一次，合计 +2。
+        bench.app.absorb_record_drops(live(2, 0, 0), 0, 7);
+        assert_eq!(bench.app.record_drops.total(), 7);
+        // CC 只丢了 FIFO（状态送达、录音里缺这一条）：照样算进录音丢失。
+        bench.app.absorb_record_drops(live(0, 1, 0), 0, 7);
+        assert_eq!(bench.app.record_drops.total(), 8);
+
+        // 录音队列累计值从 7 涨到 10：新增 3 条。
+        bench
+            .app
+            .absorb_record_drops(LiveDropStats::default(), 0, 10);
+        assert_eq!(bench.app.record_drops.total(), 11);
+        assert_eq!(bench.app.record_drops.queued(), 3, "累计值只能取增量");
+        // 累计值「回退」（录音中途换了引擎，从 0 重数）：不能把记下的抹掉。
+        bench
+            .app
+            .absorb_record_drops(LiveDropStats::default(), 0, 2);
+        assert_eq!(
+            bench.app.record_drops.total(),
+            11,
+            "累计值回退不能让已经报出去的数缩水"
+        );
+
+        // 引擎缺席时 MIDI 线程的丢弃（FIFO 根本没收到）：单独也要算。
+        bench
+            .app
+            .absorb_record_drops(LiveDropStats::default(), 4, 10);
+        assert_eq!(bench.app.record_drops.total(), 15);
+        assert_eq!(bench.app.record_drops.midi(), 6);
+
+        // 每帧取回来的都是取走即清零的值：再喂一批空数不会让总数继续涨。
+        let before = bench.app.record_drops.total();
+        bench
+            .app
+            .absorb_record_drops(LiveDropStats::default(), 0, 10);
+        assert_eq!(bench.app.record_drops.total(), before);
+
+        // 非录音期间的丢弃不属于任何一段录音（take 只把它们清掉了）。
+        bench.app.recording = false;
+        bench.app.absorb_record_drops(live(9, 9, 9), 9, 40);
+        assert_eq!(
+            bench.app.record_drops.total(),
+            before,
+            "非录音期间的旧溢出不能算进这一段"
+        );
+
+        // 下一段录音重新起算：上一次的数字不能漏进来。
+        bench.app.recording = true;
+        bench.app.record_drops.begin(40);
+        assert!(
+            bench.app.record_drops.is_empty(),
+            "新的一段录音必须从 0 开始：{:?}",
+            bench.app.record_drops
+        );
+    }
+
+    /// 录音停止时必须让用户看见「有事件丢掉」，不能被「录音完成」的提示盖掉（review #3）。
+    #[test]
+    fn stopping_a_recording_reports_dropped_events_instead_of_a_clean_finish() {
+        let mut bench = Bench::new();
+        assert!(
+            bench.app.record_loss_text().is_none(),
+            "一条没丢时状态栏不该有丢失提示"
+        );
+        bench.app.recording = true;
+        bench.app.record_start = Tick::ZERO;
+        bench.app.record_drops.begin(0);
+        // 4 条 FIFO + 2 条 MIDI 彻底没送出去（引擎看不见的那部分）+ 录音队列新增 2 条 = 8。
+        bench.app.absorb_record_drops(live(4, 0, 0), 2, 2);
+        let text = bench.app.record_loss_text().expect("丢了事件就必须显示");
+        assert!(text.contains('8'), "状态栏要说清总数：{text}");
+
+        bench.app.stop_recording();
+        assert!(!bench.app.recording);
+        let hint = bench.app.status_hint.clone();
+        assert!(
+            hint.contains('8') && hint.contains("没进录音"),
+            "停止后的提示必须带丢失总数，不能只说「录音完成」：{hint}"
+        );
+
+        // 换工程项目：上一段的数字不能跟着进新工程。
+        bench.app.replace_project(None);
+        assert!(
+            bench.app.record_drops.is_empty(),
+            "换工程后旧录音的丢弃统计必须清掉：{:?}",
+            bench.app.record_drops
+        );
     }
 
     #[test]

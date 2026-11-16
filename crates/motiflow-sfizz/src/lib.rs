@@ -24,6 +24,7 @@ type LoadFile = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
 type NoteOn = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
 type NoteOff = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
 type SendCc = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
+type PitchWheel = unsafe extern "C" fn(*mut c_void, i32, i32);
 type RenderBlock = unsafe extern "C" fn(*mut c_void, *mut *mut f32, i32, i32);
 type AllSoundOff = unsafe extern "C" fn(*mut c_void);
 type ActiveVoices = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -39,6 +40,7 @@ struct Api {
     note_on: NoteOn,
     note_off: NoteOff,
     send_cc: SendCc,
+    pitch_wheel: PitchWheel,
     render: RenderBlock,
     all_sound_off: AllSoundOff,
     active_voices: ActiveVoices,
@@ -65,6 +67,7 @@ impl Api {
                 note_on: sym!("sfizz_send_note_on", NoteOn),
                 note_off: sym!("sfizz_send_note_off", NoteOff),
                 send_cc: sym!("sfizz_send_cc", SendCc),
+                pitch_wheel: sym!("sfizz_send_pitch_wheel", PitchWheel),
                 render: sym!("sfizz_render_block", RenderBlock),
                 all_sound_off: sym!("sfizz_all_sound_off", AllSoundOff),
                 active_voices: sym!("sfizz_get_num_active_voices", ActiveVoices),
@@ -154,6 +157,16 @@ impl SfizzSynth {
                 controller as i32,
                 value as i32,
             )
+        };
+    }
+
+    /// 14-bit Pitch Bend（-8192..=8191，中心 0）。
+    ///
+    /// 与 CC/音符一样带块内 sample offset；同一块里的顺序由调度层保证。
+    pub fn pitch_bend(&mut self, delay_frames: u32, value: i16) {
+        let value = i32::from(value.clamp(-8192, 8191));
+        unsafe {
+            (self.api.pitch_wheel)(self.synth, delay_frames.min(i32::MAX as u32) as i32, value)
         };
     }
 

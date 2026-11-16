@@ -14,9 +14,11 @@ use std::fmt;
 
 use motiflow_core::project::{ClipId, ClipRef, TrackId};
 
+pub mod automation;
 pub mod clips;
 pub mod markers;
 pub mod notes;
+pub mod performance;
 pub mod project;
 pub mod tracks;
 
@@ -24,6 +26,8 @@ pub mod tracks;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeSet {
     pub notes: Vec<NoteChange>,
+    /// 片段内的 CC / Pitch Bend 变了。音频侧要重建调度表。
+    pub performance: Vec<PerformanceChange>,
     pub clips: Vec<ClipChange>,
     pub tracks: Vec<TrackChange>,
     pub project_length: bool,
@@ -44,6 +48,7 @@ pub struct ChangeSet {
 impl ChangeSet {
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+            && self.performance.is_empty()
             && self.clips.is_empty()
             && self.tracks.is_empty()
             && !self.project_length
@@ -67,6 +72,25 @@ impl ChangeSet {
         }
     }
 
+    /// 只报「哪个片段的演奏事件变了」。
+    pub fn performance_changed(clip: ClipId) -> Self {
+        Self {
+            performance: vec![PerformanceChange {
+                clip,
+                selection_invalidated: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// 只报「哪条轨的混音自动化变了」。
+    pub fn automation_changed(id: TrackId) -> Self {
+        Self {
+            tracks: vec![TrackChange::AutomationChanged { id }],
+            ..Default::default()
+        }
+    }
+
     /// 撤销 / 重做：整份快照换入，片段内下标一律不可信。
     pub fn replaced_everything(editor_clip: Option<ClipRef>) -> Self {
         Self {
@@ -79,9 +103,24 @@ impl ChangeSet {
                     }]
                 })
                 .unwrap_or_default(),
+            performance: editor_clip
+                .map(|at| {
+                    vec![PerformanceChange {
+                        clip: at.clip,
+                        selection_invalidated: true,
+                    }]
+                })
+                .unwrap_or_default(),
             ..Default::default()
         }
     }
+}
+
+/// 演奏事件变化。`selection_invalidated` = 车道里的选中下标已经不能代表原来那批事件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerformanceChange {
+    pub clip: ClipId,
+    pub selection_invalidated: bool,
 }
 
 /// 音符变化。**只有下标确实失效时才 push**——没失效就不出现，
@@ -139,6 +178,11 @@ pub enum TrackChange {
     ColorChanged {
         id: TrackId,
     },
+    /// 混音自动化（音量/声像）变了。走无锁快照实时下发给音频线程，
+    /// 不重建引擎；拖动断点时声音可以连续跟着走。
+    AutomationChanged {
+        id: TrackId,
+    },
     /// 换了 `Vec` 里的位置。ID 不变、内容不变，但混音顺序变了，
     /// 所以音频侧要按新顺序重排调度表。
     Reordered {
@@ -157,6 +201,15 @@ pub enum EditError {
         at: ClipRef,
         index: usize,
     },
+    /// 演奏事件下标越界，或指到了别的车道。
+    PerformanceOutOfRange {
+        at: ClipRef,
+        index: usize,
+    },
+    /// 演奏事件内容不合法（值域/负 tick/车道混用）。`Display` 直接给用户看。
+    InvalidPerformance(String),
+    /// 轨道自动化内容不合法（负 tick、非有限值、越界、未排序）。
+    InvalidAutomation(String),
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
     /// 这一小节已经有一块片段了（同一轨同时只该有一块在响）。
@@ -201,6 +254,13 @@ impl fmt::Display for EditError {
                 "音符下标越界（{}:{} 上第 {index} 个）",
                 at.track.0, at.clip.0
             ),
+            Self::PerformanceOutOfRange { at, index } => write!(
+                f,
+                "表情事件下标越界（{}:{} 上第 {index} 个）",
+                at.track.0, at.clip.0
+            ),
+            Self::InvalidPerformance(reason) => write!(f, "表情事件不合法：{reason}"),
+            Self::InvalidAutomation(reason) => write!(f, "轨道自动化不合法：{reason}"),
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
             Self::ClipOverlap { bar, name } => {
                 write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")

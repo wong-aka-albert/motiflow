@@ -15,6 +15,8 @@ pub use engine::{
     DEFAULT_MASTER_GAIN, Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender,
     OutputDeviceInfo, SourceStatus, TrackStatus,
 };
-pub use live::{LiveEvent, LiveEventKind, LiveSender};
-pub use record::RecordedEvent;
+pub use live::{
+    LiveDropStats, LiveEvent, LiveEventKind, LiveSendOutcome, LiveSender, QueuedLiveEvent,
+};
+pub use record::{RecordedEvent, RecordedKind};
 pub use timeline::{Segment, TrackTimeline, Transport};

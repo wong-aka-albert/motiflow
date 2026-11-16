@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
+use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project as core;
 use motiflow_core::time::{PPQ, Tick};
 
 use super::App;
+use super::automation;
 use super::data;
 use super::icons;
 use super::theme::*;
@@ -29,9 +31,8 @@ const TRACK_NAME_H: f32 = 24.0;
 const SCROLLBAR_W: f32 = 9.0;
 const SCROLLBAR_H: f32 = 9.0;
 const MIN_THUMB: f32 = 24.0;
-/// 钢琴卷帘顶部的时间轴高度。
-const EDITOR_TIMELINE_H: f32 = 23.0;
-
+/// 卷帘顶部的时间轴高度。
+pub(super) const EDITOR_TIMELINE_H: f32 = 23.0;
 /// 滚轮每一点的缩放指数：`exp(滚轮量 * ZOOM_PER_POINT)`。
 ///
 /// 指数而不是线性：同样的滚轮量在放大和缩小时的**比例**一致，
@@ -44,7 +45,7 @@ pub const MAX_BAR_W: f32 = 200.0;
 
 /// 卷帘的横向显示单位：每小节固定 4 单位，实际 tick 由 MeterMap 决定。
 /// `editor_zoom_x` 仍是每单位多少 pt，因此不用改既有缩放范围/手势。
-const EDITOR_UNITS_PER_BAR: f32 = 4.0;
+pub(super) const EDITOR_UNITS_PER_BAR: f32 = 4.0;
 
 /// 钢琴卷帘横向的缩放范围（每显示单位多少 pt）。
 const MIN_EDITOR_ZOOM_X: f32 = 18.0;
@@ -78,13 +79,25 @@ fn fader_hit(head: Rect) -> Rect {
 
 /// 轨道头上「双击改名」认的那一块：名字行（含下面那行音色）。
 ///
-/// 推子和右上角三个 M/S/R 小按钮都在这块之外——它们各有自己的点击含义
+/// 推子和右上角五个小按钮（A/P/M/S/R）都在这块之外——它们各有自己的点击含义
 /// （推子双击 = 复位 0 dB），不能让一次双击同时触发改名。
 fn track_name_band(head: Rect) -> Rect {
     Rect::from_min_max(
         pos2(head.left() + 6.0, head.top() + 2.0),
-        pos2(head.right() - 60.0, head.top() + 30.0),
+        pos2(head.right() - 106.0, head.top() + 30.0),
     )
+}
+
+/// 轨头 hover 光标：只有推子是左右调值；其余是普通可点击手势。
+///
+/// 轨道重排虽然靠上下拖，但轨头不是“改高度”的把手——过去在名称行显示
+/// 上下箭头，实机上看起来像能拉伸轨道，已改掉。拖动过程中仍可单独提示方向。
+fn track_head_cursor(hovering_fader: bool) -> CursorIcon {
+    if hovering_fader {
+        CursorIcon::ResizeHorizontal
+    } else {
+        CursorIcon::PointingHand
+    }
 }
 
 pub fn arrangement(app: &mut App, ui: &mut Ui) {
@@ -102,6 +115,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // 「新建段落/和弦」先记下要插在哪一小节，等这一行画完再改工程数据。
     let mut add_section_at: Option<i64> = None;
     let mut add_chord_at: Option<i64> = None;
+    // 自动化开关先记下，等轨道都画完再改视图状态：轨道行高依赖它，
+    // 中途改会让同一帧的后续轨道用旧行高，画出一帧重叠。
+    let mut automation_toggle: Option<(core::TrackId, AutomationTarget)> = None;
+    let mut automation_edits: Vec<automation::PendingEdit> = Vec::new();
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, CornerRadius::ZERO, BG2);
 
@@ -127,7 +144,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let track_bottom = (rect.bottom() - SCROLLBAR_H).max(track_top);
     let track_area =
         Rect::from_min_max(pos2(rect.left(), track_top), pos2(lane_right, track_bottom));
-    let track_content_h = app.project().tracks.len() as f32 * TRACK_H + ADD_TRACK_H;
+    let track_content_h = app
+        .project()
+        .tracks
+        .iter()
+        .map(|track| TRACK_H + automation::track_extra_h(app, track.id))
+        .sum::<f32>()
+        + ADD_TRACK_H;
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
@@ -810,6 +833,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // ---- 轨道 ----
     let any_solo = app.project().tracks.iter().any(|track| track.solo);
     let track_origin = y - app.scroll_y;
+    let add_y = track_origin + track_content_h - ADD_TRACK_H;
+    let mut track_tops = Vec::with_capacity(app.project().tracks.len());
+    let mut next_top = track_origin;
+    for track in &app.project().tracks {
+        track_tops.push(next_top);
+        next_top += TRACK_H + automation::track_extra_h(app, track.id);
+    }
     let full_lane_p = lane_p.clone();
     let full_p = p.clone();
     // 轨道只画在固定表头下方；滚出视口的行不参与命中测试。
@@ -836,12 +866,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let last_visible_bar =
         (((app.scroll_x + lane_right - lane_left) / bar.max(1e-6)).ceil() as i64 + 1)
             .clamp(first_visible_bar, bar_count);
-    for ti in 0..app.project().tracks.len() {
-        let row = Rect::from_min_size(
-            pos2(rect.left(), track_origin + ti as f32 * TRACK_H),
-            Vec2::new(rect.width(), TRACK_H),
+    for (ti, row_top) in track_tops.iter().copied().enumerate() {
+        let extra = automation::track_extra_h(app, app.project().tracks[ti].id);
+        let row = Rect::from_min_size(pos2(rect.left(), row_top), Vec2::new(rect.width(), TRACK_H));
+        let full_row = Rect::from_min_size(
+            pos2(rect.left(), row_top),
+            Vec2::new(rect.width(), TRACK_H + extra),
         );
-        if row.bottom() <= track_area.top() || row.top() >= track_area.bottom() {
+        if full_row.bottom() <= track_area.top() || row.top() >= track_area.bottom() {
             continue;
         }
         p.rect_filled(row, CornerRadius::ZERO, BG2);
@@ -1335,7 +1367,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             f(11.0),
             TEXT,
             0.0,
-            head.width() - 25.0 - 72.0,
+            head.width() - 25.0 - 106.0,
         );
         text_elided(
             &p,
@@ -1354,6 +1386,41 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         );
         let m = Rect::from_min_size(pos2(s.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
         let r = Rect::from_min_size(pos2(m.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
+        let p_rect =
+            Rect::from_min_size(pos2(r.left() - 3.0 - 14.0, name_y - 7.0), Vec2::splat(14.0));
+        let a = Rect::from_min_size(
+            pos2(p_rect.left() - 3.0 - 14.0, name_y - 7.0),
+            Vec2::splat(14.0),
+        );
+        #[cfg(test)]
+        {
+            crate::ui::probe::record_automation_button(
+                tid.0,
+                AutomationTarget::Volume.index() as u8,
+                a,
+            );
+            crate::ui::probe::record_automation_button(
+                tid.0,
+                AutomationTarget::Pan.index() as u8,
+                p_rect,
+            );
+        }
+        let vol_open = app
+            .automation_open
+            .contains(&(tid, AutomationTarget::Volume));
+        let pan_open = app.automation_open.contains(&(tid, AutomationTarget::Pan));
+        let vol_btn = widgets::mini(ui, a, ("auto_vol", ti), "A", vol_open, ACCENT)
+            .on_hover_text("音量自动化（Read + 手工断点）");
+        if vol_btn.clicked() {
+            automation_toggle = Some((tid, AutomationTarget::Volume));
+            app.set_selected_track(ti);
+        }
+        let pan_btn = widgets::mini(ui, p_rect, ("auto_pan", ti), "P", pan_open, PURPLE)
+            .on_hover_text("声像自动化（Read + 手工断点）");
+        if pan_btn.clicked() {
+            automation_toggle = Some((tid, AutomationTarget::Pan));
+            app.set_selected_track(ti);
+        }
         let arm = widgets::mini(ui, r, ("r", ti), "R", tarmed, REC);
         if arm.clicked() {
             app.toggle_track_arm(ti);
@@ -1403,7 +1470,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if drag.target == ti && drag.target != drag.from {
                 let line_y = if drag.target > drag.from {
-                    row.bottom() - 1.0
+                    full_row.bottom() - 1.0
                 } else {
                     row.top() + 1.0
                 };
@@ -1419,17 +1486,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         // 回到带内又跳一下。
         let hovering_fader = resp.hover_pos().is_some_and(|ptr| vol_hit.contains(ptr));
         if resp.hovered() {
-            let on_name = resp
-                .hover_pos()
-                .is_some_and(|ptr| ptr.y <= head.top() + TRACK_NAME_H);
-            ui.ctx().set_cursor_icon(if hovering_fader {
-                CursorIcon::ResizeHorizontal
-            } else if on_name {
-                // 名称行可以拖着重排轨道。
-                CursorIcon::ResizeVertical
-            } else {
-                CursorIcon::PointingHand
-            });
+            ui.ctx().set_cursor_icon(track_head_cursor(hovering_fader));
         }
         if pressed_on_fader && resp.double_clicked() {
             // 双击复位也是一次手势：begin+commit 同帧，只占一层。
@@ -1461,6 +1518,59 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             // 推子松手提交（没开始过手势时是空操作）。
             app.commit_gesture();
         }
+    }
+
+    // 轨道下方的混音自动化车道。单独一轮画：轨道循环本身不写工程，
+    // 自动化的一次性编辑先收集，等整块编排区画完再落。
+    for (ti, row_top) in track_tops.iter().copied().enumerate() {
+        let Some(track) = app.project().tracks.get(ti) else {
+            continue;
+        };
+        let tid = track.id;
+        let extra = automation::track_extra_h(app, tid);
+        if row_top + TRACK_H + extra <= track_area.top() || row_top >= track_area.bottom() {
+            continue;
+        }
+        let mut auto_top = row_top + TRACK_H;
+        for target in AutomationTarget::ALL {
+            if !app.automation_open.contains(&(tid, target)) {
+                continue;
+            }
+            let auto_row = Rect::from_min_size(
+                pos2(rect.left(), auto_top),
+                Vec2::new(rect.width(), automation::AUTO_H),
+            );
+            automation::row(
+                app,
+                ui,
+                &p,
+                tid,
+                target,
+                auto_row,
+                lane_left,
+                lane_right,
+                bar,
+                scroll,
+                first_visible_bar,
+                last_visible_bar,
+                &mut automation_edits,
+            );
+            auto_top += automation::AUTO_H;
+        }
+    }
+    let mut automation_changed = false;
+    for edit in automation_edits {
+        automation_changed |= automation::apply_pending(app, edit);
+    }
+    if automation_changed {
+        ui.ctx().request_repaint();
+    }
+
+    // 拖自动化断点：所有轨道画完后再写，避免轨道顺序/行高在这一帧中途变化。
+    automation::continue_drag(app, ui, bar, scroll, lane_left);
+    if let Some((track, target)) = automation_toggle {
+        app.toggle_track_automation(track, target);
+        ui.ctx().request_repaint();
     }
 
     // 框选矩形：最后画，盖在所有片段上。
@@ -1581,7 +1691,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
         ui.ctx().request_repaint();
     }
-    let add_y = track_origin + app.project().tracks.len() as f32 * TRACK_H;
     let add = Rect::from_min_size(
         pos2(rect.left(), add_y),
         Vec2::new(rect.width(), ADD_TRACK_H),
@@ -2225,7 +2334,16 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let keys_w = 42.0;
     // 卷帘自己的时间轴固定在顶部；下面的键列和网格同步横向滚动。
     let timeline = Rect::from_min_max(body.min, pos2(body.right(), body.top() + EDITOR_TIMELINE_H));
-    let editor_body = Rect::from_min_max(pos2(body.left(), timeline.bottom()), body.right_bottom());
+    // 表情车道固定在卷帘底部、键盘上方；网格让出它的高度。
+    let lane_layout = super::lanes::layout(
+        app,
+        (body.height() - EDITOR_TIMELINE_H - 60.0).max(super::lanes::LANE_HEADER_H),
+    );
+    let lane_top = body.bottom() - lane_layout.total;
+    let editor_body = Rect::from_min_max(
+        pos2(body.left(), timeline.bottom()),
+        pos2(body.right(), lane_top.max(timeline.bottom())),
+    );
     let keys = Rect::from_min_max(
         editor_body.min,
         pos2(editor_body.left() + keys_w, editor_body.bottom()),
@@ -2890,6 +3008,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         } else {
             app.selected_notes = hit.into_iter().collect();
         }
+        app.clear_lane_selection();
         app.status_hint = format!("框选：{} 个音符", app.selected_note_indices().len());
         ui.ctx().request_repaint();
     }
@@ -3015,9 +3134,16 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     {
         delete_selected = true;
     }
-    if delete_selected && app.delete_selected_notes() > 0 {
-        // 音符已经画过了（前面那一轮循环）：不主动要一帧，删完画面不动。
-        ui.ctx().request_repaint();
+    if delete_selected {
+        let removed = if app.lane_selected_in_editor() {
+            app.delete_selected_lane_events()
+        } else {
+            app.delete_selected_notes()
+        };
+        if removed > 0 {
+            // 音符/事件已经画过了（前面那一轮循环）：不主动要一帧，删完画面不动。
+            ui.ctx().request_repaint();
+        }
     }
 
     // 卷帘内的播放头：相对片段起点的拍数（片段起点可能不在小节线上）。
@@ -3029,6 +3155,22 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             Stroke::new(1.5, ACCENT),
         );
     }
+
+    // 表情车道：固定在卷帘底部，与网格共用时间轴和播放头。
+    let lane_view = super::lanes::LaneView {
+        left: body.left(),
+        right: body.right(),
+        grid_left: grid.left(),
+        clip_start: clip_start_ticks,
+        clip_length: clip_ticks,
+        clip_start_units,
+        phase_units,
+        scroll_x,
+        zoom_x: app.editor_zoom_x,
+        first_bar,
+        last_bar,
+    };
+    super::lanes::lanes(app, ui, &p, body, &lane_layout, lane_view);
 
     // 同编排区：中键平移期间把游标钉成 Grabbing，别被琴键/音符的 Grab 盖掉。
     if middle_pan {
@@ -3486,12 +3628,20 @@ enum DragOutcome {
     Blocked,
 }
 
-/// 指针纵坐标 → 行号。越出上下边界时夹到第一/最后一行（拖出轨道区也能落位，
-/// 比「松手落空」好用）。轨道数为 0 时没有行可落。
-fn row_at(pointer_y: f32, track_origin: f32, count: usize) -> Option<usize> {
-    let last = count.checked_sub(1)?;
-    let row = ((pointer_y - track_origin) / TRACK_H).floor().max(0.0) as usize;
-    Some(row.min(last))
+/// 指针纵坐标 → 行号。`heights` 是每轨的完整高度（含展开的自动化车道）；
+/// 越出上下边界时夹到第一/最后一行（拖出轨道区也能落位，比「松手落空」好用）。
+fn row_at(pointer_y: f32, track_origin: f32, heights: &[f32]) -> Option<usize> {
+    if heights.is_empty() {
+        return None;
+    }
+    let mut top = track_origin;
+    for (index, height) in heights.iter().enumerate() {
+        if pointer_y < top + height.max(1.0) {
+            return Some(index);
+        }
+        top += height.max(1.0);
+    }
+    Some(heights.len() - 1)
 }
 
 /// 指针纵坐标落在哪条轨上。
@@ -3499,7 +3649,11 @@ fn row_at(pointer_y: f32, track_origin: f32, count: usize) -> Option<usize> {
 /// 返回的是 **`TrackId`**：行号只在当帧有效，拖动期间删轨/重排都能让它指错人。
 fn drop_track_at(app: &App, pointer_y: f32, track_origin: f32) -> Option<core::TrackId> {
     let tracks = &app.project().tracks;
-    let row = row_at(pointer_y, track_origin, tracks.len())?;
+    let heights: Vec<f32> = tracks
+        .iter()
+        .map(|track| TRACK_H + automation::track_extra_h(app, track.id))
+        .collect();
+    let row = row_at(pointer_y, track_origin, &heights)?;
     tracks.get(row).map(|track| track.id)
 }
 
@@ -4310,16 +4464,21 @@ mod tests {
     #[test]
     fn row_at_clamps_to_the_nearest_row() {
         let origin = 100.0;
+        let heights = [TRACK_H; 3];
         // 第一行正中、第二行正中。
-        assert_eq!(row_at(origin + TRACK_H * 0.5, origin, 3), Some(0));
-        assert_eq!(row_at(origin + TRACK_H * 1.5, origin, 3), Some(1));
+        assert_eq!(row_at(origin + TRACK_H * 0.5, origin, &heights), Some(0));
+        assert_eq!(row_at(origin + TRACK_H * 1.5, origin, &heights), Some(1));
         // 行边界上算下面那一行。
-        assert_eq!(row_at(origin + TRACK_H, origin, 3), Some(1));
+        assert_eq!(row_at(origin + TRACK_H, origin, &heights), Some(1));
         // 拖到第一行上面 / 最后一行下面：夹到两头，不落空。
-        assert_eq!(row_at(origin - 500.0, origin, 3), Some(0));
-        assert_eq!(row_at(origin + TRACK_H * 9.0, origin, 3), Some(2));
+        assert_eq!(row_at(origin - 500.0, origin, &heights), Some(0));
+        assert_eq!(row_at(origin + TRACK_H * 9.0, origin, &heights), Some(2));
         // 一条轨都没有时没有行可落。
-        assert_eq!(row_at(origin, origin, 0), None);
+        assert_eq!(row_at(origin, origin, &[]), None);
+        // 展开自动化车道的行更高：指针落在车道里仍算这条轨。
+        let tall = [TRACK_H + automation::AUTO_H, TRACK_H];
+        assert_eq!(row_at(origin + TRACK_H + 10.0, origin, &tall), Some(0));
+        assert_eq!(row_at(origin + tall[0] + 10.0, origin, &tall), Some(1));
     }
 
     #[test]
@@ -4647,15 +4806,25 @@ mod tests {
         }
     }
 
+    /// 轨头不是改高度的把手：hover 只该给普通可点击手势，不能在名称行冒出上下箭头。
+    #[test]
+    fn track_head_hover_does_not_suggest_vertical_resize() {
+        assert!(matches!(track_head_cursor(false), CursorIcon::PointingHand));
+        assert!(matches!(
+            track_head_cursor(true),
+            CursorIcon::ResizeHorizontal
+        ));
+    }
+
     /// 轨道头既是「选中/调音量」又是「双击改名」的入口，双击判定只认名字那一带：
-    /// 推子上双击 = 复位 0 dB，绝不能顺带弹出改名框；M/S/R 三个按钮更不行。
+    /// 推子上双击 = 复位 0 dB，绝不能顺带弹出改名框；A/P/M/S/R 五个按钮更不行。
     #[test]
     fn track_rename_double_click_skips_fader_and_toggles() {
         use super::super::Marker;
         let head = Rect::from_min_max(pos2(0.0, 0.0), pos2(184.0, 46.0));
         let heads = [head];
         assert_eq!(
-            hit_marker(&[], &[], &heads, pos2(90.0, 14.0)),
+            hit_marker(&[], &[], &heads, pos2(50.0, 14.0)),
             Some(Marker::Track(0))
         );
         // 推子（含放大到 12 px 的命中带）：不算改名目标。

@@ -146,6 +146,32 @@ impl HeldKeys {
         self.slots[..self.len].contains(&(track, key))
     }
 
+    /// 取走某条轨道上所有按住的键，逐个交给 `f`（切监听轨时用）。
+    ///
+    /// 调用后这些键不再算「按住」：旧监听轨上的实时音已交给调用方收尾，
+    /// 试听到点也不能再替它们发 Note Off。不分配、不排序，顺序无关紧要。
+    pub fn take_track(&mut self, track: TrackId, mut f: impl FnMut(u8)) {
+        let mut index = 0;
+        while index < self.len {
+            let (slot_track, key) = self.slots[index];
+            if slot_track == track {
+                f(key);
+                self.slots[index] = self.slots[self.len - 1];
+                self.len -= 1;
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// 某条轨道上当前按住了几个键（诊断/测试用）。
+    pub fn count_track(&self, track: TrackId) -> usize {
+        self.slots[..self.len]
+            .iter()
+            .filter(|(slot_track, _)| *slot_track == track)
+            .count()
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -227,5 +253,28 @@ mod tests {
 
         held.clear();
         assert!(!held.contains(track(2), 60));
+    }
+
+    /// 切监听轨只拿走旧轨的键：别的轨道上按住的键不能被顺带松开。
+    #[test]
+    fn take_track_hands_back_only_the_requested_track() {
+        let mut held = HeldKeys::default();
+        held.press(track(1), 60);
+        held.press(track(1), 64);
+        held.press(track(2), 60);
+
+        let mut released = Vec::new();
+        held.take_track(track(1), |key| released.push(key));
+        released.sort_unstable();
+        assert_eq!(released, vec![60, 64]);
+        assert_eq!(held.count_track(track(1)), 0, "旧轨不应再记住任何键");
+        assert_eq!(held.count_track(track(2)), 1, "新轨按住的键必须留着");
+        assert!(held.contains(track(2), 60));
+
+        // 空轨道上调用是 no-op，不会误伤。
+        let mut released = Vec::new();
+        held.take_track(track(7), |key| released.push(key));
+        assert!(released.is_empty());
+        assert!(held.contains(track(2), 60));
     }
 }

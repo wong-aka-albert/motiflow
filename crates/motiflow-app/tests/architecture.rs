@@ -178,7 +178,7 @@ fn the_track_loop_does_not_write_the_project() {
     let path = crate_dir().join("src/ui/arrange.rs");
     let text = fs::read_to_string(&path).expect("读 arrange.rs");
     let start = text
-        .find("for ti in 0..app.project().tracks.len()")
+        .find("for (ti, row_top) in track_tops.iter().copied().enumerate()")
         .expect("找不到轨道循环");
     let end = text[start..]
         .find("拖着片段这一帧的落位")

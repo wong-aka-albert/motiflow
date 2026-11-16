@@ -9,6 +9,7 @@
 //! 热插拔由一条独立的扫描线程盯着：它只在设备列表**真的变了**的时候
 //! 请求重绘。所以空闲时 UI 一帧都不用画，CPU 归零，插拔仍然秒级响应。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,15 +23,24 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// MIDI 回调可持有的一份“当前引擎发送端”。换引擎时只替换里面那一格，
 /// 回调线程不需要重连。
+///
+/// 除了转发事件，它还数**引擎看不见的彻底失败**：没有 sender（无声卡启动、
+/// 引擎重建中）和锁中毒——这两类事件没送到任何地方，UI 必须能说清楚。
+///
+/// **计数口径是互斥的**：有 sender 时 FIFO 饱和丢掉的事件已经由引擎的
+/// `Queue::count_drop` 计数（`Engine::take_live_dropped`），这里绝不再数一遍，
+/// 否则同一条事件会被报两次（录满时「丢了几个」直接翻倍）。
 #[derive(Clone)]
 pub struct LiveRelay {
     slot: Arc<Mutex<Option<LiveSender>>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl LiveRelay {
     pub fn new(sender: Option<LiveSender>) -> Self {
         Self {
             slot: Arc::new(Mutex::new(sender)),
+            dropped: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -40,12 +50,36 @@ impl LiveRelay {
         }
     }
 
-    fn send(&self, event: LiveEvent) {
-        if let Ok(slot) = self.slot.lock()
-            && let Some(sender) = slot.as_ref()
-        {
-            sender.send(event);
-        }
+    /// 转一条事件，返回它是否进了实时 FIFO（`false` = 录音里不会有这一条）。
+    ///
+    /// 只有**引擎队列观察不到**的失败才计进本 relay：没有 sender、锁中毒。
+    /// 有 sender 时 FIFO 入队失败由引擎的队列计数负责（`take_live_dropped`），
+    /// 这里重复计数就会把同一条事件报两次。全局清音走独立标志，不算丢失。
+    fn send(&self, event: LiveEvent) -> bool {
+        let Ok(slot) = self.slot.lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let Some(sender) = slot.as_ref() else {
+            // 没有引擎（无声卡启动/引擎重建中）：这一条确实没送到任何地方。
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        // 队列饱和由 `Engine::take_live_dropped()` 数；CC/弯音的最终状态走原子量，
+        // 听感上仍然正确，录音是否缺事件同样由队列计数负责。
+        sender
+            .send_timed(event, Some(std::time::Instant::now()))
+            .queued
+    }
+
+    /// 取走「MIDI 线程彻底送不出去的事件数」（没有 sender / 锁中毒）并清零。
+    ///
+    /// 和 `Engine::take_live_dropped()` 互补且**互斥**：引擎侧数的是实时 FIFO
+    /// 饱和丢掉的事件（含 CC/弯音，它们的状态送达了但录音会缺），这里只数连
+    /// 引擎队列都没进去的彻底失败。两者相加不会把同一条事件数两遍。
+    /// 录音开始时先清一次，就不会被非录音期间的旧溢出污染。
+    pub fn take_send_failures(&self) -> u64 {
+        self.dropped.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -62,6 +96,7 @@ enum Parsed {
     NoteOn { key: u8, velocity: u8 },
     NoteOff { key: u8 },
     ControlChange { controller: u8, value: u8 },
+    PitchBend { value: i16 },
     AllSoundOff,
 }
 
@@ -82,6 +117,13 @@ fn parse(message: &[u8]) -> Option<Parsed> {
                 value: data2 & 0x7f,
             }),
         },
+        // 14-bit Pitch Bend：LSB 在前、MSB 在后，中心 8192 → 0。
+        0xe0 => {
+            let raw = (i32::from(data2 & 0x7f) << 7) | i32::from(data1 & 0x7f);
+            Some(Parsed::PitchBend {
+                value: (raw - 8192) as i16,
+            })
+        }
         _ => None,
     }
 }
@@ -200,6 +242,15 @@ impl MidiState {
         self.relay.set_sender(sender);
     }
 
+    /// 取走「MIDI 线程彻底送不出去的事件数」并清零。
+    ///
+    /// 状态栏提示可以把它和 `Engine::take_live_dropped()` 相加：两者互斥
+    /// （有 sender 时 FIFO 饱和只由引擎计数，这里只数没有 sender/锁中毒），
+    /// 所以相加不会把同一条事件报两次。
+    pub fn take_send_failures(&self) -> u64 {
+        self.relay.take_send_failures()
+    }
+
     fn connect(&mut self, name: &str) {
         let relay = self.relay.clone();
         let monitor_tx = self.monitor_tx.clone();
@@ -242,6 +293,9 @@ impl MidiState {
                             }
                             Parsed::ControlChange { controller, value } => {
                                 relay.send(LiveEvent::control_change(None, controller, value));
+                            }
+                            Parsed::PitchBend { value } => {
+                                relay.send(LiveEvent::pitch_bend(None, value));
                             }
                             Parsed::AllSoundOff => {
                                 relay.send(LiveEvent::all_sound_off(None));
@@ -339,6 +393,19 @@ mod tests {
             })
         );
         assert_eq!(parse(&[0xb0, 123, 0]), Some(Parsed::AllSoundOff));
+        // 中心、最小、最大：LSB/MSB 组合不能按 7-bit 截断。
+        assert_eq!(
+            parse(&[0xe0, 0x00, 0x40]),
+            Some(Parsed::PitchBend { value: 0 })
+        );
+        assert_eq!(
+            parse(&[0xe0, 0x00, 0x00]),
+            Some(Parsed::PitchBend { value: -8192 })
+        );
+        assert_eq!(
+            parse(&[0xe0, 0x7f, 0x7f]),
+            Some(Parsed::PitchBend { value: 8191 })
+        );
     }
 
     #[test]
@@ -375,5 +442,57 @@ mod tests {
         assert!(events[1].on);
         assert!(!events[2].on);
         assert!(drain_monitors(&rx).is_empty());
+    }
+
+    /// FIFO 饱和丢掉一条 MIDI 音符：这条事件只算引擎队列的账，relay 不再重复数。
+    ///
+    /// 两边是**互补且互斥**的口径：引擎数「没进 FIFO」，relay 只数
+    /// 「连引擎队列都没进去」（没有 sender / 锁中毒）。
+    #[test]
+    fn a_note_dropped_by_a_full_fifo_is_counted_only_by_the_engine_queue() {
+        let (sender, _receiver) = motiflow_audio::live::channel();
+        let relay = LiveRelay::new(Some(sender.clone()));
+        // 1024 条塞满 FIFO。
+        for index in 0..1024 {
+            assert!(relay.send(LiveEvent::note_on(None, (index % 128) as u8, 100)));
+        }
+        // 第 1025 条进不去：`false` 让调用方知道录音里没有这一条。
+        assert!(
+            !relay.send(LiveEvent::note_on(None, 60, 100)),
+            "满队列的 Note On 必须如实返回 false"
+        );
+        assert_eq!(
+            relay.take_send_failures(),
+            0,
+            "有 sender 时 FIFO 入队失败只由引擎计数，relay 重复计就会翻倍"
+        );
+        let engine = sender.take_dropped();
+        assert_eq!(engine.note_events, 1);
+        assert_eq!(engine.total(), 1, "同一条事件只能被数一次");
+        assert!(sender.take_dropped().is_empty(), "take 之后清零");
+    }
+
+    /// 没有引擎（无声卡/重建中）时，事件同样算「没送到」——这条引擎看不见。
+    #[test]
+    fn events_without_an_engine_are_counted() {
+        let relay = LiveRelay::new(None);
+        assert!(!relay.send(LiveEvent::note_on(None, 60, 100)));
+        assert_eq!(relay.take_send_failures(), 1);
+        assert_eq!(relay.take_send_failures(), 0, "take 之后清零");
+    }
+
+    /// 锁中毒同样是引擎看不见的彻底失败：必须计数，不能无声咽下去。
+    #[test]
+    fn a_poisoned_relay_lock_is_counted() {
+        let relay = LiveRelay::new(None);
+        let slot = Arc::clone(&relay.slot);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = slot.lock().expect("第一次加锁");
+            panic!("故意让互斥量中毒");
+        });
+        assert!(poisoned.join().is_err());
+
+        assert!(!relay.send(LiveEvent::note_on(None, 60, 100)));
+        assert_eq!(relay.take_send_failures(), 1);
     }
 }

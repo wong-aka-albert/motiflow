@@ -3,7 +3,7 @@
 > 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.motiflow` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
 > 更新：2026-11-13（基础补齐 P0/A/B/C/P1–P6 与 E4 集成验收已完成，下一项 M4，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
 > 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
-> 后续专项：表情功能补全（M5）已完成竞品调研与方案设计，见 [`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)；该工作包尚未实施，不改变上述 MVP 边界。
+> 后续专项：表情功能补全（M5）的 M5a/M5b 与 X4 已落地（表情车道 + CC/弯音全链路 + 轨道音量/声像自动化），见 [`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)；Write/Touch/Latch 等 X5 候选仍为后续，不改变上述 MVP 边界。
 
 ## 1. 目标
 

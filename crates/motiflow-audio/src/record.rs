@@ -11,18 +11,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use motiflow_core::time::Tick;
 
-use crate::live::LiveEventKind;
-
 const CAPACITY: usize = 2048;
 const MASK: usize = CAPACITY - 1;
 
-/// 一条录音事件。UI 负责把 NoteOn/NoteOff 配对成 `Note`。
+/// 录音事件的类型。与实时队列同构，但不含试听/全局清音这类非演奏事件。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecordedKind {
+    NoteOn { key: u8, velocity: u8 },
+    NoteOff { key: u8 },
+    ControlChange { controller: u8, value: u8 },
+    PitchBend { value: i16 },
+}
+
+/// 一条录音事件。UI 负责把 NoteOn/NoteOff 配对成 `Note`，
+/// CC/弯音按片段内 tick 直接落进演奏事件表。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RecordedEvent {
     pub at: Tick,
-    pub kind: LiveEventKind,
-    pub key: u8,
-    pub velocity: u8,
+    pub kind: RecordedKind,
 }
 
 struct Queue {
@@ -125,9 +131,10 @@ mod tests {
     fn event(tick: i64) -> RecordedEvent {
         RecordedEvent {
             at: Tick(tick),
-            kind: LiveEventKind::NoteOn,
-            key: 60,
-            velocity: 100,
+            kind: RecordedKind::NoteOn {
+                key: 60,
+                velocity: 100,
+            },
         }
     }
 

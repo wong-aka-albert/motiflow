@@ -18,6 +18,8 @@ thread_local! {
     static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static BROWSER_HITS: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static BROWSER_LIST: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static FADERS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -25,6 +27,13 @@ thread_local! {
     static RULER: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static LOOP_BRACE: RefCell<Option<(Rect, Rect, Rect)>> = const { RefCell::new(None) };
     static COLOR_SWATCHES: RefCell<Vec<(u32, Rect)>> = const { RefCell::new(Vec::new()) };
+    static LANE_BODIES: RefCell<Vec<(u8, Rect)>> = const { RefCell::new(Vec::new()) };
+    static LANE_POINTS: RefCell<Vec<(u8, usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static LANE_CHIPS: RefCell<Vec<(u8, Rect)>> = const { RefCell::new(Vec::new()) };
+    static LANE_RESIZE: RefCell<Vec<(u8, Rect)>> = const { RefCell::new(Vec::new()) };
+    static AUTO_BUTTONS: RefCell<Vec<(u64, u8, Rect)>> = const { RefCell::new(Vec::new()) };
+    static AUTO_BODIES: RefCell<Vec<(u64, u8, Rect)>> = const { RefCell::new(Vec::new()) };
+    static AUTO_POINTS: RefCell<Vec<(u64, u8, usize, Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -33,6 +42,8 @@ pub fn clear() {
     TRACKS.with(|tracks| tracks.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
     BROWSER.with(|rows| rows.borrow_mut().clear());
+    BROWSER_HITS.with(|rows| rows.borrow_mut().clear());
+    BROWSER_LIST.with(|slot| *slot.borrow_mut() = None);
     INSPECTOR.with(|rows| rows.borrow_mut().clear());
     FADERS.with(|faders| faders.borrow_mut().clear());
     SETTINGS.with(|rows| rows.borrow_mut().clear());
@@ -40,6 +51,13 @@ pub fn clear() {
     RULER.with(|rect| *rect.borrow_mut() = None);
     LOOP_BRACE.with(|rect| *rect.borrow_mut() = None);
     COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
+    LANE_BODIES.with(|rows| rows.borrow_mut().clear());
+    LANE_POINTS.with(|rows| rows.borrow_mut().clear());
+    LANE_CHIPS.with(|rows| rows.borrow_mut().clear());
+    LANE_RESIZE.with(|rows| rows.borrow_mut().clear());
+    AUTO_BUTTONS.with(|rows| rows.borrow_mut().clear());
+    AUTO_BODIES.with(|rows| rows.borrow_mut().clear());
+    AUTO_POINTS.with(|rows| rows.borrow_mut().clear());
 }
 
 /// 片段这一帧画在哪（可交互的那块矩形，已经裁到轨道区）。
@@ -98,9 +116,135 @@ pub fn note_rect(index: usize) -> Option<Rect> {
     })
 }
 
+/// 表情车道体这一帧画在哪（`lane` 是 `ExpressionLane::index()`）。
+pub fn record_lane_body(lane: u8, rect: Rect) {
+    LANE_BODIES.with(|rows| rows.borrow_mut().push((lane, rect)));
+}
+
+pub fn lane_body(lane: u8) -> Option<Rect> {
+    LANE_BODIES.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == lane)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 车道里第 `index` 个事件点/力度柱的命中矩形。
+pub fn record_lane_point(lane: u8, index: usize, rect: Rect) {
+    LANE_POINTS.with(|rows| rows.borrow_mut().push((lane, index, rect)));
+}
+
+pub fn lane_point(lane: u8, index: usize) -> Option<Rect> {
+    LANE_POINTS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded_lane, recorded_index, _)| {
+                *recorded_lane == lane && *recorded_index == index
+            })
+            .map(|(_, _, rect)| *rect)
+    })
+}
+
+/// 车道栏上的开关片（第 `lane` 条）。
+pub fn record_lane_chip(lane: u8, rect: Rect) {
+    LANE_CHIPS.with(|rows| rows.borrow_mut().push((lane, rect)));
+}
+
+pub fn lane_chip(lane: u8) -> Option<Rect> {
+    LANE_CHIPS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == lane)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 车道头底边的高度拖手。
+pub fn record_lane_resize(lane: u8, rect: Rect) {
+    LANE_RESIZE.with(|rows| rows.borrow_mut().push((lane, rect)));
+}
+
+pub fn lane_resize(lane: u8) -> Option<Rect> {
+    LANE_RESIZE.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == lane)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 轨头的自动化开关（A = 音量，P = 声像）。
+pub fn record_automation_button(track: u64, target: u8, rect: Rect) {
+    AUTO_BUTTONS.with(|rows| rows.borrow_mut().push((track, target, rect)));
+}
+
+pub fn automation_button(track: u64, target: u8) -> Option<Rect> {
+    AUTO_BUTTONS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(t, k, _)| *t == track && *k == target)
+            .map(|(_, _, rect)| *rect)
+    })
+}
+
+/// 轨道下方的自动化车道体。
+pub fn record_automation_body(track: u64, target: u8, rect: Rect) {
+    AUTO_BODIES.with(|rows| rows.borrow_mut().push((track, target, rect)));
+}
+
+pub fn automation_body(track: u64, target: u8) -> Option<Rect> {
+    AUTO_BODIES.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(t, k, _)| *t == track && *k == target)
+            .map(|(_, _, rect)| *rect)
+    })
+}
+
+/// 自动化断点的命中矩形。
+pub fn record_automation_point(track: u64, target: u8, index: usize, rect: Rect) {
+    AUTO_POINTS.with(|rows| rows.borrow_mut().push((track, target, index, rect)));
+}
+
+pub fn automation_point(track: u64, target: u8, index: usize) -> Option<Rect> {
+    AUTO_POINTS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(t, k, i, _)| *t == track && *k == target && *i == index)
+            .map(|(_, _, _, rect)| *rect)
+    })
+}
+
 /// 浏览器里第 `index` 条音源的**名字区**这一帧画在哪（拖动从这儿开始）。
 pub fn record_browser_row(index: usize, rect: Rect) {
     BROWSER.with(|rows| rows.borrow_mut().push((index, rect)));
+}
+
+/// 同一行的**命中矩形**（已经裁到列表视口）。半可见行只登记视口内那一截。
+pub fn record_browser_row_hit(index: usize, rect: Rect) {
+    BROWSER_HITS.with(|rows| rows.borrow_mut().push((index, rect)));
+}
+
+pub fn browser_row_hit(index: usize) -> Option<Rect> {
+    BROWSER_HITS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == index)
+            .map(|(_, rect)| *rect)
+    })
+}
+
+/// 浏览器列表的视口矩形（滚动裁区这一帧的范围）。
+///
+/// 半可见行的交互矩形会被裁到这个范围里；测试用它区分「行矩形内」与
+/// 「视口内」——视口外那半截不该响应任何点击/拖动/删除。
+pub fn record_browser_list(rect: Rect) {
+    BROWSER_LIST.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn browser_list() -> Option<Rect> {
+    BROWSER_LIST.with(|slot| *slot.borrow())
 }
 
 pub fn browser_row(index: usize) -> Option<Rect> {

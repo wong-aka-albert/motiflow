@@ -5,6 +5,10 @@
 
 use std::path::PathBuf;
 
+use crate::performance::{
+    AutomationState, AutomationTarget, PerformanceEvent, TrackAutomationLane, validate,
+    validate_automation,
+};
 use crate::time::{MeterMap, TempoMap, Tick, TimeSignature};
 
 /// 轨道的稳定 ID。删除/重排轨道后，UI 的选择不能跟着 `Vec` 下标漂移。
@@ -82,6 +86,9 @@ pub struct Clip {
     pub start: Tick,
     pub length: Tick,
     pub notes: Vec<Note>,
+    /// 通道上的演奏事件（CC / Pitch Bend），时间相对片段起点。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub performance: Vec<PerformanceEvent>,
 }
 
 impl Clip {
@@ -92,6 +99,7 @@ impl Clip {
             start,
             length,
             notes: Vec::new(),
+            performance: Vec::new(),
         }
     }
 
@@ -117,6 +125,9 @@ pub struct Track {
     pub solo: bool,
     pub armed: bool,
     pub clips: Vec<Clip>,
+    /// 混音自动化（工程绝对 tick）。时间线在编排区，不随片段移动。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub automation: Vec<TrackAutomationLane>,
 }
 
 impl Track {
@@ -132,6 +143,7 @@ impl Track {
             solo: false,
             armed: false,
             clips: Vec::new(),
+            automation: Vec::new(),
         }
     }
 
@@ -151,6 +163,35 @@ impl Track {
 
     pub fn clip_mut(&mut self, id: ClipId) -> Option<&mut Clip> {
         self.clips.iter_mut().find(|clip| clip.id == id)
+    }
+
+    /// 某条自动化车道；没有就是 `None`（推子/声像直接生效）。
+    pub fn automation_lane(&self, target: AutomationTarget) -> Option<&TrackAutomationLane> {
+        self.automation.iter().find(|lane| lane.target == target)
+    }
+
+    pub fn automation_lane_mut(
+        &mut self,
+        target: AutomationTarget,
+    ) -> Option<&mut TrackAutomationLane> {
+        self.automation
+            .iter_mut()
+            .find(|lane| lane.target == target)
+    }
+
+    /// 播放到 `at` 时自动化接管的值。没点/没车道返回 `None`，由推子决定。
+    ///
+    /// **优先级规则（X4）**：车道有点时，Read 模式用自动化值覆盖推子值；
+    /// 推子仍保存用户的手工基准值，不会因为播放经过断点而被改写。
+    pub fn automation_at(&self, at: Tick) -> AutomationState {
+        AutomationState {
+            volume: self
+                .automation_lane(AutomationTarget::Volume)
+                .and_then(|lane| lane.value_at(at)),
+            pan: self
+                .automation_lane(AutomationTarget::Pan)
+                .and_then(|lane| lane.value_at(at)),
+        }
     }
 
     /// 与 `[start, end)` 重叠的片段（返回它的 ID）。`ignore` 排除拖动中的自己。
@@ -334,6 +375,25 @@ impl Project {
                 return Err("循环区间必须位于工程范围内".to_owned());
             }
         }
+        let mut track_ids = std::collections::HashSet::new();
+        let mut clip_ids = std::collections::HashSet::new();
+        for track in &self.tracks {
+            if !track_ids.insert(track.id) {
+                return Err(format!("轨道 ID 重复：{}", track.id.0));
+            }
+            for clip in &track.clips {
+                if !clip_ids.insert(clip.id) {
+                    return Err(format!(
+                        "片段 ID 重复：{}（片段「{}」）",
+                        clip.id.0, clip.name
+                    ));
+                }
+                validate(&clip.performance)
+                    .map_err(|err| format!("片段「{}」{}", clip.name, err))?;
+            }
+            validate_automation(&track.automation)
+                .map_err(|err| format!("轨道「{}」{}", track.name, err))?;
+        }
         Ok(())
     }
 
@@ -424,6 +484,12 @@ impl Project {
             for clip in &track.clips {
                 bytes += clip.name.capacity();
                 bytes += clip.notes.capacity() * std::mem::size_of::<Note>();
+                bytes += clip.performance.capacity() * std::mem::size_of::<PerformanceEvent>();
+            }
+            bytes += track.automation.capacity() * std::mem::size_of::<TrackAutomationLane>();
+            for lane in &track.automation {
+                bytes += lane.points.capacity()
+                    * std::mem::size_of::<crate::performance::AutomationPoint>();
             }
         }
         bytes += self.sections.capacity() * std::mem::size_of::<Section>();
@@ -1210,6 +1276,33 @@ mod tests {
         project.tracks[0].clips.clear();
         assert_eq!(project.clip_index(r), None, "删掉之后必须解析不出来");
         assert!(project.clip(r).is_none());
+    }
+
+    #[test]
+    fn duplicate_track_and_clip_ids_are_rejected() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        project
+            .tracks
+            .push(Track::new(TrackId(1), "A", Instrument::Unloaded));
+        project
+            .tracks
+            .push(Track::new(TrackId(1), "B", Instrument::Unloaded));
+        assert!(
+            project.validate().unwrap_err().contains("轨道 ID 重复"),
+            "同一轨 ID 出现两次必须拒绝"
+        );
+
+        project.tracks[1].id = TrackId(2);
+        project.tracks[0]
+            .clips
+            .push(Clip::new(ClipId(5), "A", Tick::ZERO, Tick(3840)));
+        project.tracks[1]
+            .clips
+            .push(Clip::new(ClipId(5), "B", Tick::ZERO, Tick(3840)));
+        assert!(
+            project.validate().unwrap_err().contains("片段 ID 重复"),
+            "UI 的片段控件按 ClipId 建 ID，全工程必须唯一"
+        );
     }
 
     #[test]

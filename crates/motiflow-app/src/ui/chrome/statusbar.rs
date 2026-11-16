@@ -76,7 +76,15 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
         .map(|audio| format!("v={}", audio.engine.active_voices()))
         .unwrap_or_else(|| "v=0".to_owned());
     // 尾部状态：音频没起来 / 录音期间改了工程导致音频落后（真实状态，不写死版本号）。
-    let (tail_text, tail_color) = if app.audio_is_loading() {
+    // 录音期间有事件没进录音时优先报它：这是真丢数据，不能被「音频待同步」盖掉。
+    let loss_text = if app.recording {
+        app.record_loss_text().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (tail_text, tail_color) = if !loss_text.is_empty() {
+        (loss_text.as_str(), REC)
+    } else if app.audio_is_loading() {
         ("音频加载中", YELLOW)
     } else if app.audio.is_none() {
         ("NO AUDIO", REC)

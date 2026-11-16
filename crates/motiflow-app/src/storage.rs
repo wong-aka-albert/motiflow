@@ -673,6 +673,23 @@ mod tests {
             length: Tick(PPQ),
         });
         track.clips.push(clip);
+        track
+            .automation
+            .push(motiflow_core::performance::TrackAutomationLane {
+                target: motiflow_core::performance::AutomationTarget::Volume,
+                points: vec![
+                    motiflow_core::performance::AutomationPoint {
+                        at: Tick(0),
+                        value: 1.0,
+                        shape: motiflow_core::performance::AutomationShape::Linear,
+                    },
+                    motiflow_core::performance::AutomationPoint {
+                        at: Tick(4 * PPQ),
+                        value: 0.4,
+                        shape: motiflow_core::performance::AutomationShape::Linear,
+                    },
+                ],
+            });
         project.tracks.push(track);
         project
     }

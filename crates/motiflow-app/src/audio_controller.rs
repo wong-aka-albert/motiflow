@@ -8,7 +8,7 @@
 //! | 事实 | 动作 |
 //! |---|---|
 //! | 整份工程换了 / 音符 / 片段 / 轨道增删 / 工程长度 | 重建 |
-//! | 速度 / 拍号 / 循环区间 / 轨道改名 | 实时字段，不重建 |
+//! | 速度 / 拍号 / 循环区间 / 轨道改名 / 混音自动化 | 实时字段，不重建 |
 //! | 调性 | 音频侧不关心 |
 //!
 //! 重建由调用方攒到帧末再执行一次：同一帧里连做几次结构编辑只重建一次。
@@ -88,6 +88,18 @@ impl AudioController {
         }
     }
 
+    /// 改一条轨的混音自动化：快照和引擎一起改；不重载采样器。
+    pub fn set_track_automation(
+        &mut self,
+        id: motiflow_core::project::TrackId,
+        lanes: &[motiflow_core::performance::TrackAutomationLane],
+    ) {
+        if let Some(track) = self.snapshot.tracks.iter_mut().find(|track| track.id == id) {
+            track.automation = lanes.to_vec();
+        }
+        self.engine.set_track_automation(id, lanes);
+    }
+
     /// 只改实时字段（速度/拍号/循环/轨道名/混音/录音准备），不重载采样器。
     ///
     /// **快照必须跟着项目走**：README 里那条「快照 = 引擎实际加载了什么」的约定，
@@ -113,6 +125,7 @@ impl AudioController {
             let id = match change {
                 TrackChange::Renamed { id }
                 | TrackChange::MixChanged { id }
+                | TrackChange::AutomationChanged { id }
                 | TrackChange::ArmedChanged { id } => *id,
                 _ => continue,
             };
@@ -129,6 +142,11 @@ impl AudioController {
                     track.pan = source.pan;
                     track.muted = source.muted;
                     track.solo = source.solo;
+                }
+                TrackChange::AutomationChanged { .. } => {
+                    track.automation = source.automation.clone();
+                    self.engine
+                        .set_track_automation(source.id, &source.automation);
                 }
                 TrackChange::ArmedChanged { .. } => track.armed = source.armed,
                 _ => {}
@@ -167,6 +185,7 @@ pub fn plan(changes: &ChangeSet) -> AudioSync {
     }
     if changes.project_replaced
         || !changes.notes.is_empty()
+        || !changes.performance.is_empty()
         || !changes.clips.is_empty()
         || changes.project_length
     {
@@ -250,6 +269,12 @@ mod tests {
     }
 
     #[test]
+    fn performance_edits_rebuild() {
+        let changes = ChangeSet::performance_changed(ClipId(10));
+        assert_eq!(plan(&changes), AudioSync::Rebuild);
+    }
+
+    #[test]
     fn clip_add_and_remove_rebuild() {
         for change in [
             ClipChange::Added { at: clip() },
@@ -290,6 +315,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(plan(&changes), AudioSync::Rebuild);
+    }
+
+    #[test]
+    fn automation_edits_apply_in_realtime_without_rebuilding() {
+        let changes = ChangeSet::automation_changed(TrackId(1));
+        assert_eq!(plan(&changes), AudioSync::Realtime);
     }
 
     #[test]

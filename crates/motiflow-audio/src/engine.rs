@@ -14,24 +14,69 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
+use motiflow_core::performance::{
+    AutomationPoint, AutomationShape, AutomationTarget, ExpressionTarget, TrackAutomationLane,
+};
 use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::schedule::{EventKind, flatten_track};
 use motiflow_core::time::{MeterMap, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
 
-use crate::audition::{Auditions, HeldKeys, SLOTS as AUDITION_SLOTS};
+use crate::audition::{Auditions, HELD_SLOTS, HeldKeys, SLOTS as AUDITION_SLOTS};
 use crate::limiter::Limiter;
-use crate::live::{LiveEvent, LiveEventKind, LiveReceiver, LiveSender};
+use crate::live::{
+    LiveControlState, LiveDropStats, LiveEvent, LiveEventKind, LiveReceiver, LiveSender,
+};
 use crate::metronome::Metronome;
-use crate::record::{RecordReceiver, RecordSender, RecordedEvent};
+use crate::record::{RecordReceiver, RecordSender, RecordedEvent, RecordedKind};
 use crate::timeline::{Segment, TrackTimeline, Transport};
 
 /// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
 const MAX_BLOCK: usize = 512;
+/// 一个块里一轨最多能排队的实时事件数。与实时 FIFO 的容量一致
+/// （`crate::live` 的 `CAPACITY`）：一整个 FIFO 都被同一轨占满也不会溢出。
+const MAX_LIVE_COMMANDS: usize = 1024;
+/// 队列饱和时**也必须**送达的命令预留量：最终 CC/Bend 状态（每块最多 128 个
+/// 控制器 + 1 个弯音）、可靠 NoteOff 位图（128 键）、试听收尾。
+///
+/// 实时事件只允许占前 [`MAX_LIVE_COMMANDS`] 个位置，所以这块永远有空位——
+/// 「队列饱和时最终状态可靠收敛、可靠 NoteOff 不丢」靠的就是这个预留。
+const MAX_RELIABLE_COMMANDS: usize = 512;
+/// 每轨命令缓冲的固定容量（预分配，音频回调里永不增长）。
+const MAX_BODY_COMMANDS: usize = MAX_LIVE_COMMANDS + MAX_RELIABLE_COMMANDS;
+/// 段首命令里「安全值」的条数：踏板抬起（CC64=0）+ 弯音回中，见
+/// [`TrackNode::panic`] 与 [`Renderer::handle_live_resets`]。
+const MAX_HEAD_SAFETY_COMMANDS: usize = 2;
+/// 段首命令里时间线 chase 的条数：[`TrackTimeline::chase_values`] 固定给 4 条。
+const MAX_HEAD_CHASE_COMMANDS: usize = 4;
+/// **一次**实时层复位（切监听轨）最多排多少条段首命令：
+/// 旧监听轨上全部实时按住的键逐键 NoteOff（[`HELD_SLOTS`] 个，见
+/// [`Renderer::handle_live_resets`]）+ 安全值 + 时间线 chase。
+///
+/// 这个数必须按真实最大命令数算：旧实现的段首队列只有 16 格，32 个 NoteOff
+/// 就把队列塞满，后面的 CC64/Bend 安全值和 chase 被静默丢弃，于是「切了监听轨
+/// 还挂着音、踏板/弯音残留」。
+const MAX_HEAD_RESET_COMMANDS: usize =
+    HELD_SLOTS + MAX_HEAD_SAFETY_COMMANDS + MAX_HEAD_CHASE_COMMANDS;
+/// 段首命令（实时层复位 → 清音安全值 → chase）的固定容量：每个渲染段开头按插入
+/// 顺序一次性下发，之后再清空。
+///
+/// 按**两代**预留：段尾（循环回绕、播完、seek）调用的 [`TrackNode::panic`] 会把
+/// 安全值停在 `head` 里等下一块——那时本块往往已经没有下一段可以落它了。所以
+/// 下一块可能是「遗留的安全值 + 之后的 chase（≤6 条）」叠上「恢复播放的 chase
+/// （4 条）+ 一次实时层复位（[`MAX_HEAD_RESET_COMMANDS`] 条）」。给两代就不会
+/// 让跨块遗留挤掉下一次的安全命令。
+const MAX_HEAD_COMMANDS: usize = 2 * MAX_HEAD_RESET_COMMANDS;
+/// 编译期护栏：一次复位 + 一整代遗留（安全值 + chase）必须装得下。
+const _: () = assert!(
+    MAX_HEAD_COMMANDS
+        >= MAX_HEAD_RESET_COMMANDS + MAX_HEAD_SAFETY_COMMANDS + MAX_HEAD_CHASE_COMMANDS
+);
 /// 主输出增益的默认值（线性，0.8 ≈ -1.9 dB）。
 ///
 /// 这不是「安全余量」的魔法数：它只是主推子的初始位置，用户可以在设置/状态栏里改，
@@ -188,6 +233,104 @@ impl StreamErrorState {
     }
 }
 
+/// 一条自动化车道能在音频线程里无锁更新的最大点数。
+///
+/// 典型手工车道只有几个到几十个点；超过这里只保留前 N 个，避免为极端工程
+/// 在音频回调里分配。工程数据本身不受影响，重新建引擎时仍会读完整列表。
+const MAX_AUTOMATION_POINTS: usize = 1024;
+
+/// 无锁的自动化车道快照。
+///
+/// UI 线程写、音频线程读。写用 seqlock（奇数表示正在写），读失败就等下一块；
+/// 音频线程不分配、不加锁、不阻塞。值以 f32 位模式存，tick 用 i64，shape 用 u8。
+struct AutomationBuffer {
+    seq: AtomicU32,
+    len: AtomicU32,
+    ticks: Box<[AtomicI64]>,
+    values: Box<[AtomicU32]>,
+    shapes: Box<[AtomicU8]>,
+}
+
+impl AutomationBuffer {
+    fn new(lane: Option<&TrackAutomationLane>) -> Self {
+        let buffer = Self {
+            seq: AtomicU32::new(0),
+            len: AtomicU32::new(0),
+            ticks: (0..MAX_AUTOMATION_POINTS)
+                .map(|_| AtomicI64::new(0))
+                .collect(),
+            values: (0..MAX_AUTOMATION_POINTS)
+                .map(|_| AtomicU32::new(0.0f32.to_bits()))
+                .collect(),
+            shapes: (0..MAX_AUTOMATION_POINTS)
+                .map(|_| AtomicU8::new(1))
+                .collect(),
+        };
+        buffer.write(lane);
+        buffer
+    }
+
+    /// 整条车道替换。写期间 seq 为奇数；音频线程读到奇数或前后不一致就跳过。
+    fn write(&self, lane: Option<&TrackAutomationLane>) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        let points = lane.map_or(&[][..], |lane| lane.points.as_slice());
+        let len = points.len().min(MAX_AUTOMATION_POINTS);
+        for (index, point) in points[..len].iter().enumerate() {
+            self.ticks[index].store(point.at.0, Ordering::Relaxed);
+            self.values[index].store(point.value.to_bits(), Ordering::Relaxed);
+            self.shapes[index].store(
+                match point.shape {
+                    AutomationShape::Step => 0,
+                    AutomationShape::Linear => 1,
+                },
+                Ordering::Relaxed,
+            );
+        }
+        self.len.store(len as u32, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// 拷到调用方预分配的 Vec。返回 false 表示这一块遇到写者，下一块再试。
+    fn read_into(&self, out: &mut Vec<AutomationPoint>) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & 1 != 0 {
+            return false;
+        }
+        let len = self.len.load(Ordering::Relaxed) as usize;
+        if len > MAX_AUTOMATION_POINTS {
+            return false;
+        }
+        // 栈上暂存，确认没有撕裂后再一次性拷进 Vec；Vec 的容量在建轨时已留够。
+        let mut scratch = [AutomationPoint {
+            at: Tick(0),
+            value: 0.0,
+            shape: AutomationShape::Linear,
+        }; MAX_AUTOMATION_POINTS];
+        for (index, slot) in scratch.iter_mut().enumerate().take(len) {
+            let value = f32::from_bits(self.values[index].load(Ordering::Relaxed));
+            if !value.is_finite() {
+                return false;
+            }
+            *slot = AutomationPoint {
+                at: Tick(self.ticks[index].load(Ordering::Relaxed)),
+                value,
+                shape: if self.shapes[index].load(Ordering::Relaxed) == 0 {
+                    AutomationShape::Step
+                } else {
+                    AutomationShape::Linear
+                },
+            };
+        }
+        if self.seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&scratch[..len]);
+        true
+    }
+}
+
 /// 音频线程与 UI 线程之间唯一的共享面。
 struct Shared {
     playing: AtomicBool,
@@ -233,9 +376,26 @@ struct Shared {
     /// f32 以位模式存进原子量；空向量表示沿用构造时的增益。
     track_gain_l: Vec<AtomicU32>,
     track_gain_r: Vec<AtomicU32>,
+    /// 每轨推子/声像的当前值（不带音源校准增益）。自动化求值要用它们
+    /// 作为“没有自动化点时”的基准，所以不能只存展开后的左右增益。
+    track_volume: Vec<AtomicU32>,
+    track_pan: Vec<AtomicU32>,
+    /// 每轨的音源校准增益（线性）。和音量/声像分开存：`set_track_mix` 可以在
+    /// 运行时换音源校准值，而 `gains_at` 每块重新求值时读的就是这份值，
+    /// 不会退回建引擎那一刻的旧校准。
+    track_instrument_gain: Vec<AtomicU32>,
+    /// 每轨音量/声像自动化的无锁快照。顺序与 `Project::tracks` 一致。
+    track_automation_volume: Vec<AutomationBuffer>,
+    track_automation_pan: Vec<AutomationBuffer>,
+    /// 切监听轨时要求该轨做一次**实时层**复位：放掉实时按住的键、把实时
+    /// CC64/Bend 拨回安全值，然后按播放头重新 chase 时间线状态。
+    /// 注意这里**不**做 all-sound-off：旧监听轨上正在播的时间线音符必须继续响。
+    track_live_reset: Vec<AtomicBool>,
     /// 切轨时必须可靠送达的实时 Note Off：每轨 128 键，两个字各管 64 键。
     /// 重复松同一键只会合并置位，不占普通事件队列，也不会误伤其它轨道。
     track_note_off: Vec<[AtomicU64; 2]>,
+    /// 实时 CC/弯音的最终状态：队列可以丢中间值，最终值不能丢。
+    live_control: Arc<LiveControlState>,
     /// 当前监听轨（实时演奏落点），存 `TrackId + 1`，0 表示没有。
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
@@ -287,7 +447,14 @@ impl Default for Shared {
             track_solo: Vec::new(),
             track_gain_l: Vec::new(),
             track_gain_r: Vec::new(),
+            track_volume: Vec::new(),
+            track_pan: Vec::new(),
+            track_instrument_gain: Vec::new(),
+            track_automation_volume: Vec::new(),
+            track_automation_pan: Vec::new(),
+            track_live_reset: Vec::new(),
             track_note_off: Vec::new(),
+            live_control: Arc::new(LiveControlState::new(0)),
             monitor_track: AtomicU64::new(0),
             record_track: AtomicU64::new(0),
             silence_pending: AtomicBool::new(false),
@@ -338,11 +505,73 @@ impl Shared {
                 )
             })
             .collect();
+        self.track_volume = tracks
+            .iter()
+            .map(|track| AtomicU32::new(track.volume.clamp(0.0, 2.0).to_bits()))
+            .collect();
+        self.track_pan = tracks
+            .iter()
+            .map(|track| AtomicU32::new(track.pan.clamp(-1.0, 1.0).to_bits()))
+            .collect();
+        self.track_instrument_gain = tracks
+            .iter()
+            .map(|track| AtomicU32::new(gains.for_track(track).to_bits()))
+            .collect();
+        self.track_automation_volume = tracks
+            .iter()
+            .map(|track| AutomationBuffer::new(track.automation_lane(AutomationTarget::Volume)))
+            .collect();
+        self.track_automation_pan = tracks
+            .iter()
+            .map(|track| AutomationBuffer::new(track.automation_lane(AutomationTarget::Pan)))
+            .collect();
+        self.track_live_reset = tracks.iter().map(|_| AtomicBool::new(false)).collect();
         self.track_peak = tracks.iter().map(|_| AtomicU32::new(0)).collect();
         self.track_note_off = tracks
             .iter()
             .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
             .collect();
+    }
+
+    /// 运行时改一轨的音量/声像/音源校准增益。只写原子量，下一音频块生效。
+    ///
+    /// `volume` / `pan` 是手动基准（自动化没有点时用它），`gain` 是音源的线性
+    /// 补偿。三者分开存：`gains_at` 每块按「自动化 → 推子/声像 + 校准」重新
+    /// 求值，这样换音源校准值时不会退回建引擎那一刻的旧值。
+    fn set_track_mix(&self, index: usize, volume: f32, gain: f32, pan: f32) {
+        // 校准增益先归一化再展开，避免「展开后的左右增益用 0、原子量却存 1.0」
+        // 这种自相矛盾的状态（`InstrumentGains` 也把 ≤0/非有限值当 1.0）。
+        let gain = if gain.is_finite() && gain > 0.0 {
+            gain
+        } else {
+            1.0
+        };
+        let (l, r) = track_gains(volume, gain, pan);
+        if let Some(slot) = self.track_gain_l.get(index) {
+            slot.store(l.to_bits(), Ordering::Release);
+        }
+        if let Some(slot) = self.track_gain_r.get(index) {
+            slot.store(r.to_bits(), Ordering::Release);
+        }
+        if let Some(slot) = self.track_volume.get(index) {
+            slot.store(volume.clamp(0.0, 2.0).to_bits(), Ordering::Release);
+        }
+        if let Some(slot) = self.track_pan.get(index) {
+            slot.store(pan.clamp(-1.0, 1.0).to_bits(), Ordering::Release);
+        }
+        if let Some(slot) = self.track_instrument_gain.get(index) {
+            slot.store(gain.to_bits(), Ordering::Release);
+        }
+    }
+
+    /// 请求某条轨做一次实时层复位（切监听轨时给**旧**监听轨用）。
+    ///
+    /// 只释放实时按住的键并把实时 CC64/Bend 拨回安全值，随后音频线程会按
+    /// 当前播放头重新 chase 时间线状态；绝不清掉时间线正在响的音符。
+    fn request_live_reset(&self, index: usize) {
+        if let Some(flag) = self.track_live_reset.get(index) {
+            flag.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -386,11 +615,192 @@ struct TrackNode {
     source: Source,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    /// 推子 × 声像展开后的左右增益（不带音源校准；校准在 `instrument_gain`）。
     gain_l: f32,
     gain_r: f32,
+    /// 实际下发到混音的左右增益。没有自动化时等于 `gain_l/r`；
+    /// 有自动化时按播放位置求值，并在块内线性过渡（避免拉链噪声）。
+    applied_l: f32,
+    applied_r: f32,
+    ramp_to: Option<(f32, f32)>,
+    instrument_gain: f32,
+    volume: f32,
+    pan: f32,
+    automation_volume: Option<TrackAutomationLane>,
+    automation_pan: Option<TrackAutomationLane>,
+    /// 音频线程上次读到的自动化快照序号。相同就跳过整条拷贝。
+    automation_volume_seq: u32,
+    automation_pan_seq: u32,
+    /// seek / 循环回绕后要补发的 CC / 弯音状态。
+    chase_pending: bool,
+    /// 本块攒下的、带块内 offset 的 MIDI 命令（预分配）。见 [`MidiQueue`]。
+    commands: MidiQueue,
     audible: bool,
     /// 自上次 publish 以来本轨的 post-fader 峰值。
     peak: f32,
+}
+
+/// 测试用探针音源记录下的事件。
+///
+/// 切监听轨有没有清音、恢复播放有没有重新 chase、实时事件的块内 offset 是多少
+/// ——这些行为只有「音源收到了什么」才看得出来。探针把它们记下来，测试就能在
+/// 纯内存里断言，既不依赖声卡，也不依赖 sfizz 的内部状态。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceEvent {
+    NoteOn {
+        offset: u32,
+        key: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        offset: u32,
+        key: u8,
+    },
+    ControlChange {
+        offset: u32,
+        controller: u8,
+        value: u8,
+    },
+    PitchBend {
+        offset: u32,
+        value: i16,
+    },
+    AllSoundOff,
+}
+
+/// 一条要下发给音源、带块内 sample offset 的 MIDI 命令。
+///
+/// sfizz 对**同一声源**的 MIDI 类事件要求 delay-ordered
+/// （`vendor/sfizz/include/sfizz.h`：*this command should be delay-ordered with
+/// all other midi-type events, otherwise the behavior of the synth is undefined*）。
+/// 所以实时事件、最终状态补偿、可靠 NoteOff 和时间线事件不能各自「想起来就发」：
+/// 它们必须先被压成同一串按 offset 单调的命令，再一次性下发。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidiCommand {
+    NoteOn { key: u8, velocity: u8 },
+    NoteOff { key: u8 },
+    ControlChange { controller: u8, value: u8 },
+    PitchBend { value: i16 },
+}
+
+impl MidiCommand {
+    /// 安全踏板值（抬起）。
+    const SUSTAIN_OFF: Self = Self::ControlChange {
+        controller: motiflow_core::performance::CC_SUSTAIN,
+        value: 0,
+    };
+    /// 安全弯音值（回中）。
+    const BEND_CENTER: Self = Self::PitchBend { value: 0 };
+}
+
+impl From<EventKind> for MidiCommand {
+    fn from(kind: EventKind) -> Self {
+        match kind {
+            EventKind::NoteOn { key, velocity } => Self::NoteOn { key, velocity },
+            EventKind::NoteOff { key } => Self::NoteOff { key },
+            EventKind::ControlChange { controller, value } => {
+                Self::ControlChange { controller, value }
+            }
+            EventKind::PitchBend { value } => Self::PitchBend { value },
+        }
+    }
+}
+
+/// 一条已排队的命令和它的块内 offset（相对**本段**起点）。
+#[derive(Clone, Copy, Debug)]
+struct PendingMidi {
+    offset: u32,
+    command: MidiCommand,
+}
+
+/// 每轨一个的预分配 MIDI 命令缓冲（音频回调里不分配、不排序、不阻塞）。
+///
+/// 分成两段，因为它们的时间语义不同：
+///
+/// - [`Self::head`]：**段首**必须最先落的命令——清音安全值（CC64=0 / 弯音回中）、
+///   切轨复位、以及按播放头重新 chase 出来的时间线状态。全部落在 offset 0，
+///   顺序就是插入顺序（安全值先、chase 后，后者覆盖前者）。
+/// - [`Self::body`]：带真实块内 offset 的命令，**offset 单调不减**。实时事件按
+///   入队时刻换算出的 offset 依次排进来；「必须排在已排队事件之后」的补偿类命令
+///   （最终 CC/Bend 状态、可靠 NoteOff、试听收尾）由 [`Self::push_reliable`]
+///   固定放进段尾。
+///
+/// 下发时 `head` 先落、`body` 再与时间线事件按 offset 归并（见
+/// [`TrackNode::render_segment`]）：只要两串各自单调，合并出来的整条流就单调，
+/// 满足 sfizz 的 delay-order 要求。
+struct MidiQueue {
+    head: Vec<MidiCommand>,
+    body: Vec<PendingMidi>,
+}
+
+impl MidiQueue {
+    fn new() -> Self {
+        Self {
+            head: Vec::with_capacity(MAX_HEAD_COMMANDS),
+            body: Vec::with_capacity(MAX_BODY_COMMANDS),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.body.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.head.clear();
+        self.body.clear();
+    }
+
+    /// 段首命令（实时层复位 NoteOff / 清音安全值 / chase）。
+    ///
+    /// 容量是**按最坏情况算死**的（见 [`MAX_HEAD_COMMANDS`]）：一次切监听轨的
+    /// 32 个 NoteOff + 安全值 + chase，再叠加上一块遗留的段首命令，全部装得下。
+    /// 所以这里**不会**静默丢掉切轨的清音命令；真溢出说明容量算错了，debug
+    /// 构建当场断言，release 里为守住「回调不分配」只能丢（绝不扩容）。
+    fn push_head(&mut self, command: MidiCommand) {
+        if self.head.len() < MAX_HEAD_COMMANDS {
+            self.head.push(command);
+        } else {
+            debug_assert!(
+                false,
+                "段首队列溢出（{} 条）：容量必须按真实最大命令数预留",
+                self.head.len()
+            );
+        }
+    }
+
+    /// 实时事件：offset 必须单调。
+    ///
+    /// 事件在 FIFO 里是按入队时刻排的，换算出来的 offset 天然不减；万一有多个
+    /// 生产者把它弄反了（同一时刻的竞争），这里把 offset 夹到上一条，
+    /// 宁可让两条事件落在同一个采样，也绝不让 delay 倒退。
+    fn push_live(&mut self, offset: u32, command: MidiCommand) {
+        if self.body.len() >= MAX_LIVE_COMMANDS {
+            return;
+        }
+        let offset = self
+            .body
+            .last()
+            .map_or(offset, |last| offset.max(last.offset));
+        self.body.push(PendingMidi { offset, command });
+    }
+
+    /// 必须排在「本块已排队的实时事件之后」的命令，固定落在段尾 `tail`。
+    ///
+    /// 最终 CC/Bend 状态是**最新值**：按旧实现落在 offset 0 的话，同块里更早入队
+    /// 的旧值反而排在它后面，最后一次下发的是旧值（sfizz 按 offset 顺序执行）。
+    /// 放在段尾则「后写者胜」，收敛到最新值；可靠 NoteOff / 试听收尾同理——
+    /// 它们必须晚于本块已经排队的 Note On，否则会被重新起音。
+    ///
+    /// 位置永远够：实时事件最多占 [`MAX_LIVE_COMMANDS`] 个，这里还有
+    /// [`MAX_RELIABLE_COMMANDS`] 个预留。
+    fn push_reliable(&mut self, tail: u32, command: MidiCommand) {
+        if self.body.len() >= MAX_BODY_COMMANDS {
+            return;
+        }
+        let offset = self.body.last().map_or(tail, |last| tail.max(last.offset));
+        self.body.push(PendingMidi { offset, command });
+    }
 }
 
 enum Source {
@@ -398,6 +808,9 @@ enum Source {
     /// 轨道还没挂音源：不发声，但事件照常消费。
     Unloaded,
     Offline,
+    /// 只在测试里存在的探针音源：不出声，只记录收到的事件。
+    #[cfg(test)]
+    Probe(Vec<SourceEvent>),
 }
 
 impl Source {
@@ -409,6 +822,8 @@ impl Source {
         match self {
             Self::Sfizz(synth) => synth.active_voices().max(0) as u32,
             Self::Unloaded | Self::Offline => 0,
+            #[cfg(test)]
+            Self::Probe(_) => 0,
         }
     }
 
@@ -416,6 +831,8 @@ impl Source {
         match self {
             Self::Sfizz(synth) => synth.all_sound_off(),
             Self::Unloaded | Self::Offline => {}
+            #[cfg(test)]
+            Self::Probe(events) => events.push(SourceEvent::AllSoundOff),
         }
     }
 
@@ -423,6 +840,12 @@ impl Source {
         match self {
             Self::Sfizz(synth) => synth.note_on(offset, key, velocity),
             Self::Unloaded | Self::Offline => {}
+            #[cfg(test)]
+            Self::Probe(events) => events.push(SourceEvent::NoteOn {
+                offset,
+                key,
+                velocity,
+            }),
         }
     }
 
@@ -430,28 +853,95 @@ impl Source {
         match self {
             Self::Sfizz(synth) => synth.note_off(offset, key, 0),
             Self::Unloaded | Self::Offline => {}
+            #[cfg(test)]
+            Self::Probe(events) => events.push(SourceEvent::NoteOff { offset, key }),
         }
     }
 
     fn control_change(&mut self, offset: u32, controller: u8, value: u8) {
-        if let Self::Sfizz(synth) = self {
-            synth.cc(offset, controller, value);
+        match self {
+            Self::Sfizz(synth) => synth.cc(offset, controller, value),
+            Self::Unloaded | Self::Offline => {}
+            #[cfg(test)]
+            Self::Probe(events) => events.push(SourceEvent::ControlChange {
+                offset,
+                controller,
+                value,
+            }),
+        }
+    }
+
+    fn pitch_bend(&mut self, offset: u32, value: i16) {
+        match self {
+            Self::Sfizz(synth) => synth.pitch_bend(offset, value),
+            Self::Unloaded | Self::Offline => {}
+            #[cfg(test)]
+            Self::Probe(events) => events.push(SourceEvent::PitchBend { offset, value }),
+        }
+    }
+
+    /// 按命令类型下发。所有事件共用这一条路径，顺序由调用方保证
+    /// （见 [`TrackNode::render_segment`]）：sfizz 要求同一声源的 MIDI 类事件
+    /// delay-ordered，这里不做任何「想起一条发一条」的特例。
+    fn dispatch(&mut self, offset: u32, command: MidiCommand) {
+        match command {
+            MidiCommand::NoteOn { key, velocity } => self.note_on(offset, key, velocity),
+            MidiCommand::NoteOff { key } => self.note_off(offset, key),
+            MidiCommand::ControlChange { controller, value } => {
+                self.control_change(offset, controller, value)
+            }
+            MidiCommand::PitchBend { value } => self.pitch_bend(offset, value),
+        }
+    }
+
+    /// 探针音源记下的事件（其它音源返回空切片）。
+    #[cfg(test)]
+    fn take_events(&mut self) -> Vec<SourceEvent> {
+        match self {
+            Self::Probe(events) => std::mem::take(events),
+            _ => Vec::new(),
         }
     }
 }
 
 impl TrackNode {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: TrackId,
         timeline: TrackTimeline,
         source: Source,
         volume: f32,
-        gain: f32,
+        instrument_gain: f32,
         pan: f32,
+        automation: Vec<TrackAutomationLane>,
         audible: bool,
+        start_tick: Tick,
     ) -> Self {
-        let (gain_l, gain_r) = track_gains(volume, gain, pan);
-        Self {
+        let (gain_l, gain_r) = track_gains(volume, instrument_gain, pan);
+        let mut automation_volume = automation
+            .iter()
+            .find(|lane| lane.target == AutomationTarget::Volume)
+            .cloned()
+            .unwrap_or_else(|| TrackAutomationLane {
+                target: AutomationTarget::Volume,
+                points: Vec::new(),
+            });
+        let mut automation_pan = automation
+            .iter()
+            .find(|lane| lane.target == AutomationTarget::Pan)
+            .cloned()
+            .unwrap_or_else(|| TrackAutomationLane {
+                target: AutomationTarget::Pan,
+                points: Vec::new(),
+            });
+        // 音频线程更新时只 clear/push，不重新分配。
+        automation_volume
+            .points
+            .reserve(MAX_AUTOMATION_POINTS.saturating_sub(automation_volume.points.capacity()));
+        automation_pan
+            .points
+            .reserve(MAX_AUTOMATION_POINTS.saturating_sub(automation_pan.points.capacity()));
+        let mut node = Self {
             id,
             timeline,
             source,
@@ -459,17 +949,126 @@ impl TrackNode {
             scratch_r: vec![0.0; MAX_BLOCK],
             gain_l,
             gain_r,
+            applied_l: gain_l,
+            applied_r: gain_r,
+            ramp_to: None,
+            instrument_gain,
+            volume,
+            pan,
+            automation_volume: Some(automation_volume),
+            automation_pan: Some(automation_pan),
+            automation_volume_seq: 0,
+            automation_pan_seq: 0,
+            chase_pending: false,
+            commands: MidiQueue::new(),
             audible,
             peak: 0.0,
+        };
+        node.reset(start_tick.0 as f64);
+        node
+    }
+
+    /// 音频块开头同步 UI 刚写进来的自动化快照。
+    ///
+    /// 序号没变就整条跳过；序号变了才做一次无锁拷贝。这样拖动断点时
+    /// 不用重建引擎，声音不会在每帧停一下。
+    fn sync_automation(&mut self, volume: &AutomationBuffer, pan: &AutomationBuffer) {
+        let volume_seq = volume.seq.load(Ordering::Acquire);
+        if volume_seq != self.automation_volume_seq
+            && let Some(lane) = self.automation_volume.as_mut()
+            && volume.read_into(&mut lane.points)
+        {
+            self.automation_volume_seq = volume_seq;
         }
+        let pan_seq = pan.seq.load(Ordering::Acquire);
+        if pan_seq != self.automation_pan_seq
+            && let Some(lane) = self.automation_pan.as_mut()
+            && pan.read_into(&mut lane.points)
+        {
+            self.automation_pan_seq = pan_seq;
+        }
+    }
+
+    /// 自动化求值后的左右增益。没有自动化点时回落到推子/声像。
+    ///
+    /// 优先级（X4，Read 模式）：自动化车道有点 → 自动化值接管该参数；
+    /// 没有点 → 推子/声像。自动播放不改写工程里的推子值。
+    fn gains_at(&self, tick: Tick) -> (f32, f32) {
+        let volume = self
+            .automation_volume
+            .as_ref()
+            .and_then(|lane| lane.value_at(tick))
+            .unwrap_or(self.volume);
+        let pan = self
+            .automation_pan
+            .as_ref()
+            .and_then(|lane| lane.value_at(tick))
+            .unwrap_or(self.pan);
+        track_gains(volume, self.instrument_gain, pan)
     }
 
     fn reset(&mut self, at_tick: f64) {
         self.timeline.reset(at_tick);
+        // seek/回绕之后必须重新求值状态：不依赖上一段播放留下的踏板/弯音。
+        self.chase_pending = true;
+        let (l, r) = self.gains_at(Tick(at_tick.round() as i64));
+        self.applied_l = l;
+        self.applied_r = r;
+        self.ramp_to = None;
     }
 
-    fn all_sound_off(&mut self) {
+    /// 停止状态下按当前播放头设置 Read 增益。
+    ///
+    /// `render_tail` 只渲染释放尾巴、不推进时间，但试听/松手尾音仍要遵守
+    /// 当前自动化值；过去这里直接回落到推子，实机上表现为「只有力度听得出，
+    /// 音量/声像自动化像没接」。
+    fn set_read_gain(&mut self, tick: Tick) {
+        self.ramp_to = Some(self.gains_at(tick));
+    }
+
+    /// 把当前位置的 CC/弯音状态排进段首队列。必须在旧音全部清掉之后调用。
+    ///
+    /// 落点固定在下一段的 offset 0，且排在清音安全值之后（`head` 的顺序就是
+    /// 插入顺序）：先拨到安全值、再按时间线覆盖，最后一个值才是时间线的值。
+    fn apply_chase_at(&mut self, at_tick: f64) {
+        if !self.chase_pending {
+            return;
+        }
+        self.chase_pending = false;
+        for (target, value) in self.timeline.chase_values(at_tick) {
+            let command = match target {
+                ExpressionTarget::PitchBend => MidiCommand::PitchBend { value },
+                _ => {
+                    let Some(controller) = target.controller() else {
+                        continue;
+                    };
+                    MidiCommand::ControlChange {
+                        controller,
+                        value: value.clamp(0, 127) as u8,
+                    }
+                }
+            };
+            self.commands.push_head(command);
+        }
+    }
+
+    /// 安全复位：清音 + 踏板抬起 + 弯音回中。
+    ///
+    /// 只改运行期状态，不改工程数据；下次播放会按位置重新 chase。
+    ///
+    /// **本块已经排好的命令全部作废**：`sfizz_all_sound_off` 没有 delay 参数，
+    /// 它是立刻生效的；如果留着本块的实时事件（offset > 0），它们会在清音之后
+    /// 按顺序重新起音——「panic 了却还有尾音」正是这么来的。清掉之后只剩
+    /// 安全值（offset 0），后面紧跟着的 chase 再把时间线状态补回来。
+    fn panic(&mut self) {
+        self.commands.clear();
         self.source.all_sound_off();
+        self.commands.push_head(MidiCommand::SUSTAIN_OFF);
+        self.commands.push_head(MidiCommand::BEND_CENTER);
+        // 清音把 Sustain/Bend 拨回了安全值，时间线那套控制状态也跟着没了：
+        // 必须按当前位置重新 chase 一次，否则 Clip 里的踏板/弯音永久失效。
+        // chase 排在安全值之后（段首队列按插入顺序下发），所以最终值是时间线的值。
+        self.chase_pending = true;
     }
 
     fn active_voices(&self) -> u32 {
@@ -477,35 +1076,73 @@ impl TrackNode {
     }
 
     /// 处理一个不跨循环边界的段，结果写入 scratch。
+    ///
+    /// **下发顺序是这里最要紧的事**：sfizz 要求同一声源的 MIDI 类事件
+    /// delay-ordered（见 [`MidiCommand`]），所以本块攒下的命令不能「先发实时、
+    /// 再从 0 发时间线」——那样最新到达的实时值会被块首的旧值盖掉，音符和
+    /// 时间线事件也会乱序。这里把段首命令先落，再把普通命令与时间线事件按
+    /// offset 归并成一条单调的流（同 offset 时普通命令在前，稳定不翻转）。
     fn render_segment(&mut self, segment: Segment, ticks_per_sample: f64) {
         let frames = segment.frames as usize;
         if frames == 0 {
             return;
         }
         debug_assert!(frames <= MAX_BLOCK);
+        // seek / 回绕 / 恢复播放要求的状态补偿也落在段首，必须排在本段
+        // offset 0 的时间线事件之前。
+        self.apply_chase_at(segment.start_tick);
         let Self {
             timeline,
             source,
+            commands,
             scratch_l,
             scratch_r,
             ..
         } = self;
 
+        // 1. 段首命令：清音安全值 → 复位 → chase，全部落在 offset 0。
+        for index in 0..commands.head.len() {
+            let command = commands.head[index];
+            source.dispatch(0, command);
+        }
+        commands.head.clear();
+
+        // 2. 普通命令与时间线事件按 offset 归并。两串各自单调，归并后整条流单调；
+        //    同一 offset 上普通命令在前（实时事件是本块开始之前就排好的）。
+        if matches!(source, Source::Unloaded | Source::Offline) {
+            // 没挂音源的轨道：事件照常消费（否则播放头/调度会错位），但不发声。
+            timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+        } else {
+            // body 的 offset 已经按 `live_limit` 夹过，正常不会超出本段；
+            // 万一换速度点让 `peek_segment_frames` 和真实段长对不上，这里再兜一层，
+            // 绝不把 delay 送出正在渲染的段外。
+            let last = segment.frames.saturating_sub(1);
+            let body = &commands.body;
+            let mut next = 0usize;
+            timeline.for_each_in_segment(
+                segment.start_tick,
+                segment.frames,
+                ticks_per_sample,
+                |event, offset| {
+                    while let Some(pending) = body
+                        .get(next)
+                        .filter(|pending| pending.offset.min(last) <= offset)
+                    {
+                        source.dispatch(pending.offset.min(last), pending.command);
+                        next += 1;
+                    }
+                    source.dispatch(offset, MidiCommand::from(event.kind));
+                },
+            );
+            // offset 大于最后一个时间线事件（或本段没有时间线事件）：按顺序补发。
+            for pending in &body[next..] {
+                source.dispatch(pending.offset.min(last), pending.command);
+            }
+        }
+        commands.clear();
+
         match source {
             Source::Sfizz(synth) => {
-                timeline.for_each_in_segment(
-                    segment.start_tick,
-                    segment.frames,
-                    ticks_per_sample,
-                    |event, offset| match event.kind {
-                        EventKind::NoteOn => {
-                            synth.note_on(offset, event.key, event.velocity);
-                        }
-                        EventKind::NoteOff => {
-                            synth.note_off(offset, event.key, 0);
-                        }
-                    },
-                );
                 if synth
                     .render(&mut scratch_l[..frames], &mut scratch_r[..frames])
                     .is_err()
@@ -514,18 +1151,42 @@ impl TrackNode {
                     scratch_r[..frames].fill(0.0);
                 }
             }
-            Source::Unloaded => {
-                // 没挂音源的轨道：事件照常消费（否则播放头/调度会错位），但不发声。
-                timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+            Source::Unloaded | Source::Offline => {
                 scratch_l[..frames].fill(0.0);
                 scratch_r[..frames].fill(0.0);
             }
-            Source::Offline => {
-                timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+            #[cfg(test)]
+            Source::Probe(_) => {
+                // 探针不出声；事件已经在上面按 offset 合并下发过了。
                 scratch_l[..frames].fill(0.0);
                 scratch_r[..frames].fill(0.0);
             }
         }
+
+        let end_tick =
+            Tick((segment.start_tick + segment.frames as f64 * ticks_per_sample).round() as i64);
+        self.ramp_to = Some(self.gains_at(end_tick));
+    }
+
+    /// 停止状态（不推进时间线）把本块排好的命令按原 offset 下发。
+    ///
+    /// 实时演奏/试听在停止时也要响，块内间距同样不能被拍平到块首；
+    /// 只是没有时间线事件参与归并——`body` 本身已经是单调的。
+    fn flush_pending(&mut self) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let Self {
+            source, commands, ..
+        } = self;
+        for index in 0..commands.head.len() {
+            let command = commands.head[index];
+            source.dispatch(0, command);
+        }
+        for pending in commands.body.iter().copied() {
+            source.dispatch(pending.offset, pending.command);
+        }
+        commands.clear();
     }
 
     /// 暂停时只渲染释放尾巴，不推进事件。
@@ -545,31 +1206,115 @@ impl TrackNode {
                 self.scratch_l[..frames].fill(0.0);
                 self.scratch_r[..frames].fill(0.0);
             }
+            #[cfg(test)]
+            Source::Probe(_) => {
+                self.scratch_l[..frames].fill(0.0);
+                self.scratch_r[..frames].fill(0.0);
+            }
         }
     }
 
     fn mix_into(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize) {
-        if !self.audible {
+        if frames == 0 {
             return;
         }
-        if self.source.is_stereo() {
-            for i in 0..frames {
-                let l = self.scratch_l[i] * self.gain_l;
-                let r = self.scratch_r[i] * self.gain_r;
-                out_l[i] += l;
-                out_r[i] += r;
-                self.peak = self.peak.max(l.abs()).max(r.abs());
+        let target = self.ramp_to.take();
+        if !self.audible {
+            if let Some((l, r)) = target {
+                self.applied_l = l;
+                self.applied_r = r;
             }
-        } else {
-            for i in 0..frames {
-                let sample = self.scratch_l[i];
-                let l = sample * self.gain_l;
-                let r = sample * self.gain_r;
-                out_l[i] += l;
-                out_r[i] += r;
-                self.peak = self.peak.max(l.abs()).max(r.abs());
-            }
+            return;
         }
+        let (from_l, from_r) = (self.applied_l, self.applied_r);
+        let (to_l, to_r) = target.unwrap_or((self.gain_l, self.gain_r));
+        let stereo = self.source.is_stereo();
+        for i in 0..frames {
+            // 块内线性过渡：自动化断点和推子变化都落在这条斜坡上，
+            // 不产生 10ms 一级的台阶（拉链噪声）。
+            let t = (i + 1) as f32 / frames as f32;
+            let gain_l = from_l + (to_l - from_l) * t;
+            let gain_r = from_r + (to_r - from_r) * t;
+            let (l, r) = if stereo {
+                (self.scratch_l[i] * gain_l, self.scratch_r[i] * gain_r)
+            } else {
+                let sample = self.scratch_l[i];
+                (sample * gain_l, sample * gain_r)
+            };
+            out_l[i] += l;
+            out_r[i] += r;
+            self.peak = self.peak.max(l.abs()).max(r.abs());
+        }
+        self.applied_l = to_l;
+        self.applied_r = to_r;
+    }
+}
+
+/// 实时事件的块内定位时钟。
+///
+/// 音频回调每次开始渲染一块时记一次单调时刻；实时事件入队时也记一次。
+/// 一个块「代表」上一次回调到这次回调之间的时间跨度，所以入队时刻落在这个
+/// 跨度的哪个比例，就对应块内的哪个采样：
+///
+/// ```text
+/// prev_start .......... enqueue .......... block_start
+///            |-------------- ratio ------------|
+///   块内 offset = ratio × (frames - 1)
+/// ```
+///
+/// 这就是「可靠时钟依据」：位置来自两端真实测到的时刻，不是把事件假想成均匀分布。
+/// 分母取「实测跨度」和「本块标称时长」的较大值：
+///
+/// - 回调比块更密（一个回调渲染好几块、或者离线/测试里连着调两次）时，实测
+///   跨度只有几微秒，不会把这几微秒放大成整块的抖动；
+/// - 实测跨度更长（设备卡顿）时，又可以把积压的事件摊开，而不是全挤到块尾。
+///
+/// **代价说清楚**：回调拿不到设备的输出延迟，也就无法把事件放到「它本该被听到」
+/// 那一刻（那是过去，渲染不进去）。所以这里的做法是：把上一段回调间隔摊到本块上，
+/// 最坏情况多出一个块（48 kHz / 512 帧约 10.7 ms）的延迟，换来的是同一块内
+/// 弯音/CC/音符的真实先后与间距——旧实现全挤在 offset 0，弯音曲线会变成阶梯，
+/// 录音时间戳也全都一样。宁可多一个块，也不要伪造时间。
+///
+/// 时钟只决定**块内位置**，绝不参与播放头推进：播放头仍然只由 transport 拥有。
+#[derive(Debug, Default)]
+struct BlockClock {
+    /// 上一块开始时的单调时刻（第一次渲染时为 `None`，事件按块首处理）。
+    previous: Option<Instant>,
+    /// 本块开始时的单调时刻。
+    start: Option<Instant>,
+}
+
+impl BlockClock {
+    /// 进入新的一块。`now` 由调用方给（真实回调取 `Instant::now()`，测试可注入）。
+    fn advance_to(&mut self, now: Instant) {
+        self.previous = self.start;
+        self.start = Some(now);
+    }
+
+    /// 把入队时刻换算成块内 sample offset，结果一定 `<= frames - 1`。
+    ///
+    /// `None`（没有时钟）、第一块、以及比上一块起点更早的事件都退化为块首：
+    /// 宁可让一个事件早一点响，也不能让它落到过去。
+    fn offset(&self, enqueued: Option<Instant>, frames: u32, sample_rate: u32) -> u32 {
+        let last = frames.saturating_sub(1);
+        if last == 0 {
+            return 0;
+        }
+        let (Some(start), Some(previous), Some(enqueued)) = (self.start, self.previous, enqueued)
+        else {
+            return 0;
+        };
+        let measured = start.saturating_duration_since(previous);
+        let nominal = Duration::from_secs_f64(frames as f64 / sample_rate.max(1) as f64);
+        let span = measured.max(nominal);
+        let elapsed = enqueued.saturating_duration_since(previous);
+        let ratio = elapsed.as_secs_f64() / span.as_secs_f64();
+        if !ratio.is_finite() {
+            return 0;
+        }
+        (ratio * f64::from(last))
+            .round()
+            .clamp(0.0, f64::from(last)) as u32
     }
 }
 
@@ -580,6 +1325,10 @@ struct Renderer {
     shared: Arc<Shared>,
     live: Option<LiveReceiver>,
     recorded: Option<RecordSender>,
+    /// 实时事件的块内定位时钟。
+    clock: BlockClock,
+    /// 上一块是否在播放。用于识别「暂停/停止 → 播放」那一下并重新 chase。
+    was_playing: bool,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     metronome: Metronome,
@@ -619,7 +1368,7 @@ impl Renderer {
             self.limiter.reset();
             for track in &mut self.tracks {
                 track.reset(at);
-                track.all_sound_off();
+                track.panic();
             }
         }
         if self.shared.loop_pending.swap(false, Ordering::AcqRel) {
@@ -629,7 +1378,7 @@ impl Renderer {
             self.metronome.reset(Tick(at.round() as i64));
             for track in &mut self.tracks {
                 track.reset(at);
-                track.all_sound_off();
+                track.panic();
             }
         }
         // 播放中改循环区间：同样只动 transport，不重建引擎、不重载音源。
@@ -650,7 +1399,7 @@ impl Renderer {
             self.limiter.reset();
             for track in &mut self.tracks {
                 track.reset(at);
-                track.all_sound_off();
+                track.panic();
             }
         }
         // 速度点：换代时换一张表，下一段开头生效；同一块内速度视为常量。
@@ -702,6 +1451,11 @@ impl Renderer {
             || self.shared.track_solo.len() != count
             || self.shared.track_gain_l.len() != count
             || self.shared.track_gain_r.len() != count
+            || self.shared.track_volume.len() != count
+            || self.shared.track_pan.len() != count
+            || self.shared.track_instrument_gain.len() != count
+            || self.shared.track_automation_volume.len() != count
+            || self.shared.track_automation_pan.len() != count
         {
             return;
         }
@@ -710,12 +1464,17 @@ impl Renderer {
             .track_solo
             .iter()
             .any(|solo| solo.load(Ordering::Relaxed));
+        let shared = &self.shared;
         for (index, track) in self.tracks.iter_mut().enumerate() {
-            let muted = self.shared.track_muted[index].load(Ordering::Relaxed);
-            let solo = self.shared.track_solo[index].load(Ordering::Relaxed);
+            let muted = shared.track_muted[index].load(Ordering::Relaxed);
+            let solo = shared.track_solo[index].load(Ordering::Relaxed);
             track.audible = !muted && (!any_solo || solo);
-            let l = f32::from_bits(self.shared.track_gain_l[index].load(Ordering::Relaxed));
-            let r = f32::from_bits(self.shared.track_gain_r[index].load(Ordering::Relaxed));
+            let l = f32::from_bits(shared.track_gain_l[index].load(Ordering::Relaxed));
+            let r = f32::from_bits(shared.track_gain_r[index].load(Ordering::Relaxed));
+            let volume = f32::from_bits(shared.track_volume[index].load(Ordering::Relaxed));
+            let pan = f32::from_bits(shared.track_pan[index].load(Ordering::Relaxed));
+            let instrument_gain =
+                f32::from_bits(shared.track_instrument_gain[index].load(Ordering::Relaxed));
             // 半个字写坏的浮点会让整条总线变成 NaN，宁可忽略这一次。
             if l.is_finite() {
                 track.gain_l = l;
@@ -723,11 +1482,31 @@ impl Renderer {
             if r.is_finite() {
                 track.gain_r = r;
             }
+            if volume.is_finite() {
+                track.volume = volume;
+            }
+            if pan.is_finite() {
+                track.pan = pan;
+            }
+            // 音源校准增益是运行时可以换的（换音源/调校准），必须跟着走：
+            // `gains_at` 每块都用它重新求值，漏同步就会退回旧校准。
+            if instrument_gain.is_finite() && instrument_gain > 0.0 {
+                track.instrument_gain = instrument_gain;
+            }
+            track.sync_automation(
+                &shared.track_automation_volume[index],
+                &shared.track_automation_pan[index],
+            );
         }
     }
 
     /// 暂停/停止时立即静音。放在 `handle_live` 之后处理，保证暂停前已经
     /// 排队的 Note On 也不会留下尾音；暂停后新按下的 key 仍可正常发声。
+    ///
+    /// `panic()` 会把本块已排队的命令（实时音符/CC、最终状态补偿、可靠 NoteOff）
+    /// 一起作废，所以「安全清音优先」是真的优先：不会出现「清完又被同块更晚
+    /// offset 的旧事件重新起音」，也不会被实时踏板的旧值覆盖回来。代价是实时层
+    /// 的 CC/Bend 状态跟着归零，用户下次动控制器时会重新下发——这正是清音要的。
     fn handle_silence(&mut self) {
         // LiveSender 的全局清音走独立原子标志，不能被饱和的普通事件队列挤掉。
         // 先由 handle_live 消费旧事件，再在这里清音，避免旧 Note On 清完后又起音。
@@ -738,7 +1517,7 @@ impl Renderer {
         let transport_silence = self.shared.silence_pending.swap(false, Ordering::AcqRel);
         if transport_silence || live_silence {
             for track in &mut self.tracks {
-                track.all_sound_off();
+                track.panic();
             }
             // 全部静音 = 试听也该作废，别留着帧数表到期后又发 Note Off。
             self.auditions.clear();
@@ -746,6 +1525,90 @@ impl Renderer {
             self.limiter.reset();
             let at = self.transport.tick_f64();
             self.metronome.reset(Tick(at.round() as i64));
+            // 清音把 Sustain/Bend 拨回了安全值，时间线那套控制状态也跟着没了：
+            // 必须按当前位置重新 chase 一次，否则 Clip 里的踏板/弯音永久失效。
+            // 播放中当场补；停止/暂停则只标记，等恢复播放时补（`handle_resume`）。
+            // 两条路径都只发 CC/Bend：不 reset 时间线游标、不重发音符。
+            // （`panic()` 已经把 chase_pending 打开，这里只需要按位置把它落实。）
+            let playing = self.shared.playing.load(Ordering::Relaxed);
+            if playing {
+                for track in &mut self.tracks {
+                    track.apply_chase_at(at);
+                }
+            }
+        }
+    }
+
+    /// 消费切监听轨写入的**实时层**复位请求。
+    ///
+    /// 旧实现走的是整轨 `all_sound_off`：旧监听轨上正在播放的时间线音符被
+    /// 一起打死，声音凭空少一截。切监听轨只该收拾实时层：
+    ///
+    /// 1. 放掉这条轨上实时按住的键（`held` 表逐键 Note Off，不依赖事件队列）；
+    /// 2. 把实时 CC64/Bend 拨回安全值（踏板抬起、弯音回中）；
+    /// 3. 立刻按当前播放头重新 chase 一次时间线状态，把第 2 步拨掉的值恢复成
+    ///    Clip 里的值——否则时间线的 Sustain/Bend 就被切轨永久改掉了。
+    ///
+    /// 不 reset 时间线游标、不重发音符、不清音：切轨不是停止。第 2 步会让
+    /// 「靠踏板延着的音」短暂松开一下（sfizz 收到 CC64=0 就放），第 3 步在同
+    /// 一块、同一个 offset 把时间线的值补回去，所以不会永久改变 Clip 的状态。
+    ///
+    /// 2、3 两步看起来有点重复（chase 本身就会给出时间线的值，没事件时就是
+    /// 安全默认值），但先拨到安全值再按位置覆盖是有意的：实时层可能带着用户
+    /// 手上的踏板/弯音，必须先明确清掉，不能指望「下一个 chase 一定覆盖到」。
+    fn handle_live_resets(&mut self) {
+        if self.shared.track_live_reset.len() != self.tracks.len() {
+            return;
+        }
+        let at = self.transport.tick_f64();
+        let Self {
+            tracks,
+            shared,
+            held,
+            ..
+        } = self;
+        for (index, track) in tracks.iter_mut().enumerate() {
+            if !shared.track_live_reset[index].swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            let id = track.id;
+            let mut keys = [0u8; HELD_SLOTS];
+            let mut count = 0usize;
+            held.take_track(id, |key| {
+                if count < keys.len() {
+                    keys[count] = key;
+                    count += 1;
+                }
+            });
+            for key in &keys[..count] {
+                track.commands.push_head(MidiCommand::NoteOff { key: *key });
+            }
+            // 实时层安全复位：踏板抬起、弯音回中。
+            track.commands.push_head(MidiCommand::SUSTAIN_OFF);
+            track.commands.push_head(MidiCommand::BEND_CENTER);
+            // 再把时间线在当前位置的状态补回来：只发 CC/Bend，不动音符。
+            // 它排在安全值之后（段首队列按插入顺序下发），所以最后一个值是时间线的值。
+            track.chase_pending = true;
+            track.apply_chase_at(at);
+        }
+    }
+
+    /// 播放状态 停止/暂停 → 播放 的那一下：按当前位置重新 chase。
+    ///
+    /// 暂停时的 `panic()` 会把 Sustain/Bend 拨回安全值，恢复播放如果不再
+    /// chase，Clip 里的踏板/弯音状态就永久丢了。这里只补控制状态：
+    /// 时间线游标原地不动，已经触发过的音符不会被重新起音。
+    fn handle_resume(&mut self) {
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        let resumed = playing && !self.was_playing;
+        self.was_playing = playing;
+        if !resumed {
+            return;
+        }
+        let at = self.transport.tick_f64();
+        for track in &mut self.tracks {
+            track.chase_pending = true;
+            track.apply_chase_at(at);
         }
     }
 
@@ -758,7 +1621,17 @@ impl Renderer {
     }
 
     /// 消费实时演奏事件。播放头和录音时间戳都在音频线程里取，UI 只负责发。
-    fn handle_live(&mut self) {
+    ///
+    /// `limit` 是本次块里**第一段**的帧数：事件的块内 sample offset 必须小于它，
+    /// 否则事件会落到段外的采样上（循环终点可能把一块切成两段）。所有偏移都
+    /// 由 [`BlockClock`] 把「入队时刻」换算而来——同一块里的连续弯音因此落在
+    /// 不同采样上，而不是全挤到块首。
+    ///
+    /// 这里**不直接叫音源**：事件按算出的 offset 排进该轨的命令缓冲，等
+    /// [`TrackNode::render_segment`] 与时间线事件一起按 offset 单调下发。
+    /// 直接发的话就违反了 sfizz 的 delay-order 要求（实时事件 offset 大、
+    /// 随后时间线/补偿事件从 0 开始）。
+    fn handle_live(&mut self, limit: u32) {
         let Some(live) = &self.live else {
             return;
         };
@@ -768,8 +1641,17 @@ impl Renderer {
         let monitor = self.monitor_track();
         let record_target = self.record_track();
         let playing = self.shared.playing.load(Ordering::Relaxed);
-        let at = self.transport.tick();
-        while let Some(event) = live.try_pop() {
+        let sample_rate = self.transport.sample_rate();
+        let start_tick = self.transport.tick_f64();
+        let ticks_per_sample = self.transport.ticks_per_sample();
+        while let Some(queued) = live.try_pop_timed() {
+            let event = queued.event;
+            // 块内位置：录音时间戳和发声位置用同一个 offset，两者不会打架。
+            let offset = self
+                .clock
+                .offset(queued.enqueued, limit, sample_rate)
+                .min(limit.saturating_sub(1));
+            let at = Tick((start_tick + f64::from(offset) * ticks_per_sample).round() as i64);
             // MIDI 回调不知道 UI 当前选中轨；没有显式 track 时落到监听轨。
             // 录音目标也作为兜底，避免监听轨未设置时录不到键盘。
             let target = event.track.or(monitor).or(record_target);
@@ -782,24 +1664,20 @@ impl Renderer {
                 && target == record_target
                 && let Some(sink) = &self.recorded
             {
-                match event.kind {
-                    LiveEventKind::NoteOn => {
-                        sink.send(RecordedEvent {
-                            at,
-                            kind: LiveEventKind::NoteOn,
-                            key: event.key,
-                            velocity: event.velocity,
-                        });
+                let kind = match event.kind {
+                    LiveEventKind::NoteOn { key, velocity } => {
+                        Some(RecordedKind::NoteOn { key, velocity })
                     }
-                    LiveEventKind::NoteOff => {
-                        sink.send(RecordedEvent {
-                            at,
-                            kind: LiveEventKind::NoteOff,
-                            key: event.key,
-                            velocity: 0,
-                        });
+                    LiveEventKind::NoteOff { key } => Some(RecordedKind::NoteOff { key }),
+                    LiveEventKind::ControlChange { controller, value } => {
+                        Some(RecordedKind::ControlChange { controller, value })
                     }
-                    _ => {}
+                    LiveEventKind::PitchBend { value } => Some(RecordedKind::PitchBend { value }),
+                    LiveEventKind::AllSoundOff | LiveEventKind::Audition { .. } => None,
+                };
+                if let Some(kind) = kind {
+                    // 时间戳带块内位置：同一块里的弯音/CC 不再共享同一个 tick。
+                    sink.send(RecordedEvent { at, kind });
                 }
             }
 
@@ -807,34 +1685,45 @@ impl Renderer {
                 continue;
             };
             match event.kind {
-                LiveEventKind::NoteOn => {
-                    self.held.press(target, event.key);
+                LiveEventKind::NoteOn { key, velocity } => {
+                    self.held.press(target, key);
                     self.tracks[index]
-                        .source
-                        .note_on(0, event.key, event.velocity);
+                        .commands
+                        .push_live(offset, MidiCommand::NoteOn { key, velocity });
                 }
-                LiveEventKind::NoteOff => {
-                    self.held.release(target, event.key);
-                    self.tracks[index].source.note_off(0, event.key);
-                }
-                LiveEventKind::AllSoundOff => self.tracks[index].source.all_sound_off(),
-                LiveEventKind::ControlChange => {
+                LiveEventKind::NoteOff { key } => {
+                    self.held.release(target, key);
                     self.tracks[index]
-                        .source
-                        .control_change(0, event.key, event.velocity);
+                        .commands
+                        .push_live(offset, MidiCommand::NoteOff { key });
+                }
+                LiveEventKind::AllSoundOff => self.tracks[index].panic(),
+                LiveEventKind::ControlChange { controller, value } => {
+                    self.tracks[index]
+                        .commands
+                        .push_live(offset, MidiCommand::ControlChange { controller, value });
+                }
+                LiveEventKind::PitchBend { value } => {
+                    self.tracks[index]
+                        .commands
+                        .push_live(offset, MidiCommand::PitchBend { value });
                 }
                 // 试听：响一下，收尾交给帧数表（见 `auditions`）。
-                LiveEventKind::Audition => {
+                LiveEventKind::Audition {
+                    key,
+                    velocity,
+                    frames,
+                } => {
                     self.tracks[index]
-                        .source
-                        .note_on(0, event.key, event.velocity);
-                    if let Some((track_id, key)) =
-                        self.auditions.start(target, event.key, event.frames as u64)
+                        .commands
+                        .push_live(offset, MidiCommand::NoteOn { key, velocity });
+                    if let Some((track_id, evicted_key)) =
+                        self.auditions.start(target, key, frames as u64)
                     {
                         // 表满了：踢掉最老的那条，等这一轮事件处理完再收尾
                         // （`live` 还借着 `self`，不能在这儿回头改音源）。
                         if evicted < AUDITION_SLOTS {
-                            evicted_list[evicted] = (track_id, key);
+                            evicted_list[evicted] = (track_id, evicted_key);
                             evicted += 1;
                         }
                     }
@@ -842,14 +1731,83 @@ impl Renderer {
             }
         }
         for (track, key) in evicted_list[..evicted].iter().copied() {
-            self.release_audition(track, key);
+            self.release_audition(track, key, limit.saturating_sub(1));
         }
     }
 
-    /// 消费切轨写入的可靠 Note Off 位图。必须在普通事件之后执行：本块早已
+    /// 应用实时 CC / 弯音的**最终状态**。
+    ///
+    /// 普通队列已经按顺序排过一遍；这里补的是队列饱和时被丢掉、或同一块里
+    /// 连续改了多次的那些值。单调、无分配：只 swap 脏位、按位读原子量。
+    ///
+    /// 落点是段尾 `tail`（= 第一段最后一帧）：最终状态是**最新**的值，
+    /// 必须晚于本块所有已排队的实时事件，否则旧值会覆盖新值（sfizz 按 delay
+    /// 顺序执行）。清音/复位已经作废本块队列时，这里排进去的补偿也会被一起
+    /// 清掉——「panic 的安全清音优先」就是这么保证的。
+    fn handle_live_control_state(&mut self, tail: u32) {
+        let control = Arc::clone(&self.shared.live_control);
+        if control.track_count() == 0 || control.track_count() != self.tracks.len() {
+            return;
+        }
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            if let Some(words) = control.take_cc(index) {
+                for (word, bits) in words.iter().enumerate() {
+                    let mut bits = *bits;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        let controller = (word * 64 + bit) as u8;
+                        track.commands.push_reliable(
+                            tail,
+                            MidiCommand::ControlChange {
+                                controller,
+                                value: control.cc_value(index, controller),
+                            },
+                        );
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            if let Some(value) = control.take_bend(index) {
+                track
+                    .commands
+                    .push_reliable(tail, MidiCommand::PitchBend { value });
+            }
+        }
+        let Some(monitor) = self.monitor_track().or_else(|| self.record_track()) else {
+            // 没有落点：状态留在原子量里，等监听轨设置后再取。
+            return;
+        };
+        let Some(index) = self.tracks.iter().position(|track| track.id == monitor) else {
+            return;
+        };
+        if let Some(words) = control.take_monitor_cc() {
+            for (word, bits) in words.iter().enumerate() {
+                let mut bits = *bits;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let controller = (word * 64 + bit) as u8;
+                    let value = control.monitor_cc_value(controller);
+                    self.tracks[index]
+                        .commands
+                        .push_reliable(tail, MidiCommand::ControlChange { controller, value });
+                    bits &= bits - 1;
+                }
+            }
+        }
+        if let Some(value) = control.take_monitor_bend() {
+            self.tracks[index]
+                .commands
+                .push_reliable(tail, MidiCommand::PitchBend { value });
+        }
+    }
+
+    /// 消费切轨写入的可靠 Note Off 位图。必须排在普通事件之后执行：本块早已
     /// 入队的 Note On 不能在松键之后重新起音。每轨每块只做两次原子 swap，
     /// 置位的键用 trailing_zeros 遍历，不分配、不等待。
-    fn handle_track_note_offs(&mut self) {
+    ///
+    /// 落在段尾 `tail`（而不是块首）：这正是「之后」的意思。位置用的是固定
+    /// 预留量，队列饱和也挤不掉它。
+    fn handle_track_note_offs(&mut self, tail: u32) {
         if self.shared.track_note_off.len() != self.tracks.len() {
             return;
         }
@@ -866,7 +1824,9 @@ impl Renderer {
                     let bit = bits.trailing_zeros() as usize;
                     let key = (word * 64 + bit) as u8;
                     held.release(track.id, key);
-                    track.source.note_off(0, key);
+                    track
+                        .commands
+                        .push_reliable(tail, MidiCommand::NoteOff { key });
                     bits &= bits - 1;
                 }
             }
@@ -874,37 +1834,73 @@ impl Renderer {
     }
 
     /// 试听到点：还按着就不发 Note Off（那是用户在弹，不是我们的尾巴）。
-    fn release_audition(&mut self, track: TrackId, key: u8) {
+    fn release_audition(&mut self, track: TrackId, key: u8, tail: u32) {
         if self.held.contains(track, key) {
             return;
         }
         if let Some(node) = self.tracks.iter_mut().find(|node| node.id == track) {
-            node.source.note_off(0, key);
+            node.commands
+                .push_reliable(tail, MidiCommand::NoteOff { key });
         }
     }
 
     /// 试听表按块推进，到点的收尾。
-    fn advance_auditions(&mut self, frames: usize) {
+    ///
+    /// 收尾落在段尾：本块刚登记的试听 Note On 也在同一个块里，
+    /// 收尾必须晚于它（否则那条试听根本没响就被掐了）。
+    fn advance_auditions(&mut self, frames: usize, tail: u32) {
         if self.auditions.is_empty() {
             return;
         }
         let mut expired = [(TrackId(0), 0u8); AUDITION_SLOTS];
         let count = self.auditions.advance(frames as u32, &mut expired);
         for (track, key) in expired[..count].iter().copied() {
-            self.release_audition(track, key);
+            self.release_audition(track, key, tail);
         }
     }
 
     /// 渲染一个不超过 [`MAX_BLOCK`] 的块，结果放在 `mix_l/mix_r`。
     fn render_chunk(&mut self, frames: usize) {
+        self.render_chunk_at(frames, Instant::now());
+    }
+
+    /// 带显式时钟读数的块渲染。
+    ///
+    /// 真实回调传 `Instant::now()`；测试传自己造的时刻，才能确定地检查
+    /// 实时事件换算出来的块内 offset 与录音时间戳。
+    fn render_chunk_at(&mut self, frames: usize, now: Instant) {
         debug_assert!(frames <= MAX_BLOCK);
+        self.clock.advance_to(now);
+        // 段首命令（head）允许跨块留到下一条渲染：回绕/播完时 `panic()` 会排在
+        // 段的末尾，此时本块已经没有下一段可以落它了，下一块的第一个段首照样
+        // 是 offset 0，语义不变。带 offset 的 body 则绝不允许留到下个块
+        // （那些 offset 是相对本块的），留了就说明有段没被渲染。
+        debug_assert!(
+            self.tracks
+                .iter()
+                .all(|track| track.commands.body.is_empty()),
+            "上一块带 offset 的命令必须已经下发干净"
+        );
         self.handle_control();
         self.apply_track_state();
-        self.handle_live();
-        self.handle_track_note_offs();
+        // 暂停/停止 → 播放：先补控制状态，再处理本块事件。
+        self.handle_resume();
+        // 实时事件的偏移上限 = 本块第一段的帧数：块里如果撞上循环终点，
+        // 第一段会比整块短，偏移超过段长就落到了不存在的采样上。
+        let live_limit = self
+            .transport
+            .peek_segment_frames(frames as u32)
+            .clamp(1, frames as u32);
+        // 「必须排在已排队事件之后」的补偿命令（最终 CC/Bend、可靠 NoteOff、
+        // 试听收尾）落在第一段最后一帧：既不会越过循环终点，又保证后写者胜。
+        let tail = live_limit.saturating_sub(1);
+        self.handle_live(live_limit);
+        self.handle_live_control_state(tail);
+        self.handle_track_note_offs(tail);
         self.handle_silence();
+        self.handle_live_resets();
         // 试听按帧数收尾：放在 handle_live 之后，本块新登记的也能一起算。
-        self.advance_auditions(frames);
+        self.advance_auditions(frames, tail);
         self.mix_l[..frames].fill(0.0);
         self.mix_r[..frames].fill(0.0);
 
@@ -947,12 +1943,12 @@ impl Renderer {
                     metronome.reset(Tick(loop_start.round() as i64));
                     for track in tracks.iter_mut() {
                         track.reset(loop_start);
-                        track.all_sound_off();
+                        track.panic();
                     }
                 }
                 if segment.finished {
                     for track in tracks.iter_mut() {
-                        track.all_sound_off();
+                        track.panic();
                     }
                     shared.playing.store(false, Ordering::Relaxed);
                     break;
@@ -961,8 +1957,14 @@ impl Renderer {
         } else {
             self.metronome
                 .reset(Tick(self.transport.tick_f64().round() as i64));
+            let at = Tick(self.transport.tick_f64().round() as i64);
             for track in &mut self.tracks {
+                // 停止状态没有时间线事件参与归并，但实时事件/试听/收尾仍要按
+                // 原来的块内 offset 下发（否则间距被拍平到块首）。
+                track.flush_pending();
                 track.render_tail(frames);
+                // 停止时也要读当前自动化：试听/尾音不能绕过 Read 增益。
+                track.set_read_gain(at);
             }
             let Self {
                 tracks,
@@ -1121,7 +2123,7 @@ impl Engine {
             ));
         }
 
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains);
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains, Tick::ZERO);
         let mut shared = Shared::default();
         shared.playing.store(true, Ordering::Relaxed);
         shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
@@ -1166,6 +2168,8 @@ impl Engine {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         let mut left = vec![0.0f32; frames];
@@ -1234,16 +2238,22 @@ impl Engine {
         let sample_rate = config.sample_rate;
         let channels = config.channels;
 
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains);
-        let (live_tx, live_rx) = crate::live::channel();
+        let (loop_start, loop_end) = project.loop_bounds();
+        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains, loop_start);
         let (record_tx, record_rx) = crate::record::channel();
-        let mut shared = Shared::default();
+        let mut shared = Shared {
+            live_control: Arc::new(LiveControlState::new(project.tracks.len())),
+            ..Shared::default()
+        };
+        let (live_tx, live_rx) = crate::live::channel_with_control(
+            Some(Arc::clone(&shared.live_control)),
+            project.tracks.iter().map(|track| track.id).collect(),
+        );
         shared.configure_tracks(&project.tracks, gains);
         shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
         shared.tempo_map_gen.store(1, Ordering::Relaxed);
         shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
         shared.meter_map_gen.store(1, Ordering::Relaxed);
-        let (loop_start, loop_end) = project.loop_bounds();
         shared
             .loop_start_milli
             .store(loop_start.0.max(0) as u64 * 1000, Ordering::Relaxed);
@@ -1255,7 +2265,6 @@ impl Engine {
             .loop_enabled
             .store(project.is_looping(), Ordering::Relaxed);
         let bpm = project.tempo.bpm_at(Tick::ZERO);
-        let (loop_start, _) = project.loop_bounds();
         let transport = Transport::new(
             loop_start,
             project.loop_range,
@@ -1289,6 +2298,8 @@ impl Engine {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         let stream_errors = Arc::new(StreamErrorState::default());
@@ -1540,16 +2551,34 @@ impl Engine {
 
     /// 运行时改一轨音量/声像。下一音频块生效，不重载音源。
     ///
-    /// `gain` 是采样库的线性补偿（[`motiflow_core::project::Track::gain`]），
-    /// 传 1.0 表示不补偿。
+    /// `gain` 是采样库的线性补偿，传 1.0 表示不补偿。校准值和推子/声像分开存：
+    /// 音频线程每块都用最新的校准值重新求 `gains_at`，换音源校准不会被
+    /// 建引擎时的旧值覆盖回来（自动化仍然优先于推子/声像）。
     pub fn set_track_mix(&self, id: TrackId, volume: f32, gain: f32, pan: f32) {
         if let Some(index) = self.statuses.iter().position(|status| status.id == id) {
-            let (l, r) = track_gains(volume, gain, pan);
-            if let Some(slot) = self.shared.track_gain_l.get(index) {
-                slot.store(l.to_bits(), Ordering::Release);
+            self.shared.set_track_mix(index, volume, gain, pan);
+        }
+    }
+
+    /// 运行时整条替换一轨的音量/声像自动化，不重建引擎。
+    ///
+    /// 拖动断点时每个 UI 帧调用一次；音频线程下一块读新快照，
+    /// 声音不会因为「每帧重建」而停一下。
+    pub fn set_track_automation(&self, id: TrackId, lanes: &[TrackAutomationLane]) {
+        if let Some(index) = self.statuses.iter().position(|status| status.id == id) {
+            if let Some(buffer) = self.shared.track_automation_volume.get(index) {
+                buffer.write(
+                    lanes
+                        .iter()
+                        .find(|lane| lane.target == AutomationTarget::Volume),
+                );
             }
-            if let Some(slot) = self.shared.track_gain_r.get(index) {
-                slot.store(r.to_bits(), Ordering::Release);
+            if let Some(buffer) = self.shared.track_automation_pan.get(index) {
+                buffer.write(
+                    lanes
+                        .iter()
+                        .find(|lane| lane.target == AutomationTarget::Pan),
+                );
             }
         }
     }
@@ -1706,7 +2735,18 @@ impl Engine {
     }
 
     /// 设置实时演奏落点。`None` 时 MIDI/虚拟键盘事件不会发声。
+    ///
+    /// 切轨只收拾**实时层**：给旧轨记一次复位请求（放掉实时按住的键、把实时
+    /// CC64/Bend 拨回安全值，再按播放头重新 chase 时间线状态）。旧实现顺手给
+    /// 整条轨 `all_sound_off`，把旧监听轨上正在播放的时间线音符一起打死了。
     pub fn set_monitor_track(&self, id: Option<TrackId>) {
+        let old = decode_track_id(self.shared.monitor_track.load(Ordering::Acquire));
+        if let Some(old) = old
+            && Some(old) != id
+            && let Some(index) = self.statuses.iter().position(|status| status.id == old)
+        {
+            self.shared.request_live_reset(index);
+        }
         self.shared
             .monitor_track
             .store(encode_track_id(id), Ordering::Release);
@@ -1727,6 +2767,24 @@ impl Engine {
     /// 录音队列溢出数量；非零表示 UI 取事件太慢。
     pub fn recorded_dropped(&self) -> usize {
         self.recorded.dropped()
+    }
+
+    /// 取走「上游实时队列」的丢弃计数并清零（`take` 语义）。
+    ///
+    /// 这是**录音缺事件**的直接证据：音频线程的录音只消费实时 FIFO，
+    /// 队列饱和时丢掉的事件既不会发声也不会进录音。计数按类型分开，
+    /// CC/弯音即使最终状态已经落到原子量、听感上不会错，也照样计入
+    /// `control_events`。
+    ///
+    /// UI 每帧调一次做状态栏提示；**开始录音前再调一次清零**，非录音期间
+    /// 积下来的旧溢出就不会污染本次录音的提示。
+    pub fn take_live_dropped(&self) -> LiveDropStats {
+        self.live.take_dropped()
+    }
+
+    /// 只读查看累计丢弃计数（不清零）。
+    pub fn live_dropped(&self) -> LiveDropStats {
+        self.live.dropped()
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -1806,6 +2864,7 @@ fn build_tracks(
     sample_rate: u32,
     max_block: usize,
     gains: &InstrumentGains,
+    start: Tick,
 ) -> (Vec<TrackNode>, Vec<TrackStatus>) {
     let sfizz_library = if project
         .tracks
@@ -1876,7 +2935,9 @@ fn build_tracks(
             track.volume,
             gains.for_track(track),
             track.pan,
+            track.automation.clone(),
             audible,
+            start,
         ));
     }
 
@@ -1981,6 +3042,229 @@ mod tests {
     }
 
     #[test]
+    fn automation_overrides_the_fader_at_playback_time_without_rewriting_it() {
+        use motiflow_core::performance::{AutomationPoint, AutomationShape, TrackAutomationLane};
+
+        let lane = TrackAutomationLane {
+            target: AutomationTarget::Volume,
+            points: vec![
+                AutomationPoint {
+                    at: Tick(0),
+                    value: 1.0,
+                    shape: AutomationShape::Linear,
+                },
+                AutomationPoint {
+                    at: Tick(3840),
+                    value: 0.0,
+                    shape: AutomationShape::Linear,
+                },
+            ],
+        };
+        let mut node = TrackNode::new(
+            TrackId(1),
+            TrackTimeline::new(Vec::new()),
+            Source::Unloaded,
+            0.25,
+            1.0,
+            0.0,
+            vec![lane],
+            true,
+            Tick::ZERO,
+        );
+        let (loud, _) = node.gains_at(Tick::ZERO);
+        let (quiet, _) = node.gains_at(Tick(3840));
+        let (mid, _) = node.gains_at(Tick(1920));
+        assert!(loud > mid && mid > quiet, "音量自动化应该在播放位置插值");
+        assert!((node.volume - 0.25).abs() < 1e-6, "求值不改写推子基准值");
+
+        // seek / 循环回绕后立即按新位置求值，不沿用上一段的增益。
+        node.reset(3840.0);
+        assert!((node.applied_l - quiet).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stopped_tail_still_reads_automation_gains() {
+        use motiflow_core::performance::{AutomationPoint, AutomationShape, TrackAutomationLane};
+
+        let lane = TrackAutomationLane {
+            target: AutomationTarget::Volume,
+            points: vec![
+                AutomationPoint {
+                    at: Tick(0),
+                    value: 1.0,
+                    shape: AutomationShape::Linear,
+                },
+                AutomationPoint {
+                    at: Tick(3840),
+                    value: 0.0,
+                    shape: AutomationShape::Linear,
+                },
+            ],
+        };
+        let mut node = TrackNode::new(
+            TrackId(1),
+            TrackTimeline::new(Vec::new()),
+            Source::Unloaded,
+            0.25,
+            1.0,
+            0.0,
+            vec![lane],
+            true,
+            Tick::ZERO,
+        );
+        let (quiet, _) = node.gains_at(Tick(3840));
+        // 停止状态：只渲染尾音、不推进 transport。这里模拟一个停止块，
+        // Read 增益必须来自当前播放头，而不是回落到推子。
+        node.set_read_gain(Tick(3840));
+        let mut left = [0.0];
+        let mut right = [0.0];
+        node.mix_into(&mut left, &mut right, 1);
+        assert!(
+            (node.applied_l - quiet).abs() < 1e-5,
+            "停止时仍应使用自动化值：applied={} quiet={quiet}",
+            node.applied_l
+        );
+    }
+
+    #[test]
+    fn runtime_automation_snapshot_updates_a_node_without_rebuilding() {
+        use motiflow_core::performance::{AutomationPoint, AutomationShape, TrackAutomationLane};
+
+        let mut node = TrackNode::new(
+            TrackId(1),
+            TrackTimeline::new(Vec::new()),
+            Source::Unloaded,
+            1.0,
+            1.0,
+            0.0,
+            Vec::new(),
+            true,
+            Tick::ZERO,
+        );
+        let volume = AutomationBuffer::new(None);
+        let pan = AutomationBuffer::new(None);
+        node.sync_automation(&volume, &pan);
+        let (full, _) = node.gains_at(Tick(0));
+        assert!(full > 0.5, "没有自动化时应该用推子");
+
+        volume.write(Some(&TrackAutomationLane {
+            target: AutomationTarget::Volume,
+            points: vec![AutomationPoint {
+                at: Tick(0),
+                value: 0.0,
+                shape: AutomationShape::Linear,
+            }],
+        }));
+        node.sync_automation(&volume, &pan);
+        let (silent, _) = node.gains_at(Tick(0));
+        assert!(
+            silent < 1e-6,
+            "实时快照应该立刻覆盖推子，不重建引擎：{silent}"
+        );
+    }
+
+    #[test]
+    fn track_automation_reaches_the_rendered_samples() {
+        use motiflow_core::performance::{AutomationPoint, AutomationShape, TrackAutomationLane};
+        use motiflow_core::schedule::TimedEvent;
+        use std::path::Path;
+
+        let Ok(library) = SfizzLibrary::load_default() else {
+            return; // 测试机没有 sfizz.dll：这条端到端用例跳过。
+        };
+        let sfz =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../motiflow-sfizz/tests/fixtures/sine.sfz");
+        let timeline = || {
+            TrackTimeline::new(vec![
+                TimedEvent {
+                    at: Tick(0),
+                    kind: EventKind::NoteOn {
+                        key: 60,
+                        velocity: 100,
+                    },
+                },
+                TimedEvent {
+                    at: Tick(3840),
+                    kind: EventKind::NoteOff { key: 60 },
+                },
+            ])
+        };
+        let make = |volume_lane: Option<TrackAutomationLane>| {
+            let synth = library
+                .create(&sfz, 48_000.0, 512)
+                .expect("加载 sine 测试音源");
+            TrackNode::new(
+                TrackId(1),
+                timeline(),
+                Source::Sfizz(synth),
+                1.0,
+                1.0,
+                0.0,
+                volume_lane.into_iter().collect(),
+                true,
+                Tick::ZERO,
+            )
+        };
+        let tps = 100.0 / 60.0 * PPQ as f64 / 48_000.0;
+        let segment = Segment {
+            start_tick: 0.0,
+            frames: 512,
+            wraps: false,
+            finished: false,
+        };
+        let render = |node: &mut TrackNode| {
+            let mut left = [0.0f32; 512];
+            let mut right = [0.0f32; 512];
+            node.render_segment(segment, tps);
+            node.mix_into(&mut left, &mut right, 512);
+            left.iter()
+                .chain(right.iter())
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+
+        let mut reference = make(None);
+        assert!(
+            render(&mut reference) > 1e-4,
+            "参考节点必须真的出声，否则下面的静音断言没有意义"
+        );
+
+        // 音量自动化钉在 0：整轨必须静音，不能回落到推子 1.0。
+        let silent_lane = TrackAutomationLane {
+            target: AutomationTarget::Volume,
+            points: vec![AutomationPoint {
+                at: Tick(0),
+                value: 0.0,
+                shape: AutomationShape::Linear,
+            }],
+        };
+        let mut silent = make(Some(silent_lane));
+        let peak = render(&mut silent);
+        assert!(peak < 1e-6, "音量自动化 0 应该真的静音，实测峰值 {peak}");
+
+        // 声像自动化钉在极左：右声道应明显小于左声道。
+        let pan_lane = TrackAutomationLane {
+            target: AutomationTarget::Pan,
+            points: vec![AutomationPoint {
+                at: Tick(0),
+                value: -1.0,
+                shape: AutomationShape::Linear,
+            }],
+        };
+        let mut panned = make(Some(pan_lane));
+        let mut left = [0.0f32; 512];
+        let mut right = [0.0f32; 512];
+        panned.render_segment(segment, tps);
+        panned.mix_into(&mut left, &mut right, 512);
+        let l_peak = left.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        let r_peak = right.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!(l_peak > 1e-4, "极左声像左声道应出声");
+        assert!(
+            r_peak < l_peak * 0.01,
+            "极左声像右声道应接近静音：{l_peak} / {r_peak}"
+        );
+    }
+
+    #[test]
     fn transport_accepts_bpm_and_sample_rate() {
         let t = Transport::new(
             Tick::ZERO,
@@ -2033,7 +3317,13 @@ mod tests {
         let Some(project) = sounding_project() else {
             return;
         };
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         let transport = Transport::new(
@@ -2064,6 +3354,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         let mut peak = 0.0f32;
@@ -2093,7 +3385,13 @@ mod tests {
         let Some(project) = sounding_project() else {
             return;
         };
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         let transport = Transport::new(
@@ -2124,6 +3422,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         for _ in 0..8 {
@@ -2144,7 +3444,13 @@ mod tests {
 
     /// 用节拍器的 click 当信号源：不依赖 sfizz/采样库，无设备也能跑。
     fn click_renderer(project: &Project) -> (Arc<Shared>, Renderer) {
-        let (tracks, _) = build_tracks(project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         shared.metronome.store(true, Ordering::Relaxed);
@@ -2176,6 +3482,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
         (shared, renderer)
     }
@@ -2301,11 +3609,21 @@ mod tests {
         let (shared, mut renderer) = click_renderer(&project);
 
         // 进入第 2 小节：tick 0 / 3840 两个事件都已经越过。
-        for _ in 0..200 {
+        // 游标按 TimedEvent 计数，具体条数由 core 的事件展开决定（片段起点的
+        // 表情/弯音状态也是事件），所以不写死数字：先量一次「刚过 tick 0」的
+        // 游标，再要求折回后的游标回到同一水平。
+        renderer.render_chunk(MAX_BLOCK);
+        let after_tick_zero = renderer.tracks[0].timeline.cursor();
+        assert!(after_tick_zero > 0, "tick 0 至少应该有音符事件");
+        // 进入第 2 小节：tick 0 / 3840 两个事件都已经越过。
+        for _ in 0..199 {
             renderer.render_chunk(MAX_BLOCK);
         }
-        // 游标按 TimedEvent 计数：tick 0 的 on/off + tick 3840 的 on。
-        assert_eq!(renderer.tracks[0].timeline.cursor(), 3);
+        let at_second_bar = renderer.tracks[0].timeline.cursor();
+        assert!(
+            at_second_bar > after_tick_zero,
+            "播到第 2 小节后游标必须前进：{at_second_bar} vs {after_tick_zero}"
+        );
 
         // 把循环拉回第 1 小节。新区间起点的事件必须重新可调度，不能沿用
         // 旧位置留下的游标，否则第一圈完全漏掉它。
@@ -2316,8 +3634,8 @@ mod tests {
 
         assert_eq!(
             renderer.tracks[0].timeline.cursor(),
-            1,
-            "折回后应重新触发 tick 0；游标仍停在旧位置就会漏音"
+            after_tick_zero,
+            "折回后应重新触发 tick 0 的事件；游标仍停在旧位置就会漏音"
         );
     }
 
@@ -2566,7 +3884,13 @@ mod tests {
             return;
         };
         project.tracks[0].clips.clear();
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let (live_tx, live_rx) = crate::live::channel();
         let (record_tx, record_rx) = crate::record::channel();
         let shared = Arc::new(Shared::default());
@@ -2605,6 +3929,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         live_tx.note_on(None, 60, 100);
@@ -2617,14 +3943,20 @@ mod tests {
 
         let recorded: Vec<_> = record_rx.drain().collect();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].kind, LiveEventKind::NoteOn);
+        assert_eq!(
+            recorded[0].kind,
+            RecordedKind::NoteOn {
+                key: 60,
+                velocity: 100
+            }
+        );
         assert_eq!(recorded[0].at, Tick::ZERO);
 
         live_tx.note_off(None, 60);
         renderer.render_chunk(512);
         let recorded: Vec<_> = record_rx.drain().collect();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].kind, LiveEventKind::NoteOff);
+        assert_eq!(recorded[0].kind, RecordedKind::NoteOff { key: 60 });
         assert!(recorded[0].at > Tick::ZERO, "note-off 应带音频线程时间戳");
 
         // MIDI 断连常发生在事件风暴之后：普通队列已满，全局清音仍必须生效，
@@ -2649,7 +3981,13 @@ mod tests {
             return;
         };
         project.tracks[0].clips.clear();
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let (live_tx, live_rx) = crate::live::channel();
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks, &InstrumentGains::new());
@@ -2684,6 +4022,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         assert!(live_tx.note_on(None, 60, 100));
@@ -2723,7 +4063,13 @@ mod tests {
         second.name = "Pad".to_owned();
         project.tracks.push(second);
 
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks, &InstrumentGains::new());
         let transport = Transport::new(
@@ -2754,6 +4100,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         renderer.apply_track_state();
@@ -2778,7 +4126,13 @@ mod tests {
     #[test]
     fn shared_track_gain_follows_mix_atomics() {
         let project = silent_project();
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let mut shared = Shared::default();
         shared.configure_tracks(&project.tracks, &InstrumentGains::new());
         let transport = Transport::new(
@@ -2809,6 +4163,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         renderer.apply_track_state();
@@ -2864,8 +4220,13 @@ mod tests {
         track.clips.push(clip);
         project.tracks.push(track);
 
-        let (mut tracks, _statuses) =
-            build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (mut tracks, _statuses) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let Source::Sfizz(synth) = &mut tracks[0].source else {
             panic!("没建成 sfizz 音源");
         };
@@ -2931,7 +4292,13 @@ mod tests {
         track.clips.push(clip);
         project.tracks.push(track);
 
-        let (tracks, statuses) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, statuses) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         match &statuses[0].source {
             SourceStatus::Sfizz { regions } => assert_eq!(*regions, 1),
             SourceStatus::Offline { error } => {
@@ -2971,6 +4338,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
 
         let mut peak = 0.0f32;
@@ -2988,7 +4357,13 @@ mod tests {
         use motiflow_core::time::TimeSignature;
 
         let project = Project::new(120.0, TimeSignature::new(4, 4), 1);
-        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &InstrumentGains::new());
+        let (tracks, _) = build_tracks(
+            &project,
+            48_000,
+            MAX_BLOCK,
+            &InstrumentGains::new(),
+            Tick::ZERO,
+        );
         let shared = Arc::new(Shared::default());
         shared.playing.store(true, Ordering::Relaxed);
         shared.metronome.store(true, Ordering::Relaxed);
@@ -3020,6 +4395,8 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
         };
         renderer.render_chunk(512);
         let peak = renderer.mix_l[..512]
@@ -3083,5 +4460,1128 @@ mod tests {
         assert!(out.rms > 0.0);
         assert!(out.left.iter().any(|sample| sample.abs() > 0.0));
         assert_eq!(out.statuses.len(), 1);
+    }
+
+    /// 探针渲染器：轨道挂 [`Source::Probe`]，只记录音源收到的事件，不出声。
+    ///
+    /// 「切监听轨有没有清音」「暂停恢复有没有重新 chase」「实时事件的块内 offset」
+    /// 只有音源看得见。探针把这些断言变成纯内存测试：不需要声卡，也不需要
+    /// 依赖 sfizz 的内部状态。
+    struct ProbeRig {
+        shared: Arc<Shared>,
+        renderer: Renderer,
+        live: Option<LiveSender>,
+        recorded: Option<RecordReceiver>,
+    }
+
+    fn probe_rig(
+        project: &Project,
+        timeline_events: Vec<motiflow_core::schedule::TimedEvent>,
+        with_live: bool,
+    ) -> ProbeRig {
+        probe_rig_with(project, timeline_events, with_live, false)
+    }
+
+    /// `with_control = true` 时实时通道带「每轨最终 CC/Bend 状态」——这是引擎的
+    /// 真实形态（`channel_with_control`），测 delay-order 时必须带上它：
+    /// 最终状态补偿正是旧实现里插在块首、把同块后面的旧值顶掉的那一批事件。
+    fn probe_rig_with(
+        project: &Project,
+        timeline_events: Vec<motiflow_core::schedule::TimedEvent>,
+        with_live: bool,
+        with_control: bool,
+    ) -> ProbeRig {
+        let track = &project.tracks[0];
+        let node = TrackNode::new(
+            track.id,
+            TrackTimeline::new(timeline_events),
+            Source::Probe(Vec::new()),
+            track.volume,
+            // 建引擎时的音源校准增益。运行时换值必须能覆盖它。
+            1.0,
+            track.pan,
+            Vec::new(),
+            true,
+            Tick::ZERO,
+        );
+        let mut shared = Shared {
+            live_control: Arc::new(LiveControlState::new(if with_control {
+                project.tracks.len()
+            } else {
+                0
+            })),
+            ..Shared::default()
+        };
+        shared.configure_tracks(&project.tracks, &InstrumentGains::new());
+        shared.playing.store(true, Ordering::Relaxed);
+        let shared = Arc::new(shared);
+        let (live_tx, live_rx) = if with_live {
+            let (tx, rx) = crate::live::channel_with_control(
+                Some(Arc::clone(&shared.live_control)),
+                project.tracks.iter().map(|track| track.id).collect(),
+            );
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (record_tx, record_rx) = crate::record::channel();
+        let transport = Transport::new(
+            Tick::ZERO,
+            project.loop_range,
+            project.length,
+            120.0,
+            48_000,
+        );
+        let renderer = Renderer {
+            transport,
+            tracks: vec![node],
+            shared: Arc::clone(&shared),
+            live: live_rx,
+            recorded: Some(record_tx),
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
+            frames_since_publish: 0,
+            level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
+        };
+        ProbeRig {
+            shared,
+            renderer,
+            live: live_tx,
+            recorded: Some(record_rx),
+        }
+    }
+
+    #[test]
+    fn runtime_calibration_gain_reaches_gains_at_without_touching_the_fader() {
+        let project = silent_project();
+        let mut rig = probe_rig(&project, Vec::new(), false);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        rig.renderer.apply_track_state();
+        let base = rig.renderer.tracks[0].gains_at(Tick::ZERO);
+        assert!(base.0 > 0.0, "基准增益必须为正，否则后面的比例没有意义");
+
+        // 运行时换音源校准（换音源/调校准时 UI 就会这么调）：必须真的进到
+        // `gains_at`，而不是被建引擎时的旧校准覆盖回去。
+        rig.shared.set_track_mix(0, 1.0, 0.5, 0.0);
+        rig.renderer.apply_track_state();
+        let calibrated = rig.renderer.tracks[0].gains_at(Tick::ZERO);
+        assert!(
+            (calibrated.0 / base.0 - 0.5).abs() < 1e-5,
+            "运行时校准增益没进 gains_at：{} vs {}",
+            calibrated.0,
+            base.0
+        );
+        assert!(
+            (rig.renderer.tracks[0].volume - 1.0).abs() < 1e-6,
+            "推子基准不能被校准值污染"
+        );
+
+        // 每块重新求值的路径（停止时的 Read 增益也一样）用的必须是新校准。
+        rig.renderer.tracks[0].set_read_gain(Tick::ZERO);
+        let mut left = [0.0];
+        let mut right = [0.0];
+        rig.renderer.tracks[0].mix_into(&mut left, &mut right, 1);
+        assert!(
+            (rig.renderer.tracks[0].applied_l - calibrated.0).abs() < 1e-6,
+            "块内实际下发的增益没跟上运行时校准：{} vs {}",
+            rig.renderer.tracks[0].applied_l,
+            calibrated.0
+        );
+
+        // 自动化仍然优先：车道钉在 0 时，无论校准值多大都该静音。
+        rig.shared.track_automation_volume[0].write(Some(&TrackAutomationLane {
+            target: AutomationTarget::Volume,
+            points: vec![AutomationPoint {
+                at: Tick::ZERO,
+                value: 0.0,
+                shape: AutomationShape::Linear,
+            }],
+        }));
+        rig.shared.set_track_mix(0, 1.0, 2.0, 0.0);
+        rig.renderer.apply_track_state();
+        let automated = rig.renderer.tracks[0].gains_at(Tick::ZERO);
+        assert!(
+            automated.0 < 1e-6,
+            "自动化必须优先于推子/校准：{}",
+            automated.0
+        );
+    }
+
+    /// 切监听轨只收拾实时层：旧轨上正在播的时间线音符必须继续响。
+    #[test]
+    fn switching_the_monitor_track_keeps_timeline_notes_playing() {
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let project = silent_project();
+        // 时间线：tick 0 的长音符 + Clip 里踩下的 Sustain，到第 2 小节才松。
+        let timeline = vec![
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
+            },
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::ControlChange {
+                    controller: motiflow_core::performance::CC_SUSTAIN,
+                    value: 127,
+                },
+            },
+            TimedEvent {
+                at: Tick(3_840),
+                kind: EventKind::NoteOff { key: 60 },
+            },
+        ];
+        let mut rig = probe_rig(&project, timeline, true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+
+        // 用户按住一个实时键：它会落在监听轨上。
+        let live = rig.live.as_ref().expect("实时通道");
+        assert!(live.note_on(None, 67, 100));
+        rig.renderer.render_chunk(MAX_BLOCK);
+        let first = rig.renderer.tracks[0].source.take_events();
+        assert!(
+            first.contains(&SourceEvent::NoteOn {
+                offset: 0,
+                key: 60,
+                velocity: 100
+            }),
+            "时间线音符应该起音：{first:?}"
+        );
+        assert!(
+            first.contains(&SourceEvent::NoteOn {
+                offset: 0,
+                key: 67,
+                velocity: 100
+            }),
+            "实时音符应该起音：{first:?}"
+        );
+        let cursor_before = rig.renderer.tracks[0].timeline.cursor();
+
+        // 切监听轨：UI 先给旧轨记一次实时层复位，再改落点。
+        rig.shared.request_live_reset(0);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(2))), Ordering::Relaxed);
+        rig.renderer.render_chunk(MAX_BLOCK);
+        let events = rig.renderer.tracks[0].source.take_events();
+
+        assert!(
+            !events.contains(&SourceEvent::AllSoundOff),
+            "切监听轨不许对旧轨清音，否则时间线音符被误杀：{events:?}"
+        );
+        assert!(
+            events.contains(&SourceEvent::NoteOff { offset: 0, key: 67 }),
+            "旧监听轨上实时按住的键必须可靠放掉：{events:?}"
+        );
+        assert!(
+            !rig.renderer.held.contains(TrackId(1), 67),
+            "按键状态也要跟着释放"
+        );
+        let safe_cc = events
+            .iter()
+            .position(|event| {
+                *event
+                    == SourceEvent::ControlChange {
+                        offset: 0,
+                        controller: motiflow_core::performance::CC_SUSTAIN,
+                        value: 0,
+                    }
+            })
+            .expect("实时踏板必须先拨回安全值");
+        assert!(
+            events.contains(&SourceEvent::PitchBend {
+                offset: 0,
+                value: 0
+            }),
+            "实时弯音必须回中：{events:?}"
+        );
+        let chased = events.iter().position(|event| {
+            *event
+                == SourceEvent::ControlChange {
+                    offset: 0,
+                    controller: motiflow_core::performance::CC_SUSTAIN,
+                    value: 127,
+                }
+        });
+        let chased = chased.expect("时间线的 Sustain 状态必须被重新 chase 回来，不能永久改掉");
+        assert!(
+            chased > safe_cc,
+            "必须先复位实时值、再 chase 时间线值：{events:?}"
+        );
+        assert_eq!(
+            rig.renderer.tracks[0].timeline.cursor(),
+            cursor_before,
+            "切监听轨不能 reset 时间线游标"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SourceEvent::NoteOn { key: 60, .. })),
+            "时间线音符不能被重新触发：{events:?}"
+        );
+    }
+
+    /// 切监听轨时，旧轨上**全部**实时按住的键都必须拿到 NoteOff，紧随其后的
+    /// CC64/Bend 安全值和四条时间线 chase 一条都不许被段首队列挤掉。
+    ///
+    /// 回归点：段首队列曾经只有 16 格。`handle_live_resets` 先给旧监听轨的每个
+    /// 实时键 push 一条 NoteOff（最多 [`HELD_SLOTS`] 条），16 格立刻填满，后面的
+    /// 安全值和 chase 被静默丢弃——切完监听轨还挂着音、踏板/弯音停在实时值上。
+    /// 段首队列允许跨块遗留（块尾 `panic()` 排的安全值要等下一块），遗留也不许
+    /// 挤掉下一次的安全命令，所以两种起步状态都测。
+    #[test]
+    fn monitor_switch_releases_every_held_key_without_dropping_safety_or_chase() {
+        use motiflow_core::performance::{CC_EXPRESSION, CC_MODULATION, CC_SUSTAIN};
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        // Clip 里踩死的踏板 + 拉满的弯音：切轨的 chase 必须把它们补回来。
+        let timeline = vec![
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::ControlChange {
+                    controller: CC_SUSTAIN,
+                    value: 127,
+                },
+            },
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::PitchBend { value: 4_095 },
+            },
+        ];
+        // 一次按满 `HELD_SLOTS` 个实时键：键位互不相同，正好把按键表填满。
+        let keys: Vec<u8> = (0..HELD_SLOTS as u8).map(|index| 36 + index).collect();
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+
+        for leftover_head in [false, true] {
+            let mut rig = probe_rig(&project, timeline.clone(), true);
+            rig.shared
+                .monitor_track
+                .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+            let block_start = Instant::now();
+            rig.renderer.render_chunk_at(MAX_BLOCK, block_start);
+            // 建轨与首块自己的 chase/时间线事件先清掉，只看切轨那一块。
+            let _ = rig.renderer.tracks[0].source.take_events();
+
+            let live = rig.live.as_ref().expect("实时通道");
+            for key in &keys {
+                assert!(live.note_on(None, *key, 100), "实时键 {key} 没进队列");
+            }
+            rig.renderer.render_chunk_at(MAX_BLOCK, block_start + block);
+            let _ = rig.renderer.tracks[0].source.take_events();
+            assert_eq!(
+                rig.renderer.held.count_track(TrackId(1)),
+                HELD_SLOTS,
+                "实时按住的键必须全部记在册"
+            );
+
+            if leftover_head {
+                // 模拟「上一块在块尾清音」（循环回绕 / 播完 / seek 都会这样）：
+                // 安全值停在 head 里等下一块，chase 也还挂着 pending。跨块遗留的
+                // 段首命令不许把下一块切轨的安全命令挤出去。
+                rig.renderer.tracks[0].panic();
+                let _ = rig.renderer.tracks[0].source.take_events();
+            }
+
+            // 切监听轨：UI 先给旧轨记一次实时层复位，再改落点。
+            rig.shared.request_live_reset(0);
+            rig.shared
+                .monitor_track
+                .store(encode_track_id(Some(TrackId(2))), Ordering::Relaxed);
+            rig.renderer
+                .render_chunk_at(MAX_BLOCK, block_start + block + block);
+            let events = rig.renderer.tracks[0].source.take_events();
+
+            // 1. 每个实时按住的键都要有 NoteOff：一个都不许丢（挂音就是这么来的）。
+            for key in &keys {
+                assert!(
+                    events.contains(&SourceEvent::NoteOff {
+                        offset: 0,
+                        key: *key
+                    }),
+                    "切监听轨后 key {key} 没有 NoteOff（挂音）：{events:?}"
+                );
+            }
+            assert_eq!(
+                rig.renderer.held.count_track(TrackId(1)),
+                0,
+                "按键状态必须跟着释放"
+            );
+            assert!(
+                !events.contains(&SourceEvent::AllSoundOff),
+                "切监听轨只收拾实时层，不许清音：{events:?}"
+            );
+
+            // 2. 安全值真的发出去了：踏板抬起、弯音回中。
+            let safety_cc = events
+                .iter()
+                .position(|event| {
+                    *event
+                        == SourceEvent::ControlChange {
+                            offset: 0,
+                            controller: CC_SUSTAIN,
+                            value: 0,
+                        }
+                })
+                .unwrap_or_else(|| panic!("实时踏板必须先拨回安全值：{events:?}"));
+            let safety_bend = events
+                .iter()
+                .position(|event| {
+                    *event
+                        == SourceEvent::PitchBend {
+                            offset: 0,
+                            value: 0,
+                        }
+                })
+                .unwrap_or_else(|| panic!("实时弯音必须先回中：{events:?}"));
+
+            // 3. 四条 chase 全部落地（Sustain / Modulation / Expression / 弯音），
+            //    且都排在安全值之后：同一块里最后一个值就是时间线的值。
+            let last_value = |controller: u8| -> Option<u8> {
+                events.iter().rev().find_map(|event| match *event {
+                    SourceEvent::ControlChange {
+                        controller: seen,
+                        value,
+                        ..
+                    } if seen == controller => Some(value),
+                    _ => None,
+                })
+            };
+            assert_eq!(
+                last_value(CC_SUSTAIN),
+                Some(127),
+                "时间线的 Sustain 必须最后生效：{events:?}"
+            );
+            assert_eq!(
+                last_value(CC_MODULATION),
+                Some(0),
+                "chase 的 Modulation 没发出去：{events:?}"
+            );
+            assert_eq!(
+                last_value(CC_EXPRESSION),
+                Some(127),
+                "chase 的 Expression 没发出去：{events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .rposition(|event| *event
+                        == SourceEvent::ControlChange {
+                            offset: 0,
+                            controller: CC_SUSTAIN,
+                            value: 127,
+                        })
+                    .is_some_and(|chased| chased > safety_cc),
+                "必须先复位实时值、再 chase 时间线值：{events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .rposition(|event| *event
+                        == SourceEvent::PitchBend {
+                            offset: 0,
+                            value: 4_095
+                        })
+                    .is_some_and(|chased| chased > safety_bend),
+                "chase 的弯音必须排在回中之后：{events:?}"
+            );
+            assert_eq!(
+                events.iter().rev().find_map(|event| match *event {
+                    SourceEvent::PitchBend { value, .. } => Some(value),
+                    _ => None,
+                }),
+                Some(4_095),
+                "时间线的弯音必须最后生效：{events:?}"
+            );
+
+            // 4. offset 仍然合法：段首命令全部落在 offset 0，任何事件都不越块。
+            assert!(
+                events
+                    .iter()
+                    .filter_map(offset_of)
+                    .all(|offset| offset < MAX_BLOCK as u32),
+                "切轨那一块的命令 offset 越界：{events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, SourceEvent::NoteOff { .. }))
+                    .filter_map(offset_of)
+                    .all(|offset| offset == 0),
+                "切轨 NoteOff 必须落在段首：{events:?}"
+            );
+        }
+    }
+
+    /// 暂停会 panic 掉 Sustain/Bend；恢复播放必须按当前位置重新 chase。
+    #[test]
+    fn resuming_after_pause_rechases_control_state_without_retriggering() {
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let project = silent_project();
+        let timeline = vec![
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
+            },
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::ControlChange {
+                    controller: motiflow_core::performance::CC_SUSTAIN,
+                    value: 127,
+                },
+            },
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::PitchBend { value: 2048 },
+            },
+            TimedEvent {
+                at: Tick(3_840),
+                kind: EventKind::NoteOff { key: 60 },
+            },
+        ];
+        let mut rig = probe_rig(&project, timeline, false);
+        rig.renderer.render_chunk(MAX_BLOCK);
+        let _ = rig.renderer.tracks[0].source.take_events();
+        let cursor_before = rig.renderer.tracks[0].timeline.cursor();
+        let position_before = rig.renderer.transport.tick_f64();
+
+        // 暂停：立即静音（Reset 掉 Sustain/Bend）。
+        rig.shared.playing.store(false, Ordering::Release);
+        rig.shared.silence_pending.store(true, Ordering::Release);
+        rig.renderer.render_chunk(MAX_BLOCK);
+        let paused = rig.renderer.tracks[0].source.take_events();
+        assert!(
+            paused.contains(&SourceEvent::AllSoundOff),
+            "暂停必须立即静音：{paused:?}"
+        );
+
+        // 恢复播放：按当前位置重新 chase，不 reset 游标、不重发音符。
+        rig.shared.playing.store(true, Ordering::Release);
+        rig.renderer.render_chunk(MAX_BLOCK);
+        let resumed = rig.renderer.tracks[0].source.take_events();
+        assert!(
+            resumed.contains(&SourceEvent::ControlChange {
+                offset: 0,
+                controller: motiflow_core::performance::CC_SUSTAIN,
+                value: 127,
+            }),
+            "恢复播放必须把 Clip 的 Sustain 补回来：{resumed:?}"
+        );
+        assert!(
+            resumed.contains(&SourceEvent::PitchBend {
+                offset: 0,
+                value: 2048
+            }),
+            "恢复播放必须把 Clip 的弯音补回来：{resumed:?}"
+        );
+        assert!(
+            !resumed
+                .iter()
+                .any(|event| matches!(event, SourceEvent::NoteOn { key: 60, .. })),
+            "恢复播放不能重发音符：{resumed:?}"
+        );
+        assert_eq!(
+            rig.renderer.tracks[0].timeline.cursor(),
+            cursor_before,
+            "恢复播放不能 reset 时间线游标"
+        );
+        assert!(
+            rig.renderer.transport.tick_f64() > position_before,
+            "恢复播放应从暂停位置继续前进"
+        );
+    }
+
+    /// 块内 offset：同一块里的连续弯音不能被拍平到块首，录音 tick 也要带上位置。
+    #[test]
+    fn live_pitch_bends_keep_sub_block_offsets_and_recording_ticks() {
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        let mut rig = probe_rig(&project, Vec::new(), true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        rig.shared
+            .record_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let live = rig.live.as_ref().expect("实时通道");
+
+        // 第一块只是建立时钟基准：还没有「上一块」，偏移一律是块首。
+        let block_start = Instant::now();
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start);
+        // 建轨时的 chase 会补一轮默认 CC（Sustain 0 / Expression 127 …），
+        // 与块内定位无关，先清掉。
+        let _ = rig.renderer.tracks[0].source.take_events();
+
+        // 三条弯音分别在上一次回调的起点 / 中点 / 这一块开始前入队。
+        assert!(
+            live.send_timed(LiveEvent::pitch_bend(None, 100), Some(block_start))
+                .queued
+        );
+        assert!(
+            live.send_timed(
+                LiveEvent::pitch_bend(None, 200),
+                Some(block_start + block / 2)
+            )
+            .queued
+        );
+        assert!(
+            live.send_timed(LiveEvent::pitch_bend(None, 300), Some(block_start + block))
+                .queued
+        );
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start + block);
+
+        let events = rig.renderer.tracks[0].source.take_events();
+        let bends: Vec<(u32, i16)> = events
+            .iter()
+            .filter_map(|event| match *event {
+                SourceEvent::PitchBend { offset, value } => Some((offset, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bends.len(), 3, "三条弯音都要送到音源：{events:?}");
+        let offsets: Vec<u32> = bends.iter().map(|(offset, _)| *offset).collect();
+        assert_eq!(offsets[0], 0, "最早的事件在块首");
+        assert!(
+            (200..320).contains(&offsets[1]),
+            "中点入队的事件应落在块中间，而不是又回到块首：{offsets:?}"
+        );
+        assert!(
+            offsets[2] >= MAX_BLOCK as u32 - 1,
+            "最晚的事件应被夹到块尾：{offsets:?}"
+        );
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] < pair[1]),
+            "同一块内的事件必须保持先后顺序：{offsets:?}"
+        );
+        assert_ne!(
+            offsets[0], offsets[1],
+            "不同入队时刻不能塌成同一个采样（旧实现的 bug）"
+        );
+
+        // 录音时间戳要包含块内位置：三条弯音不能共用一个 tick。
+        let recorded: Vec<RecordedEvent> =
+            rig.recorded.as_ref().expect("录音通道").drain().collect();
+        let ticks: Vec<Tick> = recorded
+            .iter()
+            .map(|event| match event.kind {
+                RecordedKind::PitchBend { .. } => event.at,
+                other => panic!("不该有其它录音事件：{other:?}"),
+            })
+            .collect();
+        assert_eq!(ticks.len(), 3, "三条弯音都要录下来");
+        assert!(
+            ticks[0] < ticks[1] && ticks[1] < ticks[2],
+            "录音 tick 必须包含块内位置：{ticks:?}"
+        );
+        // 120 BPM 下每帧 0.04 tick：块首 20.48，块尾约 40.9。
+        assert!(
+            (20..=21).contains(&ticks[0].0),
+            "块首事件的 tick 不对：{:?}",
+            ticks[0]
+        );
+        assert!(
+            (40..=41).contains(&ticks[2].0),
+            "块尾事件的 tick 不对：{:?}",
+            ticks[2]
+        );
+    }
+
+    /// 上游实时队列的丢弃计数必须能被 Engine/UI 取走并清零。
+    #[test]
+    fn live_sender_exposes_take_dropped_semantics() {
+        let (tx, _rx) = crate::live::channel();
+        for index in 0..1024 {
+            assert!(tx.note_on(None, (index % 128) as u8, 100));
+        }
+        assert!(!tx.note_on(None, 60, 100));
+        let dropped = tx.take_dropped();
+        assert_eq!(dropped.note_events, 1);
+        assert_eq!(dropped.total(), 1);
+        assert!(tx.take_dropped().is_empty(), "take 之后必须清零");
+    }
+
+    /// 探针事件里的块内 offset（`AllSoundOff` 没有 offset）。
+    fn offset_of(event: &SourceEvent) -> Option<u32> {
+        Some(match *event {
+            SourceEvent::NoteOn { offset, .. }
+            | SourceEvent::NoteOff { offset, .. }
+            | SourceEvent::ControlChange { offset, .. }
+            | SourceEvent::PitchBend { offset, .. } => offset,
+            SourceEvent::AllSoundOff => return None,
+        })
+    }
+
+    /// 同一条轨上「实时 CC/Bend + 时间线事件 + 最终状态补偿 + 可靠 NoteOff」
+    /// 全部挤在一块里时，落到音源上的 offset 必须单调、最终值必须正确。
+    ///
+    /// 这正是旧实现的破绽：实时事件先按真实块内 offset 发出去（可能 > 0），
+    /// 随后最终状态补偿、可靠 NoteOff、时间线事件又从 offset 0 各发一遍，
+    /// sfizz 的 delay-order 被打破（`vendor/sfizz/include/sfizz.h` 写明乱序时
+    /// 行为未定义），最新到达的控制值反而被同块里更旧的排队值盖掉。
+    #[test]
+    fn live_timeline_state_and_reliable_note_offs_stay_delay_ordered() {
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        let event = |at: i64, kind| TimedEvent { at: Tick(at), kind };
+        // 时间线落在**第二块**里（第一块只用来建立块时钟，并把建轨时的 chase 用掉）。
+        // tick 26 上凑齐 Note Off → CC → Bend → Note On，验证时间线内部顺序没被拆。
+        // 120 BPM / 48 kHz：每帧 0.04 tick，第二块起点是 tick 20.48。
+        let timeline = vec![
+            event(
+                22,
+                EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
+            ),
+            event(26, EventKind::NoteOff { key: 61 }),
+            event(
+                26,
+                EventKind::ControlChange {
+                    controller: 11,
+                    value: 40,
+                },
+            ),
+            event(26, EventKind::PitchBend { value: 900 }),
+            event(
+                26,
+                EventKind::NoteOn {
+                    key: 61,
+                    velocity: 80,
+                },
+            ),
+            event(30, EventKind::NoteOff { key: 60 }),
+            event(
+                38,
+                EventKind::NoteOn {
+                    key: 64,
+                    velocity: 90,
+                },
+            ),
+        ];
+        let mut rig = probe_rig_with(&project, timeline, true, true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let block_start = Instant::now();
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start);
+        let _ = rig.renderer.tracks[0].source.take_events();
+
+        let live = rig.live.as_ref().expect("实时通道");
+        // 实时 CC 在块 1/4 处、弯音在 3/4 处：真实块内间距必须保留。
+        assert!(
+            live.send_timed(
+                LiveEvent::control_change(Some(TrackId(1)), 7, 40),
+                Some(block_start + block / 4)
+            )
+            .queued
+        );
+        assert!(
+            live.send_timed(
+                LiveEvent::pitch_bend(Some(TrackId(1)), 300),
+                Some(block_start + block * 3 / 4)
+            )
+            .queued
+        );
+        // 把 FIFO 塞满（2 条已入队 + 1022 条 = 容量 1024）：之后的新值进不了队列，
+        // 只能靠「最终 CC/Bend 状态」补偿送达。
+        for _ in 0..1022 {
+            assert!(
+                live.send_timed(
+                    LiveEvent::note_off(Some(TrackId(1)), 63),
+                    Some(block_start + block)
+                )
+                .queued
+            );
+        }
+        assert!(
+            !live
+                .send_timed(
+                    LiveEvent::control_change(Some(TrackId(1)), 7, 90),
+                    Some(block_start + block)
+                )
+                .queued,
+            "夹具必须真的把 FIFO 塞满，否则测不到最终状态补偿"
+        );
+        // 切轨用的可靠 NoteOff 走独立位图，队列饱和也照样送达。
+        assert!(Engine::request_live_note_off(&rig.shared, 0, 62));
+
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start + block);
+        let events = rig.renderer.tracks[0].source.take_events();
+
+        // 1. 整条流单调不减——sfizz 对同一声源的硬要求。
+        let offsets: Vec<u32> = events.iter().filter_map(offset_of).collect();
+        assert_eq!(offsets.len(), events.len(), "这一块不该有 AllSoundOff");
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] <= pair[1]),
+            "offset 倒退了（delay-order 被破坏）：{offsets:?}"
+        );
+
+        // 2. 时间线同一 tick 的四类事件顺序不变，也没有被实时事件插进来。
+        let tick_26 = events
+            .iter()
+            .position(|event| {
+                *event
+                    == SourceEvent::NoteOff {
+                        offset: 138,
+                        key: 61,
+                    }
+            })
+            .expect("时间线 Note Off 应该在 offset 138");
+        assert_eq!(
+            events[tick_26 + 1],
+            SourceEvent::ControlChange {
+                offset: 138,
+                controller: 11,
+                value: 40
+            },
+            "Note Off 之后必须紧跟同一 tick 的 CC：{events:?}"
+        );
+        assert_eq!(
+            events[tick_26 + 2],
+            SourceEvent::PitchBend {
+                offset: 138,
+                value: 900
+            },
+            "CC 之后是 Bend：{events:?}"
+        );
+        assert_eq!(
+            events[tick_26 + 3],
+            SourceEvent::NoteOn {
+                offset: 138,
+                key: 61,
+                velocity: 80
+            },
+            "最后才是同一 tick 的 Note On：{events:?}"
+        );
+
+        // 3. 实时事件的块内间距保留，并按 offset 与时间线事件正确交叉。
+        let live_cc = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    *event,
+                    SourceEvent::ControlChange {
+                        offset,
+                        controller: 7,
+                        value: 40
+                    } if (120..=136).contains(&offset)
+                )
+            })
+            .unwrap_or_else(|| panic!("实时 CC 必须带真实块内位置（约 1/4 块）：{events:?}"));
+        let at_22 = events
+            .iter()
+            .position(|event| {
+                *event
+                    == SourceEvent::NoteOn {
+                        offset: 38,
+                        key: 60,
+                        velocity: 100,
+                    }
+            })
+            .expect("tick 22 的 Note On 在 offset 38");
+        assert!(
+            at_22 < live_cc && live_cc < tick_26,
+            "实时 CC 应该夹在两条时间线事件之间"
+        );
+        let live_bend = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    *event,
+                    SourceEvent::PitchBend { offset, value: 300 } if (370..=400).contains(&offset)
+                )
+            })
+            .unwrap_or_else(|| panic!("实时弯音必须带真实块内位置（约 3/4 块）：{events:?}"));
+        let at_30 = events
+            .iter()
+            .position(|event| {
+                *event
+                    == SourceEvent::NoteOff {
+                        offset: 238,
+                        key: 60,
+                    }
+            })
+            .expect("tick 30 的 Note Off 在 offset 238");
+        let at_38 = events
+            .iter()
+            .position(|event| {
+                *event
+                    == SourceEvent::NoteOn {
+                        offset: 438,
+                        key: 64,
+                        velocity: 90,
+                    }
+            })
+            .expect("tick 38 的 Note On 在 offset 438");
+        assert!(
+            at_30 < live_bend && live_bend < at_38,
+            "实时弯音应该夹在两条时间线事件之间"
+        );
+
+        // 4. 最终 CC 状态收敛到**最新**值，而且排在排队值之后（后写者胜）。
+        let cc7: Vec<(u32, u8)> = events
+            .iter()
+            .filter_map(|event| match *event {
+                SourceEvent::ControlChange {
+                    offset,
+                    controller: 7,
+                    value,
+                } => Some((offset, value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cc7.len(), 2, "一条实时值 + 一条最终状态补偿：{cc7:?}");
+        assert_eq!(cc7[0].1, 40);
+        assert_eq!(
+            cc7[1].1, 90,
+            "最终状态必须是最新值，不能被同块里更早排队的旧值覆盖：{cc7:?}"
+        );
+        assert!(
+            cc7[1].0 > cc7[0].0 && cc7[1].0 == MAX_BLOCK as u32 - 1,
+            "补偿要落在段尾，才不会被排队值反过来覆盖：{cc7:?}"
+        );
+
+        // 5. 弯音的最终状态同样是实时层的最新值。
+        let last_bend = events.iter().rev().find_map(|event| match *event {
+            SourceEvent::PitchBend { value, .. } => Some(value),
+            _ => None,
+        });
+        assert_eq!(last_bend, Some(300), "弯音的最终状态没收敛：{events:?}");
+
+        // 6. 可靠 NoteOff 不丢，而且排在所有实时事件之后。
+        assert_eq!(
+            events.last(),
+            Some(&SourceEvent::NoteOff {
+                offset: MAX_BLOCK as u32 - 1,
+                key: 62
+            }),
+            "可靠 NoteOff 必须贴在段尾（晚于本块所有实时 Note On）"
+        );
+    }
+
+    /// 块里撞上循环终点：本块的实时事件、最终状态补偿、可靠 NoteOff 都不许
+    /// 越过第一段——越过就落到了回绕后的采样上，甚至会盖掉回绕后的新内容。
+    #[test]
+    fn queued_commands_never_cross_the_loop_boundary() {
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        project.length = Tick(3_840);
+        // 循环 0..960 tick（= 24_000 帧）。播到 956 tick 时本块被切成
+        // 「100 帧 + 412 帧」两段，段尾只有 99。
+        project.loop_range = Some((Tick::ZERO, Tick(960)));
+        let timeline = vec![
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
+            },
+            TimedEvent {
+                at: Tick(957),
+                kind: EventKind::NoteOn {
+                    key: 61,
+                    velocity: 100,
+                },
+            },
+        ];
+        let mut rig = probe_rig_with(&project, timeline, true, true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let block_start = Instant::now();
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start);
+        let _ = rig.renderer.tracks[0].source.take_events();
+
+        // 定位到循环尾前 4 tick：走真实 seek 路径（handle_control → 轨道 reset + panic）。
+        rig.shared.seek_wrap.store(false, Ordering::Relaxed);
+        rig.shared.seek_milli.store(956_000, Ordering::Relaxed);
+        rig.shared.seek_pending.store(true, Ordering::Release);
+        let live = rig.live.as_ref().expect("实时通道");
+        assert!(
+            live.send_timed(
+                LiveEvent::note_on(Some(TrackId(1)), 64, 100),
+                Some(block_start)
+            )
+            .queued
+        );
+        assert!(
+            live.send_timed(
+                LiveEvent::control_change(Some(TrackId(1)), 7, 40),
+                Some(block_start + block / 4)
+            )
+            .queued
+        );
+        assert!(Engine::request_live_note_off(&rig.shared, 0, 62));
+
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start + block);
+        let events = rig.renderer.tracks[0].source.take_events();
+
+        // 回绕会清音一次（走的就是 panic）。用它把两个段切开。
+        let wrap = events
+            .iter()
+            .rposition(|event| *event == SourceEvent::AllSoundOff)
+            .unwrap_or_else(|| panic!("块里必须真的回绕并清音：{events:?}"));
+        let first = &events[..wrap];
+        let offsets: Vec<u32> = first.iter().filter_map(offset_of).collect();
+        assert!(!offsets.is_empty(), "第一段不能是空的：{first:?}");
+        assert!(
+            offsets.iter().all(|offset| *offset < 100),
+            "本块命令越过第一段（100 帧）：{offsets:?}"
+        );
+        // 第一段里：实时 Note On 夹到段首，时间线 tick 957 落在 offset 25。
+        assert!(
+            first.contains(&SourceEvent::NoteOn {
+                offset: 0,
+                key: 64,
+                velocity: 100
+            }),
+            "实时 Note On 没进第一段：{first:?}"
+        );
+        assert!(
+            first.contains(&SourceEvent::NoteOn {
+                offset: 25,
+                key: 61,
+                velocity: 100
+            }),
+            "时间线 tick 957 应该在 offset 25：{first:?}"
+        );
+        // 最终状态补偿和可靠 NoteOff 都夹在段尾 99，而不是整块末尾的 511。
+        assert!(
+            first.contains(&SourceEvent::ControlChange {
+                offset: 99,
+                controller: 7,
+                value: 40
+            }),
+            "最终 CC 状态没落到段尾：{first:?}"
+        );
+        assert_eq!(
+            first.last(),
+            Some(&SourceEvent::NoteOff {
+                offset: 99,
+                key: 62
+            }),
+            "可靠 NoteOff 必须落在段尾、且不越段：{first:?}"
+        );
+
+        // 回绕后的第二段从 offset 0 重新开始：tick 0 的时间线事件重新可调度。
+        let second = &events[wrap + 1..];
+        assert!(
+            second.contains(&SourceEvent::NoteOn {
+                offset: 0,
+                key: 60,
+                velocity: 100
+            }),
+            "回绕后 tick 0 的事件要重新发：{second:?}"
+        );
+        assert!(
+            second
+                .iter()
+                .filter_map(offset_of)
+                .all(|offset| offset < 412),
+            "第二段的 offset 越界：{second:?}"
+        );
+    }
+
+    /// 清音优先：同一块里早就排队的实时 Note On、最终状态补偿、可靠 NoteOff
+    /// 都不能排在清音之后——排在后面就会把刚清掉的音重新起回来。
+    #[test]
+    fn panic_in_a_block_drops_everything_queued_behind_it() {
+        let sustain = motiflow_core::performance::CC_SUSTAIN;
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        let mut rig = probe_rig_with(&project, Vec::new(), true, true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        let block_start = Instant::now();
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start);
+        let _ = rig.renderer.tracks[0].source.take_events();
+
+        let live = rig.live.as_ref().expect("实时通道");
+        // 本块已经排好：实时音符 + 踩下的踏板（最终状态补偿）+ 可靠 NoteOff。
+        assert!(
+            live.send_timed(
+                LiveEvent::note_on(Some(TrackId(1)), 60, 100),
+                Some(block_start)
+            )
+            .queued
+        );
+        assert!(
+            live.send_timed(
+                LiveEvent::control_change(Some(TrackId(1)), sustain, 127),
+                Some(block_start)
+            )
+            .queued
+        );
+        assert!(Engine::request_live_note_off(&rig.shared, 0, 62));
+        // 暂停/断连：全局清音必须压过本块所有已排队的命令。
+        rig.shared.silence_pending.store(true, Ordering::Release);
+
+        rig.renderer.render_chunk_at(MAX_BLOCK, block_start + block);
+        let events = rig.renderer.tracks[0].source.take_events();
+        let panic_at = events
+            .iter()
+            .position(|event| *event == SourceEvent::AllSoundOff)
+            .unwrap_or_else(|| panic!("清音必须发出：{events:?}"));
+        assert!(
+            !events[panic_at..]
+                .iter()
+                .any(|event| matches!(event, SourceEvent::NoteOn { .. })),
+            "清音之后不许再有 Note On（排队的事件必须作废）：{events:?}"
+        );
+        assert!(
+            !events[panic_at..].iter().any(|event| matches!(
+                event,
+                SourceEvent::ControlChange {
+                    controller: 64,
+                    value: 127,
+                    ..
+                }
+            )),
+            "实时踏板的旧值不许在清音之后被补偿回来：{events:?}"
+        );
+        assert!(
+            events[panic_at..].contains(&SourceEvent::ControlChange {
+                offset: 0,
+                controller: sustain,
+                value: 0
+            }),
+            "清音之后必须留下安全踏板值：{events:?}"
+        );
     }
 }

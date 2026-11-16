@@ -11,6 +11,19 @@ use crate::ui::data;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 
+/// 把一个交互矩形裁到滚动列表的视口里。
+///
+/// `painter.with_clip_rect` 只裁**绘制**；`ui.interact` 的命中矩形不看裁区。
+/// 半可见的那一行留在视口外的那半截照样会截获点击/拖动/删除：用户点的是
+/// 搜索框下方的空白，删掉的却是滚出去的那一条音源。
+///
+/// 完全不可见（视口外、或者被裁成零面积）返回 `None`：这种情况连命中区都
+/// 不该注册，否则 egui 会给一个不存在的控件分配交互 ID。
+fn clip_hit(rect: Rect, viewport: Rect) -> Option<Rect> {
+    let clipped = rect.intersect(viewport);
+    (clipped.width() > 0.0 && clipped.height() > 0.0).then_some(clipped)
+}
+
 pub fn activity_bar(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let p = ui.painter().clone();
@@ -171,6 +184,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.memory_mut(|memory| memory.surrender_focus(search_id));
     }
     app.browser_search_focused = out.has_focus();
+    if out.changed() {
+        app.browser_scroll = 0.0;
+    }
     if !app.browser_query.is_empty() {
         let clear = Rect::from_center_size(
             pos2(search.right() - 10.0, search.center().y),
@@ -273,6 +289,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     );
     if chip_resp.clicked() {
         app.browser_recent_only = !app.browser_recent_only;
+        app.browser_scroll = 0.0;
         app.status_hint = if app.browser_recent_only {
             "浏览器：只显示最近用过的音源".to_owned()
         } else {
@@ -350,144 +367,234 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         );
     }
 
+    // 列表滚动：音源可能有几百条，必须有滚轮 + 可见滚动条。
+    // 面板是自定义 painter，不用 ScrollArea，避免重排已有坐标。
+    let list_top = y;
+    let list_bottom = rect.bottom() - 4.0;
+    let list_rect =
+        Rect::from_min_max(pos2(rect.left(), list_top), pos2(rect.right(), list_bottom));
+    let viewport_h = (list_bottom - list_top).max(1.0);
+    let content_h = entries.len() as f32 * 23.0;
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    if ui.rect_contains_pointer(list_rect) {
+        let delta = ui.input(|input| input.smooth_scroll_delta.y);
+        if delta != 0.0 {
+            app.browser_scroll -= delta;
+        }
+    }
+    app.browser_scroll = app.browser_scroll.clamp(0.0, max_scroll);
+    let scroll = app.browser_scroll;
+
     let mut load: Option<PathBuf> = None;
     let mut remove: Option<PathBuf> = None;
     let mut regrade: Option<(PathBuf, f32)> = None;
-    for (index, name, path, gain_db) in entries.iter() {
-        let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
-        // 右侧两个热区：增益片（可拖）和最右的 ×（取消登记）。名字区才是点击区。
-        let close = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
-        let chip = Rect::from_min_size(
-            pos2(close.left() - 6.0 - 46.0, r.center().y - 9.0),
-            Vec2::new(46.0, 18.0),
-        );
-        let name_rect = Rect::from_min_max(r.min, pos2(chip.left() - 4.0, r.max.y));
-        #[cfg(test)]
-        crate::ui::probe::record_browser_row(*index, name_rect);
-        let resp = ui.interact(
-            name_rect,
-            ui.scope_id().with(("bi", index)),
-            Sense::click_and_drag(),
-        );
-        // 拖到轨头 / 检查器音色行上松手 = 装到那儿（落点在 App::handle_instrument_drop）。
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            app.browser_drag = Some(path.clone());
-            app.status_hint = format!("拖到轨道头松手：{name}");
-        }
-        let dragging_this = app.browser_drag.as_deref() == Some(path.as_path());
-        if dragging_this {
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        }
-        let chip_resp = ui.interact(
-            chip,
-            ui.scope_id().with(("bgain", index)),
-            Sense::click_and_drag(),
-        );
-        let close_resp = ui.interact(close, ui.scope_id().with(("birm", index)), Sense::click());
-        let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
-        let cursor = app.selected_browser == Some((0, *index));
-        let hot = resp.hovered() || close_resp.hovered() || chip_resp.hovered();
-        if used {
-            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
-            p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
-        } else if cursor || hot {
-            p.rect_filled(r, CornerRadius::same(4), HOVER);
-        }
-        // 被拖的那一行：底色 + 描边**画在行底色之后**（上面刚铺过 HOVER），
-        // 否则鼠标停在行上时就被盖掉——实机看到的就是「拖了没反应」。
-        if dragging_this {
-            p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
-            p.rect_stroke(
-                r,
-                CornerRadius::same(4),
-                Stroke::new(2.0, ACCENT),
-                egui::StrokeKind::Inside,
-            );
-        }
-        // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
-        let missing = !path.is_file();
-        let color = if missing {
-            REC
-        } else if used {
-            ACCENT
-        } else if hot {
-            TEXT
-        } else {
-            TEXT_DIM
-        };
-        text_elided(
-            &p,
-            pos2(r.left() + 19.0, r.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            f(11.0),
-            color,
-            0.0,
-            name_rect.width() - 22.0,
-        );
-
-        // 音源增益：属于音源本身，所以放在音源列表里，不放进轨道检查器。
-        if chip_resp.hovered() || chip_resp.dragged() {
-            p.rect_filled(chip, CornerRadius::same(3), BG0);
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        text(
-            &p,
-            chip.center(),
-            Align2::CENTER_CENTER,
-            data::gain_text(data::db_to_gain(*gain_db)),
-            f(9.5),
-            if gain_db.abs() < 0.05 {
-                TEXT_FAINT
-            } else {
-                GREEN
-            },
-            0.0,
-        );
-        // 拖动按增量改（0.25 dB/px）：单击不会把值一下甩到 +36，
-        // 双击回 0 dB。增益只写登记表一处。
-        if chip_resp.double_clicked() {
-            regrade = Some((path.clone(), 0.0));
-        } else if chip_resp.dragged() {
-            let delta = chip_resp.drag_delta().x * 0.25;
-            if delta.abs() > 0.0 {
-                regrade = Some((path.clone(), gain_db + delta));
+    #[cfg(test)]
+    crate::ui::probe::record_browser_list(list_rect);
+    {
+        let p = p.with_clip_rect(list_rect);
+        let mut y = list_top - scroll;
+        for (index, name, path, gain_db) in entries.iter() {
+            let r = Rect::from_min_size(pos2(nx, y), Vec2::new(nw, 23.0));
+            if r.bottom() <= list_top || r.top() >= list_bottom {
+                y += 23.0;
+                continue;
             }
-        }
-
-        if close_resp.hovered() || resp.hovered() {
-            ui.ctx().set_cursor_icon(if close_resp.hovered() {
-                CursorIcon::PointingHand
-            } else {
-                CursorIcon::Default
+            // 右侧两个热区：增益片（可拖）和最右的 ×（取消登记）。名字区才是点击区。
+            let close =
+                Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), Vec2::splat(14.0));
+            let chip = Rect::from_min_size(
+                pos2(close.left() - 6.0 - 46.0, r.center().y - 9.0),
+                Vec2::new(46.0, 18.0),
+            );
+            let name_rect = Rect::from_min_max(r.min, pos2(chip.left() - 4.0, r.max.y));
+            #[cfg(test)]
+            crate::ui::probe::record_browser_row(*index, name_rect);
+            // 半可见行：交互矩形也裁到视口。`painter.with_clip_rect` 只管绘制，
+            // `interact` 的命中区不看裁区——视口外那半截照样会截获点击/拖动/删除
+            // （点搜索框下方的空白，删掉的却是滚出去的那一行）。
+            let name_hit = clip_hit(name_rect, list_rect).map(|hit| {
+                #[cfg(test)]
+                crate::ui::probe::record_browser_row_hit(*index, hit);
+                ui.interact(
+                    hit,
+                    ui.scope_id().with(("bi", index)),
+                    Sense::click_and_drag(),
+                )
             });
-        }
-        if close_resp.hovered() {
+            // 拖到轨头 / 检查器音色行上松手 = 装到那儿（落点在 App::handle_instrument_drop）。
+            if name_hit
+                .as_ref()
+                .is_some_and(|resp| resp.drag_started_by(egui::PointerButton::Primary))
+            {
+                app.browser_drag = Some(path.clone());
+                app.status_hint = format!("拖到轨道头松手：{name}");
+            }
+            let dragging_this = app.browser_drag.as_deref() == Some(path.as_path());
+            if dragging_this {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+            // 完全滚出视口的热区不给 egui 注册命中区（`clip_hit` 返回 `None`）。
+            let chip_hit = clip_hit(chip, list_rect).map(|hit| {
+                ui.interact(
+                    hit,
+                    ui.scope_id().with(("bgain", index)),
+                    Sense::click_and_drag(),
+                )
+            });
+            let close_hit = clip_hit(close, list_rect)
+                .map(|hit| ui.interact(hit, ui.scope_id().with(("birm", index)), Sense::click()));
+            let used = in_use.as_ref().is_some_and(|in_use| in_use == path);
+            let cursor = app.selected_browser == Some((0, *index));
+            // 悬停判定一律走裁过的命中区：视口外的像素不该点亮这一行。
+            let name_hover = name_hit.as_ref().is_some_and(|resp| resp.hovered());
+            let chip_hover = chip_hit.as_ref().is_some_and(|resp| resp.hovered());
+            let chip_dragged = chip_hit.as_ref().is_some_and(|resp| resp.dragged());
+            let close_hover = close_hit.as_ref().is_some_and(|resp| resp.hovered());
+            let hot = name_hover || close_hover || chip_hover;
+            if used {
+                p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
+                p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
+            } else if cursor || hot {
+                p.rect_filled(r, CornerRadius::same(4), HOVER);
+            }
+            // 被拖的那一行：底色 + 描边**画在行底色之后**（上面刚铺过 HOVER），
+            // 否则鼠标停在行上时就被盖掉——实机看到的就是「拖了没反应」。
+            if dragging_this {
+                p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.18));
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
+            let missing = !path.is_file();
+            let color = if missing {
+                REC
+            } else if used {
+                ACCENT
+            } else if hot {
+                TEXT
+            } else {
+                TEXT_DIM
+            };
+            text_elided(
+                &p,
+                pos2(r.left() + 19.0, r.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                f(11.0),
+                color,
+                0.0,
+                name_rect.width() - 22.0,
+            );
+
+            // 音源增益：属于音源本身，所以放在音源列表里，不放进轨道检查器。
+            if chip_hover || chip_dragged {
+                p.rect_filled(chip, CornerRadius::same(3), BG0);
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
             text(
                 &p,
-                close.center(),
+                chip.center(),
                 Align2::CENTER_CENTER,
-                "×",
-                f(11.0),
-                TEXT,
+                data::gain_text(data::db_to_gain(*gain_db)),
+                f(9.5),
+                if gain_db.abs() < 0.05 {
+                    TEXT_FAINT
+                } else {
+                    GREEN
+                },
                 0.0,
             );
-        }
-        if close_resp.clicked() {
-            remove = Some(path.clone());
-        } else if resp.clicked() {
-            app.selected_browser = Some((0, *index));
-            // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
-            app.status_hint = if missing {
-                format!("文件不在了：{}", path.display())
-            } else {
-                format!("双击加载到轨道：{}", path.display())
-            };
-            if resp.double_clicked() {
-                load = Some(path.clone());
+            // 拖动按增量改（0.25 dB/px）：单击不会把值一下甩到 +36，
+            // 双击回 0 dB。增益只写登记表一处。
+            if chip_hit.as_ref().is_some_and(|resp| resp.double_clicked()) {
+                regrade = Some((path.clone(), 0.0));
+            } else if let Some(resp) = chip_hit.as_ref().filter(|resp| resp.dragged()) {
+                let delta = resp.drag_delta().x * 0.25;
+                if delta.abs() > 0.0 {
+                    regrade = Some((path.clone(), gain_db + delta));
+                }
             }
+
+            if close_hover || name_hover {
+                ui.ctx().set_cursor_icon(if close_hover {
+                    CursorIcon::PointingHand
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            if close_hover {
+                text(
+                    &p,
+                    close.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    f(11.0),
+                    TEXT,
+                    0.0,
+                );
+            }
+            if close_hit.as_ref().is_some_and(|resp| resp.clicked()) {
+                remove = Some(path.clone());
+            } else if let Some(resp) = name_hit.as_ref().filter(|resp| resp.clicked()) {
+                app.selected_browser = Some((0, *index));
+                // 同名音色很多（`X.sfz` / `X (NoFX).sfz`），点一下给出真实路径。
+                app.status_hint = if missing {
+                    format!("文件不在了：{}", path.display())
+                } else {
+                    format!("双击加载到轨道：{}", path.display())
+                };
+                if resp.double_clicked() {
+                    load = Some(path.clone());
+                }
+            }
+            y += 23.0;
         }
-        y += 23.0;
+    }
+
+    if max_scroll > 0.0 {
+        let track = Rect::from_min_max(
+            pos2(rect.right() - 8.0, list_top),
+            pos2(rect.right() - 2.0, list_bottom),
+        );
+        let thumb_h = (viewport_h * viewport_h / content_h).clamp(20.0, viewport_h);
+        let travel = (viewport_h - thumb_h).max(1.0);
+        let thumb_y = list_top + (scroll / max_scroll) * travel;
+        let thumb = Rect::from_min_size(
+            pos2(track.left(), thumb_y),
+            Vec2::new(track.width(), thumb_h),
+        );
+        let hit = Rect::from_min_max(
+            pos2(track.left() - 2.0, list_top),
+            pos2(track.right() + 2.0, list_bottom),
+        );
+        let resp = ui.interact(
+            hit,
+            ui.scope_id().with("browser_scrollbar"),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.rect_filled(track, CornerRadius::same(3), BG0);
+        p.rect_filled(
+            thumb,
+            CornerRadius::same(3),
+            if resp.hovered() || resp.dragged() {
+                ACCENT
+            } else {
+                BORDER
+            },
+        );
+        if (resp.dragged() || resp.clicked())
+            && let Some(ptr) = ui.input(|input| input.pointer.interact_pos())
+        {
+            let center = (ptr.y - list_top - thumb_h * 0.5).clamp(0.0, travel);
+            app.browser_scroll = (center / travel * max_scroll).clamp(0.0, max_scroll);
+        }
     }
 
     if let Some((path, db)) = regrade {

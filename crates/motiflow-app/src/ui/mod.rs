@@ -9,11 +9,13 @@
 #![allow(deprecated)] // Id::new 在这里是稳定的动画 ID，不能改成每帧变化的 Id::unique
 
 mod arrange;
+mod automation;
 #[cfg(test)]
 pub(crate) mod bench;
 mod chrome;
 pub(crate) mod data;
 mod icons;
+mod lanes;
 #[cfg(test)]
 pub(crate) mod probe;
 mod theme;
@@ -32,11 +34,15 @@ use crate::refs::EditorRefs;
 use crate::session::{Session, Txn};
 use crate::settings_controller::SettingsController;
 use crate::storage;
+use automation::AutomationDrag;
+use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
-use eframe::egui::{self, Frame, Ui};
+use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Engine, EngineOptions, LiveEventKind, LiveSender, OutputDeviceInfo, RecordedEvent, SourceStatus,
+    Engine, EngineOptions, LiveDropStats, LiveSender, OutputDeviceInfo, RecordedEvent,
+    RecordedKind, SourceStatus,
 };
+use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, TrackId};
 use motiflow_core::time::{MeterMap, Tick, TimeSignature, parse_bpm};
 
@@ -405,6 +411,11 @@ pub struct App {
 
     pub sidebar_open: bool,
     pub inspector_open: bool,
+    /// 浏览器列表的纵向滚动（音源很多时用）。
+    pub browser_scroll: f32,
+    /// 左右面板宽度；拖动中栏两侧的把手调整。
+    pub sidebar_w: f32,
+    pub inspector_w: f32,
 
     pub editor_open: bool,
     pub editor_h: f32,
@@ -423,6 +434,35 @@ pub struct App {
     pub editor_pitch_anchor: i32,
     /// 上面那个基准是按哪个片段算的（`ClipId`）。对不上就说明换片段了。
     pub editor_pitch_anchor_clip: Option<u64>,
+
+    /// 卷帘下方的表情车道（视图状态，不进工程/不占撤销）。
+    ///
+    /// 力度默认常开；其余车道按固定顺序 延音 → 调制 → 表情 → 弯音 展开。
+    pub expression_lanes: BTreeSet<ExpressionLane>,
+    /// 每条车道的高度（像素）。拖车道头底边改，属于视图状态。
+    pub lane_heights: [f32; ExpressionLane::COUNT],
+    /// CC / 弯音车道的选中事件（`clip.performance` 全局下标）。
+    ///
+    /// 与音符选区**互斥**：选中一边会清掉另一边，Delete 的目标永远确定；
+    /// 这不会删除另一边的数据，只是不让两个选区同时指着两批东西。
+    pub lane_selection: BTreeSet<usize>,
+    pub lane_selection_lane: Option<ExpressionLane>,
+    /// 车道里正在进行的拖动（画笔 / 拖点 / 力度）。
+    pub lane_drag: Option<LaneDrag>,
+    /// Shift+拖空白 = 车道框选。
+    pub lane_marquee: Option<LaneMarquee>,
+    /// 正在拖车道头底边：车道 + 起点指针 y + 起始高度。
+    pub lane_resize: Option<(ExpressionLane, f32, f32)>,
+    /// 双击事件点/力度柱弹出的精确数值输入框。
+    pub lane_value_edit: Option<LaneValueEdit>,
+
+    /// 编排区已展开的轨道自动化车道（视图状态，不进工程/不占撤销）。
+    pub automation_open: BTreeSet<(TrackId, AutomationTarget)>,
+    /// 正在拖的自动化断点。
+    pub automation_drag: Option<AutomationDrag>,
+    /// 上一次单击的自动化断点：双击删除用它做手工判定（和段落/和弦标记一致），
+    /// 不依赖 egui 在拖动之后对 click count 的重置。
+    pub automation_click: Option<(TrackId, AutomationTarget, usize, f64)>,
 
     /// 浏览器光标（组下标, 项下标）。「这一轨现在用哪个音色」不存这里，
     /// 直接从 `project.tracks[..].instrument` 推导，撤销/打开工程后不会错位。
@@ -530,6 +570,9 @@ pub struct App {
     pub recording: bool,
     pub record_start: Tick,
     pub recorded_events: Vec<RecordedEvent>,
+    /// 这一段录音里有多少事件**没进录音**。三类来源集中在这个小结构里，
+    /// 不在 App 上摊开四五个计数（见 [`RecordDrops`]）。
+    pub record_drops: RecordDrops,
     /// 录音时先放进工程里的临时 clip；不重建引擎，所以它不会回放，
     /// 只用于编排区/钢琴卷帘实时显示。停止时原地收尾，不重复创建。
     /// 引用存在 `refs.record_clip`。
@@ -888,6 +931,9 @@ impl App {
             scroll_y: 0.0,
             sidebar_open: true,
             inspector_open: true,
+            browser_scroll: 0.0,
+            sidebar_w: theme::SIDEBAR_W,
+            inspector_w: theme::INSPECTOR_W,
             editor_open: true,
             editor_h: theme::EDITOR_H,
             editor_zoom_x: 30.0,
@@ -897,6 +943,17 @@ impl App {
             editor_pitch_offset: 0.0,
             editor_pitch_anchor: 48,
             editor_pitch_anchor_clip: None,
+            expression_lanes: BTreeSet::from([ExpressionLane::Velocity, ExpressionLane::Sustain]),
+            lane_heights: [ExpressionLane::DEFAULT_HEIGHT; ExpressionLane::COUNT],
+            lane_selection: BTreeSet::new(),
+            lane_selection_lane: None,
+            lane_drag: None,
+            lane_marquee: None,
+            lane_resize: None,
+            lane_value_edit: None,
+            automation_open: BTreeSet::new(),
+            automation_drag: None,
+            automation_click: None,
             selected_browser: None,
             instruments,
             playing: false,
@@ -904,6 +961,7 @@ impl App {
             loop_on,
             metro_on: false,
             recording: false,
+            record_drops: RecordDrops::default(),
             status_hint,
             hint_locked: false,
             pressed_key: None,
@@ -1335,6 +1393,12 @@ impl App {
             self.note_drag = None;
             self.note_draw = None;
             self.note_marquee = None;
+            self.lane_drag = None;
+            self.lane_marquee = None;
+            self.lane_resize = None;
+            self.lane_value_edit = None;
+            self.automation_drag = None;
+            self.automation_click = None;
             self.clip_marquee = None;
             self.clip_drag = None;
             self.track_drag = None;
@@ -1355,7 +1419,11 @@ impl App {
         }
         // Delete 删除当前选中的片段；卷帘开着且有音符选中时交给卷帘处理，
         // 避免一次按键同时删掉音符和整个片段。
-        if delete && !self.recording && !ctx.text_edit_focused() && !self.note_selected_in_editor()
+        if delete
+            && !self.recording
+            && !ctx.text_edit_focused()
+            && !self.note_selected_in_editor()
+            && !self.lane_selected_in_editor()
         {
             self.delete_selected_clips();
         }
@@ -1372,6 +1440,8 @@ impl App {
         if copy && !self.recording && !ctx.text_edit_focused() {
             if self.note_selected_in_editor() {
                 self.copy_notes();
+            } else if self.lane_selected_in_editor() {
+                self.refuse("表情事件暂不支持复制；先取消车道选区".to_owned());
             } else {
                 self.copy_clip();
             }
@@ -1451,12 +1521,14 @@ impl App {
 
     /// 单选一只：清掉其它，只留它。
     pub fn select_note(&mut self, index: usize) {
+        self.clear_lane_selection();
         self.selected_notes.clear();
         self.selected_notes.insert(index);
     }
 
     /// Ctrl+点击音符：有就取消、没有就加进来。
     pub fn toggle_note_selection(&mut self, index: usize) {
+        self.clear_lane_selection();
         if !self.selected_notes.remove(&index) {
             self.selected_notes.insert(index);
         }
@@ -1613,6 +1685,7 @@ impl App {
         let range = commit.value;
         let count = range.len();
         self.selected_notes = range.collect();
+        self.clear_lane_selection();
         self.after_edit(&commit.changes);
         self.status_hint = format!("已粘贴 {count} 个音符");
         true
@@ -1649,6 +1722,142 @@ impl App {
         // 和其他编辑入口一样把事实交给音频侧：删除音符要重装调度表。
         self.after_edit(&commit.changes);
         self.status_hint = format!("已删除 {removed} 个音符（Ctrl+Z 可撤销）");
+        removed
+    }
+
+    /// 打开/收起一条表情车道。属于视图状态：不占撤销、不改工程。
+    pub fn toggle_expression_lane(&mut self, lane: ExpressionLane) {
+        if self.expression_lanes.remove(&lane) {
+            self.status_hint = format!("已收起{}车道", lane.label());
+            self.clear_lane_selection();
+            if self
+                .lane_drag
+                .as_ref()
+                .is_some_and(|drag| drag.lane == lane)
+            {
+                // 正常点开关片时不可能正拖着；真撞上了就取消，别把事务挂住。
+                self.cancel_gesture();
+                self.lane_drag = None;
+            }
+            if self
+                .lane_marquee
+                .as_ref()
+                .is_some_and(|marquee| marquee.lane == lane)
+            {
+                self.lane_marquee = None;
+            }
+            if self
+                .lane_value_edit
+                .as_ref()
+                .is_some_and(|edit| edit.lane == lane)
+            {
+                self.lane_value_edit = None;
+            }
+            if self.lane_resize.is_some_and(|resize| resize.0 == lane) {
+                self.lane_resize = None;
+            }
+            return;
+        }
+        self.expression_lanes.insert(lane);
+        // 新车道要有地方放：默认把卷帘一并抬高，上限和拖手柄一致。
+        self.editor_h = (self.editor_h + self.lane_heights[lane.index()]).clamp(150.0, 620.0);
+        self.status_hint = match lane {
+            ExpressionLane::Sustain | ExpressionLane::Modulation | ExpressionLane::Expression => {
+                format!(
+                    "已展开{}车道（CC 是否出声取决于音源映射；A/P 轨道音量/声像一定生效）",
+                    lane.head_label()
+                )
+            }
+            _ => format!("已展开{}车道", lane.head_label()),
+        };
+    }
+
+    /// 打开/收起某轨的混音自动化车道。属于视图状态：不占撤销、不改工程。
+    pub fn toggle_track_automation(&mut self, track: TrackId, target: AutomationTarget) {
+        let key = (track, target);
+        if self.automation_open.remove(&key) {
+            self.status_hint = format!("已收起轨道{}自动化", target.label());
+            if self
+                .automation_drag
+                .as_ref()
+                .is_some_and(|drag| drag.track == track && drag.target == target)
+            {
+                self.commit_gesture();
+                self.automation_drag = None;
+            }
+            return;
+        }
+        self.automation_open.insert(key);
+        self.status_hint = format!(
+            "已展开轨道{}自动化（点空白加断点，拖点移动，双击删除）",
+            target.label()
+        );
+    }
+
+    /// 清掉 CC / 弯音选区（不含音符选区）。
+    pub fn clear_lane_selection(&mut self) {
+        self.lane_selection.clear();
+        self.lane_selection_lane = None;
+    }
+
+    /// 有没有 CC 选区在等着 Delete。
+    pub fn lane_selected_in_editor(&self) -> bool {
+        self.editor_open && !self.lane_selected_indices().is_empty()
+    }
+
+    /// 当前选中、并且仍然存在于工程里的 CC / 弯音事件下标（升序）。
+    ///
+    /// 和音符选区一样：下标是 `clip.performance` 里的位置，指针停在一组旧下标上
+    /// 时不要拿它去删东西——先按当前车道过一遍。
+    pub fn lane_selected_indices(&self) -> Vec<usize> {
+        let (Some(lane), Some(at)) = (self.lane_selection_lane, self.refs.editor_clip) else {
+            return Vec::new();
+        };
+        let Some(target) = lane.target() else {
+            return Vec::new();
+        };
+        let Some(clip) = self.project().clip(at) else {
+            return Vec::new();
+        };
+        self.lane_selection
+            .iter()
+            .copied()
+            .filter(|index| {
+                clip.performance
+                    .get(*index)
+                    .is_some_and(|event| target.matches(&event.kind))
+            })
+            .collect()
+    }
+
+    /// 删除选中的 CC / 弯音事件，返回删掉几条。
+    pub fn delete_selected_lane_events(&mut self) -> usize {
+        let (Some(lane), Some(at)) = (self.lane_selection_lane, self.refs.editor_clip) else {
+            return 0;
+        };
+        let Some(target) = lane.target() else {
+            return 0;
+        };
+        let indices = self.lane_selected_indices();
+        if indices.is_empty() {
+            return 0;
+        }
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::performance::delete_events(project, at, target, &indices)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return 0;
+            }
+        };
+        if !commit.changed {
+            return 0;
+        }
+        let removed = commit.value;
+        self.clear_lane_selection();
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("已删除 {removed} 条{}事件（Ctrl+Z 可撤销）", lane.label());
         removed
     }
 
@@ -1691,6 +1900,7 @@ impl App {
             return 0;
         }
         self.selected_notes = (0..count).collect();
+        self.clear_lane_selection();
         self.status_hint = format!("已全选 {count} 个音符");
         count
     }
@@ -2097,17 +2307,70 @@ impl App {
     }
 
     fn drain_recorded_events(&mut self) {
-        let Some(audio) = &self.audio else {
-            return;
+        // 三类「没进录音」的来源一次取齐：take 语义的当场清零，累计值只取增量
+        // （基线在起录时记下）。只要取回来就必须消费掉，不能留在原地——
+        // 留着就会被下一帧/下一段录音再算一遍。
+        let (events, live, queue_now) = match &self.audio {
+            Some(audio) => (
+                audio.engine.drain_recorded(),
+                audio.engine.take_live_dropped(),
+                audio.engine.recorded_dropped(),
+            ),
+            None => (Vec::new(), LiveDropStats::default(), 0),
         };
-        let events = audio.engine.drain_recorded();
-        let dropped = audio.engine.recorded_dropped();
+        let midi_failures = self.midi.take_send_failures();
         if !events.is_empty() && self.recording {
             self.recorded_events.extend(events);
         }
-        if dropped > 0 {
-            self.status_hint = format!("录音事件队列溢出：已丢 {dropped} 个事件");
+        self.absorb_record_drops(live, midi_failures, queue_now);
+    }
+
+    /// 把这一帧取回来的丢弃计数并进本段录音的统计（非录音期间直接丢掉）。
+    ///
+    /// 三个来源互斥（见 [`RecordDrops`]），所以这里精确相加，不再取 max：
+    /// 「实时 FIFO 丢了 3 条」和「MIDI 线程另有 2 条彻底没送出去」是两批不同
+    /// 的事件，合计就是 5。
+    ///
+    /// 返回合并后的总数，0 表示这一段到目前为止一条都没少。
+    fn absorb_record_drops(
+        &mut self,
+        live: LiveDropStats,
+        midi_failures: u64,
+        queue_now: usize,
+    ) -> u64 {
+        // 非录音期间的丢弃不属于任何一段录音：take 语义已经把它们清零了，
+        // 这里什么都不记，免得下一次录音的提示里出现「丢了 N 个」这种假数字。
+        if !self.recording {
+            return self.record_drops.total();
         }
+        self.record_drops.absorb(live, midi_failures, queue_now);
+        self.record_drops.total()
+    }
+
+    /// 录音期间「有事件没进录音」的状态栏文本；一条没少时返回 `None`。
+    ///
+    /// 不写进 `status_hint`：录音时 MIDI/键盘每次按下都会改写提示，
+    /// 真正要让人一直看见的丢失计数必须挂在状态栏自己的位置上。
+    pub fn record_loss_text(&self) -> Option<String> {
+        let drops = self.record_drops;
+        (!drops.is_empty()).then(|| format!("录音丢事件 {}", drops.total()))
+    }
+
+    /// 丢失事件的来源分解，给「录音完成 / 录音停止」这类一次性提示用。
+    ///
+    /// 三项互斥，加起来正好是本段录音少掉的事件数。
+    fn record_loss_note(&self) -> String {
+        let drops = self.record_drops;
+        if drops.is_empty() {
+            return String::new();
+        }
+        format!(
+            " · ⚠ 有 {} 个事件没进录音（实时 FIFO {} · MIDI 未送出 {} · 录音队列 {}）",
+            drops.total(),
+            drops.fifo(),
+            drops.midi(),
+            drops.queued()
+        )
     }
 
     /// 录音量化的网格：开关关着返回 `None`（不做任何改动）。
@@ -2451,6 +2714,18 @@ impl App {
             return;
         };
         self.record_txn = Some(txn);
+        // 起录前先把旧账清掉：非录音期间（上一次演奏、上一次录音）积下来的实时
+        // 丢弃不属于这一段，不清就会被算进本次的「丢了几个事件」里。
+        // `recorded_dropped` 是累计值，只能记下当前值当基线，之后取差。
+        {
+            let queue_now = self.audio.as_ref().map(|audio| {
+                // take 语义：读走即清零。
+                let _ = audio.engine.take_live_dropped();
+                audio.engine.recorded_dropped()
+            });
+            self.record_drops.begin(queue_now.unwrap_or(0));
+        }
+        let _ = self.midi.take_send_failures();
         // 自动 arm 也算这段录音的一部分：不然一次空录音会留下「轨道被 armed 了」
         // 这一层撤销和一颗星号。arm 是工程字段（跟着文件走），必须一起进事务。
         if !self.project().tracks[index].armed {
@@ -2466,6 +2741,7 @@ impl App {
             start: clip_start_tick,
             length: Tick(bar_ticks),
             notes: Vec::new(),
+            performance: Vec::new(),
         };
         let placed = self.write_recording(move |project| {
             edit::clips::add_clip(project, track_id, clip).map(|(at, _)| at)
@@ -2585,12 +2861,21 @@ impl App {
             clip.notes.len(),
             self.record_start
         ));
-        if clip.notes.is_empty() {
+        if clip.notes.is_empty() && clip.performance.is_empty() {
             // 空录音：整段事务作废。工程回到按下录音之前，一次历史都不占，
             // 标题也不会因为「录了个寂寞」出现星号。
             self.finish_recording_txn(false);
             self.repair_refs();
-            self.status_hint = "录音停止：没有收到音符".to_owned();
+            // 一条没收到，但如果有事件在途中丢了，就得说清「为什么什么都没录到」——
+            // 光说「没有收到」会让用户以为设备没插好。
+            self.status_hint = if self.record_drops.is_empty() {
+                "录音停止：没有收到音符或表情事件".to_owned()
+            } else {
+                format!(
+                    "录音停止：没有收到音符或表情事件{}",
+                    self.record_loss_note()
+                )
+            };
             if self.audio_stale {
                 self.request_audio_rebuild();
             }
@@ -2600,14 +2885,26 @@ impl App {
             .round()
             .max(1.0) as i64;
         let note_count = clip.notes.len();
+        let event_count = clip.performance.len();
 
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
         let existing_at = preview_index.and_then(|(ti, ci)| self.project().clip_ref(ti, ci));
         let placed = self
             .write_recording(move |project| match existing_at {
-                Some(at) => edit::clips::replace_notes(project, at, clip.notes, clip.length)
-                    .ok()
-                    .map(|_| at),
+                Some(at) if clip.performance.is_empty() => {
+                    edit::clips::replace_notes(project, at, clip.notes.clone(), clip.length)
+                        .ok()
+                        .map(|_| at)
+                }
+                Some(at) => edit::performance::set_clip_content(
+                    project,
+                    at,
+                    clip.notes.clone(),
+                    clip.performance.clone(),
+                    clip.length,
+                )
+                .ok()
+                .map(|_| at),
                 None => {
                     let track_id = project.tracks.get(index)?.id;
                     edit::clips::add_clip(project, track_id, clip)
@@ -2637,13 +2934,16 @@ impl App {
         self.clear_note_selection();
         self.note_draw = None;
         self.request_audio_rebuild();
+        // 丢了事件就不能只说「录音完成」：用户得知道这段录音少了东西，
+        // 否则他会以为听到的就是全部（撤销也找不回没进录音的事件）。
         self.status_hint = format!(
-            "录音完成：{note_count} 个音符 · {len_bars} 小节{}",
+            "录音完成：{note_count} 个音符 · {event_count} 条表情事件 · {len_bars} 小节{}{}",
             if self.record_quantize {
                 format!(" · 已量化到 {} 拍", self.snap_beats)
             } else {
                 String::new()
-            }
+            },
+            self.record_loss_note()
         );
     }
 
@@ -2749,6 +3049,16 @@ impl App {
         for index in 0..self.session.project().tracks.len() {
             self.sync_track_mix(index);
         }
+        let ids: Vec<_> = self
+            .session
+            .project()
+            .tracks
+            .iter()
+            .map(|track| track.id)
+            .collect();
+        for id in ids {
+            self.sync_track_automation(id);
+        }
         let loop_range = self.session.project().loop_range;
         if let Some(audio) = &mut self.audio {
             audio.set_loop_range(loop_range);
@@ -2763,6 +3073,34 @@ impl App {
         self.note_draw = None;
         self.marker_drag = None;
         self.loop_drag = None;
+        self.lane_drag = None;
+        self.lane_marquee = None;
+        self.lane_value_edit = None;
+        self.automation_drag = None;
+        self.automation_click = None;
+    }
+
+    /// 丢掉手势句柄**但不回退工程**。
+    ///
+    /// 只在工程已经被 `Session::reset` 换掉之后用：`cancel_gesture()` 会把事务
+    /// 起点那份**旧工程快照**恢复回来，换工程之后再调等于把新工程又换回去。
+    fn discard_gesture_handle(&mut self) {
+        self.gesture_txn = None;
+        self.gesture_kind = None;
+        self.gesture_owner = None;
+    }
+
+    /// 清掉与「当前编辑片段」绑定的表情车道选区与手势。
+    ///
+    /// 片段换了（或整份工程换了）之后 `lane_selection` 里的下标指的是旧片段的
+    /// `clip.performance`，`lane_drag` / `lane_marquee` / `lane_value_edit` 握着
+    /// 旧片段的坐标和事务起点：留着它们，Delete 会删新数据、松手会把旧手势
+    /// 提交到新片段上。`lane_resize` 不属于片段（只是车道高度），不在这里清。
+    fn clear_lane_interaction(&mut self) {
+        self.clear_lane_selection();
+        self.lane_drag = None;
+        self.lane_marquee = None;
+        self.lane_value_edit = None;
     }
 
     /// 帧末兜底：指针一松，还开着的手势必须收尾。
@@ -2892,11 +3230,15 @@ impl App {
     fn after_project_change(&mut self, changes: &edit::ChangeSet) {
         // 整份快照换进来了：音符下标一律不可信，选择无条件清掉。
         self.clear_note_selection();
+        self.clear_lane_interaction();
+        self.automation_drag = None;
+        self.automation_click = None;
         self.note_drag = None;
         self.note_draw = None;
         // 撤销/重做换进来的引用可能是旧快照里的：解析不到就按统一规则回退，
         // 保证选中轨和编辑目标都不悬空。
         self.repair_refs();
+        self.prune_automation_open();
         self.after_edit(changes);
     }
 
@@ -3315,6 +3657,8 @@ impl App {
         self.clear_note_selection();
         self.note_drag = None;
         self.note_draw = None;
+        // 音符框选里存着旧工程的 (轨, 片段) 下标，换工程之后指的东西完全变了。
+        self.note_marquee = None;
         self.clip_drag = None;
         // 多选/框选都是按旧工程的 TrackId / ClipId 记的；新工程很容易复用同一批 ID。
         self.clip_selection.clear();
@@ -3329,11 +3673,24 @@ impl App {
         // 轨道重排没有事务（松手才改工程），换工程时必须显式丢掉这只手：
         // 新工程通常会复用同一批 TrackId，靠「源位置还是同一个 ID」是区分不出来的。
         self.track_drag = None;
+        // 表情车道的选区/手势全都按**旧片段的 `clip.performance` 下标**记的。
+        // 新工程复用同一批下标是常态（第一轨第一块、同一个 CC 车道），留着它
+        // 就会让 Delete 删掉新工程的数据，旧画笔/框选也会往新片段里提交。
+        // `lane_resize` 只是车道高度的拖手，但一样是「按在旧界面上的那只手」。
+        self.clear_lane_interaction();
+        self.lane_resize = None;
+        // 会话已经换掉了：这里**不能**调 `cancel_gesture()`——它会把旧工程快照
+        // 恢复回来（事务起点属于上一个工程）。只丢掉句柄，工程不动。
+        self.discard_gesture_handle();
         self.clip_clipboard = None;
         self.inline_edit = None;
         self.marker_drag = None;
         self.marker_click = None;
         self.marker_press = None;
+        // 换工程：自动化车道按旧 TrackId 记的，不能带进新工程。
+        self.automation_open.clear();
+        self.automation_drag = None;
+        self.automation_click = None;
         // 拖音源拖到一半换了工程：旧拖动必须作废，否则松手装到新工程上。
         self.browser_drag = None;
         self.instrument_slot = None;
@@ -3342,6 +3699,9 @@ impl App {
         self.chord_rects.clear();
         self.recording = false;
         self.recorded_events.clear();
+        // 旧录音的丢弃统计不能留给新工程：下一次「录音完成」里不能冒出
+        // 上一次的「丢了 N 个事件」。
+        self.record_drops = RecordDrops::default();
         self.playhead = 0.0;
         // 换了工程：所有引用都从新工程重新起算，别让它们指向上一个工程的 ID。
         self.refs = EditorRefs::with_editor_clip(self.project().clip_ref(0, 0));
@@ -3527,6 +3887,9 @@ impl App {
             audio.engine.track_statuses()
         ));
         self.audio = Some(audio);
+        // 构建期间用户还可能改过推子/自动化；新引擎装好后按当前工程再推一遍，
+        // 避免用到派发那一刻的旧快照。
+        self.push_realtime_params();
         self.audio_error = None;
         self.audio_stale = false;
         self.playing = resume.playing;
@@ -4570,6 +4933,21 @@ impl App {
         }
     }
 
+    /// 把某轨当前的自动化车道推给已开着的引擎。编辑时每帧调用，
+    /// 不重建采样器；引擎下一块就能读到新曲线。
+    pub fn sync_track_automation(&mut self, id: TrackId) {
+        let Some(lanes) = self
+            .project()
+            .track(id)
+            .map(|track| track.automation.clone())
+        else {
+            return;
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.set_track_automation(id, &lanes);
+        }
+    }
+
     pub fn audio_status_text(&self) -> String {
         if self.audio_is_loading() {
             return "后台加载中".to_owned();
@@ -4959,6 +5337,7 @@ impl App {
     /// 设置编辑目标：传当帧拿到的下标，内部转成稳定引用。
     pub fn set_editor_clip(&mut self, track: usize, clip: usize) {
         self.refs.editor_clip = self.project().clip_ref(track, clip);
+        self.clear_lane_interaction();
         // 程序性切换编辑目标 = 单选：多选是鼠标手势的结果，不该悄悄挂在新片段上。
         self.clip_selection.clear();
         self.clip_selection_cleared = false;
@@ -4971,6 +5350,7 @@ impl App {
     /// 只换「主片段」，不动多选集合。框选收尾 / Ctrl 加选时用。
     pub(crate) fn set_editor_primary(&mut self, track: usize, clip: usize) {
         self.refs.editor_clip = self.project().clip_ref(track, clip);
+        self.clear_lane_interaction();
         self.refs.refresh(self.session.project());
     }
 
@@ -5063,11 +5443,26 @@ impl App {
     /// 修一次跨帧引用：删片段 / 删轨 / 撤销之后调用，每帧开头也顺手修一次。
     ///
     /// 编辑目标换了对象就清掉音符选择和手势状态——片段内下标对新片段没有意义。
+    /// 轨道删掉/换工程后，清掉视图状态里已经不存在的自动化车道。
+    fn prune_automation_open(&mut self) {
+        let live: BTreeSet<TrackId> = self.project().tracks.iter().map(|track| track.id).collect();
+        self.automation_open.retain(|(id, _)| live.contains(id));
+    }
+
     fn repair_refs(&mut self) {
         let before = self.refs.editor_clip;
         self.refs.repair(self.session.project());
+        self.prune_automation_open();
+        if self
+            .automation_drag
+            .as_ref()
+            .is_some_and(|drag| self.project().track(drag.track).is_none())
+        {
+            self.automation_drag = None;
+        }
         if self.refs.editor_clip != before {
             self.clear_note_selection();
+            self.clear_lane_interaction();
             self.note_drag = None;
             self.note_draw = None;
         }
@@ -5179,6 +5574,90 @@ impl App {
     }
 }
 
+/// 一段录音里「事件没进录音」的统计。
+///
+/// 三个来源**两两互斥**，所以总数就是精确求和：
+///
+/// - [`Self::fifo`]：引擎实时 FIFO 饱和丢掉的事件（`Engine::take_live_dropped`，
+///   **take 语义**，取走即清零）。含 UI 键盘/试听/MIDI 的 CC 与弯音——它们的
+///   最终状态走原子量、听感不受影响，但录音只读 FIFO，少了就是少了。
+/// - [`Self::midi`]：MIDI 线程**彻底**送不出去的事件（`MidiState::take_send_failures`，
+///   同样是 take 语义）：没有 sender（无声卡启动/引擎重建中）、锁中毒。有
+///   sender 时 FIFO 入队失败只由引擎计数（`LiveRelay` 不重复计），所以这一项
+///   和 `fifo` 一定没交集。
+/// - [`Self::queued`]：录音队列（`RecordSender`）的累计丢弃数
+///   （`Engine::recorded_dropped`，**累计值**）。累计值只能记基线取差，
+///   每帧直接加会把同一批数一遍又一遍。
+///
+/// 早期版本用 `max(fifo, midi)` 去重，前提是「两边数的是同一批事件」。改成互斥
+/// 口径后这个前提不再成立：同一批里既有 3 条 FIFO 丢弃、又有 2 条独立的
+/// 「没送出去」时，`max` 只会报 3（少报 2）。现在是 `fifo + midi + queued`，
+/// 既不会漏报，也不会把队列满时的同一条 MIDI 音符数两遍。
+///
+/// 所有计数只在**本段录音**内累加：起录时 [`Self::begin`] 会把上一段和
+/// 非录音期间积下的旧溢出清干净，停止后保留数字供最终提示使用。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordDrops {
+    fifo: u64,
+    midi: u64,
+    /// 录音队列累计值的基线；`None` = 还没起录（这时来的数一律不算）。
+    queue_base: Option<usize>,
+    queued: u64,
+    /// 本段录音里「没进录音」的 take 语义部分（= `fifo + midi` 的逐批累加）。
+    missed: u64,
+}
+
+impl RecordDrops {
+    /// 起录：清掉上一段的数字，并把录音队列累计值钉在当前值上当基线。
+    pub fn begin(&mut self, queue_now: usize) {
+        *self = Self {
+            queue_base: Some(queue_now),
+            ..Self::default()
+        };
+    }
+
+    /// 合并**一批**取回来的计数（take 语义的两项 + 累计值的一项）。
+    ///
+    /// 只在录音期间调用：非录音期间的丢弃不属于任何一段录音，
+    /// 混进来只会让「录音丢了几个」变成假数字。
+    pub fn absorb(&mut self, live: LiveDropStats, midi_failures: u64, queue_now: usize) {
+        let Some(base) = self.queue_base else {
+            return;
+        };
+        self.fifo += live.total();
+        self.midi += midi_failures;
+        // 两个 take 语义来源互斥（见类型注释），精确相加，不取 max。
+        self.missed += live.total() + midi_failures;
+        // 累计值只增不减；引擎在录音中途被换掉会从 0 重新数，那时取差是 0，
+        // `max` 保证已经记下的那部分不会缩水。
+        self.queued = self.queued.max(queue_now.saturating_sub(base) as u64);
+    }
+
+    /// 本段录音「没进录音」的事件总数。
+    pub fn total(&self) -> u64 {
+        self.missed + self.queued
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// 实时 FIFO 少掉的事件数（含 MIDI 设备进来、但被引擎队列丢掉的那些）。
+    pub fn fifo(&self) -> u64 {
+        self.fifo
+    }
+
+    /// MIDI 线程彻底没送出去的事件数（引擎队列看不见的那部分）。
+    pub fn midi(&self) -> u64 {
+        self.midi
+    }
+
+    /// 录音队列这一段里新增的丢弃数。
+    pub fn queued(&self) -> u64 {
+        self.queued
+    }
+}
+
 /// 录音事件配对后的绝对音符。用于把音频线程的时间戳落成 clip。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecordedNote {
@@ -5204,6 +5683,7 @@ fn recording_clip_from_events(
     let clip_start = meter.bar_start(start_bar as i64).unwrap_or(Tick::ZERO);
     let first_bar_ticks = meter.ticks_per_bar_at(clip_start).max(1);
     let notes = pair_recorded_notes(events, end_at);
+    let performance = recorded_performance(events, clip_start, end_at);
     let mut end_tick = end_at.0.max(clip_start.0 + first_bar_ticks);
     let mut clip_notes = Vec::with_capacity(notes.len());
     for note in &notes {
@@ -5242,7 +5722,69 @@ fn recording_clip_from_events(
         start: clip_start,
         length: (clip_end - clip_start).max(Tick(1)),
         notes: clip_notes,
+        performance,
     }
+}
+
+/// 把录音里的 CC / 弯音转成片段内演奏事件。
+///
+/// - 只收首版开放的四条车道（CC64 / CC1 / CC11 / Pitch Bend）；
+/// - **只记变化**：和上一条相同（或与默认值相同）的值不落盘，按住踏板不会
+///   每块堆一个点；
+/// - 时间戳由音频线程给出，减去片段起点；量化只作用于音符，这里一个 tick
+///   都不动；
+/// - 开始录音前已经踩下的踏板不伪造：没有收到事件就不写初始状态点。
+fn recorded_performance(
+    events: &[RecordedEvent],
+    clip_start: Tick,
+    stop_at: Tick,
+) -> Vec<motiflow_core::performance::PerformanceEvent> {
+    use motiflow_core::performance::{ExpressionTarget, PerformanceKind};
+
+    let mut last: [i16; 4] =
+        std::array::from_fn(|index| ExpressionTarget::ALL[index].default_value());
+    let mut result = Vec::new();
+    for event in events {
+        if event.at < clip_start || event.at > stop_at {
+            continue;
+        }
+        let (target, value) = match event.kind {
+            RecordedKind::ControlChange { controller, value } => {
+                let Some(target) = ExpressionTarget::ALL
+                    .into_iter()
+                    .find(|target| target.controller() == Some(controller))
+                else {
+                    continue;
+                };
+                (target, i16::from(value))
+            }
+            RecordedKind::PitchBend { value } => (ExpressionTarget::PitchBend, value),
+            RecordedKind::NoteOn { .. } | RecordedKind::NoteOff { .. } => continue,
+        };
+        let index = ExpressionTarget::ALL
+            .iter()
+            .position(|candidate| *candidate == target)
+            .unwrap_or(0);
+        if last[index] == value {
+            continue;
+        }
+        last[index] = value;
+        // 合法性由构造器兜底：非法值宁可不写，也不把坏数据放进工程。
+        let kind = match target {
+            ExpressionTarget::PitchBend => PerformanceKind::pitch_bend(value),
+            _ => target
+                .controller()
+                .and_then(|controller| PerformanceKind::control_change(controller, value as u8)),
+        };
+        if let Some(kind) = kind
+            && let Some(event) =
+                motiflow_core::performance::PerformanceEvent::new(event.at - clip_start, kind)
+        {
+            result.push(event);
+        }
+    }
+    motiflow_core::performance::sort_by_at(&mut result);
+    result
 }
 
 /// 录音片段不能盖住同一轨后面的那块：长度夹到它的起点（P2：同轨禁止重叠）。
@@ -5277,28 +5819,28 @@ fn pair_recorded_notes(events: &[RecordedEvent], stop_at: Tick) -> Vec<RecordedN
     let mut notes = Vec::new();
     for event in events {
         match event.kind {
-            LiveEventKind::NoteOn => {
-                if let Some((at, velocity)) = open.insert(event.key, (event.at, event.velocity)) {
+            RecordedKind::NoteOn { key, velocity } => {
+                if let Some((at, velocity)) = open.insert(key, (event.at, velocity)) {
                     // 同音重复 note-on：把前一个音在当前位置收掉，避免丢音。
                     notes.push(RecordedNote {
                         at,
-                        key: event.key,
+                        key,
                         velocity,
                         length: (event.at - at).max(Tick(1)),
                     });
                 }
             }
-            LiveEventKind::NoteOff => {
-                if let Some((at, velocity)) = open.remove(&event.key) {
+            RecordedKind::NoteOff { key } => {
+                if let Some((at, velocity)) = open.remove(&key) {
                     notes.push(RecordedNote {
                         at,
-                        key: event.key,
+                        key,
                         velocity,
                         length: (event.at - at).max(Tick(1)),
                     });
                 }
             }
-            _ => {}
+            RecordedKind::ControlChange { .. } | RecordedKind::PitchBend { .. } => {}
         }
     }
     for (key, (at, velocity)) in open {
@@ -5499,7 +6041,7 @@ impl App {
                 paint_panel(ui, |ui| chrome::activity_bar(self, ui))
             });
         let st = ctx.animate_bool_with_time(egui::Id::new("sidebar_anim"), self.sidebar_open, 0.18);
-        let sw = theme::SIDEBAR_W * st;
+        let sw = self.sidebar_w.clamp(140.0, 380.0) * st;
         if sw > 0.5 {
             egui::Panel::left("sidebar")
                 .exact_size(sw)
@@ -5507,16 +6049,97 @@ impl App {
                 .frame(Frame::NONE)
                 .show(ui, |ui| paint_panel(ui, |ui| chrome::sidebar(self, ui)));
         }
+        if self.sidebar_open && st > 0.99 {
+            egui::Panel::left("sidebar_resize")
+                .exact_size(4.0)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::new("sidebar_resize_handle"),
+                        Sense::click_and_drag(),
+                    );
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let x = rect.center().x;
+                    ui.painter().line_segment(
+                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                        Stroke::new(
+                            if resp.hovered() || resp.dragged() {
+                                2.0
+                            } else {
+                                1.0
+                            },
+                            if resp.hovered() || resp.dragged() {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER
+                            },
+                        ),
+                    );
+                    if resp.dragged()
+                        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        let left =
+                            ctx.input(|input| input.content_rect().left()) + theme::ACTIVITY_W;
+                        self.sidebar_w = (ptr.x - left).clamp(140.0, 380.0);
+                    }
+                });
+        }
 
         // 4. 右侧检查器
         let it =
             ctx.animate_bool_with_time(egui::Id::new("inspector_anim"), self.inspector_open, 0.18);
-        let iw = theme::INSPECTOR_RAIL_W + (theme::INSPECTOR_W - theme::INSPECTOR_RAIL_W) * it;
+        let iw = theme::INSPECTOR_RAIL_W
+            + (self.inspector_w.clamp(180.0, 380.0) - theme::INSPECTOR_RAIL_W) * it;
         egui::Panel::right("inspector")
             .exact_size(iw)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| paint_panel(ui, |ui| chrome::inspector(self, ui)));
+        if self.inspector_open && it > 0.99 {
+            egui::Panel::right("inspector_resize")
+                .exact_size(4.0)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::new("inspector_resize_handle"),
+                        Sense::click_and_drag(),
+                    );
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let x = rect.center().x;
+                    ui.painter().line_segment(
+                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                        Stroke::new(
+                            if resp.hovered() || resp.dragged() {
+                                2.0
+                            } else {
+                                1.0
+                            },
+                            if resp.hovered() || resp.dragged() {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER
+                            },
+                        ),
+                    );
+                    if resp.dragged()
+                        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        self.inspector_w = (ctx.input(|input| input.content_rect().right())
+                            - ptr.x)
+                            .clamp(180.0, 380.0);
+                    }
+                });
+        }
 
         // 5. 中间：钢琴卷帘在编排区下方、键盘上方，宽度只覆盖中栏
         if self.editor_open {
@@ -5878,22 +6501,108 @@ mod tests {
         assert!(tracks_using(&tracks, Path::new("a/none.sfz")).is_empty());
     }
 
-    fn event(at: i64, kind: LiveEventKind, key: u8) -> RecordedEvent {
+    /// 同批的 fifo=3 与独立的 midi=2 是两批不同事件：合计必须是 5（旧实现取
+    /// max 只报 3，少报 2）。
+    #[test]
+    fn record_drops_add_up_across_independent_sources() {
+        let live = LiveDropStats {
+            note_events: 0,
+            control_events: 3,
+            other_events: 0,
+        };
+        let mut drops = RecordDrops::default();
+        drops.begin(0);
+        drops.absorb(live, 2, 0);
+
+        assert_eq!(drops.fifo(), 3);
+        assert_eq!(drops.midi(), 2);
+        assert_eq!(drops.total(), 5, "两个互斥来源必须精确相加");
+        assert!(!drops.is_empty());
+
+        // take 语义：下一批干净就是 0，不会把同一批再算一遍。
+        drops.absorb(LiveDropStats::default(), 0, 0);
+        assert_eq!(drops.total(), 5, "已经记下的不能缩水");
+
+        // 录音队列是累计值：这里只取基线之后的增量。
+        drops.absorb(LiveDropStats::default(), 0, 4);
+        assert_eq!(drops.queued(), 4);
+        assert_eq!(drops.total(), 9);
+    }
+
+    /// 队列满时丢掉的一条 MIDI 音符：引擎 FIFO 计数 +1、MIDI 彻底失败 +0，
+    /// 合计必须还是 1（不能因为「MIDI 也丢过」就双计）。
+    #[test]
+    fn a_full_fifo_midi_drop_is_counted_once() {
+        let (sender, _receiver) = motiflow_audio::live::channel();
+        for index in 0..1024 {
+            assert!(sender.note_on(None, (index % 128) as u8, 100));
+        }
+        assert!(!sender.note_on(None, 60, 100), "第 1025 条进不去");
+
+        let engine = sender.take_dropped();
+        let relay_failures = 0; // 有 sender：LiveRelay 不再重复计（见 midi.rs 的测试）
+        let mut drops = RecordDrops::default();
+        drops.begin(0);
+        drops.absorb(engine, relay_failures, 0);
+
+        assert_eq!(engine.total(), 1, "引擎队列必须数到这一条");
+        assert_eq!(drops.fifo(), 1);
+        assert_eq!(drops.midi(), 0);
+        assert_eq!(drops.total(), 1, "同一条事件不能被数两遍");
+    }
+
+    /// 非录音期间的丢弃不进统计；起录清零；停止后数字留着给最终提示。
+    #[test]
+    fn record_drops_only_count_inside_the_recording() {
+        let mut app = App::for_test(egui::Context::default());
+        let live = LiveDropStats {
+            note_events: 1,
+            control_events: 2,
+            other_events: 0,
+        };
+
+        // 还没起录（queue_base 是 None）：无论取回什么都不能记。
+        assert_eq!(app.absorb_record_drops(live, 5, 0), 0);
+        assert!(app.record_drops.is_empty());
+
+        // 录音中：起录先把旧账清零。
+        app.recording = true;
+        app.record_drops.begin(0);
+        assert_eq!(app.absorb_record_drops(live, 5, 0), 8);
+        assert_eq!(app.record_loss_text().as_deref(), Some("录音丢事件 8"));
+        let note = app.record_loss_note();
+        assert!(note.contains('8') && note.contains("实时 FIFO 3"), "{note}");
+
+        // 停止后计数留着：停止提示要能说清这一段丢了多少。
+        app.recording = false;
+        assert_eq!(app.record_drops.total(), 8);
+        assert_eq!(app.record_loss_text().as_deref(), Some("录音丢事件 8"));
+
+        // 下一段录音起录即清零，非录音期间积下的旧溢出不算进来。
+        app.recorded_events.clear();
+        app.record_drops.begin(3);
+        assert!(app.record_drops.is_empty(), "起录必须清掉上一段的数字");
+        app.recording = true;
+        assert_eq!(app.absorb_record_drops(LiveDropStats::default(), 0, 3), 0);
+    }
+
+    fn note_on(at: i64, key: u8) -> RecordedEvent {
         RecordedEvent {
             at: Tick(at),
-            kind,
-            key,
-            velocity: 100,
+            kind: RecordedKind::NoteOn { key, velocity: 100 },
+        }
+    }
+
+    fn note_off(at: i64, key: u8) -> RecordedEvent {
+        RecordedEvent {
+            at: Tick(at),
+            kind: RecordedKind::NoteOff { key },
         }
     }
 
     #[test]
     fn pairs_note_on_and_off_with_audio_timestamps() {
-        let events = [
-            event(120, LiveEventKind::NoteOn, 60),
-            event(480, LiveEventKind::NoteOff, 60),
-            event(240, LiveEventKind::NoteOn, 64),
-        ];
+        let events = [note_on(120, 60), note_off(480, 60), note_on(240, 64)];
         let notes = pair_recorded_notes(&events, Tick(960));
         assert_eq!(
             notes,
@@ -5916,7 +6625,7 @@ mod tests {
 
     #[test]
     fn note_held_at_stop_is_closed_at_stop_tick() {
-        let events = [event(100, LiveEventKind::NoteOn, 67)];
+        let events = [note_on(100, 67)];
         let notes = pair_recorded_notes(&events, Tick(500));
         assert_eq!(notes[0].at, Tick(100));
         assert_eq!(notes[0].length, Tick(400));
@@ -5940,10 +6649,7 @@ mod tests {
 
     #[test]
     fn recording_clip_keeps_raw_timestamps_when_quantize_is_off() {
-        let events = [
-            event(100, LiveEventKind::NoteOn, 60),
-            event(500, LiveEventKind::NoteOff, 60),
-        ];
+        let events = [note_on(100, 60), note_off(500, 60)];
         let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
@@ -5963,10 +6669,10 @@ mod tests {
     #[test]
     fn recording_clip_snaps_notes_onto_the_quantize_grid() {
         let events = [
-            event(100, LiveEventKind::NoteOn, 60),
-            event(500, LiveEventKind::NoteOff, 60),
-            event(1_000, LiveEventKind::NoteOn, 64),
-            event(1_300, LiveEventKind::NoteOff, 64),
+            note_on(100, 60),
+            note_off(500, 60),
+            note_on(1_000, 64),
+            note_off(1_300, 64),
         ];
         let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
@@ -5991,7 +6697,7 @@ mod tests {
     #[test]
     fn recording_clip_is_visible_while_note_is_still_held() {
         // 录音预览：note 还没松开时，也要以当前播放头为结尾出现在 clip 里。
-        let events = [event(120, LiveEventKind::NoteOn, 60)];
+        let events = [note_on(120, 60)];
         let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
@@ -6012,10 +6718,7 @@ mod tests {
 
     #[test]
     fn recording_clip_starts_at_the_bar_of_record_start() {
-        let events = [
-            event(3840 + 240, LiveEventKind::NoteOn, 62),
-            event(3840 + 480, LiveEventKind::NoteOff, 62),
-        ];
+        let events = [note_on(3840 + 240, 62), note_off(3840 + 480, 62)];
         let meter = MeterMap::constant(TimeSignature::new(4, 4));
         let clip = recording_clip_from_events(
             &events,
@@ -6038,10 +6741,7 @@ mod tests {
         let mut meter = MeterMap::constant(TimeSignature::new(4, 4));
         meter.insert(change, TimeSignature::new(6, 8));
         let bar5 = change + Tick(6 * 480);
-        let events = [
-            event(bar5.0 + 240, LiveEventKind::NoteOn, 62),
-            event(bar5.0 + 480, LiveEventKind::NoteOff, 62),
-        ];
+        let events = [note_on(bar5.0 + 240, 62), note_off(bar5.0 + 480, 62)];
 
         let clip = recording_clip_from_events(
             &events,
