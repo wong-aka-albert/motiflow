@@ -244,6 +244,30 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
     list
 }
 
+// ---------------------------------------------------------------- VST3 插件
+
+/// VST3 插件的扩展名（小写）。Windows 上 `.vst3` 是单个文件，macOS 上是
+/// bundle 目录，两边同名；少数旧打包用 `.vst3plugin`。
+pub const VST3_EXTENSIONS: [&str; 2] = ["vst3", "vst3plugin"];
+
+/// 这个路径是不是 VST3 插件。
+///
+/// **只看扩展名**，不看 `is_file()` / `is_dir()`：Windows 的 `.vst3` 是文件，
+/// macOS 的 `.vst3` 是 bundle 目录，两种都得认；用户挑的路径也可能暂时不存在
+/// （插件装在没挂载的盘上），类型不能因此变。
+///
+/// 登记表里没有「类型」字段（不动 JSON schema，见 [`Entry`]），
+/// 所以 `.vst3` / `.vst3plugin` 一律当 VST3，其余照旧当 SFZ。
+pub fn is_vst3_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            VST3_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 // ---------------------------------------------------------------- 已导入音源
 
 /// 增益按 0.1 dB 存：滑块本来就调不到比这更细，落盘时顺手抹掉浮点噪声
@@ -269,7 +293,7 @@ pub struct Registry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    /// 显示名：`.sfz` 文件名去掉扩展名。
+    /// 显示名：`.sfz` / `.vst3` 文件名去掉扩展名。
     pub name: String,
     pub path: PathBuf,
     /// 这个音源的校准增益（dB）。0 = 不补偿。
@@ -279,6 +303,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// 是不是 VST3 插件。类型从路径推出来，登记表不多存一个字段。
+    pub fn is_vst3(&self) -> bool {
+        is_vst3_path(&self.path)
+    }
+
     /// 浏览器搜索：名字或完整路径里有这个关键词就算命中（忽略大小写）。
     ///
     /// 名字和路径都查是有原因的：同名音色很常见（`X.sfz` 与 `X (NoFX).sfz`），
@@ -355,7 +384,8 @@ impl Registry {
         write_atomic(file, text.as_bytes())
     }
 
-    /// 登记一个 `.sfz`。已经登记过（同一路径）返回 `false`。
+    /// 登记一个音源（`.sfz` 文件，或 `.vst3` 插件文件 / bundle 目录）。
+    /// 已经登记过（同一路径）返回 `false`。
     pub fn insert(&mut self, path: &Path) -> bool {
         let before = self.entries.len();
         self.push(path.to_path_buf());
@@ -391,6 +421,7 @@ impl Registry {
     pub fn gain_of_track(&self, track: &motiflow_core::project::Track) -> f32 {
         match &track.instrument {
             motiflow_core::project::Instrument::Sfizz { sfz_path } => self.gain_of(sfz_path),
+            motiflow_core::project::Instrument::Vst3 { .. } => 1.0,
             motiflow_core::project::Instrument::Unloaded => 1.0,
         }
     }
@@ -1015,6 +1046,60 @@ mod tests {
         assert!(Registry::load_from(&file).is_empty());
         // 不存在的文件同样当空表。
         assert!(Registry::load_from(&dir.join("nope.json")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// VST3 只看扩展名：文件和 bundle 目录都得认，且大小写不敏感。
+    #[test]
+    fn vst3_paths_are_recognised_by_extension_only() {
+        // Windows 上实际装的插件是文件。
+        assert!(is_vst3_path(Path::new(
+            r"%KONTAKT_VST3%\Kontakt 8\x64\VST3\Kontakt 8.vst3"
+        )));
+        assert!(is_vst3_path(Path::new("C:/Plugins/Foo.VST3")));
+        assert!(is_vst3_path(Path::new("C:/Plugins/Foo.vst3plugin")));
+        // macOS 的 bundle 是目录，同一个后缀。路径不存在也得认（类型不能看文件在不在）。
+        assert!(is_vst3_path(Path::new(
+            "/Library/Audio/Plug-Ins/VST3/Foo.vst3"
+        )));
+        // 扩展名不是 `.sfz` 一类的普通音色。
+        assert!(!is_vst3_path(Path::new("C:/sfz/piano.sfz")));
+        assert!(!is_vst3_path(Path::new("C:/Plugins/Foo")));
+        assert!(!is_vst3_path(Path::new(
+            "C:/Plugins/Foo.vst3/Contents/x86_64-win"
+        )));
+    }
+
+    /// `.vst3` bundle 目录整体登记成一条，名字取目录名去掉后缀。
+    #[test]
+    fn registry_registers_a_vst3_bundle_as_one_entry() {
+        let dir = temp_dir("registry-vst3");
+        let file = dir.join("instruments.json");
+        // 模拟 Windows 的插件文件 + macOS 的 bundle 目录两种布局。
+        let plugin = dir.join("Kontakt 8.vst3");
+        fs::write(&plugin, b"stub").unwrap();
+        let bundle = dir.join("Kontakt 8.vst3");
+        let inner = bundle.join("Contents/x86_64-win");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("Kontakt 8.vst3"), b"stub").unwrap();
+
+        let mut registry = Registry::default();
+        assert!(registry.insert(&plugin));
+        assert!(registry.insert(&bundle));
+        assert!(!registry.insert(&bundle), "同一路径不能登记两次");
+        registry.save_to(&file).unwrap();
+
+        let loaded = Registry::load_from(&file);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(
+            loaded.entries[0].name, "Kontakt 8",
+            "bundle 目录名去掉 .vst3"
+        );
+        assert_eq!(loaded.entries[1].name, "Kontakt 8");
+        assert!(loaded.entries.iter().all(Entry::is_vst3));
+        // bundle 目录得靠 exists() 判断在不在，is_file() 永远为假。
+        assert!(loaded.contains(&absolute(&bundle)));
+        assert!(absolute(&bundle).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

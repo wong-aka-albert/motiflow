@@ -14,6 +14,7 @@ use crate::time::{PPQ, Tick};
 
 /// 事件类型。顺序规则见模块注释。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EventKind {
     NoteOff { key: u8 },
     ControlChange { controller: u8, value: u8 },
@@ -66,6 +67,7 @@ impl EventKind {
 
 /// 一个带绝对位置的事件。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimedEvent {
     pub at: Tick,
     pub kind: EventKind,

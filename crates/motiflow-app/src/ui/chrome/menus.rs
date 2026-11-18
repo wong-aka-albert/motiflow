@@ -489,15 +489,19 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         SaveAs,
         ImportInstrument,
         ImportInstrumentDir,
+        ImportVst3,
+        ImportVst3Bundle,
         Recent(PathBuf),
     }
-    let commands: [(&str, &str, Action); 6] = [
+    let commands: [(&str, &str, Action); 8] = [
         ("新建工程", "Ctrl+N", Action::New),
         ("打开工程…", "Ctrl+O", Action::Open),
         ("保存", "Ctrl+S", Action::Save),
         ("另存为…", "Ctrl+Shift+S", Action::SaveAs),
         ("导入音源…", "", Action::ImportInstrument),
         ("导入音源目录…", "", Action::ImportInstrumentDir),
+        ("导入 VST3 插件…", "", Action::ImportVst3),
+        ("导入 VST3 插件目录…", "", Action::ImportVst3Bundle),
     ];
     let recents: Vec<PathBuf> = app.recent.iter().take(5).cloned().collect();
 
@@ -658,6 +662,8 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             Action::SaveAs => app.save_as_dialog(),
             Action::ImportInstrument => app.open_import_dialog(),
             Action::ImportInstrumentDir => app.open_import_dir_dialog(),
+            Action::ImportVst3 => app.open_import_vst3_dialog(),
+            Action::ImportVst3Bundle => app.open_import_vst3_bundle_dialog(),
             // 最近工程同样要过「未保存改动」这一关。
             Action::Recent(path) => app.request_action(PendingAction::Open(path)),
         }

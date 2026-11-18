@@ -188,6 +188,10 @@ pub fn instrument_label(instrument: &core::Instrument) -> String {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "SFZ".to_owned()),
+        core::Instrument::Vst3 { plugin_path } => plugin_path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "VST3".to_owned()),
     }
 }
 
@@ -591,6 +595,9 @@ mod tests {
                         track.name,
                         out.peak
                     );
+                }
+                core::Instrument::Vst3 { .. } => {
+                    // demo 不构造 VST3 轨；该测试只覆盖 SFZ/空轨。
                 }
                 core::Instrument::Unloaded => {
                     assert!(matches!(

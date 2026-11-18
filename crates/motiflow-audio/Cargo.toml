@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 description = "实时音频引擎：cpal 输出 + 块调度 + 多轨 sfizz 混音。"
 
+[features]
+default = ["vst3"]
+vst3 = ["dep:motiflow-vst3"]
+
 [dependencies]
-motiflow-core.workspace = true
+motiflow-core = { workspace = true, features = ["serde"] }
 motiflow-sfizz.workspace = true
+motiflow-vst3 = { workspace = true, optional = true }
 cpal = "0.18.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

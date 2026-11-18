@@ -12,7 +12,8 @@
 ## 当前状态
 
 - UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
-- 音源路线已确定：**sfizz + SFZ**，走 sfizz 原生 C API，不做 VST3 宿主。
+- 主线音源路线是 **sfizz + SFZ**，走 sfizz 原生 C API；VST3 只作为
+  `--features vst3` 的可选实验模块（`motiflow-vst3`），默认不进发布线。
 - `crates/motiflow-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
 - `crates/motiflow-audio` 已是多轨引擎：块调度、每轨 SFZ 音源、混音
   （volume/gain/pan/mute/solo）、transport、节拍器、设备选择、`render_offline()`。
@@ -20,6 +21,9 @@
 - `crates/motiflow-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
 - `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
 - portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
+  VST3 垂直切片已用 TestSynth 离线验证，Kontakt 8 也已在独立音频宿主中实机
+  加载、开窗、出声。Kontakt 音色 state 的保存/恢复仍不可靠；录音、音符/片段/
+  表情编辑已走时间线热更新，撤销/重做、轨道增删/重排和设备切换仍会重建引擎。
 - 主 UI 的播放/暂停/停止/回开头/跳结尾/循环/节拍器已接音频引擎；轨道头
   M/S 也接实时 mute/solo。UI 的 Pad 用 `assets/pads/warm_pad/` 的 SFZ，
   headless demo 用 Headroom。UI 工程直接用 `motiflow_core::project::Project`，
@@ -143,7 +147,8 @@
 - `motiflow-core` 默认零第三方；新增依赖先说明理由。
 - 音频只允许 `cpal` + `motiflow-sfizz`；UI 只允许 `eframe`/`egui` + `midir`
   （及必要的小工具）。
-- 不要为 MVP 引入 VST3 宿主、Kontakt、插件扫描器；以后作为可选模块。
+- VST3 只允许留在 `motiflow-vst3` + `--features vst3` 的可选模块里，默认构建不加载
+  插件 DLL、不启动扫描器；Kontakt 未通过前不得写成“已支持 Kontakt”。
 - `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
 - 音色库授权要记录：Headroom Piano 是 CC-BY 4.0，发布时要署名；不要把大库提交仓库。
   `assets/pads/warm_pad/` 是项目内生成音色，没有第三方采样。

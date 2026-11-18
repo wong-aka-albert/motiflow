@@ -5,6 +5,7 @@
 
 pub mod audition;
 pub mod engine;
+pub mod ipc;
 mod limiter;
 pub mod live;
 pub mod metronome;
@@ -20,3 +21,9 @@ pub use live::{
 };
 pub use record::{RecordedEvent, RecordedKind};
 pub use timeline::{Segment, TrackTimeline, Transport};
+
+/// 在进程退出前停掉 VST3 UI 线程。未启用 VST3 时是空操作。
+pub fn shutdown_vst3_host() {
+    #[cfg(feature = "vst3")]
+    motiflow_vst3::shutdown_host();
+}

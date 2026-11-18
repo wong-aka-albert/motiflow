@@ -252,6 +252,7 @@ pub fn text(
 }
 
 /// 单行、超宽省略号。用于片段名、设备名、检查器标题。
+#[allow(clippy::too_many_arguments)]
 pub fn text_elided(
     p: &Painter,
     pos: Pos2,

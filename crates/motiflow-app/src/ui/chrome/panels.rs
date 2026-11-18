@@ -11,6 +11,9 @@ use crate::ui::data;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 
+/// 浏览器行里「VST3」标签的宽度（px）：名字的可用宽度要让出这一块。
+const VST3_BADGE_W: f32 = 26.0;
+
 /// 把一个交互矩形裁到滚动列表的视口里。
 ///
 /// `painter.with_clip_rect` 只裁**绘制**；`ui.interact` 的命中矩形不看裁区。
@@ -209,8 +212,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
 
     let current = app.selected_track().map(|track| track.instrument.clone());
+    // 「正在使用」对 SFZ 和 VST3 是同一件事：当前轨的音源路径。
     let in_use = match &current {
         Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path.clone()),
+        Some(motiflow_core::project::Instrument::Vst3 { plugin_path }) => Some(plugin_path.clone()),
         _ => None,
     };
     // 列表要「画」也要「改 app」，先拷出绘制需要的最小数据。
@@ -354,7 +359,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     } else if registry_total == 0 {
         let hint = "还没有导入音源。
 点右上角「导入」，或 文件 → 导入音源…
-填一个 .sfz 文件，或装音色的目录。
+.sfz 音色选文件或目录；插件走 文件 → 导入 VST3 插件…
 
 没有音源的轨道照常显示，但不会发声。";
         wrapped(
@@ -469,7 +474,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 );
             }
             // 登记过的路径可能已经不在磁盘上（音色库挪走了）：标红但仍然留在列表里。
-            let missing = !path.is_file();
+            // `.vst3` 可能是 bundle **目录**，用 exists() 判断；is_file() 对它会永远为假。
+            let vst3 = crate::storage::is_vst3_path(path);
+            let missing = if vst3 {
+                !path.exists()
+            } else {
+                !path.is_file()
+            };
             let color = if missing {
                 REC
             } else if used {
@@ -479,6 +490,18 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             } else {
                 TEXT_DIM
             };
+            // VST3 条目挂一个「VST3」小标签：名字旁边不标的话，和 SFZ 音色在
+            // 列表里长得一模一样，用户根本分不清哪个双击是采样器、哪个是插件。
+            let badge = vst3.then(|| {
+                Rect::from_min_size(
+                    pos2(chip.left() - 6.0 - VST3_BADGE_W, r.center().y - 7.0),
+                    Vec2::new(VST3_BADGE_W, 14.0),
+                )
+            });
+            let name_width = match badge {
+                Some(badge) => (badge.left() - 4.0 - (r.left() + 19.0)).max(0.0),
+                None => name_rect.width() - 22.0,
+            };
             text_elided(
                 &p,
                 pos2(r.left() + 19.0, r.center().y),
@@ -487,8 +510,20 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 f(11.0),
                 color,
                 0.0,
-                name_rect.width() - 22.0,
+                name_width,
             );
+            if let Some(badge) = badge {
+                p.rect_filled(badge, CornerRadius::same(3), alpha(ACCENT, 0.16));
+                text(
+                    &p,
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    "VST3",
+                    f(8.0),
+                    if missing { REC } else { ACCENT },
+                    0.0,
+                );
+            }
 
             // 音源增益：属于音源本身，所以放在音源列表里，不放进轨道检查器。
             if chip_hover || chip_dragged {
@@ -722,6 +757,11 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         track.armed,
         track.instrument.is_loaded(),
     );
+    // VST3 有插件自己的界面（只有插件能画），SFZ 没有。
+    let track_is_vst3 = matches!(
+        &track.instrument,
+        motiflow_core::project::Instrument::Vst3 { .. }
+    );
 
     let title_y = body.top() + 9.0 + 8.0;
     // 色块 = 轨道颜色入口：点一下弹调色板，换色走一次可撤销编辑。
@@ -838,9 +878,10 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
 
     let mut y = sep_y + 10.0;
     // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了；
-    // 文件不在了标红（和浏览器里同一条判断）。
+    // 文件不在了标红（和浏览器里同一条判断：VST3 可能是 bundle 目录，用 exists）。
     let missing_file = match &app.selected_track().map(|track| track.instrument.clone()) {
         Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => !sfz_path.is_file(),
+        Some(motiflow_core::project::Instrument::Vst3 { plugin_path }) => !plugin_path.exists(),
         _ => false,
     };
     // 音色这一行有两个身份：拖音源进来的落点、点开换音色的入口。
@@ -925,16 +966,30 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
 
     // 点开是一份**已导入音源的列表**（当前那个打勾），不是文件浏览器。
     // 不克隆整张表：库上千条时每帧克隆一遍是白花的内存/分配。
-    let current_sfz = match app.selected_track().map(|track| track.instrument.clone()) {
+    // 当前音源两种都认：SFZ 和 VST3 共用这份列表，勾选靠路径比对。
+    let current_path = match app.selected_track().map(|track| track.instrument.clone()) {
         Some(motiflow_core::project::Instrument::Sfizz { sfz_path }) => Some(sfz_path),
+        Some(motiflow_core::project::Instrument::Vst3 { plugin_path }) => Some(plugin_path),
         _ => None,
     };
     let mut pick_path: Option<PathBuf> = None;
     let mut unload = false;
     let mut from_file = false;
+    let mut from_vst3 = false;
     let mut reveal: Option<PathBuf> = None;
+    let mut open_editor = false;
     egui::Popup::menu(&pick).show(|ui| {
         ui.set_min_width(150.0);
+        // 插件轨道把“打开界面”放在音色菜单最上面：用户点音色名本来就想调音色，
+        // 却被整张音源列表挡住；下面那行独立的“插件界面”按钮在小屏上还容易被
+        // 菜单盖住。这里放一份直接入口，不要求和列表抢位置。
+        if track_is_vst3 {
+            if ui.button("打开插件界面").clicked() {
+                open_editor = true;
+                ui.close();
+            }
+            ui.separator();
+        }
         if app.instruments.entries.is_empty() {
             ui.weak("还没有导入音源");
         }
@@ -943,11 +998,19 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             .max_height(320.0)
             .show(ui, |ui| {
                 for entry in &app.instruments.entries {
-                    let is_current = current_sfz.as_deref() == Some(entry.path.as_path());
-                    if ui
-                        .selectable_label(is_current, entry.name.as_str())
-                        .clicked()
-                    {
+                    let is_current = current_path.as_deref() == Some(entry.path.as_path());
+                    // VST3 后面挂个小标签：两种音源在列表里同名时，用户得能分清点的是哪个。
+                    // 不拼字符串——库上千条时每帧一次 format 是白花的分配。
+                    let picked = ui
+                        .horizontal(|ui| {
+                            let label = ui.selectable_label(is_current, entry.name.as_str());
+                            if entry.is_vst3() {
+                                ui.weak("VST3");
+                            }
+                            label
+                        })
+                        .inner;
+                    if picked.clicked() {
                         pick_path = Some(entry.path.clone());
                         ui.close();
                     }
@@ -958,9 +1021,13 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             from_file = true;
             ui.close();
         }
-        // 「打开目录」：在资源管理器里选中当前 `.sfz`。找采样、换音色、
+        if ui.button("导入 VST3 插件…").clicked() {
+            from_vst3 = true;
+            ui.close();
+        }
+        // 「打开目录」：在资源管理器里选中当前音源。找采样、换音色、
         // 看文件到底在哪，都比在浏览器里自己翻目录快。
-        if let Some(path) = &current_sfz
+        if let Some(path) = &current_path
             && ui.button("在资源管理器中显示").clicked()
         {
             reveal = Some(path.clone());
@@ -971,12 +1038,18 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             ui.close();
         }
     });
-    if let Some(path) = pick_path {
+    if open_editor {
+        app.open_selected_vst3_editor();
+    } else if let Some(path) = pick_path {
         app.drop_instrument(ti, &path);
     } else if from_file {
         // 取消（对话框返回 None）就什么都不做。
         if let Some(path) = crate::dialogs::pick_instrument(app.settings.instrument_dir()) {
             // 「导入」得真的进库：只装到轨道上的话，浏览器里没有、重启就丢。
+            app.import_instrument_at(ti, &path);
+        }
+    } else if from_vst3 {
+        if let Some(path) = crate::dialogs::pick_vst3_plugin(app.settings.instrument_dir()) {
             app.import_instrument_at(ti, &path);
         }
     } else if let Some(path) = reveal {
@@ -987,6 +1060,33 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         app.unload_instrument();
     }
     y += 25.0;
+
+    // VST3 轨：「打开插件界面」。插件界面只有插件自己画得出来，
+    // 这里只递一个按钮过去。SFZ 没有编辑器，所以这一行只对 VST3 出现。
+    if track_is_vst3 {
+        let open_rect = mix_row_rect(body, y);
+        #[cfg(test)]
+        crate::ui::probe::record_inspector_row("vst3_editor", open_rect);
+        let resp = ui.interact(
+            open_rect,
+            ui.scope_id().with("ins_vst3_editor"),
+            Sense::click(),
+        );
+        mix_row(&p, open_rect, "插件界面", "打开…", ACCENT, None);
+        if resp.hovered() {
+            p.rect_stroke(
+                open_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            app.open_selected_vst3_editor();
+        }
+        y += 25.0;
+    }
 
     // 音量：整行可点/可拖，双击回到 100%。
     let volume_rect = mix_row_rect(body, y);

@@ -15,7 +15,7 @@ const CAPACITY: usize = 2048;
 const MASK: usize = CAPACITY - 1;
 
 /// 录音事件的类型。与实时队列同构，但不含试听/全局清音这类非演奏事件。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecordedKind {
     NoteOn { key: u8, velocity: u8 },
     NoteOff { key: u8 },
@@ -25,7 +25,7 @@ pub enum RecordedKind {
 
 /// 一条录音事件。UI 负责把 NoteOn/NoteOff 配对成 `Note`，
 /// CC/弯音按片段内 tick 直接落进演奏事件表。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedEvent {
     pub at: Tick,
     pub kind: RecordedKind,

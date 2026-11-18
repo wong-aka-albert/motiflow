@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn only_the_three_supported_controllers_are_lanes() {
         // 未开放的控制器没有 `ExpressionTarget`，不会被 chase 猜成 0。
-        let events = vec![cc(100, 74, 90)];
+        let events = [cc(100, 74, 90)];
         for target in ExpressionTarget::ALL {
             assert!(target.value_of(&events[0].kind).is_none());
         }

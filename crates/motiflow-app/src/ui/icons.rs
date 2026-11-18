@@ -90,6 +90,7 @@ impl<'a> M<'a> {
             .circle_stroke(self.at(cx, cy), self.w(r), Stroke::new(self.w(w), c));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arc(&self, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32, w: f32, c: Color32) {
         let n = 24;
         let pts: Vec<Pos2> = (0..=n)

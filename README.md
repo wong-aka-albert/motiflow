@@ -59,6 +59,11 @@ IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pa
 状态栏会提示去导入。UI demo 默认只给 Pad 挂 warm_pad，Drums/Bass/Lead 的内容需要先装音色才会发声；
 headless 的四轨演示则全部有音源。轨道头的 `M`/`S` 已接实时引擎。
 
+VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3 都跑在
+`motiflow.exe --audio-host` 子进程里，主进程只做 UI/工程控制。Kontakt 崩溃只会终止
+音频宿主，主界面存活并自动重启；详细协议与已知限制见
+[`docs/VST3_HOST_PLAN.md`](docs/VST3_HOST_PLAN.md)。
+
 ```
 cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）

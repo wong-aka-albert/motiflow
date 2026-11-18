@@ -5,6 +5,7 @@ members = [
     "crates/motiflow-audio",
     "crates/motiflow-sfizz",
     "crates/motiflow-app",
+    "crates/motiflow-vst3",
 ]
 
 [workspace.package]
@@ -15,6 +16,7 @@ edition = "2024"
 motiflow-core = { path = "crates/motiflow-core" }
 motiflow-audio = { path = "crates/motiflow-audio" }
 motiflow-sfizz = { path = "crates/motiflow-sfizz" }
+motiflow-vst3 = { path = "crates/motiflow-vst3" }
 
 [profile.release]
 opt-level = 3

@@ -8,6 +8,10 @@ description = "编曲工作台的主程序。"
 name = "motiflow"
 path = "src/main.rs"
 
+[features]
+default = ["vst3"]
+vst3 = ["motiflow-audio/vst3"]
+
 [dependencies]
 motiflow-core = { workspace = true, features = ["serde"] }
 motiflow-audio.workspace = true

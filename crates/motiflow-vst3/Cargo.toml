@@ -1,0 +1,9 @@
+[package]
+name = "motiflow-vst3"
+version.workspace = true
+edition.workspace = true
+description = "可选 VST3 乐器宿主：Windows x64，供 Motiflow 音频引擎使用。"
+
+[dependencies]
+libloading = "0.8"
+vst3 = "0.3.0"

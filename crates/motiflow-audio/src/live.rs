@@ -33,7 +33,7 @@ const CAPACITY: usize = 1024;
 const MASK: usize = CAPACITY - 1;
 
 /// 实时事件类型。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LiveEventKind {
     NoteOn {
         key: u8,
@@ -62,7 +62,7 @@ pub enum LiveEventKind {
 /// 一条实时演奏事件。音符/CC 的 `track = None` 表示“当前监听轨”，由音频线程解析；
 /// MIDI 回调不需要知道 UI 当前选中了哪一轨。`AllSoundOff + None` 是例外：
 /// 表示所有轨道全局清音，并由 `LiveSender` 转走独立原子标志。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LiveEvent {
     pub track: Option<TrackId>,
     pub kind: LiveEventKind,
@@ -176,7 +176,7 @@ impl LiveSendOutcome {
 ///
 /// 取值用 take 语义（读走即清零）：录音开始时先清一次，就不会被非录音期间
 /// 的旧溢出污染。
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LiveDropStats {
     pub note_events: u64,
     pub control_events: u64,
@@ -542,7 +542,7 @@ impl LiveReceiver {
 
     /// 取走一次全局清音请求。音频线程应在消费普通事件后调用，避免本块
     /// 早先入队的 Note On 在清音之后重新起音。
-    pub(crate) fn take_all_sound_off(&self) -> bool {
+    pub fn take_all_sound_off(&self) -> bool {
         self.queue.all_sound_off.swap(false, Ordering::AcqRel)
     }
 

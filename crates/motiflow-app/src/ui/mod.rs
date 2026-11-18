@@ -25,10 +25,10 @@ mod widgets;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio_controller::{AudioController, AudioSync};
-use crate::audio_loader::{AudioLoader, BuildRequest};
+use crate::audio_loader::{AudioLoader, BuildRequest, InstrumentReplace};
 use crate::edit;
 use crate::refs::EditorRefs;
 use crate::session::{Session, Txn};
@@ -276,6 +276,30 @@ pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
         .collect()
 }
 
+/// 音源路径 → 工程里该挂哪种乐器。
+///
+/// `.vst3` / `.vst3plugin`（文件或 bundle 目录）走 VST3，其余照旧走 Sfizz：
+/// 登记表里没有类型字段，浏览器里双击、拖放、导入都只能从路径判断，
+/// 判断分散在多处就会出现「列表里是 VST3、拖上去变 SFZ」这种事。
+pub fn instrument_for_path(path: &Path) -> core::Instrument {
+    if storage::is_vst3_path(path) {
+        core::Instrument::Vst3 {
+            plugin_path: path.to_path_buf(),
+        }
+    } else {
+        core::Instrument::Sfizz {
+            sfz_path: path.to_path_buf(),
+        }
+    }
+}
+
+/// 音源路径的显示名：去掉扩展名的文件名（bundle 目录同理）。
+fn patch_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputRecovery {
     Original,
@@ -364,6 +388,9 @@ pub struct App {
     /// 旧引擎已经交出后，播放/停止/定位继续修改这份意图，完成时一次性应用。
     audio_resume: ResumeIntent,
     audio_closing: bool,
+    /// 连续宿主崩溃计数：避免 Kontakt 每次加载都崩时无限拉起新进程。
+    host_crash_streak: u32,
+    last_host_crash: Option<Instant>,
 
     /// 当前工程文件；`None` 表示还没保存过。
     pub project_path: Option<PathBuf>,
@@ -907,6 +934,8 @@ impl App {
             audio_in_flight: None,
             audio_resume: ResumeIntent::default(),
             audio_closing: false,
+            host_crash_streak: 0,
+            last_host_crash: None,
             project_path: None,
             menu_open: None,
             track_heads: Vec::new(),
@@ -2933,7 +2962,12 @@ impl App {
         self.editor_open = true;
         self.clear_note_selection();
         self.note_draw = None;
-        self.request_audio_rebuild();
+        // 只热更新这一轨的调度表：录音落盘不能整引擎重建，否则 Kontakt 实例
+        // 会被销毁，用户已经选好的音色退回默认。只有在轨道集合/长度已经变了
+        // 才退回完整重建。
+        if !self.sync_audio_arrangement() {
+            self.request_audio_rebuild();
+        }
         // 丢了事件就不能只说「录音完成」：用户得知道这段录音少了东西，
         // 否则他会以为听到的就是全部（撤销也找不回没进录音的事件）。
         self.status_hint = format!(
@@ -2954,6 +2988,14 @@ impl App {
         match crate::audio_controller::plan(changes) {
             AudioSync::Nothing => {}
             AudioSync::Realtime => self.sync_audio_realtime(changes),
+            AudioSync::Timeline => {
+                // 同一次提交可能同时带实时字段（例如改名 + 片段内容），先落实时
+                // 部分，再换调度表；否则 Timeline 分支会把它们静默漏掉。
+                self.sync_audio_realtime(changes);
+                if !self.sync_audio_arrangement() {
+                    self.request_audio_rebuild();
+                }
+            }
             AudioSync::Rebuild => self.request_audio_rebuild(),
         }
     }
@@ -2964,6 +3006,24 @@ impl App {
             return;
         };
         audio.apply_realtime(changes, self.session.project());
+    }
+
+    /// 只把片段/音符调度表热更新进现有引擎。返回 `false` 表示轨道集合或长度
+    /// 已经变了，必须退回整引擎重建。
+    fn sync_audio_arrangement(&mut self) -> bool {
+        if self.audio_closing {
+            return true;
+        }
+        let Some(audio) = self.audio.as_mut() else {
+            // 测试台/关闭音频时没有引擎；其它情况交给调用方排队重建。
+            return !self.audio_enabled;
+        };
+        let synced = audio.sync_arrangement(self.session.project());
+        if synced && self.audio_pending_job.is_none() && self.audio_in_flight.is_none() {
+            // 引擎已经和当前工程一致，后续状态栏不再报「音频陈旧」。
+            self.audio_stale = false;
+        }
+        synced
     }
 
     /// 开始一次手势（拖动）：只在这里拍一份工程快照，并拿到这次事务的句柄。
@@ -3035,7 +3095,11 @@ impl App {
     /// （推子撤销不能重载采样器，否则会「界面回原位、声音卡一下」）。
     fn sync_after_gesture(&mut self, kind: GestureKind) {
         match kind {
-            GestureKind::Structure => self.request_audio_rebuild(),
+            GestureKind::Structure => {
+                if !self.sync_audio_arrangement() {
+                    self.request_audio_rebuild();
+                }
+            }
             GestureKind::Realtime => self.push_realtime_params(),
             GestureKind::ProjectOnly => {}
         }
@@ -3178,6 +3242,10 @@ impl App {
             self.audio_pending_rebuild = false;
             self.audio_pending_job = None;
             return;
+        }
+        if matches!(operation, AudioOperation::ManualRestart) {
+            self.host_crash_streak = 0;
+            self.last_host_crash = None;
         }
         self.audio_next_generation += 1;
         self.audio_pending_job = Some(AudioJob {
@@ -3352,7 +3420,8 @@ impl App {
         }
     }
 
-    /// 「导入音源…」：系统对话框选 `.sfz`，登记后直接挂到选中轨。
+    /// 「导入音源…」：系统对话框选 `.sfz` 音色或 `.vst3` 插件文件，
+    /// 登记后直接挂到选中轨（挂成哪种由扩展名决定，见 [`crate::storage::is_vst3_path`]）。
     pub fn open_import_dialog(&mut self) {
         if self.file_action_blocked() {
             return;
@@ -3369,6 +3438,87 @@ impl App {
         }
         if let Some(dir) = crate::dialogs::pick_instrument_dir(self.settings.instrument_dir()) {
             self.import_instrument(&dir);
+        }
+    }
+
+    /// 「导入 VST3 插件…」：系统对话框选 `.vst3` / `.vst3plugin` 文件，登记后挂到选中轨。
+    ///
+    /// Windows 上插件就是一个文件（`Kontakt 8.vst3`），这也是最常见的用法。
+    pub fn open_import_vst3_dialog(&mut self) {
+        if self.file_action_blocked() {
+            return;
+        }
+        if let Some(path) = crate::dialogs::pick_vst3_plugin(self.settings.instrument_dir()) {
+            self.import_instrument(&path);
+        }
+    }
+
+    /// 「导入 VST3 插件目录…」：选一个 `.vst3` bundle 目录，整体登记成一条。
+    ///
+    /// macOS 的 `.vst3` 都是 bundle 目录；Windows 也有按目录分发的安装包。
+    pub fn open_import_vst3_bundle_dialog(&mut self) {
+        if self.file_action_blocked() {
+            return;
+        }
+        if let Some(dir) = crate::dialogs::pick_vst3_bundle(self.settings.instrument_dir()) {
+            if !storage::is_vst3_path(&dir) {
+                // 选了个普通目录：里面是采样库就按音色扫，不是就明确说一句，
+                // 免得用户以为「导入成功但列表里没有」。
+                self.status_hint = format!(
+                    "{} 不是 .vst3 插件目录；导入音色请用 文件 → 导入音源目录…",
+                    dir.display()
+                );
+                return;
+            }
+            self.import_instrument(&dir);
+        }
+    }
+
+    /// 打开选中轨 VST3 插件的界面窗口（插件自己的编辑器，不是我们画的）。
+    ///
+    /// 引擎在音频侧持有插件实例，所以这事只能交给它做：UI 侧只负责找到轨 ID、
+    /// 确认这一轨确实是 VST3，然后把结果说给状态栏。三种失败各有各的话：
+    /// 没选中轨 / 不是 VST3 / 引擎还没起来或插件没加载。
+    pub fn open_selected_vst3_editor(&mut self) {
+        let Some(index) = self.selected_track_index() else {
+            self.status_hint = "先选一条轨道，再打开插件界面".to_owned();
+            return;
+        };
+        let Some(track) = self.project().tracks.get(index) else {
+            return;
+        };
+        let track_id = track.id;
+        let track_name = track.name.clone();
+        if !matches!(&track.instrument, core::Instrument::Vst3 { .. }) {
+            self.status_hint = format!("{track_name} 上不是 VST3 插件，没有插件界面");
+            return;
+        }
+        self.status_hint = match self.open_vst3_editor_for_track(track_id, &track_name) {
+            Ok(()) => format!("已打开插件界面：{track_name}"),
+            Err(err) => format!("打不开「{track_name}」的插件界面：{err}"),
+        };
+    }
+
+    /// 只负责向音频侧请求打开某一轨的 VST3 编辑器；状态栏由调用方决定。
+    fn open_vst3_editor_for_track(
+        &mut self,
+        track_id: TrackId,
+        track_name: &str,
+    ) -> Result<(), String> {
+        #[cfg(feature = "vst3")]
+        {
+            let Some(audio) = self.audio.as_mut() else {
+                return Err("音频引擎还没就绪".to_owned());
+            };
+            audio
+                .engine
+                .open_vst3_editor(track_id, track_name)
+                .map_err(|err| format!("{track_name}: {err}"))
+        }
+        #[cfg(not(feature = "vst3"))]
+        {
+            let _ = (track_id, track_name);
+            Err("这个构建没有启用 VST3".to_owned())
         }
     }
 
@@ -3498,10 +3648,18 @@ impl App {
 
     fn prepare_to_close(&mut self) {
         self.audio_closing = true;
-        if let Some(audio) = &self.audio {
+        if let Some(mut audio) = self.audio.take() {
             audio.engine.pause();
             audio.engine.stop();
+            audio.engine.close_vst3_editors();
+            // 先把实例、cpal 流和插件模块在 UI 线程上顺序释放，再停 VST3 UI 线程；
+            // 反过来会让 ExitDll 后的泵线程访问已卸载的插件窗口。
+            drop(audio);
         }
+        if let Some(mut loader) = self.audio_loader.take() {
+            loader.shutdown();
+        }
+        motiflow_audio::shutdown_vst3_host();
         self.playing = false;
         self.audio_resume.playing = false;
         self.audio_pending_rebuild = false;
@@ -3625,6 +3783,14 @@ impl App {
                             core::Instrument::Sfizz { sfz_path } if !sfz_path.is_file() => Some(
                                 format!("{}: 文件缺失（{}）", track.name, sfz_path.display()),
                             ),
+                            // `.vst3` 可能是 bundle 目录：is_file() 对它永远为假。
+                            core::Instrument::Vst3 { plugin_path } if !plugin_path.exists() => {
+                                Some(format!(
+                                    "{}: 插件缺失（{}）",
+                                    track.name,
+                                    plugin_path.display()
+                                ))
+                            }
                             _ => None,
                         })
                         .collect();
@@ -3719,9 +3885,10 @@ impl App {
             audio.engine.stop();
         }
         self.panic_live_notes();
-        if let Some(old) = self.audio.take()
+        if let Some(mut old) = self.audio.take()
             && let Some(loader) = &self.audio_loader
         {
+            old.engine.close_vst3_editors();
             loader.retire(old);
         }
         self.live = None;
@@ -3733,6 +3900,13 @@ impl App {
 
     /// 把一份拥有所有权的工程快照交给唯一后台 worker。旧引擎先停止/清音，
     /// 再随请求交给 worker 销毁；UI 线程不执行 SFZ 加载、建流或等待释放。
+    fn audio_state_key(&self) -> String {
+        match self.project_path.as_ref() {
+            Some(path) => format!("saved:{}", path.display()),
+            None => format!("untitled:{}", std::process::id()),
+        }
+    }
+
     fn dispatch_audio_build(&mut self, job: AudioJob) {
         // 测试台不碰设备：只消费队列，保持既有纯内存交互测试。
         if !self.audio_enabled {
@@ -3748,20 +3922,40 @@ impl App {
             return;
         }
 
-        let old = self.audio.take();
-        if let Some(audio) = &old {
+        // 换单轨音源不销毁引擎：音频宿主只替换目标轨的实例，其它 Kontakt
+        // 和它们已经打开的窗口必须继续存在。只有完整重建才停播/关窗。
+        let replace = match &job.operation {
+            AudioOperation::Instrument { track, .. } => {
+                self.project().track(*track).map(|slot| InstrumentReplace {
+                    track: *track,
+                    instrument: slot.instrument.clone(),
+                    gain: self.instruments.gain_of_track(slot),
+                })
+            }
+            _ => None,
+        };
+        let keep_engine = replace.is_some() && self.audio.is_some();
+
+        let mut old = self.audio.take();
+        if let Some(audio) = &mut old
+            && !keep_engine
+        {
             // 必须先于 stop 捕获；stop 会立即把公开位置改到循环起点。
             self.audio_resume = ResumeIntent {
                 playing: audio.engine.is_playing(),
                 position: audio.engine.position(),
             };
             audio.engine.stop();
+            // 原生 view 属于当前 UI 线程；不能等 loader 退休引擎时才关。
+            audio.engine.close_vst3_editors();
         }
-        self.panic_live_notes();
-        self.live = None;
-        self.midi.set_sender(None);
-        self.playing = false;
-        self.playhead = data::tick_to_bars(self.project(), self.audio_resume.position);
+        if !keep_engine {
+            self.panic_live_notes();
+            self.live = None;
+            self.midi.set_sender(None);
+            self.playing = false;
+            self.playhead = data::tick_to_bars(self.project(), self.audio_resume.position);
+        }
         let plain_rebuild = matches!(&job.operation, AudioOperation::Rebuild);
         let had_error = self.audio_error.is_some();
         self.audio_error = None;
@@ -3776,7 +3970,9 @@ impl App {
             project: self.project().clone(),
             options: self.audio_options.clone(),
             gains: self.instruments.engine_gains(),
+            state_key: self.audio_state_key(),
             old,
+            replace,
         };
         let sent = self
             .audio_loader
@@ -3814,9 +4010,10 @@ impl App {
     }
 
     fn retire_audio_result(&self, result: Result<AudioController, motiflow_audio::EngineError>) {
-        if let Ok(audio) = result
+        if let Ok(mut audio) = result
             && let Some(loader) = &self.audio_loader
         {
+            audio.engine.close_vst3_editors();
             loader.retire(audio);
         }
     }
@@ -3859,13 +4056,24 @@ impl App {
 
         self.audio_in_flight = None;
         match result.result {
-            Ok(audio) => self.install_audio(job, audio),
+            Ok(audio) => {
+                self.install_audio(job, audio, result.notice, result.hot_swap);
+            }
             Err(err) => self.fail_audio_build(job, err.to_string()),
         }
     }
 
     /// 只安装最新一代成功结果。所有应用级设置仍由 SettingsController 一次下发。
-    fn install_audio(&mut self, job: AudioJob, audio: AudioController) {
+    ///
+    /// `hot_swap` 表示宿主里还是同一个引擎：播放/定位没有被拆掉，绝不能再按
+    /// 派发时的旧位置 seek，否则换音源会把正在走的播放头拽回去。
+    fn install_audio(
+        &mut self,
+        job: AudioJob,
+        audio: AudioController,
+        notice: Option<String>,
+        hot_swap: bool,
+    ) {
         let resume = self.audio_resume;
         let monitor = self.selected_track_id();
         let repaint = Arc::clone(&self.repaint);
@@ -3874,9 +4082,11 @@ impl App {
         audio.engine.set_metronome(self.metro_on);
         self.settings.apply_to(&audio.engine);
         audio.engine.set_monitor_track(monitor);
-        audio.engine.seek(resume.position);
-        if resume.playing {
-            audio.engine.play();
+        if !hot_swap {
+            audio.engine.seek(resume.position);
+            if resume.playing {
+                audio.engine.play();
+            }
         }
         self.live = Some(audio.engine.live_sender());
         self.midi.set_sender(self.live.clone());
@@ -3892,8 +4102,20 @@ impl App {
         self.push_realtime_params();
         self.audio_error = None;
         self.audio_stale = false;
-        self.playing = resume.playing;
-        self.playhead = data::tick_to_bars(self.project(), resume.position);
+        if hot_swap {
+            let (position, playing) = self
+                .audio
+                .as_ref()
+                .map_or((resume.position, resume.playing), |audio| {
+                    (audio.engine.position(), audio.engine.is_playing())
+                });
+            self.audio_resume = ResumeIntent { playing, position };
+            self.playing = playing;
+            self.playhead = data::tick_to_bars(self.project(), position);
+        } else {
+            self.playing = resume.playing;
+            self.playhead = data::tick_to_bars(self.project(), resume.position);
+        }
 
         match job.operation {
             AudioOperation::Startup {
@@ -3925,9 +4147,13 @@ impl App {
                         .find(|status| status.id == track)
                         .map(|status| status.source.clone())
                 });
+                let is_vst3 = matches!(&source, Some(SourceStatus::Vst3 { .. }));
                 self.status_hint = match source {
                     Some(SourceStatus::Sfizz { regions }) => {
                         format!("「{name}」→ {track_name}（{regions} regions）")
+                    }
+                    Some(SourceStatus::Vst3 { name, latency }) => {
+                        format!("「{name}」→ {track_name}（VST3，latency {latency}）")
                     }
                     Some(SourceStatus::Offline { error }) => {
                         format!("「{name}」加载失败：{error}")
@@ -3937,6 +4163,19 @@ impl App {
                     }
                     None => format!("「{name}」→ {track_name}"),
                 };
+                // 导入/拖入 VST3 后直接显示插件界面。Kontakt 这类音源没有自己的
+                // 轨道内 UI，用户看不到任何反馈会以为导入没成功。
+                if is_vst3 && notice.is_none() {
+                    match self.open_vst3_editor_for_track(track, &track_name) {
+                        Ok(()) => {
+                            self.status_hint = format!("「{name}」→ {track_name}，已打开插件界面");
+                        }
+                        Err(err) => {
+                            self.status_hint =
+                                format!("「{name}」→ {track_name}；插件界面打开失败：{err}");
+                        }
+                    }
+                }
             }
             AudioOperation::Output { device, .. } => {
                 self.save_settings();
@@ -3976,6 +4215,9 @@ impl App {
                     ),
                 };
             }
+        }
+        if let Some(notice) = notice {
+            self.status_hint = notice;
         }
     }
 
@@ -4108,6 +4350,7 @@ impl App {
     // ---------------------------------------------------------------- 已导入音源
 
     /// 导入音源：`.sfz` 文件直接登记，目录则把里面所有 `.sfz` 都扫出来登记。
+    /// 路径是 `.vst3` / `.vst3plugin`（文件或 bundle 目录）时只登记这一个插件。
     ///
     /// 只登记路径、不复制采样。导入成功后立刻挂到选中轨（没有选中轨就只入列表），
     /// 所以「导入 → 能听到」是一步。
@@ -4136,6 +4379,7 @@ impl App {
     ///
     /// 设置面板的「扫描」用它：那里的语义是「建库」，不是「换当前音色」。
     /// 文件菜单的 [`Self::import_instrument`] 仍然保留「导入并挂到选中轨」。
+    /// 传一个 `.vst3` bundle 目录时只登记这个插件（不往里扫 `.sfz`）。
     pub fn scan_instrument_dir(&mut self, dir: &Path) -> usize {
         let Some((_files, added)) = self.register_instruments(dir) else {
             return 0;
@@ -4165,16 +4409,24 @@ impl App {
 
     /// 把文件（或目录下所有 `.sfz`）登记进音源库并落盘。
     ///
-    /// `None` = 没有 `.sfz`，或写配置失败——两种都已在状态栏提示过。
+    /// `.vst3` / `.vst3plugin` 路径（文件或 bundle 目录）**整体**当一条插件登记：
+    /// bundle 里面的东西是插件自己的，绝不能当音色库扫（里面偶尔会有 `.sfz`）。
+    ///
+    /// `None` = 没有可登记的音源，或写配置失败——两种都已在状态栏提示过。
     /// `registry_persist` 为 false（测试台）时仍然登记到内存表，只是不写盘。
     fn register_instruments(&mut self, path: &Path) -> Option<(Vec<PathBuf>, usize)> {
-        let files = if path.is_dir() {
+        let files = if storage::is_vst3_path(path) {
+            vec![path.to_path_buf()]
+        } else if path.is_dir() {
             crate::library::sfz_files_in(path)
         } else {
             vec![path.to_path_buf()]
         };
         if files.is_empty() {
-            self.status_hint = format!("{} 里没有 .sfz", path.display());
+            self.status_hint = format!(
+                "{} 里没有 .sfz（VST3 插件请用 文件 → 导入 VST3 插件…）",
+                path.display()
+            );
             return None;
         }
 
@@ -4241,13 +4493,8 @@ impl App {
     /// 换音源要重新 `sfizz_load_file`，现在没有热替换，会停一下再回到原位置。
     /// 加载失败也保留在工程里（离线轨），不静默回滚。
     pub fn load_patch(&mut self, path: &Path) {
-        let name = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let instrument = core::Instrument::Sfizz {
-            sfz_path: path.to_path_buf(),
-        };
+        let name = patch_name(path);
+        let instrument = instrument_for_path(path);
         self.install_instrument(instrument, &name);
     }
 
@@ -4262,17 +4509,8 @@ impl App {
 
     /// 浏览器里的音源被拖到某条轨上：落到**那条轨**，不管当前选中谁。
     pub fn drop_instrument(&mut self, index: usize, path: &std::path::Path) {
-        let name = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        self.install_instrument_at(
-            index,
-            core::Instrument::Sfizz {
-                sfz_path: path.to_path_buf(),
-            },
-            &name,
-        );
+        let name = patch_name(path);
+        self.install_instrument_at(index, instrument_for_path(path), &name);
     }
 
     /// 换音源到指定行 + 重建 + 回报。双击（选中轨）和拖放（目标轨）都走这里。
@@ -4283,6 +4521,7 @@ impl App {
         let (track_id, track_name) = (track.id, track.name.clone());
         let recent = match &instrument {
             core::Instrument::Sfizz { sfz_path } => Some(sfz_path.clone()),
+            core::Instrument::Vst3 { .. } => None,
             core::Instrument::Unloaded => None,
         };
         if !self.assign_instrument(index, instrument) {
@@ -4994,7 +5233,34 @@ impl App {
     /// 回退到系统默认/第一可用输出。恢复后不自动继续播放，避免声音突然换到
     /// 另一个设备上。真正的设备重建只在 UI/控制线程做，绝不在 CPAL 错误回调里做。
     fn handle_stream_error(&mut self, failed_device: &str, error: &str) {
-        let failure = format!("输出设备「{failed_device}」的音频流中断：{error}");
+        let host_crashed = error.contains("音频宿主进程已退出");
+        let failure = if host_crashed {
+            format!("音频宿主进程异常退出（插件可能崩溃）：{error}")
+        } else {
+            format!("输出设备「{failed_device}」的音频流中断：{error}")
+        };
+        if host_crashed {
+            let now = Instant::now();
+            if self
+                .last_host_crash
+                .is_none_or(|last| now.duration_since(last) > Duration::from_secs(60))
+            {
+                self.host_crash_streak = 0;
+            }
+            self.host_crash_streak += 1;
+            self.last_host_crash = Some(now);
+            if self.host_crash_streak > 3 {
+                self.audio = None;
+                self.live = None;
+                self.midi.set_sender(None);
+                self.playing = false;
+                self.audio_pending_rebuild = false;
+                self.audio_error = Some(format!("{failure}；连续 3 次启动后崩溃，已停止自动重启"));
+                self.status_hint =
+                    "插件连续崩溃，已停止自动重启；请检查插件或在设置中手动重启音频".to_owned();
+                return;
+            }
+        }
         if let Some(audio) = &self.audio {
             audio.engine.pause();
         }

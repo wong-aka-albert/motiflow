@@ -1331,7 +1331,7 @@ mod tests {
 
         assert_eq!(
             app.audio.as_ref().map(|audio| audio.engine.device_name()),
-            Some(previous.as_str()),
+            Some(previous),
             "切设备失败后原输出必须恢复"
         );
         assert!(app.audio_error.is_none(), "恢复成功后不能留着错误状态");
@@ -1818,6 +1818,199 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == path),
             "「从文件导入…」还得把它登记进音源库，否则浏览器里看不到、重启就丢"
+        );
+    }
+
+    /// 双击浏览器里的 `.vst3`：挂成 VST3 乐器，不是 Sfizz。
+    #[test]
+    fn loading_a_vst3_path_assigns_a_vst3_instrument() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(1);
+        let path = std::path::PathBuf::from("C:/Plugins/Kontakt 8.vst3");
+
+        bench.app.load_patch(&path);
+
+        match &bench.project().tracks[1].instrument {
+            motiflow_core::project::Instrument::Vst3 { plugin_path } => {
+                assert_eq!(plugin_path, &path, "VST3 路径要原样进工程")
+            }
+            other => panic!("VST3 被当成了别的音源：{other:?}"),
+        }
+        // VST3 不进「最近使用」：那份列表是 SFZ 的。
+        assert!(
+            bench.app.settings.recent_instruments().is_empty(),
+            "VST3 不该写进最近使用"
+        );
+    }
+
+    /// 拖到轨头上松手同样按路径判断：VST3 落到哪条轨就挂到哪条轨。
+    #[test]
+    fn dropping_a_vst3_entry_assigns_a_vst3_instrument() {
+        let mut bench = Bench::new();
+        let bass = bench.project().tracks[1].id;
+        let path = std::path::PathBuf::from("C:/Plugins/Kontakt 8.vst3");
+
+        bench.app.drop_instrument(1, &path);
+
+        match &bench.project().track(bass).expect("轨还在").instrument {
+            motiflow_core::project::Instrument::Vst3 { plugin_path } => {
+                assert_eq!(plugin_path, &path)
+            }
+            other => panic!("VST3 被当成了别的音源：{other:?}"),
+        }
+    }
+
+    /// 「导入 VST3 插件…」：登记进库，并且挂到调用方指定的轨。
+    #[test]
+    fn importing_a_vst3_file_registers_and_assigns_it() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(2);
+        let drums = bench.project().tracks[0].id;
+        let path = std::path::PathBuf::from("C:/Plugins/Kontakt 8.vst3");
+
+        bench.app.import_instrument_at(0, &path);
+
+        match &bench.project().track(drums).expect("轨还在").instrument {
+            motiflow_core::project::Instrument::Vst3 { plugin_path } => {
+                assert_eq!(plugin_path, &path, "插件要装到指定的轨上")
+            }
+            other => panic!("插件没装上去：{other:?}"),
+        }
+        assert!(
+            bench
+                .app
+                .instruments
+                .entries
+                .iter()
+                .any(|entry| entry.path == path && entry.is_vst3()),
+            "导入的插件要进音源库，否则浏览器里看不到、重启就丢"
+        );
+    }
+
+    /// `.vst3` bundle 目录整体登记成一条，**不往里面扫 `.sfz`**。
+    ///
+    /// 插件的 bundle 里偶尔带着 `.sfz`（厂家的采样描述），那是插件自己的东西：
+    /// 当成音色扫出来会凭空多出一堆点了就「加载失败」的条目。
+    #[test]
+    fn importing_a_vst3_bundle_registers_one_plugin_and_skips_its_sfz() {
+        let root = std::env::temp_dir().join(format!(
+            "motiflow-vst3-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundle = root.join("Kontakt 8.vst3");
+        let inner = bundle.join("Contents/x86_64-win");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("Kontakt 8.vst3"), b"stub").unwrap();
+        std::fs::write(inner.join("Kontakt 8.sfz"), b"// not a patch").unwrap();
+
+        let mut bench = Bench::new();
+        let added = bench.app.scan_instrument_dir(&bundle);
+
+        assert_eq!(added, 1, "整个 bundle 只算一条");
+        let entries = &bench.app.instruments.entries;
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == crate::storage::absolute(&bundle) && entry.is_vst3()),
+            "登记的应该是 bundle 目录本身：{entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.path.extension().is_some_and(|ext| ext == "sfz")),
+            "bundle 里的 .sfz 不能当音色扫出来：{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 浏览器里 VST3 条目要有标：和 SFZ 同名同形时用户分不出来。
+    #[test]
+    fn the_browser_marks_vst3_entries() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![
+            crate::storage::Entry {
+                name: "Kontakt 8".to_owned(),
+                path: "C:/Plugins/Kontakt 8.vst3".into(),
+                gain_db: 0.0,
+            },
+            crate::storage::Entry {
+                name: "warm_pad".to_owned(),
+                path: "C:/sfz/warm_pad.sfz".into(),
+                gain_db: 0.0,
+            },
+        ];
+        bench.frame(Vec::new());
+
+        let texts = visible_texts(&bench.frame_capture());
+        assert!(
+            texts.iter().any(|(text, _)| text == "VST3"),
+            "VST3 条目要挂标：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text == "Kontakt 8"),
+            "插件名照常显示：{texts:?}"
+        );
+    }
+
+    /// 检查器里的「打开插件界面」：只在 VST3 轨出现，点了就走 App 的那个入口。
+    ///
+    /// 测试台没有声卡，所以这里验的是**接线**：按钮存在、能点、点完状态栏
+    /// 给出的是「没有引擎 / 没启用 VST3」这类明确原因，而不是静默无反应。
+    #[test]
+    fn the_inspector_opens_the_vst3_editor() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(1);
+        bench
+            .app
+            .load_patch(std::path::Path::new("C:/Plugins/Kontakt 8.vst3"));
+        bench.frame(Vec::new());
+
+        let row = bench.inspector_row("vst3_editor");
+        bench.press(row.center());
+        bench.release(row.center());
+
+        let hint = bench.app.status_hint.clone();
+        if cfg!(feature = "vst3") {
+            assert!(hint.contains("音频引擎"), "没有引擎要说清楚：{hint}");
+        } else {
+            assert!(hint.contains("没有启用 VST3"), "没编 VST3 要说清楚：{hint}");
+        }
+    }
+
+    /// SFZ 轨没有插件界面：同样点一下，状态栏得说明「这不是 VST3」。
+    #[test]
+    fn the_plugin_editor_says_sfz_tracks_have_no_editor() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(1);
+        bench
+            .app
+            .load_patch(std::path::Path::new("C:/sfz/warm_pad.sfz"));
+
+        bench.app.open_selected_vst3_editor();
+
+        assert!(
+            bench.app.status_hint.contains("不是 VST3"),
+            "SFZ 轨要说清楚没有插件界面：{}",
+            bench.app.status_hint
+        );
+    }
+
+    /// 没选中轨时打开插件界面：提示先选轨，而不是什么都不做。
+    #[test]
+    fn the_plugin_editor_asks_for_a_track_first() {
+        let mut bench = Bench::new();
+        bench.app.refs.selected_track = None;
+
+        bench.app.open_selected_vst3_editor();
+
+        assert!(
+            bench.app.status_hint.contains("先选一条轨道"),
+            "没选中轨要有提示：{}",
+            bench.app.status_hint
         );
     }
 

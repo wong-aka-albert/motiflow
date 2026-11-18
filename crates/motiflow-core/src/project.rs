@@ -44,6 +44,8 @@ pub enum Instrument {
     Unloaded,
     /// sfizz 采样器。工程只存路径，加载失败时由音频层把轨道标成离线。
     Sfizz { sfz_path: PathBuf },
+    /// VST3 乐器（可选 feature）。工程只存模块路径；class ID/state 后续再补。
+    Vst3 { plugin_path: PathBuf },
 }
 
 impl Instrument {
@@ -51,12 +53,13 @@ impl Instrument {
         match self {
             Self::Unloaded => "None",
             Self::Sfizz { .. } => "SFZ",
+            Self::Vst3 { .. } => "VST3",
         }
     }
 
     /// 有没有挂上音源（离线是引擎侧状态，这里只看工程数据）。
     pub fn is_loaded(&self) -> bool {
-        matches!(self, Self::Sfizz { .. })
+        matches!(self, Self::Sfizz { .. } | Self::Vst3 { .. })
     }
 }
 
@@ -477,8 +480,14 @@ impl Project {
         bytes += self.tracks.capacity() * std::mem::size_of::<Track>();
         for track in &self.tracks {
             bytes += track.name.capacity();
-            if let Instrument::Sfizz { sfz_path } = &track.instrument {
-                bytes += sfz_path.capacity();
+            match &track.instrument {
+                Instrument::Sfizz { sfz_path }
+                | Instrument::Vst3 {
+                    plugin_path: sfz_path,
+                } => {
+                    bytes += sfz_path.capacity();
+                }
+                Instrument::Unloaded => {}
             }
             bytes += track.clips.capacity() * std::mem::size_of::<Clip>();
             for clip in &track.clips {

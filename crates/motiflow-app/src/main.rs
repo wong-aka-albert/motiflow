@@ -3,7 +3,9 @@
 //! 默认开图形界面；加 `--headless` 则只跑音频链路并在控制台打印播放头，
 //! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
 
+mod audio_client;
 mod audio_controller;
+mod audio_host;
 mod audio_loader;
 mod demo;
 mod dialogs;
@@ -22,10 +24,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use motiflow_audio::{Engine, EngineOptions, OutputDeviceInfo, SourceStatus, TrackStatus};
-use motiflow_core::project::Project;
+use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::time::Tick;
 
 fn main() {
+    // 独立音频宿主：同一个可执行文件的子进程模式。必须在日志/UI 初始化前处理，
+    // stdout 只用于向主进程报告控制端口。
+    if std::env::args().any(|arg| arg == "--audio-host") {
+        audio_host::run();
+    }
     // 先装日志：wgpu/egui 的内部错误默认是静默的，出问题时只有这一条通路。
     logging::init();
     let cli = match Cli::parse() {
@@ -77,6 +84,7 @@ fn print_usage() {
   --buffer <frames>              固定缓冲帧数
   --seconds <秒>                 播放/渲染指定时长后退出
   --sfz <path>                   覆盖 demo 的 SFZ 音色路径
+  --vst3 <path>                  把 Piano 轨换成 VST3 乐器
 
 环境变量:
   MOTIFLOW_SFIZZ_DLL             sfizz.dll 路径
@@ -97,6 +105,7 @@ struct Cli {
     buffer: Option<u32>,
     seconds: Option<f32>,
     sfz: Option<PathBuf>,
+    vst3: Option<PathBuf>,
 }
 
 impl Cli {
@@ -146,6 +155,9 @@ impl Cli {
                 }
                 "--sfz" => {
                     cli.sfz = Some(PathBuf::from(next_value(&mut args, "--sfz")?));
+                }
+                "--vst3" => {
+                    cli.vst3 = Some(PathBuf::from(next_value(&mut args, "--vst3")?));
                 }
                 other => return Err(format!("未知参数 {other:?}")),
             }
@@ -226,8 +238,22 @@ fn run_gui() {
     }
 }
 
+fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
+    let Some(path) = path else {
+        return;
+    };
+    for track in &mut demo.project.tracks {
+        if track.id == TrackId(1) {
+            println!("VST3: {} → {}", path.display(), track.name);
+            track.instrument = Instrument::Vst3 { plugin_path: path };
+            break;
+        }
+    }
+}
+
 fn run_offline(cli: Cli) {
-    let d = demo::build(cli.sfz.clone());
+    let mut d = demo::build(cli.sfz.clone());
+    apply_vst3(&mut d, cli.vst3.clone());
     print_project(&d.project, &d.sfz_path);
 
     let sample_rate = cli.sample_rate.unwrap_or(48_000);
@@ -248,7 +274,8 @@ fn run_offline(cli: Cli) {
 }
 
 fn run_headless(cli: Cli) {
-    let d = demo::build(cli.sfz.clone());
+    let mut d = demo::build(cli.sfz.clone());
+    apply_vst3(&mut d, cli.vst3.clone());
     let project = &d.project;
     print_project(project, &d.sfz_path);
     let gains = storage::Registry::load().engine_gains();
@@ -346,6 +373,12 @@ fn print_track_statuses(statuses: &[TrackStatus]) {
             SourceStatus::Sfizz { regions } => {
                 println!(
                     "  [{audible}] {:<8} SFZ  regions={regions}  {}",
+                    status.name, status.instrument
+                );
+            }
+            SourceStatus::Vst3 { name, latency } => {
+                println!(
+                    "  [{audible}] {:<8} VST3 {name} latency={latency}  {}",
                     status.name, status.instrument
                 );
             }

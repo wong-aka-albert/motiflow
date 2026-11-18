@@ -12,6 +12,8 @@
 //! - 音频回调里不做分配、不加锁、不打印、不 panic。
 //! - 每个渲染段不跨循环终点；回绕时 `all_sound_off()` 并重置事件游标。
 
+#[cfg(feature = "vst3")]
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -23,7 +25,7 @@ use motiflow_core::performance::{
     AutomationPoint, AutomationShape, AutomationTarget, ExpressionTarget, TrackAutomationLane,
 };
 use motiflow_core::project::{Instrument, Project, TrackId};
-use motiflow_core::schedule::{EventKind, flatten_track};
+use motiflow_core::schedule::{EventKind, TimedEvent, flatten_track};
 use motiflow_core::time::{MeterMap, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
 
@@ -84,9 +86,11 @@ const _: () = assert!(
 pub const DEFAULT_MASTER_GAIN: f32 = 0.8;
 /// 原子量发布间隔（frame）。UI 每帧读取，不需要每个采样都写。
 const PUBLISH_EVERY: u64 = 512;
+/// 单轨换音源后，控制线程等待音频线程在块边界确认应用的上限。
+const SOURCE_SWAP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 一个可选的输出设备。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutputDeviceInfo {
     pub index: usize,
     pub name: String,
@@ -94,7 +98,7 @@ pub struct OutputDeviceInfo {
 }
 
 /// 创建引擎时的设备/流配置。默认值会选系统默认输出。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EngineOptions {
     /// `output_devices()` 返回的下标；`None` 用系统默认设备。
     pub device_index: Option<usize>,
@@ -105,10 +109,15 @@ pub struct EngineOptions {
 }
 
 /// 轨道音源在运行时的实际状态。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SourceStatus {
     Sfizz {
         regions: i32,
+    },
+    /// VST3 乐器已加载。
+    Vst3 {
+        name: String,
+        latency: u32,
     },
     /// 轨道还没挂音源。
     Unloaded,
@@ -119,7 +128,7 @@ pub enum SourceStatus {
 }
 
 /// 控制线程可读的轨道状态。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackStatus {
     pub id: TrackId,
     pub name: String,
@@ -419,6 +428,17 @@ struct Shared {
     /// 音频线程换下来的旧速度表：不能在本线程 drop（会释放 Vec），
     /// 先放这里，由 UI 线程下一次 `set_tempo_map` 时释放。
     tempo_retired: Mutex<Option<Arc<TempoMap>>>,
+    /// 控制线程加载好的替换音源；音频线程在块边界取走并换进指定轨道。
+    /// 换单轨音源不能重建整个引擎，否则其它轨的 Kontakt 实例和窗口都会被销毁。
+    pending_source: Mutex<Option<PendingSource>>,
+    /// 音频线程换下来的旧音源：插件 destroy 可能阻塞，绝不能落在回调里。
+    retired_source: Mutex<Option<Source>>,
+    /// 最近一次已换上的音源代号；控制线程用它确认替换真的落地。
+    source_applied: AtomicU64,
+    /// 控制线程预排好的单轨时间线；音频线程在块边界换上，不重载音源。
+    pending_timeline: Mutex<Option<PendingTimeline>>,
+    /// 音频线程换下来的旧时间线：里面是 `Vec`/`Arc`，不能在回调里释放。
+    retired_timeline: Mutex<Option<TrackTimeline>>,
 }
 
 impl Default for Shared {
@@ -467,6 +487,11 @@ impl Default for Shared {
             tempo_map: Mutex::new(None),
             tempo_map_gen: AtomicU64::new(0),
             tempo_retired: Mutex::new(None),
+            pending_source: Mutex::new(None),
+            retired_source: Mutex::new(None),
+            source_applied: AtomicU64::new(0),
+            pending_timeline: Mutex::new(None),
+            retired_timeline: Mutex::new(None),
         }
     }
 }
@@ -579,7 +604,7 @@ impl Shared {
 ///
 /// 增益是**音源**的属性，不存进工程（`Track` 里没有这个字段）：引擎每次建轨时按
 /// 路径查表。表由 UI 层从登记表 `instruments.json` 生成，音频层不认识 UI。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InstrumentGains {
     map: std::collections::HashMap<std::path::PathBuf, f32>,
 }
@@ -603,6 +628,7 @@ impl InstrumentGains {
     pub fn for_track(&self, track: &motiflow_core::project::Track) -> f32 {
         match &track.instrument {
             Instrument::Sfizz { sfz_path } => self.map.get(sfz_path).copied().unwrap_or(1.0),
+            Instrument::Vst3 { plugin_path } => self.map.get(plugin_path).copied().unwrap_or(1.0),
             Instrument::Unloaded => 1.0,
         }
     }
@@ -635,6 +661,11 @@ struct TrackNode {
     chase_pending: bool,
     /// 本块攒下的、带块内 offset 的 MIDI 命令（预分配）。见 [`MidiQueue`]。
     commands: MidiQueue,
+    /// 换下来的旧音源：先在这里等一个块，再交给控制线程释放。
+    /// 插件 destroy 可能阻塞，绝不能直接在音频回调里 drop。
+    retired_source: Option<Source>,
+    /// 换下来的旧时间线：里面是 `Vec`/`Arc`，同样先交给控制线程再释放。
+    retired_timeline: Option<TrackTimeline>,
     audible: bool,
     /// 自上次 publish 以来本轨的 post-fader 峰值。
     peak: f32,
@@ -803,8 +834,36 @@ impl MidiQueue {
     }
 }
 
+#[cfg(feature = "vst3")]
+type Vst3Editors = HashMap<TrackId, motiflow_vst3::Vst3Editor>;
+#[cfg(not(feature = "vst3"))]
+type Vst3Editors = ();
+
+#[cfg(feature = "vst3")]
+type BuiltEditor = motiflow_vst3::Vst3Editor;
+#[cfg(not(feature = "vst3"))]
+struct BuiltEditor;
+
+/// 控制线程准备好、等音频线程在块边界换上的单轨音源。
+struct PendingSource {
+    generation: u64,
+    track: TrackId,
+    source: Source,
+}
+
+/// 控制线程预排好的单轨时间线。换上它只改调度表，不碰音源实例。
+struct PendingTimeline {
+    track: TrackId,
+    timeline: TrackTimeline,
+}
+
+// VST3Instrument 内联约 1.5KB；Source 只在控制线程构建、在音频块边界整只移动，
+// 不为了缩小枚举再额外装箱（装箱会给换音源热路径增加一次堆分配）。
+#[allow(clippy::large_enum_variant)]
 enum Source {
     Sfizz(SfizzSynth),
+    #[cfg(feature = "vst3")]
+    Vst3(motiflow_vst3::Vst3Instrument),
     /// 轨道还没挂音源：不发声，但事件照常消费。
     Unloaded,
     Offline,
@@ -813,14 +872,47 @@ enum Source {
     Probe(Vec<SourceEvent>),
 }
 
+/// 让 VST3 实例回到创建它的 UI 线程销毁；其它音源就地释放。
+///
+/// 直接 drop `Vst3Instrument` 会在当前线程调用 component/controller 的
+/// terminate；Kontakt controller 的 Qt 定时器属于 VST3 UI 线程，跨线程析构会报
+/// “Timers cannot be stopped from another thread”。
+fn release_source(source: Source) {
+    #[cfg(feature = "vst3")]
+    if let Source::Vst3(instrument) = source {
+        motiflow_vst3::release_instrument(instrument);
+        return;
+    }
+    drop(source);
+}
+
+impl Drop for TrackNode {
+    fn drop(&mut self) {
+        if let Some(source) = self.retired_source.take() {
+            release_source(source);
+        }
+        let source = std::mem::replace(&mut self.source, Source::Unloaded);
+        release_source(source);
+    }
+}
+
 impl Source {
     fn is_stereo(&self) -> bool {
-        matches!(self, Self::Sfizz(_))
+        match self {
+            Self::Sfizz(_) => true,
+            #[cfg(feature = "vst3")]
+            Self::Vst3(_) => true,
+            Self::Unloaded | Self::Offline => false,
+            #[cfg(test)]
+            Self::Probe(_) => false,
+        }
     }
 
     fn active_voices(&self) -> u32 {
         match self {
             Self::Sfizz(synth) => synth.active_voices().max(0) as u32,
+            #[cfg(feature = "vst3")]
+            Self::Vst3(_) => 0,
             Self::Unloaded | Self::Offline => 0,
             #[cfg(test)]
             Self::Probe(_) => 0,
@@ -830,6 +922,8 @@ impl Source {
     fn all_sound_off(&mut self) {
         match self {
             Self::Sfizz(synth) => synth.all_sound_off(),
+            #[cfg(feature = "vst3")]
+            Self::Vst3(instrument) => instrument.all_sound_off(),
             Self::Unloaded | Self::Offline => {}
             #[cfg(test)]
             Self::Probe(events) => events.push(SourceEvent::AllSoundOff),
@@ -839,6 +933,8 @@ impl Source {
     fn note_on(&mut self, offset: u32, key: u8, velocity: u8) {
         match self {
             Self::Sfizz(synth) => synth.note_on(offset, key, velocity),
+            #[cfg(feature = "vst3")]
+            Self::Vst3(instrument) => instrument.note_on(offset, key, velocity),
             Self::Unloaded | Self::Offline => {}
             #[cfg(test)]
             Self::Probe(events) => events.push(SourceEvent::NoteOn {
@@ -852,6 +948,8 @@ impl Source {
     fn note_off(&mut self, offset: u32, key: u8) {
         match self {
             Self::Sfizz(synth) => synth.note_off(offset, key, 0),
+            #[cfg(feature = "vst3")]
+            Self::Vst3(instrument) => instrument.note_off(offset, key),
             Self::Unloaded | Self::Offline => {}
             #[cfg(test)]
             Self::Probe(events) => events.push(SourceEvent::NoteOff { offset, key }),
@@ -861,6 +959,10 @@ impl Source {
     fn control_change(&mut self, offset: u32, controller: u8, value: u8) {
         match self {
             Self::Sfizz(synth) => synth.cc(offset, controller, value),
+            // VST3 的 CC 必须经 IMidiMapping 转成插件参数（见 motiflow-vst3
+            // 的 ParameterChanges）；Kontakt 8 已映射 CC64/CC1/CC11。
+            #[cfg(feature = "vst3")]
+            Self::Vst3(instrument) => instrument.control_change(offset, controller, value),
             Self::Unloaded | Self::Offline => {}
             #[cfg(test)]
             Self::Probe(events) => events.push(SourceEvent::ControlChange {
@@ -874,6 +976,8 @@ impl Source {
     fn pitch_bend(&mut self, offset: u32, value: i16) {
         match self {
             Self::Sfizz(synth) => synth.pitch_bend(offset, value),
+            #[cfg(feature = "vst3")]
+            Self::Vst3(instrument) => instrument.pitch_bend(offset, value),
             Self::Unloaded | Self::Offline => {}
             #[cfg(test)]
             Self::Probe(events) => events.push(SourceEvent::PitchBend { offset, value }),
@@ -961,6 +1065,8 @@ impl TrackNode {
             automation_pan_seq: 0,
             chase_pending: false,
             commands: MidiQueue::new(),
+            retired_source: None,
+            retired_timeline: None,
             audible,
             peak: 0.0,
         };
@@ -1071,6 +1177,68 @@ impl TrackNode {
         self.chase_pending = true;
     }
 
+    /// 换掉本轨音源。旧音源先留在节点里，不能在这里 drop。
+    ///
+    /// 新音源从当前播放位置重新 chase：替换前已经发出的 CC/踏板/弯音状态
+    /// 在新实例里并不存在，不补一次就会带着错误状态继续播。
+    fn replace_source(&mut self, source: Source, at_tick: f64) -> bool {
+        if self.retired_source.is_some() {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.source, source);
+        self.retired_source = Some(old);
+        self.reset(at_tick);
+        self.panic();
+        true
+    }
+
+    /// 换掉本轨调度表，音源实例保持不动。
+    ///
+    /// 换下来的旧表先留在节点里，等控制线程释放；音频回调里不 drop。
+    /// 从当前播放位置重新定位游标并清掉旧音符，避免编辑后旧事件继续响。
+    fn replace_timeline(&mut self, timeline: TrackTimeline, at_tick: f64) -> bool {
+        if self.retired_timeline.is_some() {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.timeline, timeline);
+        self.retired_timeline = Some(old);
+        self.timeline.reset(at_tick);
+        self.panic();
+        true
+    }
+
+    /// 把旧时间线交给控制线程释放；槽位忙就留到下个块再试。
+    fn try_retire_timeline(&mut self, shared: &Shared) {
+        let Some(old) = self.retired_timeline.take() else {
+            return;
+        };
+        let Ok(mut slot) = shared.retired_timeline.try_lock() else {
+            self.retired_timeline = Some(old);
+            return;
+        };
+        if slot.is_none() {
+            *slot = Some(old);
+        } else {
+            self.retired_timeline = Some(old);
+        }
+    }
+
+    /// 把旧音源交给控制线程释放；槽位忙就留到下个块再试。
+    fn try_retire_source(&mut self, shared: &Shared) {
+        let Some(old) = self.retired_source.take() else {
+            return;
+        };
+        let Ok(mut slot) = shared.retired_source.try_lock() else {
+            self.retired_source = Some(old);
+            return;
+        };
+        if slot.is_none() {
+            *slot = Some(old);
+        } else {
+            self.retired_source = Some(old);
+        }
+    }
+
     fn active_voices(&self) -> u32 {
         self.source.active_voices()
     }
@@ -1099,6 +1267,11 @@ impl TrackNode {
             scratch_r,
             ..
         } = self;
+
+        #[cfg(feature = "vst3")]
+        if let Source::Vst3(instrument) = source {
+            instrument.begin_block(frames);
+        }
 
         // 1. 段首命令：清音安全值 → 复位 → chase，全部落在 offset 0。
         for index in 0..commands.head.len() {
@@ -1151,6 +1324,16 @@ impl TrackNode {
                     scratch_r[..frames].fill(0.0);
                 }
             }
+            #[cfg(feature = "vst3")]
+            Source::Vst3(instrument) => {
+                if instrument
+                    .process(&mut scratch_l[..frames], &mut scratch_r[..frames])
+                    .is_err()
+                {
+                    scratch_l[..frames].fill(0.0);
+                    scratch_r[..frames].fill(0.0);
+                }
+            }
             Source::Unloaded | Source::Offline => {
                 scratch_l[..frames].fill(0.0);
                 scratch_r[..frames].fill(0.0);
@@ -1172,13 +1355,17 @@ impl TrackNode {
     ///
     /// 实时演奏/试听在停止时也要响，块内间距同样不能被拍平到块首；
     /// 只是没有时间线事件参与归并——`body` 本身已经是单调的。
-    fn flush_pending(&mut self) {
+    fn flush_pending(&mut self, frames: usize) {
         if self.commands.is_empty() {
             return;
         }
         let Self {
             source, commands, ..
         } = self;
+        #[cfg(feature = "vst3")]
+        if let Source::Vst3(instrument) = source {
+            instrument.begin_block(frames);
+        }
         for index in 0..commands.head.len() {
             let command = commands.head[index];
             source.dispatch(0, command);
@@ -1196,6 +1383,17 @@ impl TrackNode {
             Source::Sfizz(synth) => {
                 if synth
                     .render(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames])
+                    .is_err()
+                {
+                    self.scratch_l[..frames].fill(0.0);
+                    self.scratch_r[..frames].fill(0.0);
+                }
+            }
+            #[cfg(feature = "vst3")]
+            Source::Vst3(instrument) => {
+                instrument.set_block_frames(frames);
+                if instrument
+                    .process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames])
                     .is_err()
                 {
                     self.scratch_l[..frames].fill(0.0);
@@ -1356,6 +1554,8 @@ struct Renderer {
 
 impl Renderer {
     fn handle_control(&mut self) {
+        self.apply_pending_sources();
+        self.apply_pending_timeline();
         if self.shared.seek_pending.swap(false, Ordering::AcqRel) {
             let target = Tick(self.shared.seek_milli.load(Ordering::Relaxed) as i64 / 1000);
             if self.shared.seek_wrap.load(Ordering::Relaxed) {
@@ -1437,6 +1637,100 @@ impl Renderer {
             self.meter_retired = Some(old);
             self.meter_gen = meter_gen;
         }
+    }
+
+    /// 在块边界换掉控制线程加载好的单轨音源。
+    ///
+    /// 这里只做指针交换和状态复位，不加载插件、不释放旧实例：加载在控制线程，
+    /// 旧实例交给控制线程 drop。其它轨道完全不动，它们的 Kontakt 实例和窗口
+    /// 会继续活着。
+    fn apply_pending_sources(&mut self) {
+        for track in &mut self.tracks {
+            track.try_retire_source(&self.shared);
+        }
+        let pending = {
+            let Ok(mut slot) = self.shared.pending_source.try_lock() else {
+                return;
+            };
+            slot.take()
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == pending.track)
+        else {
+            // 目标轨不存在：把新音源放回去（等下一次快照修正），不能在这里 drop。
+            let Ok(mut slot) = self.shared.pending_source.lock() else {
+                return;
+            };
+            if slot.is_none() {
+                *slot = Some(pending);
+            }
+            return;
+        };
+        if track.retired_source.is_some() {
+            // 上一条旧音源还没交给控制线程：新音源先放回队列，下个块再试。
+            let Ok(mut slot) = self.shared.pending_source.lock() else {
+                return;
+            };
+            if slot.is_none() {
+                *slot = Some(pending);
+            }
+            return;
+        }
+        let at = self.transport.tick_f64();
+        let generation = pending.generation;
+        let _ = track.replace_source(pending.source, at);
+        self.shared
+            .source_applied
+            .store(generation, Ordering::Release);
+    }
+
+    /// 在块边界换掉控制线程预排好的单轨时间线。
+    ///
+    /// 只换调度表，不碰音源：编辑音符/片段或录音收尾不能再拆掉 Kontakt 实例。
+    fn apply_pending_timeline(&mut self) {
+        for track in &mut self.tracks {
+            track.try_retire_timeline(&self.shared);
+        }
+        let pending = {
+            let Ok(mut slot) = self.shared.pending_timeline.try_lock() else {
+                return;
+            };
+            slot.take()
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == pending.track)
+        else {
+            // 目标轨不存在：放回队列等控制线程修正，不能在回调里 drop 旧表。
+            let Ok(mut slot) = self.shared.pending_timeline.lock() else {
+                return;
+            };
+            if slot.is_none() {
+                *slot = Some(pending);
+            }
+            return;
+        };
+        if track.retired_timeline.is_some() {
+            // 上一条旧表还没交给控制线程：新表先放回队列，下个块再试。
+            let Ok(mut slot) = self.shared.pending_timeline.lock() else {
+                return;
+            };
+            if slot.is_none() {
+                *slot = Some(pending);
+            }
+            return;
+        }
+        let at = self.transport.tick_f64();
+        let _ = track.replace_timeline(pending.timeline, at);
     }
 
     /// 把 UI 线程写入的 mute/solo/增益原子量同步到轨道节点。
@@ -1961,7 +2255,7 @@ impl Renderer {
             for track in &mut self.tracks {
                 // 停止状态没有时间线事件参与归并，但实时事件/试听/收尾仍要按
                 // 原来的块内 offset 下发（否则间距被拍平到块首）。
-                track.flush_pending();
+                track.flush_pending(frames);
                 track.render_tail(frames);
                 // 停止时也要读当前自动化：试听/尾音不能绕过 Read 增益。
                 track.set_read_gain(at);
@@ -2058,6 +2352,10 @@ pub struct Engine {
     device_name: String,
     statuses: Vec<TrackStatus>,
     length: Tick,
+    /// 控制线程持有的原生编辑器；Drop 里先于流/component 关闭。
+    vst3_editors: Vst3Editors,
+    /// 单轨热替换的递增代号，只由控制线程写。
+    next_source_generation: u64,
 }
 
 impl Engine {
@@ -2239,7 +2537,15 @@ impl Engine {
         let channels = config.channels;
 
         let (loop_start, loop_end) = project.loop_bounds();
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains, loop_start);
+        let mut vst3_editors = Vst3Editors::default();
+        let (tracks, statuses) = build_tracks_impl(
+            project,
+            sample_rate,
+            MAX_BLOCK,
+            gains,
+            loop_start,
+            Some(&mut vst3_editors),
+        );
         let (record_tx, record_rx) = crate::record::channel();
         let mut shared = Shared {
             live_control: Arc::new(LiveControlState::new(project.tracks.len())),
@@ -2383,6 +2689,8 @@ impl Engine {
             device_name,
             statuses,
             length: project.length,
+            vst3_editors,
+            next_source_generation: 1,
         })
     }
 
@@ -2473,6 +2781,282 @@ impl Engine {
         let frames = frames.clamp(1.0, u32::MAX as f64) as u32;
         self.live
             .send(LiveEvent::audition(track, key, velocity, frames));
+    }
+
+    /// 打开该轨已经加载的 VST3 实例的原生编辑器，不重新加载插件。
+    ///
+    /// 窗口标题带轨道名：同一个 Kontakt 挂在多条轨上时，原生窗口默认都叫
+    /// “Kontakt 8”，标题栏和任务栏里根本分不清哪个实例对应哪条轨。
+    pub fn open_vst3_editor(&mut self, track: TrackId, track_name: &str) -> Result<(), String> {
+        #[cfg(feature = "vst3")]
+        {
+            let plugin_name = self
+                .statuses
+                .iter()
+                .find(|status| status.id == track)
+                .and_then(|status| match &status.source {
+                    SourceStatus::Vst3 { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "VST3".to_owned());
+            let editor = self
+                .vst3_editors
+                .get_mut(&track)
+                .ok_or_else(|| "该轨没有可编辑的 VST3 实例（可能仍在加载或加载失败）".to_owned())?;
+            let fallback = editor.name().to_owned();
+            let title_track = if track_name.trim().is_empty() {
+                fallback.as_str()
+            } else {
+                track_name
+            };
+            editor
+                .open_with_title(Some(&vst3_editor_title(title_track, &plugin_name)))
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(feature = "vst3"))]
+        {
+            let _ = (track, track_name);
+            let _ = &self.vst3_editors;
+            Err("当前构建没有 VST3 支持".to_owned())
+        }
+    }
+
+    /// 只给一条轨换音源，保留引擎、其它轨的 VST3 实例和它们已经打开的窗口。
+    ///
+    /// 这是换音源的正常路径：整引擎重建会连所有 Kontakt 一起销毁，而 Kontakt
+    /// 又不提供可恢复的 state，另一条轨已经加载的音色就会丢。新音源在控制线程
+    /// 加载，音频线程只在块边界交换指针；旧实例交回控制线程释放。
+    pub fn replace_track_instrument(
+        &mut self,
+        id: TrackId,
+        name: &str,
+        instrument: &Instrument,
+        gain: f32,
+    ) -> Result<TrackStatus, String> {
+        self.collect_retired_sources();
+        {
+            let slot = self
+                .shared
+                .pending_source
+                .lock()
+                .map_err(|_| "音源替换队列锁损坏".to_owned())?;
+            if slot.is_some() {
+                return Err("上一个音源替换还没完成".to_owned());
+            }
+        }
+
+        let sfizz_library = if matches!(instrument, Instrument::Sfizz { .. }) {
+            match SfizzLibrary::load_default() {
+                Ok(library) => Some(library),
+                Err(err) => {
+                    eprintln!("[sfizz] {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg_attr(not(feature = "vst3"), allow(unused_mut))]
+        let (source, source_status, mut new_editor) = build_source(
+            instrument,
+            self.sample_rate,
+            MAX_BLOCK,
+            sfizz_library.as_ref(),
+        );
+
+        let generation = self.next_source_generation;
+        self.next_source_generation = self.next_source_generation.wrapping_add(1);
+        {
+            let mut slot = self
+                .shared
+                .pending_source
+                .lock()
+                .map_err(|_| "音源替换队列锁损坏".to_owned())?;
+            if slot.is_some() {
+                #[cfg(feature = "vst3")]
+                if let Some(editor) = new_editor.as_mut() {
+                    editor.close();
+                }
+                release_source(source);
+                return Err("上一个音源替换还没完成".to_owned());
+            }
+            *slot = Some(PendingSource {
+                generation,
+                track: id,
+                source,
+            });
+        }
+
+        let deadline = Instant::now() + SOURCE_SWAP_TIMEOUT;
+        while self.shared.source_applied.load(Ordering::Acquire) < generation {
+            if Instant::now() >= deadline {
+                // 音频线程迟迟没取走：把待换音源撤销，避免几秒后突然换掉。
+                let mut cancelled = false;
+                if let Ok(mut slot) = self.shared.pending_source.try_lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|pending| pending.generation == generation)
+                {
+                    if let Some(pending) = slot.take() {
+                        release_source(pending.source);
+                    }
+                    cancelled = true;
+                }
+                if cancelled {
+                    #[cfg(feature = "vst3")]
+                    if let Some(editor) = new_editor.as_mut() {
+                        editor.close();
+                    }
+                    return Err("音频线程没有在 3 秒内应用新的音源".to_owned());
+                }
+                // 刚好被音频线程取走但确认还没写回：再给一个短窗口。
+                let grace = Instant::now() + Duration::from_millis(200);
+                while self.shared.source_applied.load(Ordering::Acquire) < generation
+                    && Instant::now() < grace
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if self.shared.source_applied.load(Ordering::Acquire) < generation {
+                    if let Ok(mut slot) = self.shared.pending_source.try_lock()
+                        && slot
+                            .as_ref()
+                            .is_some_and(|pending| pending.generation == generation)
+                        && let Some(pending) = slot.take()
+                    {
+                        release_source(pending.source);
+                    }
+                    #[cfg(feature = "vst3")]
+                    if let Some(editor) = new_editor.as_mut() {
+                        editor.close();
+                    }
+                    return Err("音频线程没有应用新的音源".to_owned());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 新实例已经接管音频。旧编辑器必须在新实例可用之后、旧实例 drop 之前关。
+        #[cfg(feature = "vst3")]
+        {
+            if let Some(mut editor) = self.vst3_editors.remove(&id) {
+                editor.close();
+            }
+            if let Some(editor) = new_editor {
+                self.vst3_editors.insert(id, editor);
+            }
+        }
+        #[cfg(not(feature = "vst3"))]
+        let _ = new_editor;
+
+        let audible = self
+            .statuses
+            .iter()
+            .find(|status| status.id == id)
+            .is_none_or(|status| status.audible);
+        let status = TrackStatus {
+            id,
+            name: name.to_owned(),
+            instrument: instrument_label(instrument),
+            audible,
+            source: source_status,
+        };
+        if let Some(slot) = self.statuses.iter_mut().find(|slot| slot.id == id) {
+            *slot = status.clone();
+        }
+        if let Some(index) = self.statuses.iter().position(|slot| slot.id == id)
+            && let Some(slot) = self.shared.track_instrument_gain.get(index)
+        {
+            let gain = if gain.is_finite() && gain > 0.0 {
+                gain
+            } else {
+                1.0
+            };
+            slot.store(gain.to_bits(), Ordering::Release);
+        }
+        // 到这里新实例已经接管，旧实例可以安全释放了。
+        self.collect_retired_sources();
+        Ok(status)
+    }
+
+    /// 只换一条轨的时间线，不重建引擎、不碰音源。
+    ///
+    /// 录音停止、编辑音符/片段都走这里：Kontakt 不提供可恢复的音色 state，
+    /// 整引擎重建会让用户已经选好的音色退回默认。新表在控制线程排好，
+    /// 音频线程在块边界换上；旧表交给控制线程释放。
+    pub fn replace_track_timeline(
+        &mut self,
+        id: TrackId,
+        events: Vec<TimedEvent>,
+    ) -> Result<(), String> {
+        if !self.statuses.iter().any(|status| status.id == id) {
+            return Err(format!("目标轨道 {} 不在音频引擎里", id.0));
+        }
+        self.collect_retired_sources();
+        let timeline = TrackTimeline::new(events);
+        let mut slot = self
+            .shared
+            .pending_timeline
+            .lock()
+            .map_err(|_| "时间线替换队列锁损坏".to_owned())?;
+        *slot = Some(PendingTimeline {
+            track: id,
+            timeline,
+        });
+        Ok(())
+    }
+
+    /// 释放音频线程交回的旧音源/旧时间线。只能由控制线程调用；VST3 实例会
+    /// 转交 VST3 UI 线程销毁，不能在这里直接 drop。
+    pub fn collect_retired_sources(&self) {
+        if let Ok(mut slot) = self.shared.retired_source.try_lock()
+            && let Some(source) = slot.take()
+        {
+            release_source(source);
+        }
+        if let Ok(mut slot) = self.shared.retired_timeline.try_lock() {
+            let _ = slot.take();
+        }
+    }
+
+    /// 在 UI 线程关闭所有原生 view；之后才可以把引擎交给 loader 退休。
+    pub fn close_vst3_editors(&mut self) {
+        #[cfg(feature = "vst3")]
+        for (_, mut editor) in self.vst3_editors.drain() {
+            editor.close();
+        }
+    }
+
+    /// 读取某轨 VST3 的完整状态；必须在 VST3 UI 线程可用时调用。
+    pub fn save_vst3_state(&mut self, track: TrackId) -> Option<Result<Vec<u8>, String>> {
+        #[cfg(feature = "vst3")]
+        {
+            self.vst3_editors
+                .get_mut(&track)
+                .map(|editor| editor.state().map_err(|error| error.to_string()))
+        }
+        #[cfg(not(feature = "vst3"))]
+        {
+            let _ = track;
+            None
+        }
+    }
+
+    /// 把之前保存的完整状态写回某轨 VST3。
+    pub fn restore_vst3_state(&mut self, track: TrackId, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(feature = "vst3")]
+        {
+            let editor = self
+                .vst3_editors
+                .get_mut(&track)
+                .ok_or_else(|| "该轨没有可恢复状态的 VST3 实例".to_owned())?;
+            editor.set_state(bytes).map_err(|error| error.to_string())
+        }
+        #[cfg(not(feature = "vst3"))]
+        {
+            let _ = (track, bytes);
+            Err("当前构建没有 VST3 支持".to_owned())
+        }
     }
 
     fn request_stop(shared: &Shared) {
@@ -2814,6 +3398,22 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.close_vst3_editors();
+        if let Ok(mut slot) = self.shared.pending_source.lock()
+            && let Some(pending) = slot.take()
+        {
+            release_source(pending.source);
+        }
+        if let Ok(mut slot) = self.shared.retired_source.lock()
+            && let Some(source) = slot.take()
+        {
+            release_source(source);
+        }
+    }
+}
+
 fn choose_config(
     device: &cpal::Device,
     options: &EngineOptions,
@@ -2866,6 +3466,102 @@ fn build_tracks(
     gains: &InstrumentGains,
     start: Tick,
 ) -> (Vec<TrackNode>, Vec<TrackStatus>) {
+    build_tracks_impl(project, sample_rate, max_block, gains, start, None)
+}
+
+/// 构造一条轨的音源。完整建引擎和单轨热替换共用，避免两条路径对同一个
+/// 插件给出不同状态。
+fn build_source(
+    instrument: &Instrument,
+    sample_rate: u32,
+    max_block: usize,
+    sfizz_library: Option<&SfizzLibrary>,
+) -> (Source, SourceStatus, Option<BuiltEditor>) {
+    match instrument {
+        Instrument::Unloaded => (Source::Unloaded, SourceStatus::Unloaded, None),
+        Instrument::Sfizz { sfz_path } => match sfizz_library {
+            Some(library) => match library.create(sfz_path, sample_rate as f32, max_block) {
+                Ok(synth) => {
+                    let regions = synth.num_regions();
+                    (Source::Sfizz(synth), SourceStatus::Sfizz { regions }, None)
+                }
+                Err(err) => (
+                    Source::Offline,
+                    SourceStatus::Offline {
+                        error: err.to_string(),
+                    },
+                    None,
+                ),
+            },
+            None => (
+                Source::Offline,
+                SourceStatus::Offline {
+                    error: "sfizz.dll 未加载".to_owned(),
+                },
+                None,
+            ),
+        },
+        #[cfg(feature = "vst3")]
+        Instrument::Vst3 { plugin_path } => {
+            match motiflow_vst3::load_with_editor(plugin_path, sample_rate, max_block) {
+                Ok((instrument, editor)) => {
+                    let name = instrument.name().to_owned();
+                    let latency = instrument.latency_samples();
+                    (
+                        Source::Vst3(instrument),
+                        SourceStatus::Vst3 { name, latency },
+                        Some(editor),
+                    )
+                }
+                Err(error) => (
+                    Source::Offline,
+                    SourceStatus::Offline {
+                        error: error.to_string(),
+                    },
+                    None,
+                ),
+            }
+        }
+        #[cfg(not(feature = "vst3"))]
+        Instrument::Vst3 { .. } => (
+            Source::Offline,
+            SourceStatus::Offline {
+                error: "构建未启用 motiflow-audio/vst3".to_owned(),
+            },
+            None,
+        ),
+    }
+}
+
+fn vst3_editor_title(track_name: &str, plugin_name: &str) -> String {
+    format!("{track_name} — {plugin_name} — Motiflow")
+}
+
+fn instrument_label(instrument: &Instrument) -> String {
+    match instrument {
+        Instrument::Unloaded => "None".to_owned(),
+        Instrument::Sfizz { sfz_path } => sfz_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| sfz_path.display().to_string()),
+        Instrument::Vst3 { plugin_path } => plugin_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| plugin_path.display().to_string()),
+    }
+}
+
+fn build_tracks_impl(
+    project: &Project,
+    sample_rate: u32,
+    max_block: usize,
+    gains: &InstrumentGains,
+    start: Tick,
+    mut editors: Option<&mut Vst3Editors>,
+) -> (Vec<TrackNode>, Vec<TrackStatus>) {
+    #[cfg(not(feature = "vst3"))]
+    let _ = &mut editors;
+
     let sfizz_library = if project
         .tracks
         .iter()
@@ -2890,41 +3586,23 @@ fn build_tracks(
     for track in &project.tracks {
         let audible = track.is_audible(any_solo);
         let timeline = TrackTimeline::new(flatten_track(track, project.length));
-        let (source, status) = match &track.instrument {
-            Instrument::Unloaded => (Source::Unloaded, SourceStatus::Unloaded),
-            Instrument::Sfizz { sfz_path } => match &sfizz_library {
-                Some(library) => match library.create(sfz_path, sample_rate as f32, max_block) {
-                    Ok(synth) => {
-                        let regions = synth.num_regions();
-                        (Source::Sfizz(synth), SourceStatus::Sfizz { regions })
-                    }
-                    Err(err) => (
-                        Source::Offline,
-                        SourceStatus::Offline {
-                            error: err.to_string(),
-                        },
-                    ),
-                },
-                None => (
-                    Source::Offline,
-                    SourceStatus::Offline {
-                        error: "sfizz.dll 未加载".to_owned(),
-                    },
-                ),
-            },
-        };
+        let (source, status, editor) = build_source(
+            &track.instrument,
+            sample_rate,
+            max_block,
+            sfizz_library.as_ref(),
+        );
+        #[cfg(feature = "vst3")]
+        if let (Some(editors), Some(editor)) = (editors.as_deref_mut(), editor) {
+            editors.insert(track.id, editor);
+        }
+        #[cfg(not(feature = "vst3"))]
+        let _ = editor;
 
-        let instrument = match &track.instrument {
-            Instrument::Unloaded => "None".to_owned(),
-            Instrument::Sfizz { sfz_path } => sfz_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| sfz_path.display().to_string()),
-        };
         statuses.push(TrackStatus {
             id: track.id,
             name: track.name.clone(),
-            instrument,
+            instrument: instrument_label(&track.instrument),
             audible,
             source: status,
         });
@@ -3486,6 +4164,104 @@ mod tests {
             was_playing: false,
         };
         (shared, renderer)
+    }
+
+    #[test]
+    fn vst3_editor_title_starts_with_the_track_name() {
+        assert_eq!(
+            vst3_editor_title("Pad", "Kontakt 8"),
+            "Pad — Kontakt 8 — Motiflow"
+        );
+    }
+
+    #[test]
+    fn a_pending_source_swap_only_touches_its_own_track() {
+        let mut project = silent_project();
+        project.tracks.push(motiflow_core::project::Track::new(
+            TrackId(2),
+            "Bass",
+            Instrument::Unloaded,
+        ));
+        let (shared, mut renderer) = click_renderer(&project);
+        renderer.tracks[0].source = Source::Probe(Vec::new());
+        renderer.tracks[1].source = Source::Probe(Vec::new());
+
+        *shared.pending_source.lock().unwrap() = Some(PendingSource {
+            generation: 7,
+            track: TrackId(1),
+            source: Source::Unloaded,
+        });
+        renderer.apply_pending_sources();
+
+        assert_eq!(shared.source_applied.load(Ordering::Acquire), 7);
+        assert!(matches!(renderer.tracks[0].source, Source::Unloaded));
+        assert!(matches!(renderer.tracks[1].source, Source::Probe(_)));
+        assert!(renderer.tracks[0].retired_source.is_some());
+        assert!(renderer.tracks[1].retired_source.is_none());
+
+        renderer.tracks[0].try_retire_source(&shared);
+        assert!(renderer.tracks[0].retired_source.is_none());
+        assert!(shared.retired_source.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pending_timeline_swap_only_touches_its_own_track() {
+        use motiflow_core::schedule::{EventKind, TimedEvent};
+
+        let mut project = silent_project();
+        project.tracks.push(motiflow_core::project::Track::new(
+            TrackId(2),
+            "Bass",
+            Instrument::Unloaded,
+        ));
+        let (shared, mut renderer) = click_renderer(&project);
+        renderer.tracks[0].source = Source::Probe(Vec::new());
+        renderer.tracks[1].source = Source::Probe(Vec::new());
+
+        let timeline = TrackTimeline::new(vec![
+            TimedEvent {
+                at: Tick::ZERO,
+                kind: EventKind::NoteOn {
+                    key: 60,
+                    velocity: 100,
+                },
+            },
+            TimedEvent {
+                at: Tick(10),
+                kind: EventKind::NoteOff { key: 60 },
+            },
+        ]);
+        *shared.pending_timeline.lock().unwrap() = Some(PendingTimeline {
+            track: TrackId(1),
+            timeline,
+        });
+        renderer.apply_pending_timeline();
+
+        assert!(renderer.tracks[0].retired_timeline.is_some());
+        assert!(renderer.tracks[1].retired_timeline.is_none());
+        renderer.tracks[0].try_retire_timeline(&shared);
+        assert!(shared.retired_timeline.lock().unwrap().is_some());
+
+        renderer.render_chunk(MAX_BLOCK);
+        let events = renderer.tracks[0].source.take_events();
+        assert!(events.contains(&SourceEvent::NoteOn {
+            offset: 0,
+            key: 60,
+            velocity: 100
+        }));
+        // 120 BPM / 48 kHz：10 tick = 250 frame。
+        assert!(events.contains(&SourceEvent::NoteOff {
+            offset: 250,
+            key: 60
+        }));
+        let second = renderer.tracks[1].source.take_events();
+        assert!(
+            !second.iter().any(|event| matches!(
+                event,
+                SourceEvent::NoteOn { .. } | SourceEvent::NoteOff { .. }
+            )),
+            "时间线替换不能把目标轨的音符发到别的轨：{second:?}"
+        );
     }
 
     fn chunk_peak(renderer: &Renderer) -> f32 {
@@ -4306,6 +5082,7 @@ mod tests {
                 return;
             }
             SourceStatus::Unloaded => panic!("SFZ 轨被错误地建成未加载音源"),
+            SourceStatus::Vst3 { .. } => panic!("SFZ 轨被错误地建成 VST3 音源"),
         }
 
         let shared = Arc::new(Shared::default());

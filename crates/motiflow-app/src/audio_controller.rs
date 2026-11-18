@@ -7,25 +7,29 @@
 //!
 //! | 事实 | 动作 |
 //! |---|---|
-//! | 整份工程换了 / 音符 / 片段 / 轨道增删 / 工程长度 | 重建 |
+//! | 音符 / 片段 / 表情 | 只热更新调度表，不重载音源 |
+//! | 整份工程换了 / 轨道增删 / 工程长度 | 重建 |
 //! | 速度 / 拍号 / 循环区间 / 轨道改名 / 混音自动化 | 实时字段，不重建 |
 //! | 调性 | 音频侧不关心 |
 //!
 //! 重建由调用方攒到帧末再执行一次：同一帧里连做几次结构编辑只重建一次。
 
 use motiflow_audio::{Engine, EngineError, EngineOptions, InstrumentGains};
-use motiflow_core::project::Project;
+use motiflow_core::project::{Instrument, Project, TrackId};
+use motiflow_core::schedule::flatten_track;
 use motiflow_core::time::Tick;
 
+use crate::audio_client::RemoteEngine;
 use crate::edit::{ChangeSet, TrackChange};
 
 /// 引擎 + **它实际加载了什么**。
 ///
 /// 快照只读：UI 改了它等于对引擎撒谎（下一帧就分不清「工程里有、引擎里没有」）。
-/// 换引擎只走 [`AudioController::open`]，改快照只走 [`AudioController::apply_realtime`]。
+/// 换引擎只走 [`AudioController::open`]；改快照只走 [`AudioController::apply_realtime`]
+/// 或 [`AudioController::sync_arrangement`]。
 pub struct AudioController {
-    /// 引擎命令入口（播放、定位、下发混音）。
-    pub engine: Engine,
+    /// 远程音频宿主命令入口（播放、定位、下发混音）。
+    pub engine: RemoteEngine,
     snapshot: Project,
 }
 
@@ -38,9 +42,10 @@ impl AudioController {
         project: &Project,
         options: &EngineOptions,
         gains: &InstrumentGains,
+        state_key: &str,
     ) -> Result<Self, EngineError> {
         Ok(Self {
-            engine: open_engine(project, options, gains)?,
+            engine: RemoteEngine::open(project, options, gains, state_key)?,
             snapshot: project.clone(),
         })
     }
@@ -48,6 +53,56 @@ impl AudioController {
     /// 引擎里现在装着的工程。只读。
     pub fn snapshot(&self) -> &Project {
         &self.snapshot
+    }
+
+    /// 只换一条轨的音源：引擎里的其它实例和编辑器保持不动，快照只改这一轨。
+    pub fn replace_instrument(
+        &mut self,
+        track: TrackId,
+        instrument: Instrument,
+        gain: f32,
+    ) -> Result<(), String> {
+        self.engine
+            .replace_instrument(track, instrument.clone(), gain)?;
+        if let Some(slot) = self.snapshot.track_mut(track) {
+            slot.instrument = instrument;
+        }
+        Ok(())
+    }
+
+    /// 只把片段内容热更新进引擎，音源实例保持不动。
+    ///
+    /// 轨道集合、顺序、音源或工程长度变了就返回 `false`，调用方必须走整引擎重建。
+    /// 返回 `true` 时引擎里所有轨的调度表都与当前工程一致；没有变化的轨不发送。
+    pub fn sync_arrangement(&mut self, project: &Project) -> bool {
+        if self.snapshot.length != project.length
+            || self.snapshot.tracks.len() != project.tracks.len()
+            || self
+                .snapshot
+                .tracks
+                .iter()
+                .zip(&project.tracks)
+                .any(|(current, next)| {
+                    current.id != next.id || current.instrument != next.instrument
+                })
+        {
+            return false;
+        }
+
+        for track in &project.tracks {
+            let Some(current) = self.snapshot.track(track.id) else {
+                return false;
+            };
+            if current.clips == track.clips {
+                continue;
+            }
+            self.engine
+                .set_track_timeline(track.id, flatten_track(track, project.length));
+            if let Some(current) = self.snapshot.track_mut(track.id) {
+                current.clips = track.clips.clone();
+            }
+        }
+        true
     }
 
     /// 改循环区间：快照和引擎一起动，别让两边分叉。
@@ -174,6 +229,8 @@ pub enum AudioSync {
     Nothing,
     /// 只更新实时字段（速度/拍号/循环/名字），不重载音源。
     Realtime,
+    /// 只热更新片段/音符调度表，不重载音源。
+    Timeline,
     /// 整份工程重新装进引擎。
     Rebuild,
 }
@@ -183,12 +240,7 @@ pub fn plan(changes: &ChangeSet) -> AudioSync {
     if changes.is_empty() {
         return AudioSync::Nothing;
     }
-    if changes.project_replaced
-        || !changes.notes.is_empty()
-        || !changes.performance.is_empty()
-        || !changes.clips.is_empty()
-        || changes.project_length
-    {
+    if changes.project_replaced || changes.project_length {
         return AudioSync::Rebuild;
     }
     // 轨道的增删要重排调度表；改名只影响快照里的字符串。
@@ -203,6 +255,10 @@ pub fn plan(changes: &ChangeSet) -> AudioSync {
         )
     }) {
         return AudioSync::Rebuild;
+    }
+    // 音符/片段/表情只改调度表：热更新，不销毁 Kontakt 实例。
+    if !changes.notes.is_empty() || !changes.performance.is_empty() || !changes.clips.is_empty() {
+        return AudioSync::Timeline;
     }
     // 只改了颜色：显示/存盘的事，别让音频线程白跑一趟。
     if !changes.tracks.is_empty()
@@ -257,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn note_edits_rebuild() {
+    fn note_edits_update_the_timeline_without_reloading_instruments() {
         let changes = ChangeSet {
             notes: vec![NoteChange {
                 clip: ClipId(10),
@@ -265,17 +321,17 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(plan(&changes), AudioSync::Rebuild);
+        assert_eq!(plan(&changes), AudioSync::Timeline);
     }
 
     #[test]
-    fn performance_edits_rebuild() {
+    fn performance_edits_update_the_timeline_without_reloading_instruments() {
         let changes = ChangeSet::performance_changed(ClipId(10));
-        assert_eq!(plan(&changes), AudioSync::Rebuild);
+        assert_eq!(plan(&changes), AudioSync::Timeline);
     }
 
     #[test]
-    fn clip_add_and_remove_rebuild() {
+    fn clip_add_and_remove_update_the_timeline_without_reloading_instruments() {
         for change in [
             ClipChange::Added { at: clip() },
             ClipChange::Removed { from: clip() },
@@ -284,7 +340,7 @@ mod tests {
                 clips: vec![change],
                 ..Default::default()
             };
-            assert_eq!(plan(&changes), AudioSync::Rebuild, "{change:?}");
+            assert_eq!(plan(&changes), AudioSync::Timeline, "{change:?}");
         }
     }
 

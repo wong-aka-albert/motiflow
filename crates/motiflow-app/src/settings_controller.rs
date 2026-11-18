@@ -8,6 +8,7 @@
 
 use motiflow_audio::Engine;
 
+use crate::audio_client::RemoteEngine;
 use crate::storage;
 
 /// 引擎上「应用级设置」能碰的那几个入口。
@@ -31,6 +32,20 @@ impl EngineSettings for Engine {
 
     fn set_metronome_gain(&self, gain: f32) {
         Engine::set_metronome_gain(self, gain);
+    }
+}
+
+impl EngineSettings for RemoteEngine {
+    fn set_master_gain(&self, gain: f32) {
+        RemoteEngine::set_master_gain(self, gain);
+    }
+
+    fn set_limiter(&self, on: bool) {
+        RemoteEngine::set_limiter(self, on);
+    }
+
+    fn set_metronome_gain(&self, gain: f32) {
+        RemoteEngine::set_metronome_gain(self, gain);
     }
 }
 
