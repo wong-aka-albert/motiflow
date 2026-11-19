@@ -12,7 +12,7 @@ use motiflow_core::project::Project;
 pub const FORMAT: &str = "motiflow-project";
 /// 改名前的工程格式。只读兼容：打开旧工程照常工作，保存时写新格式。
 pub const LEGACY_FORMAT: &str = "arranger-project";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const EXTENSION: &str = "motiflow";
 /// 改名前的扩展名。打开旧工程时认它；保存时迁移为 [`EXTENSION`]，不原地覆盖旧文件。
 pub const LEGACY_EXTENSION: &str = "arranger";
@@ -681,7 +681,7 @@ impl Settings {
 mod tests {
     use super::*;
     use motiflow_core::project as core;
-    use motiflow_core::time::{PPQ, Tick, TimeSignature};
+    use motiflow_core::time::{Curve, PPQ, Tick, TimeSignature};
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -748,6 +748,54 @@ mod tests {
         assert_eq!(loaded, project);
         assert_eq!(loaded.meter.points().count(), 2);
         assert_eq!(loaded.meter.ts_at(at), TimeSignature::new(6, 8));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 渐变速度点要原样存回来：形状、以及依赖它的前缀秒数都不能丢。
+    #[test]
+    fn save_and_load_roundtrip_keeps_tempo_ramp() {
+        let path = temp_path("tempo-ramp");
+        let mut project = sample_project();
+        // 100 BPM 下一小节 2.4 秒；从 100 渐慢到 60 跨这一小节。
+        project.tempo.insert(Tick(4 * PPQ), 60.0);
+        assert!(project.tempo.set_curve(Tick::ZERO, Curve::Ramp));
+        let ramp_sec = project.tempo.tick_to_sec(Tick(4 * PPQ));
+        assert!(ramp_sec > 2.4, "渐慢必须比匀速晚到：{ramp_sec}");
+
+        save(&project, &path).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded, project);
+        assert_eq!(loaded.tempo.curve_at(Tick::ZERO), Some(Curve::Ramp));
+        assert!((loaded.tempo.tick_to_sec(Tick(4 * PPQ)) - ramp_sec).abs() < 1e-9);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// `curve` 字段出现之前写出的工程：读进来必须是阶梯，
+    /// 时长和旧算法（拍数 × 60/bpm）完全一致。
+    #[test]
+    fn legacy_project_without_curve_field_loads_as_step() {
+        let path = temp_path("no-curve");
+        let mut project = sample_project();
+        project.tempo.insert(Tick(4 * PPQ), 60.0);
+        save(&project, &path).unwrap();
+
+        // 把字段抹掉、版本退回 2，装成是一个 tempo 带 curve 之前的文件。
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["version"] = serde_json::json!(2);
+        let segs = value["project"]["tempo"]["segs"]
+            .as_array_mut()
+            .expect("速度点数组");
+        for seg in segs {
+            seg.as_object_mut().expect("段是对象").remove("curve");
+        }
+        fs::write(&path, value.to_string()).unwrap();
+
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tempo.curve_at(Tick::ZERO), Some(Curve::Step));
+        // 100 BPM 走一小节 = 2.4 秒，和积分结果一致（阶梯段斜率是 0）。
+        assert!((loaded.tempo.tick_to_sec(Tick(4 * PPQ)) - 2.4).abs() < 1e-9);
         let _ = fs::remove_file(&path);
     }
 

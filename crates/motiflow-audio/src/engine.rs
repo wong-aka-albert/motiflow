@@ -363,6 +363,11 @@ struct Shared {
     track_peak: Vec<AtomicU32>,
     /// 所有轨道活跃声部数之和。
     voices: AtomicU32,
+    /// 实时层认为还按着的键数（`HeldKeys` 的条目数）。
+    ///
+    /// 和 `voices` 一起看才能给挂音定性：`held > 0` 说明 Note Off 没到音频线程，
+    /// `held == 0` 而 `voices > 0` 说明 Note Off 到了、音源自己没停。
+    held_notes: AtomicU32,
     /// 节拍器开关。
     metronome: AtomicBool,
     /// 节拍器音量（f32 的位模式）。和增益一样，UI 每帧写、音频线程每块读。
@@ -456,6 +461,7 @@ impl Default for Shared {
             master_peak_r: AtomicU32::new(0),
             track_peak: Vec::new(),
             voices: AtomicU32::new(0),
+            held_notes: AtomicU32::new(0),
             metronome: AtomicBool::new(false),
             metro_gain: AtomicU32::new(0.5f32.to_bits()),
             loop_enabled: AtomicBool::new(false),
@@ -2334,6 +2340,9 @@ impl Renderer {
         }
         let voices: u32 = self.tracks.iter().map(TrackNode::active_voices).sum();
         self.shared.voices.store(voices, Ordering::Relaxed);
+        self.shared
+            .held_notes
+            .store(self.held.count() as u32, Ordering::Relaxed);
         self.frames_since_publish = 0;
         self.level_acc = 0.0;
         self.peak_l = 0.0;
@@ -3311,6 +3320,11 @@ impl Engine {
 
     pub fn active_voices(&self) -> u32 {
         self.shared.voices.load(Ordering::Relaxed)
+    }
+
+    /// 音频线程认为还按着几个键（判定挂音用，见 `Shared::held_notes`）。
+    pub fn held_keys(&self) -> u32 {
+        self.shared.held_notes.load(Ordering::Relaxed)
     }
 
     /// UI/MIDI 线程用来发实时 Note On/Off 的生产者句柄。

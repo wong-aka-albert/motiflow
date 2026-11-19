@@ -130,8 +130,14 @@
   应用级设置走 `SettingsController`。这三条由
   `crates/motiflow-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
   不要在绘制函数里直接改工程，也不要在手势里做一次性编辑（会被 debug 断言挡住）。
+  **写入口目前有三个**：`Session::apply`（一次性）、`write_project`（手势里每帧）、
+  `write_tempo_point`（速度点拖动专用，内部也走 `write_project` + `edit::project`）。
+  再加第四个之前先想清楚，并同步 `architecture.rs` 的 grep 断言。
 - **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销。
   不要每帧压栈，也不要每帧克隆整份 `Project`（`Project` 里全是嵌套 `Vec`/`String`）。
+  速度点拖动就是按这条做的：`TempoMap::set_point(index, tick, bpm)` 就地改一段，
+  不整表替换。收尾前先判 `in_gesture()`——句柄被 `cancel_gesture` / 换工程丢掉之后
+  不能再写，也不能再把状态栏刷成「松手落地」。
 - **跨帧状态用稳定 ID**（`TrackId`/`ClipId`），不要存 `Vec` 下标；下标只在当帧命中测试与绘制里用。
 - **同一条规则只写一份**：越界夹取、整组位移收紧、重叠判定这类约束放 `edit/*` 纯函数，
   UI 只传意图。画音符/录音落 clip 已经走 `edit::notes::insert_notes`、

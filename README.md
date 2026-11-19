@@ -69,7 +69,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 447 个测试（443 通过 / 4 ignored：core 64 / audio 64 / app 311 / architecture 7 / sfizz 1）
+cargo test --workspace                             # 570 个测试（566 通过 / 4 ignored：core 104 / audio 89 / app 363 / architecture 8 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有

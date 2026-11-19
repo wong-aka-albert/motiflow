@@ -27,6 +27,8 @@ pub struct Status {
     pub master_peaks: (f32, f32),
     pub track_peaks: Vec<f32>,
     pub active_voices: u32,
+    /// 音频线程认为还按着的键数（挂音判定用，见 `Engine::held_keys`）。
+    pub held_keys: u32,
     pub limiter_gain_reduction_db: f32,
     pub recorded_dropped: usize,
     pub live_dropped: LiveDropStats,

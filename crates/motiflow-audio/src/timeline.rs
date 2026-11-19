@@ -130,12 +130,21 @@ impl Transport {
     ///
     /// 实时演奏事件的块内偏移必须按这个上限夹取：一个块里如果撞上循环终点，
     /// 第一段会比整块短，偏移超过段长就落到了不存在的采样上。
+    /// 到 `end_tick` 还有多少帧。
+    ///
+    /// 走**积分**（`tick_to_sec`）而不是「tick 数 ÷ 瞬时 tick/样本」：
+    /// 渐变速度段里瞬时值乘长度会把 `rit.` 的时长算短，循环终点会提前到。
+    fn frames_to_tick(&self, end_tick: f64) -> f64 {
+        let sec =
+            (self.tempo.tick_to_sec_f(end_tick) - self.tempo.tick_to_sec_f(self.tick)).max(0.0);
+        sec * self.sample_rate as f64
+    }
+
     pub fn peek_segment_frames(&self, max_frames: u32) -> u32 {
         if max_frames == 0 {
             return 0;
         }
-        let to_end = (self.end_tick() - self.tick).max(0.0) / self.ticks_per_sample;
-        let frames_to_end = (to_end.ceil() as u32).max(1);
+        let frames_to_end = (self.frames_to_tick(self.end_tick()).ceil() as u32).max(1);
         max_frames.min(frames_to_end)
     }
 
@@ -231,10 +240,11 @@ impl Transport {
         let start = self.tick;
         self.refresh_tempo();
         let end_tick = self.end_tick();
-        let to_end = (end_tick - start).max(0.0) / self.ticks_per_sample;
-        let frames_to_end = (to_end.ceil() as u32).max(1);
+        let frames_to_end = (self.frames_to_tick(end_tick).ceil() as u32).max(1);
         let frames = max_frames.min(frames_to_end);
-        let end = start + frames as f64 * self.ticks_per_sample;
+        // 推进也走积分：块内如果有速度点，瞬时速率在块内是变的。
+        let sec_end = self.tempo.tick_to_sec_f(start) + frames as f64 / self.sample_rate as f64;
+        let end = self.tempo.sec_to_tick_f(sec_end);
         let reaches_end = end >= end_tick - 1e-9;
 
         self.tick = end;

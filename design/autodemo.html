@@ -132,6 +132,31 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
   text-align:center;font:600 9.5px/1 -apple-system,"Segoe UI",sans-serif;color:var(--accent);
   border-radius:3px}
 
+/* 速度轨道（tempo ramp 演示专用）。
+   平时 display:none —— 46 步的现场对齐是逐步比对过的，加一行会挪动所有
+   轨道的纵向位置；只在演示那一步打开，别的步一个像素都不动。 */
+.tempo-row{display:none;height:58px}
+body.tempo-demo .tempo-row{display:flex}
+.tempo-row .row-head{color:var(--purple);font-weight:600;font-size:10.5px}
+.tempo-lane{width:calc(var(--bar-w)*8);flex:none;position:relative;
+  background-color:var(--bg-1);
+  background-image:repeating-linear-gradient(to right,var(--border-hi) 0 1px,transparent 1px var(--bar-w))}
+.tempo-lane svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+/* 只有 path 进 SVG：横轴靠 viewBox 拉伸，纵轴 58 = 轨道像素高，1:1，
+   所以圆点和文字必须留在 HTML 里，否则会被压扁。 */
+.tempo-lane .curve{fill:none;stroke:var(--purple);stroke-width:1.8;vector-effect:non-scaling-stroke}
+.tempo-lane .area{fill:rgba(169,140,240,.10);stroke:none}
+.tempo-lane .jump{fill:none;stroke:var(--text-faint);stroke-width:1.2;
+  stroke-dasharray:3 3;vector-effect:non-scaling-stroke}
+.tempo-pt{position:absolute;width:9px;height:9px;border-radius:2px;background:var(--accent);
+  border:1px solid #101012;transform:translate(-50%,-50%)}
+.tempo-lb{position:absolute;transform:translate(-50%,-100%);
+  font-size:9.5px;font-weight:600;color:var(--accent);
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+.tempo-kind{position:absolute;transform:translate(-50%,0);
+  font-size:8.5px;color:var(--text-faint);white-space:nowrap}
+.tempo-kind.ramp{color:var(--purple)}
+
 .chord-row{height:38px}
 .chord-row .row-head{color:var(--cyan);font-weight:600;font-size:10.5px}
 .chord-lane{width:calc(var(--bar-w)*8);flex:none;position:relative;background:rgba(79,195,217,.04)}
@@ -710,6 +735,12 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;heigh
       <div class="ruler-row">
         <div class="ruler-corner">小节</div>
         <div class="ruler" id="ruler"></div>
+      </div>
+
+      <!-- 速度轨道：只在这一步出现，行头和标尺一样宽，横向对齐 -->
+      <div class="row tempo-row" id="tempo-row">
+        <div class="row-head"><span class="tag" style="color:var(--purple);background:rgba(169,140,240,.12)">速度</span>BPM 曲线</div>
+        <div class="tempo-lane" id="tempo-lane"></div>
       </div>
 
       <div class="row section-row">
@@ -3171,6 +3202,93 @@ function renderInspector(){
 function renderAll(){
   renderFields(); renderSections(); renderChords(); renderTracks(); renderBrowser(); renderInspector();
   renderSnapLoop(); updatePlayheadUI();
+  /* 速度轨道的显隐只取决于 cur —— 所以「演过来」和「跳过来」长得一样，
+     隔离自检比的就是这个。 */
+  document.body.classList.toggle('tempo-demo', cur === TEMPO_STEP);
+  if(cur === TEMPO_STEP) buildTempoLane();
+}
+
+/* ============================================================
+   速度轨道（tempo ramp 演示）
+   ------------------------------------------------------------
+   速度不再只有「台阶」一种形状：两个速度点之间的段可以是
+     · step —— 保持前一个值，到下一点次突跳
+     · ramp —— 在两个点之间平滑过渡（rit. / accel.）
+   原型里的 S.bpm 是标量，所以这份数据独立存在，不碰 S：
+   46 步的 verifySteps 数据比对照旧全绿。
+
+   横轴仍然是拍（tick）而不是秒 —— 所以 ramp 不会把小节线拉变形，
+   只让播放头在这一段里走得有快有慢。
+   ============================================================ */
+const TEMPO_STEP = 46;
+const TEMPO_DEMO = [
+  { bar:0, bpm:120, curve:'ramp' },   /* 0→3：平滑降到 96 */
+  { bar:3, bpm:96,  curve:'step' },   /* 保持 96，到 5 小节突跳 */
+  { bar:5, bpm:72,  curve:'ramp' },   /* 5→7：渐快回到 112 */
+  { bar:7, bpm:112, curve:'step' },   /* 保持到结尾 */
+];
+
+function buildTempoLane(){
+  const lane = $('tempo-lane');
+  if(!lane) return;
+  lane.innerHTML = '';
+  const H = 58, PAD = 12, LO = 64, HI = 132, W = BARS * 100;
+  const xPct = bar => bar / BARS * 100;
+  const yOf  = bpm => PAD + (1 - (bpm - LO) / (HI - LO)) * (H - PAD * 2);
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+
+  let main = '';
+  const jumps = [];
+  TEMPO_DEMO.forEach((p, i) => {
+    const X = p.bar / BARS * W, Y = yOf(p.bpm);
+    if(i === 0) main += `M ${X} ${Y}`;
+    const next = TEMPO_DEMO[i + 1];
+    if(!next){ main += ` L ${W} ${Y}`; return; }
+    const NX = next.bar / BARS * W, NY = yOf(next.bpm);
+    if(p.curve === 'ramp'){
+      main += ` L ${NX} ${NY}`;                 /* 斜线：渐变 */
+    }else{
+      main += ` L ${NX} ${Y}`;                  /* 先保持 */
+      jumps.push(`M ${NX} ${Y} L ${NX} ${NY}`); /* 再垂直跳：台阶 */
+    }
+  });
+
+  const mk = (tag, attrs) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for(const k in attrs) el.setAttribute(k, attrs[k]);
+    return el;
+  };
+  svg.appendChild(mk('path', { class:'area',  d:`${main} L ${W} ${H} L 0 ${H} Z` }));
+  svg.appendChild(mk('path', { class:'curve', d:main }));
+  jumps.forEach(d => svg.appendChild(mk('path', { class:'jump', d })));
+  lane.appendChild(svg);
+
+  TEMPO_DEMO.forEach((p, i) => {
+    const pt = document.createElement('div');
+    pt.className = 'tempo-pt';
+    pt.style.left = `${xPct(p.bar)}%`;
+    pt.style.top  = `${yOf(p.bpm)}px`;
+    lane.appendChild(pt);
+
+    const lb = document.createElement('div');
+    lb.className = 'tempo-lb';
+    lb.style.left = `${xPct(p.bar)}%`;
+    lb.style.top  = `${yOf(p.bpm) - 7}px`;
+    lb.textContent = Math.round(p.bpm);
+    lane.appendChild(lb);
+
+    const next = TEMPO_DEMO[i + 1];
+    if(!next) return;
+    const kd = document.createElement('div');
+    kd.className = 'tempo-kind' + (p.curve === 'ramp' ? ' ramp' : '');
+    kd.style.left = `${xPct((p.bar + next.bar) / 2)}%`;
+    kd.style.top  = `${Math.max(yOf(p.bpm), yOf(next.bpm)) + 4}px`;
+    kd.textContent = p.curve === 'ramp' ? '渐变' : '台阶';
+    lane.appendChild(kd);
+  });
 }
 
 /* ============================================================
@@ -4702,6 +4820,19 @@ const STEPS = [
     }
     await wait(400);
   }},
+
+/* 46 */ { phase:'⑮ 速度曲线', title:'速度也能画成曲线：渐慢与台阶',
+  desc:'速度轨上的<b>斜线</b>是渐快渐慢（<code>rit.</code> / <code>accel.</code>），'
+      +'<b>直角虚线</b>是说到就到。播放头走斜线段时<b>由快到慢</b>；'
+      +'小节线一根都不动 —— 横轴是拍不是秒，所以网格不会跟着变形，'
+      +'只有时长（= 曲线下的面积）变了。'
+      +'<br><span style="color:var(--text-faint)">设计稿：这一步只核对形状与语义。'
+      +'双击线段切换 step / ramp、拖端点改目标 BPM、右键给「渐慢/渐快」——是随后要实现的交互。</span>',
+  label:[],
+  _after:{ clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+           playhead:0, loopOn:false, lanes:['velocity','cc64','cc1','cc11','bend'],
+           laneH:{ velocity:44 }, ceH:390, autoOpen:['pad'] },
+  run: async () => { await wait(900); } },
 ];
 
 
@@ -5082,6 +5213,14 @@ const FIXTURES = [
 
   /* 45：保存 / 后台加载 / 输出恢复都不改曲子数据，现场原样交给最后一步 */
   FIXTURES.push(clone(f44));
+
+  /* 46：速度曲线是纯视觉演示，曲子数据一个字都不动；
+     UI 现场必须是 45 步演完的样子（循环关、播放头归零）。 */
+  const f46 = clone(FIXTURES[45]);
+  f46._ui = { clipEdit:[2,0], zoomX:60, zoomY:10, snapOn:false, snapBeats:0.5,
+              playhead:0, loopOn:false, lanes:['velocity','cc64','cc1','cc11','bend'],
+              laneH:{ velocity:44 }, ceH:390, autoOpen:['pad'] };
+  FIXTURES.push(f46);
 })();
 
 /* 片段现在多了 notes 字段。老 fixture 里没有它，赋现场时统一补空数组，
@@ -5851,7 +5990,7 @@ setInterval(() => {
 
 /* BUILD 标记：这个字符串跟着文件内容变。界面上显示出来，
    就能一眼分辨浏览器加载的是新文件还是缓存里的旧文件。 */
-$('build').textContent = 'BUILD 1100-M5PREVIEW';
+$('build').textContent = 'BUILD 1101-M5PREVIEW+TEMPO';
 
 buildRuler();
 initZoom();

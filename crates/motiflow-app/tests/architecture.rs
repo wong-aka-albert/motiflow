@@ -228,3 +228,36 @@ fn undo_is_pushed_only_by_session() {
     }
     assert!(hits.is_empty(), "撤销层只能由 Session 产生：{hits:#?}");
 }
+
+/// 速度表只能经 `edit::project::*` 改，UI 不许自己动 `TempoMap`。
+///
+/// `write_tempo_point` 是继 `session.apply` / `write_project` 之后的第三个写入口，
+/// 它内部也必须落到 `edit::project::set_tempo_point_at`。这条测试是防止出现第四条：
+/// 新增写入口时，文档和 grep 会一起提醒维护者。
+#[test]
+fn ui_never_writes_the_tempo_map_directly() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if !file.starts_with("src/ui/") {
+            continue;
+        }
+        for line in code_lines(&text) {
+            for pattern in [
+                ".tempo.set_point(",
+                ".tempo.set_points(",
+                ".tempo.set_curve(",
+                ".tempo.insert(",
+                ".tempo.remove(",
+            ] {
+                if line.contains(pattern) {
+                    hits.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "速度表只能经 edit::project + session.apply/write_project 改：{hits:#?}"
+    );
+}

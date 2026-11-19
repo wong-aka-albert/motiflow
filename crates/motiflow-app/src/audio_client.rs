@@ -45,6 +45,7 @@ struct SharedState {
     master_l: AtomicU32,
     master_r: AtomicU32,
     active_voices: AtomicU32,
+    held_keys: AtomicU32,
     limiter_reduction: AtomicU32,
     track_peaks: Mutex<Vec<f32>>,
     statuses: Mutex<Vec<TrackStatus>>,
@@ -73,6 +74,7 @@ impl SharedState {
             master_l: AtomicU32::new(0.0f32.to_bits()),
             master_r: AtomicU32::new(0.0f32.to_bits()),
             active_voices: AtomicU32::new(0),
+            held_keys: AtomicU32::new(0),
             limiter_reduction: AtomicU32::new(0.0f32.to_bits()),
             track_peaks: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
@@ -367,6 +369,11 @@ impl RemoteEngine {
 
     pub fn active_voices(&self) -> u32 {
         self.state.active_voices.load(Ordering::Relaxed)
+    }
+
+    /// 音频线程认为还按着几个键（挂音判定用）。
+    pub fn held_keys(&self) -> u32 {
+        self.state.held_keys.load(Ordering::Relaxed)
     }
 
     pub fn live_sender(&self) -> LiveSender {
@@ -718,6 +725,7 @@ fn apply_status(state: &SharedState, status: Status) {
     state
         .active_voices
         .store(status.active_voices, Ordering::Relaxed);
+    state.held_keys.store(status.held_keys, Ordering::Relaxed);
     state.limiter_reduction.store(
         status.limiter_gain_reduction_db.to_bits(),
         Ordering::Relaxed,

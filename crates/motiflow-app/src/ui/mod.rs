@@ -22,7 +22,7 @@ mod theme;
 mod trace;
 mod widgets;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ use motiflow_audio::{
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, TrackId};
-use motiflow_core::time::{MeterMap, Tick, TimeSignature, parse_bpm};
+use motiflow_core::time::{Curve, MeterMap, Tick, TimeSignature, parse_bpm};
 
 use crate::midi::{LiveRelay, MidiState};
 
@@ -374,6 +374,30 @@ struct AudioJob {
     operation: AudioOperation,
 }
 
+/// 正在拖的速度点。
+///
+/// 和 [`automation::AutomationDrag`] 一个路子：按下时拍一张整表快照，
+/// 每帧从快照 + 指针重算，而不是在当前工程上累加。
+#[derive(Clone, Debug)]
+pub struct TempoDrag {
+    /// 被拖的点在下标（拖动期间只有它在变，表结构不动）。
+    pub index: usize,
+    /// 按下那一刻指针的 y。
+    pub anchor_y: f32,
+    /// 按下那一刻这个点的 BPM。
+    pub anchor_bpm: f64,
+    /// 每像素多少 BPM。
+    ///
+    /// 拖动按这个固定比例算，**不**按车道当前高度夹取：夹在可视高度里的话，
+    /// 指针拖到车道底边就「拖不动了」——那是值撞到映射下限，不是没收到事件。
+    pub bpm_per_px: f64,
+    /// 拖动期间冻结的纵向绘制范围。
+    ///
+    /// 不冻结的话，值一变范围就跟着重新自适应，点看起来又被「吸」回边界。
+    pub band_lo: f64,
+    pub band_hi: f64,
+}
+
 pub struct App {
     /// `None` 表示音频设备/引擎没起来或正在后台构建；UI 仍然可编辑。
     pub audio: Option<AudioController>,
@@ -424,6 +448,17 @@ pub struct App {
     /// 慢一点的双击会被拆成两次单击，表现就是「双击改名没反应」（实机报过）。
     /// 所以自己记一次点击，窗口放宽到 [`MARKER_DOUBLE_CLICK_WINDOW`]。
     pub marker_click: Option<(Marker, f64)>,
+    /// 视图状态：三条固定行（速度 / 段落 / 和弦）是否显示。不进工程、不占撤销。
+    pub show_tempo_lane: bool,
+    pub show_section_lane: bool,
+    pub show_chord_lane: bool,
+    /// 选中的速度点（选中后 ↑/↓ 微调、Del 删除）。
+    pub tempo_selected: Option<Tick>,
+    /// 速度段上的双击（切换阶梯 / 渐变）。
+    ///
+    /// 和 [`Self::marker_click`] 同样的理由自己记一份：egui 的 0.3 s 窗口比
+    /// Windows 默认双击速度还快，慢一点的双击在速度段上就完全没反应。
+    pub tempo_seg_click: Option<(Tick, f64)>,
     /// 指针按下时命中的块和位置。
     ///
     /// 段落/和弦/轨道头都是可拖动控件，指针抖一两个像素
@@ -487,6 +522,11 @@ pub struct App {
     pub automation_open: BTreeSet<(TrackId, AutomationTarget)>,
     /// 正在拖的自动化断点。
     pub automation_drag: Option<AutomationDrag>,
+    /// 正在拖的速度点：`base` 是按下那一刻的整张速度表。
+    ///
+    /// 每帧从 `base` 重算，不从当前工程累加：拖过好几个小节再拖回来，
+    /// 累积误差会把点甩到别处。
+    pub tempo_drag: Option<TempoDrag>,
     /// 上一次单击的自动化断点：双击删除用它做手工判定（和段落/和弦标记一致），
     /// 不依赖 egui 在拖动之后对 click count 的重置。
     pub automation_click: Option<(TrackId, AutomationTarget, usize, f64)>,
@@ -530,6 +570,8 @@ pub struct App {
     pub instruments: storage::Registry,
 
     pub playing: bool,
+    /// 挂音哨兵的计时起点（松手之后还在响的那一刻）。
+    pub stuck_since: Option<f64>,
     pub playhead: f32, // 单位：小节（0..bars）
     pub loop_on: bool,
     pub metro_on: bool,
@@ -586,7 +628,12 @@ pub struct App {
     pub live: Option<LiveSender>,
     pub held_notes: HashSet<u8>,
     pub mouse_notes: HashSet<u8>,
-    pub pc_notes: HashSet<u8>,
+    /// 电脑键盘：物理键 → 正在响的音符。
+    ///
+    /// **必须按物理键记**，不能按「当前八度算出来的音符」记：按着 A 的时候按 X
+    /// 换八度，松键时若用新八度重算就会得到另一个音，从表里移不掉，那个音永远
+    /// 收不到 Note Off——「一边弹一边爬八度」最典型的挂音就是这么来的。
+    pub pc_notes: PcKeys,
     pub midi_notes: HashSet<u8>,
     /// 电脑键盘演奏开关。默认关闭，避免编曲时和快捷键/文字输入抢键。
     pub computer_keyboard: bool,
@@ -954,6 +1001,11 @@ impl App {
             inline_edit: None,
             marker_drag: None,
             marker_click: None,
+            tempo_seg_click: None,
+            show_tempo_lane: true,
+            show_section_lane: true,
+            show_chord_lane: true,
+            tempo_selected: None,
             marker_press: None,
             bar_w: 88.0,
             scroll_x: 0.0,
@@ -982,10 +1034,12 @@ impl App {
             lane_value_edit: None,
             automation_open: BTreeSet::new(),
             automation_drag: None,
+            tempo_drag: None,
             automation_click: None,
             selected_browser: None,
             instruments,
             playing: false,
+            stuck_since: None,
             playhead: 0.0,
             loop_on,
             metro_on: false,
@@ -1018,7 +1072,7 @@ impl App {
             live,
             held_notes: HashSet::new(),
             mouse_notes: HashSet::new(),
-            pc_notes: HashSet::new(),
+            pc_notes: PcKeys::default(),
             midi_notes: HashSet::new(),
             computer_keyboard: false,
             octave: 4,
@@ -1140,6 +1194,7 @@ impl App {
             self.panic_live_notes();
             self.status_hint = "MIDI 已断开，挂起的音符已释放".to_owned();
         }
+        self.watch_stuck_notes(ctx);
         self.drain_recorded_events();
         if self.recording {
             self.update_recording_clip();
@@ -2193,7 +2248,7 @@ impl App {
         }
         // 正在输入文字（工程路径、轨道名）时，字母键归输入框，不当琴键。
         if ctx.text_edit_focused() {
-            let notes: Vec<u8> = self.pc_notes.drain().collect();
+            let notes = self.pc_notes.drain();
             for key in notes {
                 self.note_off(key);
             }
@@ -2237,12 +2292,13 @@ impl App {
                 continue;
             }
             if pressed {
-                if self.pc_notes.insert(note as u8) {
+                if self.pc_notes.press(key, note as u8) {
                     self.note_on(note as u8, self.note_velocity);
                     self.pressed_key = Some((note as u8, now));
                 }
-            } else if self.pc_notes.remove(&(note as u8)) {
-                self.note_off(note as u8);
+            } else if let Some(sounding) = self.pc_notes.release(key) {
+                // 松的是**当时按下的那个音**，不是用当前八度重算出来的音。
+                self.note_off(sounding);
             }
         }
     }
@@ -2262,7 +2318,7 @@ impl App {
         if enabled {
             self.status_hint = "电脑键盘演奏已开启（A–; 演奏，Z/X 切八度）".to_owned();
         } else {
-            let notes: Vec<u8> = self.pc_notes.drain().collect();
+            let notes = self.pc_notes.drain();
             for key in notes {
                 self.note_off(key);
             }
@@ -2297,6 +2353,43 @@ impl App {
         self.midi_notes.clear();
         self.held_notes.clear();
         self.pressed_key = None;
+    }
+
+    /// 挂音哨兵：所有键都松开之后还在响，就把**是哪一层**直接说出来。
+    ///
+    /// 光看「有声音」分不清责任方，所以同时看引擎的两个数：
+    /// - `held > 0`：音频线程仍认为键是按着的 → Note Off 没到音频线程；
+    /// - `held == 0 && voices > 0`：Note Off 到了，音源/音色自己没停。
+    ///
+    /// 松开后 3 秒内不算：长 release 的尾巴是正常的。
+    fn watch_stuck_notes(&mut self, ctx: &egui::Context) {
+        let idle = self.midi_notes.is_empty()
+            && self.pc_notes.is_empty()
+            && self.mouse_notes.is_empty()
+            && !self.playing;
+        let Some((voices, held)) = self
+            .audio
+            .as_ref()
+            .map(|audio| (audio.engine.active_voices(), audio.engine.held_keys()))
+        else {
+            return;
+        };
+        if !idle || (voices == 0 && held == 0) {
+            self.stuck_since = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let since = *self.stuck_since.get_or_insert(now);
+        if now - since < 3.0 {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        self.status_hint = if held > 0 {
+            format!("挂音：{held} 个键没收到 Note Off（音频线程仍认为按着）")
+        } else {
+            format!("挂音：音源还有 {voices} 个声部没结束（Note Off 已送达，音色自己没停）")
+        };
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     fn note_on(&mut self, key: u8, velocity: u8) {
@@ -3142,6 +3235,9 @@ impl App {
         self.lane_value_edit = None;
         self.automation_drag = None;
         self.automation_click = None;
+        // 速度点拖动也是事务：取消手势之后必须一起丢掉，否则下一帧还会
+        // 拿旧快照继续写，并把状态栏的「已取消拖动」覆盖成「松手落地」。
+        self.tempo_drag = None;
     }
 
     /// 丢掉手势句柄**但不回退工程**。
@@ -3852,6 +3948,8 @@ impl App {
         self.inline_edit = None;
         self.marker_drag = None;
         self.marker_click = None;
+        self.tempo_seg_click = None;
+        self.tempo_selected = None;
         self.marker_press = None;
         // 换工程：自动化车道按旧 TrackId 记的，不能带进新工程。
         self.automation_open.clear();
@@ -4859,6 +4957,68 @@ impl App {
         self.after_edit(&commit.changes);
         let bar = self.project().meter.position(tick).bar;
         self.status_hint = format!("第 {} 小节速度：{bpm:.1} BPM", bar + 1);
+    }
+
+    /// 改 `tick` 到下一个速度点之间的过渡形状（阶梯 ↔ 渐变）。
+    ///
+    /// 渐变就是乐谱上的 `rit.` / `accel.`：BPM 在两个点之间线性过渡，
+    /// 时长按积分算（`TempoMap::tick_to_sec`），不是两端点平均。
+    pub fn set_tempo_curve_at(&mut self, tick: Tick, curve: Curve) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_tempo_curve(project, tick, curve).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            self.status_hint = "这里没有速度点，或它已经是最后一个点".to_owned();
+            return;
+        }
+        self.after_edit(&commit.changes);
+        let bar = self.project().meter.position(tick).bar;
+        self.status_hint = match curve {
+            Curve::Ramp => format!("第 {} 小节：到下一个速度点渐快/渐慢", bar + 1),
+            Curve::Step => format!("第 {} 小节：到下一个速度点突变", bar + 1),
+        };
+    }
+
+    /// 一次性整表替换速度点（车道里加点 / 删点 / 切形状）。
+    pub fn apply_tempo_points(&mut self, points: &[(Tick, f64, Curve)]) {
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::project::set_tempo_points(project, points).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if !commit.changed {
+            return;
+        }
+        self.after_edit(&commit.changes);
+        let bpm = self.project().tempo.bpm_at(Tick::ZERO);
+        self.status_hint = format!("速度：{bpm:.1} BPM（Ctrl+Z 可撤销）");
+    }
+
+    /// 手势里每帧改一个速度点：只推进当前这一层撤销，不额外压栈。
+    ///
+    /// 不整表替换：拖动每帧克隆/重建整张速度表是 `AGENTS.md` 明令禁止的写法。
+    /// 写不进去时必须说话——否则工程被手改坏时，拖动会变成「每帧静默失败、
+    /// 点不动、没有任何提示」。
+    pub fn write_tempo_point(&mut self, index: usize, at: Tick, bpm: f64) {
+        match self.write_project(|project| {
+            edit::project::set_tempo_point_at(project, index, at, bpm).ok()
+        }) {
+            Some(Some(changes)) if !changes.is_empty() => self.after_edit(&changes),
+            Some(_) => {}
+            None => {
+                self.status_hint = "速度点没写进去（拖动已失效，松手重试）".to_owned();
+            }
+        }
     }
 
     /// 删掉 `tick` 处的速度点。tick 0 删不掉（那是整首的起始速度）。
@@ -6214,6 +6374,77 @@ fn note_name(midi: u8) -> String {
 }
 
 /// 电脑键盘 → 相对 C 的半音偏移。A/W/S/E/D/F/T/G/Y/H/U/J/K/O/L/P/;。
+/// 电脑键盘按住的音，按**物理键**索引。
+///
+/// 理由见 `App::pc_notes` 的注释：八度一变，同一个物理键对应的音符就换了，
+/// 收尾必须回到「按下时那个音」，否则就是挂音。
+#[derive(Default, Debug)]
+pub struct PcKeys {
+    notes: HashMap<egui::Key, u8>,
+}
+
+impl PcKeys {
+    /// 记下这个物理键正在响的音；已经按着（键重复）时返回 `false`。
+    #[must_use]
+    pub fn press(&mut self, key: egui::Key, note: u8) -> bool {
+        self.notes.insert(key, note).is_none()
+    }
+
+    /// 松开这个物理键，返回**它当时按响的那个音**。
+    pub fn release(&mut self, key: egui::Key) -> Option<u8> {
+        self.notes.remove(&key)
+    }
+
+    /// 取走全部正在响的音（关键盘/清音时逐个收尾）。
+    pub fn drain(&mut self) -> Vec<u8> {
+        self.notes.drain().map(|(_, note)| note).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.notes.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod pc_keys_tests {
+    use super::{PcKeys, computer_key_offset};
+    use eframe::egui;
+
+    /// 按着键换八度再松手，收尾必须回到**按下时那个音**。
+    ///
+    /// 老实现按「当前八度算出来的音符」记，换八度后松键算出来是另一个音，
+    /// 表里移不掉 → 那个音永远收不到 Note Off（实机：一边弹一边按 Z/X 爬八度，
+    /// 最后总有个音挂着）。
+    #[test]
+    fn octave_shift_still_releases_the_note_that_was_pressed() {
+        let octave = 3;
+        let pressed = (octave + 1) * 12 + computer_key_offset(egui::Key::A).unwrap();
+        let mut keys = PcKeys::default();
+        assert!(keys.press(egui::Key::A, pressed as u8));
+
+        // 八度往上爬两格：同一个物理键现在会算出另一个音。
+        let shifted = (octave + 2) * 12 + computer_key_offset(egui::Key::A).unwrap();
+        assert_ne!(shifted, pressed, "夹具必须让新旧八度算出不同的音");
+
+        assert_eq!(keys.release(egui::Key::A), Some(pressed as u8));
+        assert!(keys.is_empty());
+    }
+
+    /// 同一个物理键重复按下（键盘自重复）只算一次。
+    #[test]
+    fn repeated_press_is_ignored() {
+        let mut keys = PcKeys::default();
+        assert!(keys.press(egui::Key::A, 60));
+        assert!(!keys.press(egui::Key::A, 60));
+        assert_eq!(keys.release(egui::Key::A), Some(60));
+        assert_eq!(keys.release(egui::Key::A), None);
+    }
+}
+
 fn computer_key_offset(key: egui::Key) -> Option<i32> {
     Some(match key {
         egui::Key::A => 0,
@@ -7105,7 +7336,7 @@ mod tests {
         let mut app = App::for_test(egui::Context::default());
         app.playing = true;
         app.held_notes.insert(60);
-        app.pc_notes.insert(60);
+        assert!(app.pc_notes.press(egui::Key::A, 60));
         app.midi_notes.insert(60);
         app.audio_pending_rebuild = true;
         app.audio_pending_job = Some(AudioJob {
@@ -7193,7 +7424,7 @@ mod tests {
         let mut app = App::for_test(egui::Context::default());
         app.playing = true;
         app.held_notes.insert(60);
-        app.pc_notes.insert(60);
+        assert!(app.pc_notes.press(egui::Key::A, 60));
         app.midi_notes.insert(60);
 
         app.handle_stream_error("HDMI", "设备已断开");

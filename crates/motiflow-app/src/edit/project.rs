@@ -3,7 +3,7 @@
 //! 和 `notes` / `clips` / `tracks` 一样：只改工程、先校验后动手、返回事实。
 
 use motiflow_core::project::{LengthReport, MAX_PROJECT_BARS, MIN_PROJECT_BARS, Project};
-use motiflow_core::time::{BPM_MAX, BPM_MIN, Tick, TimeSignature};
+use motiflow_core::time::{BPM_MAX, BPM_MIN, Curve, Tick, TimeSignature};
 
 use super::{ChangeSet, EditError};
 
@@ -49,6 +49,63 @@ pub fn set_tempo_at(p: &mut Project, at: Tick, bpm: f64) -> Result<ChangeSet, Ed
 /// 删掉一个速度点。tick 0 是整首的起始速度，删不掉（返回空 ChangeSet）。
 pub fn remove_tempo_at(p: &mut Project, at: Tick) -> Result<ChangeSet, EditError> {
     if at == Tick::ZERO || !p.tempo.remove(at) {
+        return Ok(ChangeSet::default());
+    }
+    Ok(ChangeSet {
+        tempo_map: true,
+        ..Default::default()
+    })
+}
+
+/// 整表替换速度点（车道里拖动时每帧重写）。
+///
+/// 校验规则在 [`motiflow_core::time::TempoMap::set_points`] 里只有一份；
+/// 这里只负责把它翻译成 `ChangeSet`。
+pub fn set_tempo_points(
+    p: &mut Project,
+    points: &[(Tick, f64, Curve)],
+) -> Result<ChangeSet, EditError> {
+    // 同值短路：整表一样就什么都别做，否则每点一下都会压一层撤销。
+    // 这条和 `set_tempo_at` / `set_tempo_curve` 保持一致，也让
+    // `Session::apply` 的「ChangeSet 必须非空」断言真正生效。
+    if p.tempo.points_with_curve().eq(points.iter().copied()) {
+        return Ok(ChangeSet::default());
+    }
+    if !p.tempo.set_points(points) {
+        return Err(EditError::InvalidTempo);
+    }
+    Ok(ChangeSet {
+        tempo_map: true,
+        ..Default::default()
+    })
+}
+
+/// 就地改第 `index` 个速度点（拖动每帧调用，不重建整表）。
+pub fn set_tempo_point_at(
+    p: &mut Project,
+    index: usize,
+    at: Tick,
+    bpm: f64,
+) -> Result<ChangeSet, EditError> {
+    let bpm = bpm.clamp(BPM_MIN, BPM_MAX);
+    if !p.tempo.set_point(index, at, bpm) {
+        return Err(EditError::InvalidTempo);
+    }
+    Ok(ChangeSet {
+        tempo_map: true,
+        ..Default::default()
+    })
+}
+
+/// 改「`at` 这个速度点到下一个点」的过渡形状（阶梯 ↔ 渐变）。
+///
+/// 找不到点、或它是最后一个点（后面没有段）时返回空 `ChangeSet`——
+/// 这两种情况下形状没有意义，静默不动比报错更接近用户意图。
+pub fn set_tempo_curve(p: &mut Project, at: Tick, curve: Curve) -> Result<ChangeSet, EditError> {
+    if p.tempo.curve_at(at) == Some(curve) {
+        return Ok(ChangeSet::default());
+    }
+    if !p.tempo.set_curve(at, curve) {
         return Ok(ChangeSet::default());
     }
     Ok(ChangeSet {
@@ -323,6 +380,63 @@ mod tests {
         set_tempo_at(&mut project, at, 100.0).unwrap();
         assert_eq!(project.tempo.bpm_at(at), 100.0);
         assert!(set_tempo_at(&mut project, at, 100.0).unwrap().is_empty());
+    }
+
+    /// 整表替换：内容一模一样时必须返回空 ChangeSet，否则每点一下都压一层撤销。
+    #[test]
+    fn set_tempo_points_is_a_noop_when_identical() {
+        let mut project = project();
+        set_tempo_at(&mut project, Tick(2 * 3840), 90.0).unwrap();
+        let points: Vec<_> = project.tempo.points_with_curve().collect();
+
+        assert!(set_tempo_points(&mut project, &points).unwrap().is_empty());
+
+        // 改一个值就真的上报。
+        let mut changed = points.clone();
+        changed[1].1 = 80.0;
+        assert!(set_tempo_points(&mut project, &changed).unwrap().tempo_map);
+        assert_eq!(project.tempo.bpm_at(Tick(2 * 3840)), 80.0);
+    }
+
+    /// 过渡形状：`Step` ↔ `Ramp` 都能改，改完要上报 `tempo_map` 变化；
+    /// 最后一段（后面没有点）和没有点的 tick 都是空操作。
+    #[test]
+    fn set_tempo_curve_switches_shape_and_reports_change() {
+        let mut project = project();
+        let at = Tick(2 * 3840);
+        set_tempo_at(&mut project, at, 90.0).unwrap();
+
+        let changes = set_tempo_curve(&mut project, Tick::ZERO, Curve::Ramp).unwrap();
+        assert!(changes.tempo_map);
+        assert_eq!(project.tempo.curve_at(Tick::ZERO), Some(Curve::Ramp));
+        // 改状态之前记一下时长：渐变必须比匀速晚到。
+        let ramp_sec = project.tempo.tick_to_sec(at);
+        assert!(ramp_sec > 4.0, "120 → 90 渐慢要比匀速 4 秒长：{ramp_sec}");
+
+        // 同一个形状再设一次是空操作。
+        assert!(
+            set_tempo_curve(&mut project, Tick::ZERO, Curve::Ramp)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 改回阶梯：时长回到匀速。
+        let changes = set_tempo_curve(&mut project, Tick::ZERO, Curve::Step).unwrap();
+        assert!(changes.tempo_map);
+        assert!((project.tempo.tick_to_sec(at) - 4.0).abs() < 1e-9);
+
+        // 最后一个点后面没有段，改不动。
+        assert!(
+            set_tempo_curve(&mut project, at, Curve::Ramp)
+                .unwrap()
+                .is_empty()
+        );
+        // 没有速度点的 tick 也改不动。
+        assert!(
+            set_tempo_curve(&mut project, Tick(999), Curve::Ramp)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 没有速度点时，哪怕输入值等于继承的 BPM，也要真的建一个点。

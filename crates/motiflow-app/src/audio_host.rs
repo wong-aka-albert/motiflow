@@ -333,6 +333,7 @@ fn run_inner() -> Result<(), String> {
                     master_peaks: engine.master_peaks(),
                     track_peaks,
                     active_voices: engine.active_voices(),
+                    held_keys: engine.held_keys(),
                     limiter_gain_reduction_db: engine.limiter_gain_reduction_db(),
                     recorded_dropped: engine.recorded_dropped(),
                     live_dropped: engine.take_live_dropped(),

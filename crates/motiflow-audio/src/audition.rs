@@ -165,6 +165,11 @@ impl HeldKeys {
     }
 
     /// 某条轨道上当前按住了几个键（诊断/测试用）。
+    /// 当前按住了几个键（全部轨道，判定挂音用）。
+    pub fn count(&self) -> usize {
+        self.len
+    }
+
     pub fn count_track(&self, track: TrackId) -> usize {
         self.slots[..self.len]
             .iter()

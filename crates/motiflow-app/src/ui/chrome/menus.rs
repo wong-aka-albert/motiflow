@@ -412,6 +412,9 @@ fn view_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         MenuItem::tick("浏览器", app.sidebar_open),
         MenuItem::tick("检查器", app.inspector_open),
         MenuItem::tick("钢琴卷帘", app.editor_open),
+        MenuItem::tick("速度轨", app.show_tempo_lane).after_sep(),
+        MenuItem::tick("段落轨", app.show_section_lane),
+        MenuItem::tick("和弦轨", app.show_chord_lane),
         MenuItem::tick("吸附", app.snap_enabled).after_sep(),
         MenuItem::tick("网格 1/16", snap_is(0.25)),
         MenuItem::tick("网格 1/8", snap_is(0.5)),
@@ -426,12 +429,21 @@ fn view_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         0 => app.sidebar_open = !app.sidebar_open,
         1 => app.inspector_open = !app.inspector_open,
         2 => app.editor_open = !app.editor_open,
-        3 => app.toggle_snap(),
-        4 => app.snap_beats = 0.25,
-        5 => app.snap_beats = 0.5,
-        6 => app.snap_beats = 1.0,
-        7 => app.bar_w = (app.bar_w * 1.25).clamp(52.0, 200.0),
+        3 => app.show_tempo_lane = !app.show_tempo_lane,
+        4 => app.show_section_lane = !app.show_section_lane,
+        5 => app.show_chord_lane = !app.show_chord_lane,
+        6 => app.toggle_snap(),
+        7 => app.snap_beats = 0.25,
+        8 => app.snap_beats = 0.5,
+        9 => app.snap_beats = 1.0,
+        10 => app.bar_w = (app.bar_w * 1.25).clamp(52.0, 200.0),
         _ => app.bar_w = (app.bar_w / 1.25).clamp(52.0, 200.0),
+    }
+    // 行被藏起来时，拖着/选着的速度点就看不见了：一起收掉，
+    // 免得方向键和 Del 还在对着一个不存在的行生效。
+    if !app.show_tempo_lane {
+        app.tempo_drag = None;
+        app.tempo_selected = None;
     }
     ctx.request_repaint();
 }

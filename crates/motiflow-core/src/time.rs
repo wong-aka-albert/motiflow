@@ -145,6 +145,25 @@ impl std::fmt::Display for MusicalPosition {
 
 // ---------------------------------------------------------------- tempo map
 
+/// 两个速度点之间的过渡形状。
+///
+/// - [`Curve::Step`]：保持本点速度，到下一点次突跳。这是历史行为，也是默认值，
+///   所以老工程读进来、老行为，一个字节都不会变。
+/// - [`Curve::Ramp`]：两点之间按 **BPM 线性** 过渡，也就是乐谱上的 `rit.` / `accel.`。
+///
+/// 为什么线性插在 BPM 上、不是插在「每拍秒数」上：`accel.` 的听感是速度线性变化，
+/// 周期线性变化在两端更突兀，也不符合谱面上的直觉。代价是时长不能乘出来，
+/// 得对 `60/(PPQ·bpm(τ))` 积分 —— 见 [`TempoMap::span_sec`]。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Curve {
+    /// 阶梯：保持，到下一个点突跳。
+    #[default]
+    Step,
+    /// 渐变：到下一个点按 BPM 线性过渡。
+    Ramp,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct TempoSeg {
@@ -152,6 +171,12 @@ struct TempoSeg {
     /// 该段起点对应的绝对秒数（前缀和缓存，避免每次换算都从头累加）。
     start_sec: f64,
     bpm: f64,
+    /// **到下一段**的过渡形状。最后一段没有下一段，用不到。
+    ///
+    /// `serde(default)` 是关键：老工程里没有这个字段，读进来必须是 `Step`，
+    /// 否则旧文件一打开就被悄悄改成渐变。
+    #[cfg_attr(feature = "serde", serde(default))]
+    curve: Curve,
 }
 
 /// 速度变化表。至少含一段；第一段必须从 tick 0 开始。
@@ -169,6 +194,7 @@ impl TempoMap {
                 start: Tick::ZERO,
                 start_sec: 0.0,
                 bpm,
+                curve: Curve::Step,
             }],
         }
     }
@@ -185,52 +211,161 @@ impl TempoMap {
         self.segs[0].bpm = bpm;
         self.segs[0].start = Tick::ZERO;
         self.segs[0].start_sec = 0.0;
+        self.segs[0].curve = Curve::Step;
     }
 
     /// 反序列化后检查表结构，避免空表/首段不在 0 导致下标 panic。
+    ///
+    /// `bpm` 必须**有限且为正**：只查 `> 0.0` 会放过 `NaN`（`NaN > 0.0` 为假，
+    /// 但 `NaN <= 0.0` 也为假，两种写法只有一种是错的），手改坏一个 NaN 进来，
+    /// 后面所有 tick→秒换算都会变成 NaN，而 `clamp` 不会报错。
     pub fn is_valid(&self) -> bool {
-        self.segs
-            .first()
-            .is_some_and(|seg| seg.start == Tick::ZERO && seg.bpm > 0.0)
+        self.segs.first().is_some_and(|seg| seg.start == Tick::ZERO)
+            && self
+                .segs
+                .iter()
+                .all(|seg| seg.bpm.is_finite() && seg.bpm > 0.0)
             && self
                 .segs
                 .windows(2)
                 .all(|pair| pair[1].start > pair[0].start)
     }
 
+    /// 就地改第 `index` 个速度点的位置和值（拖动用）。
+    ///
+    /// 拖动每帧调它，**不重建整表**：`AGENTS.md` 禁止拖动时每帧克隆整份工程，
+    /// 速度表是它的子集，同一个道理。位置必须落在左右邻居之间，否则拒绝。
+    pub fn set_point(&mut self, index: usize, start: Tick, bpm: f64) -> bool {
+        if index >= self.segs.len() || !bpm.is_finite() || bpm <= 0.0 {
+            return false;
+        }
+        // 第一个点永远钉在 tick 0；其余点必须严格夹在邻居中间，顺序不能破。
+        if index == 0 {
+            if start != Tick::ZERO {
+                return false;
+            }
+        } else if start <= self.segs[index - 1].start {
+            return false;
+        }
+        if index + 1 < self.segs.len() && start >= self.segs[index + 1].start {
+            return false;
+        }
+        self.segs[index].start = start;
+        self.segs[index].bpm = bpm;
+        // 本段的位置/速度变了，它和它后面所有段的前缀秒数都要重算。
+        self.reflow_from(index.max(1));
+        true
+    }
+
     fn seg_index_at(&self, t: Tick) -> usize {
+        self.seg_index_at_f(t.0 as f64)
+    }
+
+    /// 播放头是 f64，不能先 round 到整 tick 再查段——渐变段里 round 会丢采样级精度。
+    fn seg_index_at_f(&self, t: f64) -> usize {
         // 最后一个 start <= t 的段
         self.segs
-            .partition_point(|s| s.start <= t)
+            .partition_point(|s| (s.start.0 as f64) <= t)
             .saturating_sub(1)
     }
 
+    /// 第 `i` 段的 BPM 斜率（BPM / tick）。阶梯段或最后一段是 0。
+    fn slope_at(&self, i: usize) -> f64 {
+        let seg = &self.segs[i];
+        if seg.curve != Curve::Ramp {
+            return 0.0;
+        }
+        let Some(next) = self.segs.get(i + 1) else {
+            return 0.0;
+        };
+        let span = (next.start.0 - seg.start.0) as f64;
+        if span <= 0.0 {
+            0.0
+        } else {
+            (next.bpm - seg.bpm) / span
+        }
+    }
+
+    /// 段内积分：从段首往前走 `dtau` tick 需要多少秒。
+    ///
+    /// BPM 线性时 `∫ 60/(PPQ·b(τ)) dτ = (60/(PPQ·k))·ln(1 + k·dtau/b0)`，
+    /// 一个 `ln_1p` 就够；`k→0` 退化成乘法。用 `ln_1p`/`exp_m1` 是为了
+    /// 斜率极小的段（几乎渐变）也不丢精度。
+    fn span_sec(b0: f64, k: f64, dtau: f64) -> f64 {
+        if dtau <= 0.0 {
+            return 0.0;
+        }
+        let ppq = PPQ as f64;
+        if k.abs() < 1e-12 {
+            dtau * 60.0 / (ppq * b0)
+        } else {
+            (60.0 / (ppq * k)) * (k * dtau / b0).ln_1p()
+        }
+    }
+
+    /// [`Self::span_sec`] 的反函数：走 `dt` 秒能走多少 tick。
+    fn span_ticks(b0: f64, k: f64, dt: f64) -> f64 {
+        if dt <= 0.0 {
+            return 0.0;
+        }
+        let ppq = PPQ as f64;
+        if k.abs() < 1e-12 {
+            dt * ppq * b0 / 60.0
+        } else {
+            b0 * ((dt * ppq * k / 60.0).exp_m1()) / k
+        }
+    }
+
+    /// 当前位置的瞬时速度。渐变段里是连续值，不是段首那个数。
     pub fn bpm_at(&self, t: Tick) -> f64 {
-        self.segs[self.seg_index_at(t)].bpm
+        let i = self.seg_index_at(t);
+        let k = self.slope_at(i);
+        if k == 0.0 {
+            return self.segs[i].bpm;
+        }
+        let dtau = (t.0 - self.segs[i].start.0) as f64;
+        (self.segs[i].bpm + k * dtau).max(1e-3)
     }
 
     /// 每个 tick 占多少秒。音频回调用它把 tick 长度换算成样本数。
+    ///
+    /// 渐变段里这是**瞬时**值；要跨段时间必须用 [`Self::tick_to_sec`] 积分，
+    /// 不能拿它乘 tick 数——那会把渐慢段的时长算短。
     pub fn secs_per_tick_at(&self, t: Tick) -> f64 {
         60.0 / self.bpm_at(t) / PPQ as f64
     }
 
     pub fn tick_to_sec(&self, t: Tick) -> f64 {
-        let seg = &self.segs[self.seg_index_at(t)];
-        let beats = (t.0 - seg.start.0) as f64 / PPQ as f64;
-        seg.start_sec + beats * 60.0 / seg.bpm
+        self.tick_to_sec_f(t.0 as f64)
+    }
+
+    /// f64 版本：音频线程的播放头是 f64，渐变段里必须先按真实位置积分再取值。
+    pub fn tick_to_sec_f(&self, t: f64) -> f64 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        let i = self.seg_index_at_f(t);
+        let seg = &self.segs[i];
+        let dtau = (t - seg.start.0 as f64).max(0.0);
+        seg.start_sec + Self::span_sec(seg.bpm, self.slope_at(i), dtau)
     }
 
     pub fn sec_to_tick(&self, sec: f64) -> Tick {
+        Tick(self.sec_to_tick_f(sec).round() as i64)
+    }
+
+    /// [`Self::sec_to_tick`] 的 f64 版本：导出时长、播放头回推都要它。
+    pub fn sec_to_tick_f(&self, sec: f64) -> f64 {
         if sec <= 0.0 {
-            return Tick::ZERO;
+            return 0.0;
         }
         let i = self
             .segs
             .partition_point(|s| s.start_sec <= sec)
             .saturating_sub(1);
         let seg = &self.segs[i];
-        let beats = (sec - seg.start_sec) * seg.bpm / 60.0;
-        Tick(seg.start.0 + (beats * PPQ as f64).round() as i64)
+        let dt = (sec - seg.start_sec).max(0.0);
+        seg.start.0 as f64 + Self::span_ticks(seg.bpm, self.slope_at(i), dt)
     }
 
     /// 在 `at` 处插入速度变化（同一 tick 上视为覆盖），并重算其后所有段的前缀秒数。
@@ -242,17 +377,47 @@ impl TempoMap {
                 // 先算出这个 tick 的绝对秒数（基于改动之前的表），再插入
                 let sec = self.tick_to_sec(at);
                 let i = self.segs.partition_point(|s| s.start < at);
+                // 切开一段时新点继承原来的形状：把一个 ramp 从中间插一个点，
+                // 两半仍然是 ramp（BPM 也在原来的直线上），听感不变。
+                let curve = self.segs[i - 1].curve;
                 self.segs.insert(
                     i,
                     TempoSeg {
                         start: at,
                         start_sec: sec,
                         bpm,
+                        curve,
                     },
                 );
             }
         }
         self.reflow_from(1);
+    }
+
+    /// 改「`at` 这个点到下一个点」的过渡形状。
+    ///
+    /// 返回 `false` 表示这个 tick 上没有速度点，或者它是最后一个点
+    /// （后面没有段，形状没有意义）。
+    pub fn set_curve(&mut self, at: Tick, curve: Curve) -> bool {
+        let Some(i) = self.segs.iter().position(|s| s.start == at) else {
+            return false;
+        };
+        if i + 1 >= self.segs.len() {
+            return false;
+        }
+        if self.segs[i].curve == curve {
+            return true;
+        }
+        self.segs[i].curve = curve;
+        // 形状变了，后面所有段的绝对秒数都要重算。
+        self.reflow_from(i + 1);
+        true
+    }
+
+    /// 这个速度点到下一个点的形状。没有点或是最后一个点返回 `None`。
+    pub fn curve_at(&self, at: Tick) -> Option<Curve> {
+        let i = self.segs.iter().position(|s| s.start == at)?;
+        (i + 1 < self.segs.len()).then_some(self.segs[i].curve)
     }
 
     /// 删除一个速度点。`tick 0` 是第一段（整首的起始速度），删不掉。
@@ -270,17 +435,74 @@ impl TempoMap {
         true
     }
 
+    /// 整表替换速度点（拖动时每帧重写用）。
+    ///
+    /// 校验：非空、第一点必须在 tick 0、tick 严格递增、bpm 为正。不合法整表不动，
+    /// 返回 `false`——拖动中宁可这一帧不生效，也不能把表写坏。
+    pub fn set_points(&mut self, points: &[(Tick, f64, Curve)]) -> bool {
+        let Some(&(first, first_bpm, _)) = points.first() else {
+            return false;
+        };
+        if first != Tick::ZERO || !first_bpm.is_finite() || first_bpm <= 0.0 {
+            return false;
+        }
+        if points
+            .windows(2)
+            .any(|pair| pair[1].0 <= pair[0].0 || !pair[1].1.is_finite() || pair[1].1 <= 0.0)
+        {
+            return false;
+        }
+        self.segs = points
+            .iter()
+            .map(|(start, bpm, curve)| TempoSeg {
+                start: *start,
+                start_sec: 0.0,
+                bpm: *bpm,
+                curve: *curve,
+            })
+            .collect();
+        self.reflow_from(1);
+        true
+    }
+
     /// 所有速度点（含 tick 0），按时间顺序。卷帘/标尺画标记、设置面板列表都用它。
     pub fn points(&self) -> impl Iterator<Item = (Tick, f64)> + '_ {
         self.segs.iter().map(|seg| (seg.start, seg.bpm))
     }
 
+    /// 带过渡形状的速度点。标尺画斜线、MIDI 导出离散化都用它。
+    ///
+    /// 最后一个点的形状固定给 `Step`：它后面没有段，形状没有意义，
+    /// 给个确定值好让调用方少写一层 `Option`。
+    pub fn points_with_curve(&self) -> impl Iterator<Item = (Tick, f64, Curve)> + '_ {
+        let len = self.segs.len();
+        self.segs.iter().enumerate().map(move |(i, seg)| {
+            let curve = if i + 1 < len { seg.curve } else { Curve::Step };
+            (seg.start, seg.bpm, curve)
+        })
+    }
+
     /// 从第 `from` 段开始，逐段重算 `start_sec` 前缀和。
+    ///
+    /// 每段用上一段的**积分**，不能用 `拍数 × 60/bpm`：渐变段的时长不等于
+    /// 两端点平均，乘法会把 `rit.` 算短。
     fn reflow_from(&mut self, from: usize) {
+        // 从 1 起算：第 0 段是整首的起点，没有「上一段」可以接。
+        debug_assert!(from >= 1, "reflow 不能从第 0 段开始");
+        let from = from.max(1);
         for i in from..self.segs.len() {
             let prev = self.segs[i - 1];
-            let beats = (self.segs[i].start.0 - prev.start.0) as f64 / PPQ as f64;
-            self.segs[i].start_sec = prev.start_sec + beats * 60.0 / prev.bpm;
+            let span = (self.segs[i].start.0 - prev.start.0) as f64;
+            let k = if prev.curve == Curve::Ramp {
+                if span > 0.0 {
+                    (self.segs[i].bpm - prev.bpm) / span
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            self.segs[i].start_sec = prev.start_sec + Self::span_sec(prev.bpm, k, span);
         }
     }
 }
@@ -782,5 +1004,144 @@ mod tests {
 
         // 段表从第 0 小节起，负小节号是「段前」：能算就照算，算不了就是 None。
         assert_eq!(map.bar_start(-1), Some(Tick(-per_bar)));
+    }
+
+    // ------------------------------------------------------------ tempo ramp
+
+    /// 渐变段：时长按积分算，不是两端点平均；BPM 在段内连续。
+    ///
+    /// 120 → 60 跨一小节，闭式解是 `(60/(PPQ·k))·ln(b1/b0)`，k = -60/3840。
+    #[test]
+    fn tempo_ramp_integrates_its_duration() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(3840), 60.0);
+        assert_eq!(map.curve_at(Tick::ZERO), Some(Curve::Step), "默认是阶梯");
+        assert!(map.set_curve(Tick::ZERO, Curve::Ramp));
+        assert_eq!(map.curve_at(Tick::ZERO), Some(Curve::Ramp));
+
+        let k = (60.0 - 120.0) / 3840.0;
+        let want = (60.0 / (960.0 * k)) * (60.0f64 / 120.0).ln();
+        let got = map.tick_to_sec(Tick(3840));
+        assert!((got - want).abs() < 1e-9, "积分 {got}，闭式解 {want}");
+        // 两头夹住：比 120 常速（2 秒）慢，比 60 常速（4 秒）快。
+        assert!(got > 2.0 && got < 4.0, "渐变时长 {got} 不在合理区间");
+
+        // 段内 BPM 是线性插值，不是段首那个数。
+        assert!((map.bpm_at(Tick(1920)) - 90.0).abs() < 1e-9);
+
+        // 段内往返换算不丢精度（允许 1 tick 的取整误差）。
+        for t in [1, 137, 960, 1920, 3000, 3839] {
+            let back = map.sec_to_tick(map.tick_to_sec(Tick(t)));
+            assert!((back.0 - t).abs() <= 1, "tick {t} 往返回来是 {back:?}");
+        }
+    }
+
+    /// 在 ramp 中间插一个「正好在直线上」的点，总时长不能变。
+    ///
+    /// 这条守住的是 [`TempoMap::insert`] 的形状继承：两半都还是 ramp，
+    /// 而且 BPM 落在原直线上，所以积分结果完全一致。
+    #[test]
+    fn inserting_inside_a_ramp_keeps_the_shape() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(3840), 60.0);
+        map.set_curve(Tick::ZERO, Curve::Ramp);
+        let before = map.tick_to_sec(Tick(3840));
+
+        map.insert(Tick(1920), 90.0); // 中点，也是线性插值该有的值
+        assert_eq!(
+            map.curve_at(Tick::ZERO),
+            Some(Curve::Ramp),
+            "前半段不该变阶梯"
+        );
+        assert_eq!(
+            map.curve_at(Tick(1920)),
+            Some(Curve::Ramp),
+            "后半段也要继承"
+        );
+        assert!(
+            (map.tick_to_sec(Tick(3840)) - before).abs() < 1e-9,
+            "插点改变了总时长：{} → {}",
+            before,
+            map.tick_to_sec(Tick(3840))
+        );
+        assert!((map.bpm_at(Tick(960)) - 105.0).abs() < 1e-9);
+    }
+
+    /// 阶梯段被 set_curve 改回渐变、以及「最后一个点没有形状」的边界。
+    #[test]
+    fn curve_edge_cases() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(3840), 60.0);
+
+        // 最后一个点后面没有段，形状没有意义，改不动。
+        assert_eq!(map.curve_at(Tick(3840)), None);
+        assert!(!map.set_curve(Tick(3840), Curve::Ramp));
+        // 没有速度点的 tick 也改不动。
+        assert!(!map.set_curve(Tick(999), Curve::Ramp));
+
+        // 改成 ramp 之后，前面所有段的前缀秒数都要往前推：
+        // 整首变长，但 tick 0 不变。
+        let stepped = map.tick_to_sec(Tick(3840));
+        map.set_curve(Tick::ZERO, Curve::Ramp);
+        let ramp = map.tick_to_sec(Tick(3840));
+        assert!(ramp > stepped, "渐慢比阶梯晚到：{stepped} → {ramp}");
+
+        // 渐变段后面的阶梯段，起点秒数跟着重算。
+        map.insert(Tick(2 * 3840), 60.0);
+        assert!((map.tick_to_sec(Tick(2 * 3840)) - (ramp + 4.0)).abs() < 1e-9);
+        assert!((map.bpm_at(Tick(2 * 3840 + 1920)) - 60.0).abs() < 1e-9);
+    }
+
+    /// 拖动用的就地改点：只动一个段，越界和破顺序都拒绝。
+    #[test]
+    fn set_point_moves_one_point_and_rejects_bad_ones() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(1920), 90.0);
+        map.insert(Tick(3840), 60.0);
+
+        // 中间的点可以左右挪，也可以改值。
+        assert!(map.set_point(1, Tick(2400), 84.0));
+        assert_eq!(map.points().collect::<Vec<_>>()[1], (Tick(2400), 84.0));
+        assert!((map.bpm_at(Tick(2400)) - 84.0).abs() < 1e-9);
+
+        // 不能越过邻居，也不能改到 tick 0 上。
+        assert!(!map.set_point(1, Tick(3840), 84.0), "越过右邻居必须拒绝");
+        assert!(!map.set_point(1, Tick(0), 84.0), "越过左邻居必须拒绝");
+        assert!(!map.set_point(0, Tick(960), 100.0), "首点只能钉在 tick 0");
+        assert!(!map.set_point(9, Tick(960), 100.0), "越界下标必须拒绝");
+        assert!(!map.set_point(1, Tick(2400), f64::NAN), "NaN 必须拒绝");
+        // 拒绝之后表还是原样。
+        assert_eq!(map.points().collect::<Vec<_>>()[1], (Tick(2400), 84.0));
+    }
+
+    /// 手改坏的工程（NaN / 负数速度）必须被判非法，而不是让换算全线变 NaN。
+    #[test]
+    fn is_valid_rejects_non_finite_tempo() {
+        let mut map = TempoMap::constant(120.0);
+        assert!(map.is_valid());
+        map.insert(Tick(1920), f64::NAN.max(1.0)); // 先塞一个合法值占位
+        assert!(map.is_valid());
+        // 直接构造一份坏的：借 set_points 的校验过不去，就手改内部字段。
+        let mut bad = TempoMap::constant(120.0);
+        bad.segs[0].bpm = f64::NAN;
+        assert!(!bad.is_valid(), "NaN 速度必须判非法");
+        let mut zero = TempoMap::constant(120.0);
+        zero.segs[0].bpm = 0.0;
+        assert!(!zero.is_valid(), "0 速度必须判非法");
+    }
+
+    /// 删掉 ramp 的终点后，剩下的段按上一段的形状接到新终点上。
+    #[test]
+    fn removing_a_point_keeps_the_remaining_shape() {
+        let mut map = TempoMap::constant(120.0);
+        map.insert(Tick(1920), 100.0);
+        map.insert(Tick(3840), 60.0);
+        map.set_curve(Tick::ZERO, Curve::Ramp);
+        map.set_curve(Tick(1920), Curve::Ramp);
+
+        assert!(map.remove(Tick(1920)));
+        assert_eq!(map.curve_at(Tick::ZERO), Some(Curve::Ramp));
+        // 现在是一段 0..3840 的 ramp：120 → 60
+        assert!((map.bpm_at(Tick(1920)) - 90.0).abs() < 1e-9);
     }
 }

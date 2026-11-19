@@ -7,9 +7,11 @@ use eframe::egui::{
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project as core;
-use motiflow_core::time::{PPQ, Tick};
+use motiflow_core::time::{BPM_MAX, BPM_MIN, Curve, PPQ, Tick};
 
 use super::App;
+use super::GestureKind;
+use super::TempoDrag;
 use super::automation;
 use super::data;
 use super::icons;
@@ -22,6 +24,22 @@ const HIGH_PITCH: i32 = 84;
 
 /// 标尺下沿留给循环括号的高度（剩下的部分才是定位/平移）。
 const LOOP_STRIP_H: f32 = 8.0;
+
+/// 速度（BPM 曲线）一行的高度。
+///
+/// 标尺下沿那 7px 只够放位置标记，纵向曲线必须有自己的高度：要同时看见
+/// 「保持」和「渐变」的区别，至少得给到能画出斜线的 40px 以上。
+const TEMPO_H: f32 = 52.0;
+
+/// 速度车道上的一次性动作。
+///
+/// 绘制中途不能借走 `app`，所以先记下来，画完再改工程。
+enum TempoLaneAction {
+    Add { tick: Tick, bpm: f64 },
+    SetBpm { tick: Tick, bpm: f64 },
+    ToggleCurve { tick: Tick },
+    Delete { tick: Tick },
+}
 
 /// 轨道头里「名称行」的高度：按住这块纵向拖动 = 重排轨道。
 /// 下面那半截（音源名 + 推子）留给选中/调音量，两种手势不打架。
@@ -140,7 +158,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // （内容宽度 / 滚动上限放到滚轮处理之后再算：缩放会改 `bar_w`。）
 
     // 标尺/段落/和弦固定，只有轨道区纵向滚动。
-    let track_top = rect.top() + RULER_H + SECTION_H + CHORD_H;
+    // 三条固定行的高度按「显示开关」累加：藏掉的行不占高度，轨道区立刻上移。
+    let fixed_rows_h = if app.show_tempo_lane { TEMPO_H } else { 0.0 }
+        + if app.show_section_lane {
+            SECTION_H
+        } else {
+            0.0
+        }
+        + if app.show_chord_lane { CHORD_H } else { 0.0 };
+    let track_top = rect.top() + RULER_H + fixed_rows_h;
     let track_bottom = (rect.bottom() - SCROLLBAR_H).max(track_top);
     let track_area =
         Rect::from_min_max(pos2(rect.left(), track_top), pos2(lane_right, track_bottom));
@@ -339,8 +365,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     pan_or_seek(app, ui, &ruler_resp, lane_left, bar);
 
     // ---- 速度点：标尺下沿的小竖线；点一下改、右键菜单在任意小节设/删。
-    let tempo_points: Vec<(Tick, f64)> = app.project().tempo.points().collect();
-    for (tick, bpm) in &tempo_points {
+    //      「这一段是渐变还是突跳」由下面那一行 BPM 曲线表达，标尺上只留位置标记。
+    let tempo_points: Vec<(Tick, f64, Curve)> = app.project().tempo.points_with_curve().collect();
+    for (tick, bpm, curve) in &tempo_points {
         let bar_pos = data::tick_to_bars(app.project(), *tick);
         let x = lane_left + bar_pos * bar - scroll;
         if x < lane_left - 6.0 || x > lane_right + 6.0 {
@@ -357,8 +384,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let shape = match curve {
+                Curve::Ramp => " · 到下一个点渐变",
+                Curve::Step => "",
+            };
             resp.clone().on_hover_text(format!(
-                "{bpm:.1} BPM · 第 {} 小节（点击修改）",
+                "{bpm:.1} BPM{shape} · 第 {} 小节（点击修改）",
                 app.project().meter.position(*tick).bar + 1
             ));
         }
@@ -402,6 +433,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
     let mut open_tempo: Option<Tick> = None;
     let mut delete_tempo: Option<Tick> = None;
+    let mut set_curve: Option<(Tick, Curve)> = None;
     let mut open_meter: Option<Tick> = None;
     let mut delete_meter: Option<Tick> = None;
     if ruler_resp.secondary_clicked()
@@ -432,6 +464,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             delete_tempo = Some(tick);
             ui.close();
         }
+        // 速度形状：只在这个 tick 上有速度点、且后面还有点时才有意义。
+        if let Some(curve) = app.project().tempo.curve_at(tick) {
+            let (label, next) = match curve {
+                Curve::Step => ("从这里渐慢/渐快到下一点", Curve::Ramp),
+                Curve::Ramp => ("改回突变（阶梯）", Curve::Step),
+            };
+            if ui.button(label).clicked() {
+                set_curve = Some((tick, next));
+                ui.close();
+            }
+        }
         ui.separator();
         if ui.button("在此设置拍号…").clicked() {
             open_meter = Some(tick);
@@ -451,6 +494,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some(tick) = delete_tempo {
         app.remove_tempo_point(tick);
+    }
+    if let Some((tick, curve)) = set_curve {
+        app.set_tempo_curve_at(tick, curve);
     }
     if let Some(tick) = open_meter {
         let bar_pos = data::tick_to_bars(app.project(), tick);
@@ -476,358 +522,822 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         },
     );
 
-    // ---- 段落 ----
-    let section_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), SECTION_H));
-    y += SECTION_H;
-    p.rect_filled(section_row, CornerRadius::ZERO, BG1);
-    border_bottom(&p, section_row, BORDER);
-    let head = Rect::from_min_max(section_row.min, pos2(lane_left, section_row.bottom()));
-    p.rect_filled(head, CornerRadius::ZERO, BG1);
-    border_right(&p, head, BORDER);
+    // 藏掉的行用「空矩形」占位：后面测 hover、画段落括号的地方照旧取值，
+    // 只是任何点都不会落在里面。
+    let mut section_row = Rect::NOTHING;
+    let mut chord_row = Rect::NOTHING;
     let tag_w = 27.0;
-    widgets::tag(
-        &p,
-        Rect::from_min_size(
-            pos2(head.left() + 10.0, head.center().y - 7.0),
-            Vec2::new(tag_w, 14.0),
-        ),
-        "结构",
-        TEXT_FAINT,
-        BG3,
-    );
-    text(
-        &p,
-        pos2(head.left() + 10.0 + tag_w + 6.0, head.center().y),
-        Align2::LEFT_CENTER,
-        "段落",
-        fsb(10.5),
-        TEXT_DIM,
-        0.0,
-    );
-    lane_p.rect_filled(
-        Rect::from_min_max(
-            pos2(lane_left, section_row.top()),
-            pos2(lane_right, section_row.bottom()),
-        ),
-        CornerRadius::ZERO,
-        BG1,
-    );
-    for i in 0..=bars {
-        let x = lane_left + i as f32 * bar - scroll;
-        if x >= lane_left && x <= lane_right {
-            lane_p.line_segment(
-                [pos2(x, section_row.top()), pos2(x, section_row.bottom())],
-                Stroke::new(1.0, rgba(0xffffff, 0.035)),
-            );
-        }
-    }
-    // 段落块的屏幕矩形每帧都算：就地改名要知道输入框盖在哪一段上，
-    // 哪怕这一段已经被横向滚出视口（改名时再夹回可见区域）。
-    let section_rects: Vec<Rect> = app
-        .project()
-        .sections
-        .iter()
-        .map(|sec| {
-            let x = lane_left + data::tick_to_bars(app.project(), sec.start) * bar - scroll;
-            let w = data::tick_span_to_bars(app.project(), sec.start, sec.length) * bar;
-            Rect::from_min_max(
-                pos2(x, section_row.top() + 3.0),
-                pos2(x + w, section_row.bottom() - 3.0),
-            )
-        })
-        .collect();
-    let sections: Vec<(String, i64)> = app
-        .project()
-        .sections
-        .iter()
-        .map(|sec| {
-            (
-                sec.name.clone(),
-                app.project().meter.bar_index_at(sec.start),
-            )
-        })
-        .collect();
-    app.section_rects = section_rects.clone();
-    for (i, (name, sec_bar)) in sections.iter().enumerate() {
-        let block = section_rects[i];
-        if block.right() < lane_left || block.left() > lane_right {
-            continue;
-        }
-        // 横向滚动后段落块会有一部分落在表头左侧；必须用 lane painter，
-        // 否则填充/描边会盖到固定的轨道表头上。
-        let r = block.intersect(lane).intersect(section_row); // 只盖段落行本身
-        if r.width() <= 1.0 {
-            continue;
-        }
-        let resp = ui.interact(
-            r,
-            ui.scope_id().with(("section", i)),
-            Sense::click_and_drag(),
-        );
-        lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
-        if resp.hovered() {
-            lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.05));
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-        }
-        lane_p.rect_stroke(
-            r,
-            CornerRadius::same(3),
-            Stroke::new(1.0, if resp.hovered() { ACCENT } else { BORDER_HI }),
-            egui::StrokeKind::Inside,
+
+    if app.show_tempo_lane {
+        // ---- 速度：单独一行画 BPM 曲线。
+        //      标尺下沿那 7px 只够放位置标记，纵向曲线必须有自己的高度。
+        //      阶梯段 = 保持一条横线 + 竖向虚线跳变；渐变段 = 两点之间一条斜线。
+        let tempo_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), TEMPO_H));
+        y += TEMPO_H;
+        p.rect_filled(tempo_row, CornerRadius::ZERO, BG1);
+        border_bottom(&p, tempo_row, BORDER);
+        let tempo_head = Rect::from_min_max(tempo_row.min, pos2(lane_left, tempo_row.bottom()));
+        p.rect_filled(tempo_head, CornerRadius::ZERO, BG1);
+        border_right(&p, tempo_head, BORDER);
+        let tempo_tag_w = 27.0;
+        widgets::tag(
+            &p,
+            Rect::from_min_size(
+                pos2(tempo_head.left() + 10.0, tempo_head.center().y - 7.0),
+                Vec2::new(tempo_tag_w, 14.0),
+            ),
+            "速度",
+            TEXT_FAINT,
+            BG3,
         );
         text(
-            &lane_p,
-            r.center(),
-            Align2::CENTER_CENTER,
-            name,
-            fsb(9.0),
-            if resp.hovered() { TEXT } else { TEXT_DIM },
-            0.3,
+            &p,
+            pos2(
+                tempo_head.left() + 10.0 + tempo_tag_w + 6.0,
+                tempo_head.center().y,
+            ),
+            Align2::LEFT_CENTER,
+            "BPM",
+            fsb(10.5),
+            ACCENT,
+            0.0,
         );
+        let tempo_p = lane_p.with_clip_rect(tempo_row.intersect(lane));
+        tempo_p.rect_filled(
+            Rect::from_min_max(
+                pos2(lane_left, tempo_row.top()),
+                pos2(lane_right, tempo_row.bottom()),
+            ),
+            CornerRadius::ZERO,
+            BG1,
+        );
+        for i in 0..=bars {
+            let x = lane_left + i as f32 * bar - scroll;
+            if x >= lane_left && x <= lane_right {
+                tempo_p.line_segment(
+                    [pos2(x, tempo_row.top()), pos2(x, tempo_row.bottom())],
+                    Stroke::new(1.0, rgba(0xffffff, 0.035)),
+                );
+            }
+        }
 
-        // 双击就地改名；右键菜单重命名/删除；拖动按小节移动。
-        // 真正的点击判定在画完这一行之后统一做（见下面的 pointer 处理），
-        // 这里的 `double_clicked()` 只是快路径。
-        if resp.double_clicked() {
-            super::trace::trace(format!("section[{i}]: double_clicked（egui）"));
-            rename_section = Some(i);
+        // 纵向范围按当前速度点自适应；只有一个值时给 ±8 的窗口，别让平线贴边。
+        let (mut bpm_lo, mut bpm_hi) = (f64::MAX, f64::MIN);
+        for (_, bpm, _) in &tempo_points {
+            bpm_lo = bpm_lo.min(*bpm);
+            bpm_hi = bpm_hi.max(*bpm);
         }
-        if resp.drag_started_by(egui::PointerButton::Primary)
-            && let Some(ptr) = resp.interact_pointer_pos()
+        if !bpm_lo.is_finite() || !bpm_hi.is_finite() {
+            (bpm_lo, bpm_hi) = (60.0, 120.0);
+        }
+        if bpm_hi - bpm_lo < 16.0 {
+            let mid = (bpm_lo + bpm_hi) * 0.5;
+            (bpm_lo, bpm_hi) = (mid - 8.0, mid + 8.0);
+        }
+        // 拖动期间冻结范围：否则值一变范围就重新自适应，点看起来又被吸回边界。
+        let (bpm_lo, bpm_hi) = match &app.tempo_drag {
+            Some(drag) => (drag.band_lo, drag.band_hi),
+            None => (bpm_lo, bpm_hi),
+        };
+        let curve_area = Rect::from_min_max(
+            pos2(lane_left, tempo_row.top() + 7.0),
+            pos2(lane_right, tempo_row.bottom() - 7.0),
+        );
+        let y_of_bpm = |bpm: f64| -> f32 {
+            let t = ((bpm - bpm_lo) / (bpm_hi - bpm_lo)).clamp(0.0, 1.0) as f32;
+            curve_area.bottom() - t * curve_area.height()
+        };
+        // 先把横坐标算完：后面要改工程，不能留一个借着 `app` 的闭包。
+        let tempo_x: Vec<f32> = tempo_points
+            .iter()
+            .map(|(tick, _, _)| lane_left + data::tick_to_bars(app.project(), *tick) * bar - scroll)
+            .collect();
+
+        let lane_rect = Rect::from_min_max(
+            pos2(lane_left, tempo_row.top()),
+            pos2(lane_right, tempo_row.bottom()),
+        );
+        let bpm_from_y = |y: f32| -> f64 {
+            let t = ((curve_area.bottom() - y) / curve_area.height()).clamp(0.0, 1.0) as f64;
+            ((bpm_lo + t * (bpm_hi - bpm_lo)) * 10.0).round() / 10.0
+        };
+
+        let mut lane_action: Option<TempoLaneAction> = None;
+        let mut lane_edit: Option<(Tick, Rect)> = None;
+
+        // 背景：左键点空白 = 在这一点加控制点。和自动化车道同一套手势，不搞右键隐藏菜单。
+        let lane_bg = ui.interact(lane_rect, ui.scope_id().with("tempo_lane"), Sense::click());
+        if lane_bg.clicked()
+            && app.tempo_drag.is_none()
+            && let Some(pos) = lane_bg.interact_pointer_pos()
         {
-            super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
-            // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
-            app.marker_click = None;
-            // 段落/和弦只影响显示和存盘，音频侧完全不用动。
-            app.begin_gesture(super::GestureKind::ProjectOnly);
-            app.marker_drag = Some(super::MarkerDrag {
-                marker: super::Marker::Section(i),
-                start_pointer_x: ptr.x,
-                start_bar: *sec_bar,
+            lane_action = Some(TempoLaneAction::Add {
+                tick: data::bars_to_ticks(
+                    app.project(),
+                    ((pos.x - lane_left + scroll) / bar).max(0.0),
+                ),
+                bpm: bpm_from_y(pos.y),
+            });
+            app.tempo_selected = None;
+        }
+
+        for (index, (tick, bpm, curve)) in tempo_points.iter().enumerate() {
+            let Some((_, next_bpm, _)) = tempo_points.get(index + 1) else {
+                continue;
+            };
+            let (x0, x1) = (tempo_x[index], tempo_x[index + 1]);
+            let (y0, y1) = (y_of_bpm(*bpm), y_of_bpm(*next_bpm));
+            if x1 < lane_left || x0 > lane_right {
+                continue;
+            }
+            let fill = alpha(ACCENT, 0.10);
+            match curve {
+                Curve::Ramp => {
+                    tempo_p.add(egui::Shape::convex_polygon(
+                        vec![
+                            pos2(x0, y0),
+                            pos2(x1, y1),
+                            pos2(x1, tempo_row.bottom()),
+                            pos2(x0, tempo_row.bottom()),
+                        ],
+                        fill,
+                        Stroke::NONE,
+                    ));
+                    tempo_p.line_segment([pos2(x0, y0), pos2(x1, y1)], Stroke::new(1.6, ACCENT));
+                }
+                Curve::Step => {
+                    tempo_p.rect_filled(
+                        Rect::from_min_max(pos2(x0, y0), pos2(x1, tempo_row.bottom())),
+                        CornerRadius::ZERO,
+                        fill,
+                    );
+                    tempo_p.line_segment([pos2(x0, y0), pos2(x1, y0)], Stroke::new(1.6, ACCENT));
+                    tempo_p.extend(egui::Shape::dashed_line(
+                        &[pos2(x1, y0), pos2(x1, y1)],
+                        Stroke::new(1.2, TEXT_FAINT),
+                        3.0,
+                        3.0,
+                    ));
+                }
+            }
+            if x1 - x0 > 42.0 {
+                text(
+                    &tempo_p,
+                    pos2(
+                        (x0.max(lane_left) + x1.min(lane_right)) * 0.5,
+                        (y0.max(y1) + 11.0).min(tempo_row.bottom() - 8.0),
+                    ),
+                    Align2::CENTER_CENTER,
+                    match curve {
+                        Curve::Ramp => "渐变",
+                        Curve::Step => "台阶",
+                    },
+                    f(8.5),
+                    match curve {
+                        Curve::Ramp => ACCENT,
+                        Curve::Step => TEXT_FAINT,
+                    },
+                    0.0,
+                );
+            }
+
+            let seg = Rect::from_min_max(
+                pos2(x0.max(lane_left), tempo_row.top()),
+                pos2(x1.min(lane_right), tempo_row.bottom()),
+            );
+            if seg.width() < 3.0 {
+                continue;
+            }
+            let resp = ui.interact(
+                seg,
+                ui.scope_id().with(("tempo_seg", tick.0)),
+                Sense::click(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                resp.clone().on_hover_text(match curve {
+                    Curve::Ramp => "渐变段 · 点击加点 · 右键改成突变",
+                    Curve::Step => "阶梯段 · 点击加点 · 右键改成渐变",
+                });
+            }
+            if resp.clicked()
+                && app.tempo_drag.is_none()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                lane_action = Some(TempoLaneAction::Add {
+                    tick: data::bars_to_ticks(
+                        app.project(),
+                        ((pos.x - lane_left + scroll) / bar).max(0.0),
+                    ),
+                    bpm: bpm_from_y(pos.y),
+                });
+            }
+            if resp.secondary_clicked() {
+                lane_action = Some(TempoLaneAction::ToggleCurve { tick: *tick });
+            }
+        }
+
+        // 最后一个点之后速度保持不变，一直画到右边缘。
+        if let Some((_, bpm, _)) = tempo_points.last() {
+            let (x, y) = (tempo_x[tempo_x.len() - 1], y_of_bpm(*bpm));
+            if x < lane_right {
+                tempo_p.line_segment([pos2(x, y), pos2(lane_right, y)], Stroke::new(1.6, ACCENT));
+            }
+        }
+
+        // 控制点：拖 = 改 BPM，双击 = 删。
+        for (index, (tick, bpm, _)) in tempo_points.iter().enumerate() {
+            let (x, y) = (tempo_x[index], y_of_bpm(*bpm));
+            if x < lane_left - 6.0 || x > lane_right + 6.0 {
+                continue;
+            }
+            let hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.distance(pos2(x, y)) <= 8.0);
+            let selected = app.tempo_selected == Some(*tick);
+            let size = if selected {
+                10.0
+            } else if hovered {
+                9.0
+            } else {
+                7.0
+            };
+            tempo_p.rect_filled(
+                Rect::from_center_size(pos2(x, y), Vec2::splat(size)),
+                CornerRadius::ZERO,
+                if selected || hovered {
+                    ACCENT_HI
+                } else {
+                    ACCENT
+                },
+            );
+            let above = y - 6.0 > tempo_row.top() + 6.0;
+            text(
+                &tempo_p,
+                pos2(x + 6.0, if above { y - 4.0 } else { y + 4.0 }),
+                if above {
+                    Align2::LEFT_BOTTOM
+                } else {
+                    Align2::LEFT_TOP
+                },
+                format!("{bpm:.1}"),
+                f(9.0),
+                ACCENT,
+                0.0,
+            );
+            let resp = ui.interact(
+                Rect::from_center_size(pos2(x, y), Vec2::splat(15.0)),
+                ui.scope_id().with(("tempo_tempo_point", tick.0)),
+                Sense::click_and_drag(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                resp.clone()
+                    .on_hover_text("拖动改 BPM（自动取整）· 双击精确输入 · 右键更多");
+            }
+            if resp.drag_started_by(egui::PointerButton::Primary) && !app.in_gesture() {
+                app.begin_gesture(GestureKind::Realtime);
+                if let Some(ptr) = resp.interact_pointer_pos() {
+                    app.tempo_drag = Some(TempoDrag {
+                        index,
+                        anchor_y: ptr.y,
+                        anchor_bpm: *bpm,
+                        bpm_per_px: (bpm_hi - bpm_lo) / f64::from(curve_area.height().max(1.0)),
+                        band_lo: bpm_lo,
+                        band_hi: bpm_hi,
+                    });
+                }
+                app.tempo_seg_click = None;
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if resp.clicked() {
+                // 单击 = 选中（选中后才能 ↑/↓ 微调），双击 = 精确输入。
+                app.tempo_selected = Some(*tick);
+                let now = ui.input(|i| i.time);
+                let double = matches!(
+                    app.tempo_seg_click,
+                    Some((prev, at))
+                        if prev == *tick && now - at <= super::MARKER_DOUBLE_CLICK_WINDOW
+                );
+                app.tempo_seg_click = if double { None } else { Some((*tick, now)) };
+                if double {
+                    lane_edit = Some((
+                        *tick,
+                        Rect::from_min_size(pos2(x - 30.0, y - 26.0), Vec2::new(64.0, 22.0)),
+                    ));
+                }
+            }
+            egui::Popup::context_menu(&resp).show(|ui| {
+                ui.label(format!(
+                    "第 {} 小节 · {bpm:.1} BPM",
+                    app.project().meter.position(*tick).bar + 1
+                ));
+                if ui.button("输入 BPM…").clicked() {
+                    lane_edit = Some((
+                        *tick,
+                        Rect::from_min_size(pos2(x - 30.0, y - 26.0), Vec2::new(64.0, 22.0)),
+                    ));
+                    ui.close();
+                }
+                let curve = app.project().tempo.curve_at(*tick).unwrap_or(Curve::Step);
+                ui.separator();
+                if ui
+                    .button(match curve {
+                        Curve::Ramp => "改成阶梯（突跳）",
+                        Curve::Step => "改成渐变（rit./accel.）",
+                    })
+                    .clicked()
+                {
+                    lane_action = Some(TempoLaneAction::ToggleCurve { tick: *tick });
+                    ui.close();
+                }
+                if *tick != Tick::ZERO && ui.button("删除这个速度点").clicked() {
+                    lane_action = Some(TempoLaneAction::Delete { tick: *tick });
+                    ui.close();
+                }
             });
         }
-        if resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(drag) = app.marker_drag.clone()
-            && drag.marker == super::Marker::Section(i)
-            && let Some(ptr) = resp.interact_pointer_pos()
+
+        // 选中的点：↑/↓ 微调，Del 删除。输入框开着的时候不抢键。
+        if let Some(tick) = app.tempo_selected
+            && !ui.ctx().egui_wants_keyboard_input()
         {
-            drag_marker(app, ui, &drag, ptr.x, bar);
+            if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                lane_action = Some(TempoLaneAction::Delete { tick });
+            } else if let Some((_, bpm, _)) = tempo_points.iter().find(|p| p.0 == tick) {
+                let (up, down, step) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                        if i.modifiers.shift {
+                            0.1
+                        } else if i.modifiers.command {
+                            10.0
+                        } else {
+                            1.0
+                        },
+                    )
+                });
+                if up || down {
+                    let next = if up { *bpm + step } else { *bpm - step };
+                    lane_action = Some(TempoLaneAction::SetBpm {
+                        tick,
+                        bpm: ((next * 10.0).round() / 10.0).clamp(BPM_MIN, BPM_MAX),
+                    });
+                }
+            }
         }
-        if resp.drag_stopped_by(egui::PointerButton::Primary)
-            && app
-                .marker_drag
-                .as_ref()
-                .is_some_and(|d| d.marker == super::Marker::Section(i))
-        {
-            app.marker_drag = None;
-            // 松手提交：位置没变就不占历史。
-            app.commit_gesture();
-            ui.ctx().request_repaint();
+
+        // 拖动中：每帧按锚点重算，只改被拖的那一个点。
+        if let Some(drag) = app.tempo_drag.clone() {
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if !primary_down {
+                // 句柄还在才收事务：换工程时句柄已经丢了，提交等于空提交。
+                if app.in_gesture() {
+                    app.commit_gesture();
+                }
+                app.tempo_drag = None;
+            } else if !app.in_gesture() {
+                // Esc / Ctrl+Z 已经把事务取消掉：别再往工程里写，也别覆盖状态栏。
+                app.tempo_drag = None;
+            } else if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                // 纵向：BPM。默认取整，按住 Alt 放开到 0.1；要精确值就双击输入。
+                let raw = drag.anchor_bpm + f64::from(drag.anchor_y - ptr.y) * drag.bpm_per_px;
+                let step = if ui.input(|i| i.modifiers.alt) {
+                    0.1
+                } else {
+                    1.0
+                };
+                let bpm = ((raw / step).round() * step).clamp(BPM_MIN, BPM_MAX);
+                // 横向：拍位置。music-locked —— 挪的是这个点在小节上的位置，
+                // 别的点和音符都不动；它落在第几秒是速度曲线算出来的结果。
+                let mut tick = tempo_points
+                    .get(drag.index)
+                    .map(|point| point.0)
+                    .unwrap_or(Tick::ZERO);
+                if drag.index > 0 {
+                    let raw_tick = data::bars_to_ticks(
+                        app.project(),
+                        ((ptr.x - lane_left + scroll) / bar).max(0.0),
+                    );
+                    let snapped = data::snap_tick(raw_tick, app.edit_snap_grid());
+                    // 夹在左右邻居之间，顺序不能破（第一个点永远钉在 tick 0）。
+                    let lo = tempo_points[drag.index - 1].0.0 + 1;
+                    let hi = tempo_points
+                        .get(drag.index + 1)
+                        .map_or(i64::MAX, |next| next.0.0 - 1);
+                    tick = Tick(snapped.0.clamp(lo, hi.max(lo)));
+                }
+                app.write_tempo_point(drag.index, tick, bpm);
+                let bar = app.project().meter.position(tick).bar + 1;
+                app.status_hint = format!("第 {bar} 小节 · {bpm:.1} BPM（松手落地）");
+            }
         }
-        // 新建段落用右键那一下的位置：段落是连续的，整行没有真正的「空白」，
-        // 所以「在这里切一刀」比「在播放头处新建」更符合直觉。
-        let menu_bar = resp
-            .interact_pointer_pos()
-            .or_else(|| resp.hover_pos())
-            .map(|pos| {
-                ((pos.x - lane_left + app.scroll_x) / bar.max(1.0))
-                    .floor()
-                    .max(0.0) as i64
-            });
-        resp.context_menu(|ui| {
-            let rename = ui.button("重命名段落");
-            let add = ui.button("在此新建段落");
-            let delete = ui.button("删除段落");
-            if rename.clicked() {
-                super::trace::trace(format!("section[{i}]: menu → 重命名"));
-                rename_section = Some(i);
-                ui.close();
+
+        if let Some((tick, rect)) = lane_edit {
+            app.begin_tempo_edit(tick, rect);
+        }
+        match lane_action {
+            Some(TempoLaneAction::Add { tick, bpm }) => {
+                let mut points = tempo_points.clone();
+                if let Some(existing) = points.iter_mut().find(|p| p.0 == tick) {
+                    existing.1 = bpm;
+                } else {
+                    // 新点默认就是插值：前一个点也改成渐变，否则新段还是「台阶」。
+                    if let Some(prev) = points.iter_mut().rev().find(|p| p.0 < tick) {
+                        prev.2 = Curve::Ramp;
+                    }
+                    let at = points.partition_point(|p| p.0 < tick);
+                    points.insert(at, (tick, bpm, Curve::Ramp));
+                }
+                app.apply_tempo_points(&points);
             }
-            if add.clicked() {
-                add_section_at = menu_bar;
-                ui.close();
+            Some(TempoLaneAction::SetBpm { tick, bpm }) => {
+                let mut points = tempo_points.clone();
+                if let Some(point) = points.iter_mut().find(|p| p.0 == tick) {
+                    point.1 = bpm;
+                    app.apply_tempo_points(&points);
+                }
             }
-            if delete.clicked() {
-                super::trace::trace(format!("section[{i}]: menu → 删除"));
-                delete_section = Some(i);
-                ui.close();
+            Some(TempoLaneAction::ToggleCurve { tick }) => {
+                let mut points = tempo_points.clone();
+                if let Some(point) = points.iter_mut().find(|p| p.0 == tick) {
+                    point.2 = match point.2 {
+                        Curve::Step => Curve::Ramp,
+                        Curve::Ramp => Curve::Step,
+                    };
+                    app.apply_tempo_points(&points);
+                }
             }
-        });
+            Some(TempoLaneAction::Delete { tick }) => {
+                if tick == Tick::ZERO {
+                    app.status_hint = "整首的起始速度删不掉（改值就行）".to_owned();
+                } else {
+                    let mut points = tempo_points.clone();
+                    points.retain(|p| p.0 != tick);
+                    app.apply_tempo_points(&points);
+                }
+            }
+            None => {}
+        }
     }
 
-    // ---- 和弦 ----
-    let chord_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), CHORD_H));
-    y += CHORD_H;
-    p.rect_filled(chord_row, CornerRadius::ZERO, BG1);
-    border_bottom(&p, chord_row, BORDER);
-    let head = Rect::from_min_max(chord_row.min, pos2(lane_left, chord_row.bottom()));
-    p.rect_filled(head, CornerRadius::ZERO, BG1);
-    border_right(&p, head, BORDER);
-    widgets::tag(
-        &p,
-        Rect::from_min_size(
-            pos2(head.left() + 10.0, head.center().y - 7.0),
-            Vec2::new(tag_w, 14.0),
-        ),
-        "和弦",
-        CYAN,
-        rgba(0x4fc3d9, 0.12),
-    );
-    text(
-        &p,
-        pos2(head.left() + 10.0 + tag_w + 6.0, head.center().y),
-        Align2::LEFT_CENTER,
-        "和声",
-        fsb(10.5),
-        CYAN,
-        0.0,
-    );
-    lane_p.rect_filled(
-        Rect::from_min_max(
+    if app.show_section_lane {
+        // ---- 段落 ----
+        section_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), SECTION_H));
+        y += SECTION_H;
+        p.rect_filled(section_row, CornerRadius::ZERO, BG1);
+        border_bottom(&p, section_row, BORDER);
+        let head = Rect::from_min_max(section_row.min, pos2(lane_left, section_row.bottom()));
+        p.rect_filled(head, CornerRadius::ZERO, BG1);
+        border_right(&p, head, BORDER);
+        widgets::tag(
+            &p,
+            Rect::from_min_size(
+                pos2(head.left() + 10.0, head.center().y - 7.0),
+                Vec2::new(tag_w, 14.0),
+            ),
+            "结构",
+            TEXT_FAINT,
+            BG3,
+        );
+        text(
+            &p,
+            pos2(head.left() + 10.0 + tag_w + 6.0, head.center().y),
+            Align2::LEFT_CENTER,
+            "段落",
+            fsb(10.5),
+            TEXT_DIM,
+            0.0,
+        );
+        lane_p.rect_filled(
+            Rect::from_min_max(
+                pos2(lane_left, section_row.top()),
+                pos2(lane_right, section_row.bottom()),
+            ),
+            CornerRadius::ZERO,
+            BG1,
+        );
+        for i in 0..=bars {
+            let x = lane_left + i as f32 * bar - scroll;
+            if x >= lane_left && x <= lane_right {
+                lane_p.line_segment(
+                    [pos2(x, section_row.top()), pos2(x, section_row.bottom())],
+                    Stroke::new(1.0, rgba(0xffffff, 0.035)),
+                );
+            }
+        }
+        // 段落块的屏幕矩形每帧都算：就地改名要知道输入框盖在哪一段上，
+        // 哪怕这一段已经被横向滚出视口（改名时再夹回可见区域）。
+        let section_rects: Vec<Rect> = app
+            .project()
+            .sections
+            .iter()
+            .map(|sec| {
+                let x = lane_left + data::tick_to_bars(app.project(), sec.start) * bar - scroll;
+                let w = data::tick_span_to_bars(app.project(), sec.start, sec.length) * bar;
+                Rect::from_min_max(
+                    pos2(x, section_row.top() + 3.0),
+                    pos2(x + w, section_row.bottom() - 3.0),
+                )
+            })
+            .collect();
+        let sections: Vec<(String, i64)> = app
+            .project()
+            .sections
+            .iter()
+            .map(|sec| {
+                (
+                    sec.name.clone(),
+                    app.project().meter.bar_index_at(sec.start),
+                )
+            })
+            .collect();
+        app.section_rects = section_rects.clone();
+        for (i, (name, sec_bar)) in sections.iter().enumerate() {
+            let block = section_rects[i];
+            if block.right() < lane_left || block.left() > lane_right {
+                continue;
+            }
+            // 横向滚动后段落块会有一部分落在表头左侧；必须用 lane painter，
+            // 否则填充/描边会盖到固定的轨道表头上。
+            let r = block.intersect(lane).intersect(section_row); // 只盖段落行本身
+            if r.width() <= 1.0 {
+                continue;
+            }
+            let resp = ui.interact(
+                r,
+                ui.scope_id().with(("section", i)),
+                Sense::click_and_drag(),
+            );
+            lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
+            if resp.hovered() {
+                lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.05));
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            lane_p.rect_stroke(
+                r,
+                CornerRadius::same(3),
+                Stroke::new(1.0, if resp.hovered() { ACCENT } else { BORDER_HI }),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                &lane_p,
+                r.center(),
+                Align2::CENTER_CENTER,
+                name,
+                fsb(9.0),
+                if resp.hovered() { TEXT } else { TEXT_DIM },
+                0.3,
+            );
+
+            // 双击就地改名；右键菜单重命名/删除；拖动按小节移动。
+            // 真正的点击判定在画完这一行之后统一做（见下面的 pointer 处理），
+            // 这里的 `double_clicked()` 只是快路径。
+            if resp.double_clicked() {
+                super::trace::trace(format!("section[{i}]: double_clicked（egui）"));
+                rename_section = Some(i);
+            }
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
+                // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
+                app.marker_click = None;
+                // 段落/和弦只影响显示和存盘，音频侧完全不用动。
+                app.begin_gesture(super::GestureKind::ProjectOnly);
+                app.marker_drag = Some(super::MarkerDrag {
+                    marker: super::Marker::Section(i),
+                    start_pointer_x: ptr.x,
+                    start_bar: *sec_bar,
+                });
+            }
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let Some(drag) = app.marker_drag.clone()
+                && drag.marker == super::Marker::Section(i)
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                drag_marker(app, ui, &drag, ptr.x, bar);
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary)
+                && app
+                    .marker_drag
+                    .as_ref()
+                    .is_some_and(|d| d.marker == super::Marker::Section(i))
+            {
+                app.marker_drag = None;
+                // 松手提交：位置没变就不占历史。
+                app.commit_gesture();
+                ui.ctx().request_repaint();
+            }
+            // 新建段落用右键那一下的位置：段落是连续的，整行没有真正的「空白」，
+            // 所以「在这里切一刀」比「在播放头处新建」更符合直觉。
+            let menu_bar = resp
+                .interact_pointer_pos()
+                .or_else(|| resp.hover_pos())
+                .map(|pos| {
+                    ((pos.x - lane_left + app.scroll_x) / bar.max(1.0))
+                        .floor()
+                        .max(0.0) as i64
+                });
+            resp.context_menu(|ui| {
+                let rename = ui.button("重命名段落");
+                let add = ui.button("在此新建段落");
+                let delete = ui.button("删除段落");
+                if rename.clicked() {
+                    super::trace::trace(format!("section[{i}]: menu → 重命名"));
+                    rename_section = Some(i);
+                    ui.close();
+                }
+                if add.clicked() {
+                    add_section_at = menu_bar;
+                    ui.close();
+                }
+                if delete.clicked() {
+                    super::trace::trace(format!("section[{i}]: menu → 删除"));
+                    delete_section = Some(i);
+                    ui.close();
+                }
+            });
+        }
+    }
+
+    if app.show_chord_lane {
+        // ---- 和弦 ----
+        chord_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), CHORD_H));
+        y += CHORD_H;
+        p.rect_filled(chord_row, CornerRadius::ZERO, BG1);
+        border_bottom(&p, chord_row, BORDER);
+        let head = Rect::from_min_max(chord_row.min, pos2(lane_left, chord_row.bottom()));
+        p.rect_filled(head, CornerRadius::ZERO, BG1);
+        border_right(&p, head, BORDER);
+        widgets::tag(
+            &p,
+            Rect::from_min_size(
+                pos2(head.left() + 10.0, head.center().y - 7.0),
+                Vec2::new(tag_w, 14.0),
+            ),
+            "和弦",
+            CYAN,
+            rgba(0x4fc3d9, 0.12),
+        );
+        text(
+            &p,
+            pos2(head.left() + 10.0 + tag_w + 6.0, head.center().y),
+            Align2::LEFT_CENTER,
+            "和声",
+            fsb(10.5),
+            CYAN,
+            0.0,
+        );
+        lane_p.rect_filled(
+            Rect::from_min_max(
+                pos2(lane_left, chord_row.top()),
+                pos2(lane_right, chord_row.bottom()),
+            ),
+            CornerRadius::ZERO,
+            rgba(0x4fc3d9, 0.04),
+        );
+        // 和弦行空白：单击定位、双击新建、右键也有入口。
+        //
+        // 必须先注册这一层、再注册各和弦块 —— egui 里后注册的在上层，
+        // 这样点在和弦上时和弦块优先，不会顺手又插一个。
+        let chord_lane = Rect::from_min_max(
             pos2(lane_left, chord_row.top()),
             pos2(lane_right, chord_row.bottom()),
-        ),
-        CornerRadius::ZERO,
-        rgba(0x4fc3d9, 0.04),
-    );
-    // 和弦行空白：单击定位、双击新建、右键也有入口。
-    //
-    // 必须先注册这一层、再注册各和弦块 —— egui 里后注册的在上层，
-    // 这样点在和弦上时和弦块优先，不会顺手又插一个。
-    let chord_lane = Rect::from_min_max(
-        pos2(lane_left, chord_row.top()),
-        pos2(lane_right, chord_row.bottom()),
-    );
-    let chord_bg = ui.interact(chord_lane, ui.scope_id().with("chord-row"), Sense::click());
-    if chord_bg.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-    }
-    if chord_bg.clicked()
-        && let Some(ptr) = chord_bg.interact_pointer_pos()
-    {
-        let scroll_x = app.scroll_x;
-        let bar_index = ((ptr.x - lane_left + scroll_x) / bar.max(1.0))
-            .floor()
-            .max(0.0) as i64;
-        app.seek_bars(bar_index as f32);
-        ui.ctx().request_repaint();
-    }
-
-    let chord_rects: Vec<Rect> = app
-        .project()
-        .chords
-        .iter()
-        .map(|chord| {
-            let x = lane_left + data::tick_to_bars(app.project(), chord.at) * bar - scroll;
-            let w = (data::tick_span_to_bars(app.project(), chord.at, chord.length) * bar).max(1.0);
-            Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + w, chord_row.bottom()))
-        })
-        .collect();
-    let chords: Vec<(String, i64)> = app
-        .project()
-        .chords
-        .iter()
-        .map(|chord| {
-            (
-                chord.symbol.clone(),
-                app.project().meter.bar_index_at(chord.at),
-            )
-        })
-        .collect();
-    app.chord_rects = chord_rects.clone();
-    for (i, (symbol, chord_bar)) in chords.iter().enumerate() {
-        let block = chord_rects[i];
-        let x = block.left();
-        let w = block.width();
-        if block.right() < lane_left || block.left() > lane_right {
-            continue;
-        }
-        let r = block.intersect(lane).intersect(chord_row);
-        if r.width() <= 0.0 {
-            continue;
-        }
-        let resp = ui.interact(r, ui.scope_id().with(("chord", i)), Sense::click_and_drag());
-        // 和弦块必须有底色：和轨道背景同色的话根本看不出这一小节有没有和弦
-        // （实机反馈过「加了和弦但看不出来」）。
-        lane_p.rect_filled(
-            r,
-            CornerRadius::same(3),
-            rgba(0x4fc3d9, if resp.hovered() { 0.22 } else { 0.12 }),
         );
-        lane_p.rect_stroke(
-            r,
-            CornerRadius::same(3),
-            Stroke::new(1.0, rgba(0x4fc3d9, if resp.hovered() { 0.8 } else { 0.35 })),
-            egui::StrokeKind::Inside,
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        let chord_bg = ui.interact(chord_lane, ui.scope_id().with("chord-row"), Sense::click());
+        if chord_bg.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
-        if resp.clicked() {
-            app.seek_bars(*chord_bar as f32);
+        if chord_bg.clicked()
+            && let Some(ptr) = chord_bg.interact_pointer_pos()
+        {
+            let scroll_x = app.scroll_x;
+            let bar_index = ((ptr.x - lane_left + scroll_x) / bar.max(1.0))
+                .floor()
+                .max(0.0) as i64;
+            app.seek_bars(bar_index as f32);
             ui.ctx().request_repaint();
         }
-        if resp.double_clicked() {
-            super::trace::trace(format!("chord[{i}]: double_clicked（egui）"));
-            edit_chord = Some(i);
-        }
-        if x >= lane_left && x <= lane_right {
-            lane_p.line_segment(
-                [pos2(x, chord_row.top()), pos2(x, chord_row.bottom())],
-                Stroke::new(1.0, rgba(0x4fc3d9, 0.13)),
+
+        let chord_rects: Vec<Rect> = app
+            .project()
+            .chords
+            .iter()
+            .map(|chord| {
+                let x = lane_left + data::tick_to_bars(app.project(), chord.at) * bar - scroll;
+                let w =
+                    (data::tick_span_to_bars(app.project(), chord.at, chord.length) * bar).max(1.0);
+                Rect::from_min_max(pos2(x, chord_row.top()), pos2(x + w, chord_row.bottom()))
+            })
+            .collect();
+        let chords: Vec<(String, i64)> = app
+            .project()
+            .chords
+            .iter()
+            .map(|chord| {
+                (
+                    chord.symbol.clone(),
+                    app.project().meter.bar_index_at(chord.at),
+                )
+            })
+            .collect();
+        app.chord_rects = chord_rects.clone();
+        for (i, (symbol, chord_bar)) in chords.iter().enumerate() {
+            let block = chord_rects[i];
+            let x = block.left();
+            let w = block.width();
+            if block.right() < lane_left || block.left() > lane_right {
+                continue;
+            }
+            let r = block.intersect(lane).intersect(chord_row);
+            if r.width() <= 0.0 {
+                continue;
+            }
+            let resp = ui.interact(r, ui.scope_id().with(("chord", i)), Sense::click_and_drag());
+            // 和弦块必须有底色：和轨道背景同色的话根本看不出这一小节有没有和弦
+            // （实机反馈过「加了和弦但看不出来」）。
+            lane_p.rect_filled(
+                r,
+                CornerRadius::same(3),
+                rgba(0x4fc3d9, if resp.hovered() { 0.22 } else { 0.12 }),
             );
-        }
-        text(
-            &lane_p,
-            pos2(x + w / 2.0, chord_row.center().y),
-            Align2::CENTER_CENTER,
-            symbol,
-            fbd(12.0),
-            CYAN,
-            0.3,
-        );
-        if resp.drag_started_by(egui::PointerButton::Primary)
-            && let Some(ptr) = resp.interact_pointer_pos()
-        {
-            super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
-            app.marker_click = None;
-            // 段落/和弦只影响显示和存盘，音频侧完全不用动。
-            app.begin_gesture(super::GestureKind::ProjectOnly);
-            app.marker_drag = Some(super::MarkerDrag {
-                marker: super::Marker::Chord(i),
-                start_pointer_x: ptr.x,
-                start_bar: *chord_bar,
+            lane_p.rect_stroke(
+                r,
+                CornerRadius::same(3),
+                Stroke::new(1.0, rgba(0x4fc3d9, if resp.hovered() { 0.8 } else { 0.35 })),
+                egui::StrokeKind::Inside,
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if resp.clicked() {
+                app.seek_bars(*chord_bar as f32);
+                ui.ctx().request_repaint();
+            }
+            if resp.double_clicked() {
+                super::trace::trace(format!("chord[{i}]: double_clicked（egui）"));
+                edit_chord = Some(i);
+            }
+            if x >= lane_left && x <= lane_right {
+                lane_p.line_segment(
+                    [pos2(x, chord_row.top()), pos2(x, chord_row.bottom())],
+                    Stroke::new(1.0, rgba(0x4fc3d9, 0.13)),
+                );
+            }
+            text(
+                &lane_p,
+                pos2(x + w / 2.0, chord_row.center().y),
+                Align2::CENTER_CENTER,
+                symbol,
+                fbd(12.0),
+                CYAN,
+                0.3,
+            );
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
+                app.marker_click = None;
+                // 段落/和弦只影响显示和存盘，音频侧完全不用动。
+                app.begin_gesture(super::GestureKind::ProjectOnly);
+                app.marker_drag = Some(super::MarkerDrag {
+                    marker: super::Marker::Chord(i),
+                    start_pointer_x: ptr.x,
+                    start_bar: *chord_bar,
+                });
+            }
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let Some(drag) = app.marker_drag.clone()
+                && drag.marker == super::Marker::Chord(i)
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                drag_marker(app, ui, &drag, ptr.x, bar);
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary)
+                && app
+                    .marker_drag
+                    .as_ref()
+                    .is_some_and(|d| d.marker == super::Marker::Chord(i))
+            {
+                app.marker_drag = None;
+                app.commit_gesture();
+                ui.ctx().request_repaint();
+            }
+            resp.context_menu(|ui| {
+                let edit = ui.button("编辑和弦");
+                let delete = ui.button("删除和弦");
+                if edit.clicked() {
+                    edit_chord = Some(i);
+                    ui.close();
+                }
+                if delete.clicked() {
+                    delete_chord = Some(i);
+                    ui.close();
+                }
             });
         }
-        if resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(drag) = app.marker_drag.clone()
-            && drag.marker == super::Marker::Chord(i)
-            && let Some(ptr) = resp.interact_pointer_pos()
-        {
-            drag_marker(app, ui, &drag, ptr.x, bar);
-        }
-        if resp.drag_stopped_by(egui::PointerButton::Primary)
-            && app
-                .marker_drag
-                .as_ref()
-                .is_some_and(|d| d.marker == super::Marker::Chord(i))
-        {
-            app.marker_drag = None;
-            app.commit_gesture();
-            ui.ctx().request_repaint();
-        }
-        resp.context_menu(|ui| {
-            let edit = ui.button("编辑和弦");
-            let delete = ui.button("删除和弦");
-            if edit.clicked() {
-                edit_chord = Some(i);
-                ui.close();
-            }
-            if delete.clicked() {
-                delete_chord = Some(i);
-                ui.close();
-            }
-        });
     }
 
     // ---- 轨道 ----
