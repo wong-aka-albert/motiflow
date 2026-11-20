@@ -58,6 +58,11 @@
 - 工程长度（P1）与片段边界/重叠（P2）已完成：长度字段非破坏（缩短不动数据，
   范围外虚线灰显）；拖动自动延长只增不减；**片段边界就是播放边界**，
   同轨禁止重叠——拖动是「挡住」（停在最后合法位置 + 红框），粘贴/录音落点被占直接拒绝。
+- **音频录制（`feature/audio-recording` 分支）**：主程序仍然只有 MIDI 轨；
+  `motiflow-audio::capture` 提供麦克风（cpal）和系统内录（WASAPI loopback），
+  `motiflow-record` 是验证工具（→ wav，不碰工程）。音频轨的数据模型、引擎混音、
+  UI 波形和录音进轨方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)，
+  按 S1–S3 落地。识别实验已移除，不再维护。`motiflow <工程.motiflow>` 命令行入口保留。
 
 ## 1. 分层与硬约束
 
@@ -65,8 +70,9 @@
 |---|---|---|
 | `motiflow-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
 | `motiflow-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
-| `motiflow-audio` | cpal、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
+| `motiflow-audio` | cpal 输出/输入、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
 | `motiflow-app` | egui UI、Session、工程文件、MIDI 管理（`midir`） | 不直接碰音频线程内部状态，只发命令/读原子量 |
+| `motiflow-record` | 录音验证工具：麦克风/系统内录 → wav | 不碰工程；只写音频文件 |
 
 - 工程数据里的位置一律用 `Tick`（`PPQ = 960`），**不要把 `f64` 秒写进工程**。
 - `motiflow-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。

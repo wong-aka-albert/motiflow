@@ -1361,6 +1361,7 @@ impl TrackNode {
     ///
     /// 实时演奏/试听在停止时也要响，块内间距同样不能被拍平到块首；
     /// 只是没有时间线事件参与归并——`body` 本身已经是单调的。
+    #[cfg_attr(not(feature = "vst3"), allow(unused_variables))]
     fn flush_pending(&mut self, frames: usize) {
         if self.commands.is_empty() {
             return;
@@ -2546,6 +2547,7 @@ impl Engine {
         let channels = config.channels;
 
         let (loop_start, loop_end) = project.loop_bounds();
+        #[cfg_attr(not(feature = "vst3"), allow(clippy::let_unit_value))]
         let mut vst3_editors = Vst3Editors::default();
         let (tracks, statuses) = build_tracks_impl(
             project,
@@ -3547,6 +3549,7 @@ fn build_source(
     }
 }
 
+#[cfg_attr(not(feature = "vst3"), allow(dead_code))]
 fn vst3_editor_title(track_name: &str, plugin_name: &str) -> String {
     format!("{track_name} — {plugin_name} — Motiflow")
 }

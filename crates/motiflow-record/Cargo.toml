@@ -1,0 +1,13 @@
+[package]
+name = "motiflow-record"
+version.workspace = true
+edition.workspace = true
+description = "录音工具：麦克风/系统内录 → wav（音频轨功能的验证入口）。"
+
+[[bin]]
+name = "motiflow-record"
+path = "src/main.rs"
+
+[dependencies]
+# 只借 capture；关掉 VST3，命令行工具不编插件宿主。
+motiflow-audio = { path = "../motiflow-audio", default-features = false }

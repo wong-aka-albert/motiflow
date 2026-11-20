@@ -40,7 +40,9 @@
 - MIDI 断连、换音色/结构重建和关窗会显式全局清音；该请求走独立原子标志，不会被饱和的普通 MIDI 队列挤掉；
 - 切轨释放旧监听轨使用独立的按轨 128 键 Note Off 位图，普通事件队列塞满也不会丢松键；
 - 大 SFZ 在专用后台 worker 加载，旧引擎的销毁也不阻塞 UI；加载时显示状态、合并连续编辑，完成后按最新播放/定位意图恢复；
-- 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
+- 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐；
+- 音频录制（`feature/audio-recording` 分支进行中）：`motiflow-record` 已能把麦克风或系统内录
+  写成 wav；主程序仍只有 MIDI 轨，音频轨方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)。
 
 拍号变化点已接 core、编辑事务、标尺 UI 和实时节拍器：拍距与小节重音都按当前位置的
 `MeterMap` 计算，播放中换表、seek 和循环回跳会重新对齐；音符的 tick 调度不变。
@@ -64,12 +66,33 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 音频宿主，主界面存活并自动重启；详细协议与已知限制见
 [`docs/VST3_HOST_PLAN.md`](docs/VST3_HOST_PLAN.md)。
 
+## 音频录制（进行中：`feature/audio-recording`）
+
+主程序目前**仍然只有 MIDI 轨**；音频轨和「按 R 录麦克风进工程」是这一分支的目标，
+方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)。
+
+已经能用的只有录音链路本身（`motiflow-audio::capture` + 独立验证工具）：
+
+```bash
+cargo run -p motiflow-record -- --seconds 8                 # 麦克风 → take-<时间>.wav
+cargo run -p motiflow-record -- --seconds 8 --loopback      # 内录系统正在播放的声音
+cargo run -p motiflow-record -- --list-inputs
+
+# 打开任意工程（主程序入口）
+target/debug/motiflow.exe projects/xxx.motiflow
+```
+
+- 麦克风走 cpal，内录走 **WASAPI loopback**（默认输出设备，不需要「立体声混音」）。
+- xrun 只提示不中断；录音期间没有音频回调分配/加锁。
+- 当前 wav 是单声道 PCM16；音频轨需要的立体声/工程引用在计划里（S1 起）。
+- **识别实验（YIN 转录）已移除**：对真实素材效果不达标，不再保留。
+
 ```
 cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 570 个测试（566 通过 / 4 ignored：core 104 / audio 89 / app 363 / architecture 8 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 579 个测试（575 通过 / 4 ignored：core 104 / audio 95 / app 365 / architecture 8 / record 1 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -85,8 +108,10 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 - [基础功能补齐方案](docs/BASELINE_PLAN.md)
 - [E0–E7 执行计划](docs/EXECUTION_PLAN.md)
 - [表情功能补全方案（M5）](docs/EXPRESSION_PLAN.md)
+- [音频轨与麦克风录音方案](docs/AUDIO_RECORDING_PLAN.md)
 - [操作演示原型（HTML，46 步）](design/autodemo.html)
 - [E5 验收方视角验收报告](docs/E5_ACCEPTANCE.md)
+- [缺口清单（P0/P1/P2，带证据与关掉标准）](docs/GAPS.md)
 - [开发日志](devlog.md)
 - [开发规范](AGENTS.md)
 
@@ -111,6 +136,7 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 | `motiflow-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
 | `motiflow-audio` | cpal 输出、块调度、多轨 sfizz/混音、离线渲染 | 唯一允许知道「采样率」和「秒」的地方 |
 | `motiflow-app` | eframe/egui 界面 + MIDI 管理 + 编辑 | 不碰音频线程内部状态，只发无锁事件/读原子量 |
+| `motiflow-record` | 录音验证工具：麦克风/系统内录 → wav | 不碰工程；只写音频文件 |
 
 ## UI 选型：egui
 

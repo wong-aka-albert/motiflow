@@ -6,6 +6,7 @@ members = [
     "crates/motiflow-sfizz",
     "crates/motiflow-app",
     "crates/motiflow-vst3",
+    "crates/motiflow-record",
 ]
 
 [workspace.package]

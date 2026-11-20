@@ -4,6 +4,7 @@
 //! 上层所有位置都是 [`motiflow_core::time::Tick`]。
 
 pub mod audition;
+pub mod capture;
 pub mod engine;
 pub mod ipc;
 mod limiter;
@@ -12,6 +13,7 @@ pub mod metronome;
 pub mod record;
 pub mod timeline;
 
+pub use capture::{Capture, InputDeviceInfo};
 pub use engine::{
     DEFAULT_MASTER_GAIN, Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender,
     OutputDeviceInfo, SourceStatus, TrackStatus,

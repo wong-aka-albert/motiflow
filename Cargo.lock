@@ -2059,6 +2059,7 @@ dependencies = [
  "motiflow-vst3",
  "serde",
  "serde_json",
+ "windows",
 ]
 
 [[package]]
@@ -2066,6 +2067,13 @@ name = "motiflow-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "motiflow-record"
+version = "0.1.0"
+dependencies = [
+ "motiflow-audio",
 ]
 
 [[package]]

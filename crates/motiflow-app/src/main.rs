@@ -63,7 +63,7 @@ fn main() {
     } else if cli.headless {
         run_headless(cli);
     } else {
-        run_gui();
+        run_gui(cli.project);
     }
 }
 
@@ -73,6 +73,7 @@ fn print_usage() {
 
 用法:
   motiflow                       打开 UI
+  motiflow <工程.motiflow>       打开指定工程
   motiflow --headless            跑 4 轨音频 demo
   motiflow --offline             离线渲染，不开声卡
   motiflow --list-devices        列出音频输出设备
@@ -106,6 +107,8 @@ struct Cli {
     seconds: Option<f32>,
     sfz: Option<PathBuf>,
     vst3: Option<PathBuf>,
+    /// 命令行直接打开的工程（`motiflow foo.motiflow`）。
+    project: Option<PathBuf>,
 }
 
 impl Cli {
@@ -158,6 +161,12 @@ impl Cli {
                 }
                 "--vst3" => {
                     cli.vst3 = Some(PathBuf::from(next_value(&mut args, "--vst3")?));
+                }
+                other if !other.starts_with('-') => {
+                    if cli.project.is_some() {
+                        return Err(format!("只能打开一个工程，又收到 {other:?}"));
+                    }
+                    cli.project = Some(PathBuf::from(other));
                 }
                 other => return Err(format!("未知参数 {other:?}")),
             }
@@ -213,7 +222,7 @@ fn print_device_list(devices: &[OutputDeviceInfo]) {
     }
 }
 
-fn run_gui() {
+fn run_gui(project: Option<PathBuf>) {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_position([60.0, 60.0])
@@ -228,7 +237,17 @@ fn run_gui() {
     let result = eframe::run_native(
         "motiflow",
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = ui::App::new(cc);
+            // 命令行给了工程就直接替换掉启动时的 demo；失败时不退出，
+            // 保留 demo 并把原因打到 stderr（状态栏也会显示失败信息）。
+            if let Some(path) = project.as_deref()
+                && !app.open_project(path)
+            {
+                eprintln!("打开工程失败：{}", path.display());
+            }
+            Ok(Box::new(app))
+        }),
     );
 
     if let Err(e) = result {
