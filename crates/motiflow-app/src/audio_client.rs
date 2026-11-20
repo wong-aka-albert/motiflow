@@ -342,6 +342,17 @@ impl RemoteEngine {
         self.send(Command::SetRecording { id });
     }
 
+    pub fn start_count_in(&self, start: Tick, end: Tick) {
+        self.send(Command::StartCountIn {
+            start: start.0,
+            end: end.0,
+        });
+    }
+
+    pub fn cancel_count_in(&self) {
+        self.send(Command::CancelCountIn);
+    }
+
     /// 只换一条轨的调度表：录音收尾和片段/音符编辑走这里，不碰音源实例。
     pub fn set_track_timeline(
         &self,

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use motiflow_audio::ipc::{Command, Event, LoadedInfo, Status};
 use motiflow_audio::{Engine, LiveEventKind};
 use motiflow_core::project::{Instrument, Project};
+use motiflow_core::time::Tick;
 
 const STATUS_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -215,6 +216,16 @@ fn run_inner() -> Result<(), String> {
             Ok(Command::SetRecording { id }) => {
                 if let Some(engine) = &engine {
                     engine.set_recording(id);
+                }
+            }
+            Ok(Command::StartCountIn { start, end }) => {
+                if let Some(engine) = &engine {
+                    engine.start_count_in(Tick(start), Tick(end));
+                }
+            }
+            Ok(Command::CancelCountIn) => {
+                if let Some(engine) = &engine {
+                    engine.cancel_count_in();
                 }
             }
             Ok(Command::Live { mut event }) => {

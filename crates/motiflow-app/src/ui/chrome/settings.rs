@@ -61,6 +61,13 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
         + SEP
         + SECT_H
         + midi_list_h
+        + SEP
+        + 1.0
+        + SEP
+        + SECT_H
+        + ROW_H
+        + ROW_H
+        + ROW_H
         + 6.0
         + ROW_H
         + LIMITER_H
@@ -518,6 +525,154 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             }
             app.settings_midi_scroll = midi_scroll;
             y += list.height();
+
+            // ---- 录音输入
+            y += SEP;
+            p.line_segment(
+                [pos2(left, y + SEP * 0.5), pos2(right, y + SEP * 0.5)],
+                Stroke::new(1.0, BORDER),
+            );
+            y += 1.0 + SEP;
+            section_label(&p, left, y, "录音");
+            y += SECT_H;
+
+            app.ensure_input_devices();
+            let input_current = app.settings.input_device().map(str::to_owned);
+            let input_label = input_current.as_deref().unwrap_or("系统默认");
+            let input_row = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, ROW_H));
+            record("record_input", input_row);
+            let resp = ui.interact(
+                input_row,
+                ui.scope_id().with("settings_record_input"),
+                Sense::click(),
+            );
+            if resp.hovered() {
+                p.rect_filled(input_row, CornerRadius::same(4), HOVER);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "输入",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            text_elided(
+                &p,
+                pos2(left + 42.0, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                if app.in_devices.is_empty() {
+                    "没有枚举到输入设备".to_owned()
+                } else {
+                    format!("{input_label}  ·  点击切换")
+                },
+                f(9.0),
+                TEXT_DIM,
+                0.0,
+                inner_w - 52.0,
+            );
+            if resp.clicked() && !app.in_devices.is_empty() {
+                // None（系统默认）→ 第 0 个 → 第 1 个 → … → 回到默认。
+                let current_index = input_current
+                    .as_deref()
+                    .and_then(|name| app.in_devices.iter().position(|d| d.name == name));
+                let next = match current_index {
+                    None => Some(0),
+                    Some(index) if index + 1 < app.in_devices.len() => Some(index + 1),
+                    Some(_) => None,
+                };
+                let name = next.map(|index| app.in_devices[index].name.clone());
+                app.settings.set_input_device(name);
+                app.save_settings();
+            }
+            y += ROW_H;
+
+            // ---- 预备拍
+            let count_row = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, ROW_H));
+            record("record_count_in", count_row);
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "预备拍",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let mut cx = left + 52.0;
+            for bars in storage::COUNT_IN_CHOICES {
+                let label = match bars {
+                    0 => "关".to_owned(),
+                    1 => "1 小节".to_owned(),
+                    n => format!("{n} 小节"),
+                };
+                let w = if bars == 0 { 34.0 } else { 54.0 };
+                let chip = Rect::from_min_size(pos2(cx, y + 4.0), Vec2::new(w, 18.0));
+                if widgets::mini(
+                    ui,
+                    chip,
+                    ("settings_count_in", bars),
+                    &label,
+                    app.settings.count_in_bars() == bars,
+                    ACCENT,
+                )
+                .clicked()
+                {
+                    app.settings.set_count_in_bars(bars);
+                    app.save_settings();
+                }
+                cx += w + 5.0;
+            }
+            y += ROW_H;
+
+            // ---- 延迟补偿
+            let offset_row = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, ROW_H));
+            record("record_offset", offset_row);
+            text(
+                &p,
+                pos2(left, y + ROW_H * 0.5),
+                Align2::LEFT_CENTER,
+                "补偿",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+            let mut cx = left + 52.0;
+            for ms in [-100, -50, 0, 50, 100] {
+                let label = if ms == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("{ms:+}")
+                };
+                let w = 42.0;
+                let chip = Rect::from_min_size(pos2(cx, y + 4.0), Vec2::new(w, 18.0));
+                if widgets::mini(
+                    ui,
+                    chip,
+                    ("settings_record_offset", ms),
+                    &label,
+                    app.settings.record_offset_ms() == ms,
+                    ACCENT,
+                )
+                .clicked()
+                {
+                    app.settings.set_record_offset_ms(ms);
+                    app.save_settings();
+                }
+                cx += w + 4.0;
+            }
+            text(
+                &p,
+                pos2(right, y + ROW_H * 0.5),
+                Align2::RIGHT_CENTER,
+                format!("{} ms", app.settings.record_offset_ms()),
+                fmono(9.0),
+                TEXT_DIM,
+                0.0,
+            );
+            y += ROW_H;
 
             // ---- 音源目录（导入对话框的起始位置；「扫描」把它整个登记一遍）
             y += 6.0;

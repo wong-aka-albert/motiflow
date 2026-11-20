@@ -144,8 +144,8 @@ use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Capture, CaptureProgress, Engine, EngineOptions, LiveDropStats, LiveSender, OutputDeviceInfo,
-    RecordedEvent, RecordedKind, SourceStatus,
+    Capture, CaptureProgress, Engine, EngineOptions, InputDeviceInfo, LiveDropStats, LiveSender,
+    OutputDeviceInfo, RecordedEvent, RecordedKind, SourceStatus,
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, TrackId};
@@ -506,8 +506,14 @@ pub struct TempoDrag {
 /// 正在录的一段音频。采在后台线程里跑，UI 每帧只读进度峰值。
 pub struct AudioRecording {
     pub track: TrackId,
+    pub track_name: String,
     pub start_tick: Tick,
     pub input: core::AudioInputSource,
+    pub device: Option<usize>,
+    pub offset_ms: i32,
+    /// 预备拍结束的墙钟时间；`Some` 表示还没开始采集。
+    pub count_in_end: Option<Instant>,
+    pub count_in_bars: u32,
     pub stop: Arc<AtomicBool>,
     pub progress: Arc<CaptureProgress>,
     /// 后台录音线程；停止时 join，拿回 PCM。
@@ -516,6 +522,53 @@ pub struct AudioRecording {
     pub path: PathBuf,
     /// UI 侧的峰值历史（实时波形）。每帧追加一个块峰值。
     pub peaks: Vec<f32>,
+}
+
+/// 起一个采集线程。预备拍结束时和「无预备拍」路径共用，避免两套参数走偏。
+fn spawn_audio_capture(
+    input: core::AudioInputSource,
+    device: Option<usize>,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+) -> std::io::Result<JoinHandle<Result<Capture, String>>> {
+    std::thread::Builder::new()
+        .name("motiflow-audio-record".to_owned())
+        .spawn(move || match input {
+            core::AudioInputSource::Mic => {
+                motiflow_audio::capture::record_seconds_with_stop(device, 600.0, stop, progress)
+            }
+            core::AudioInputSource::Loopback => {
+                motiflow_audio::capture::record_loopback_with_stop(600.0, stop, progress)
+            }
+        })
+}
+
+/// 录音延迟补偿：正数丢掉开头（录音比实际晚），负数在开头补静音。
+/// 纯函数，停止录音时在 UI 线程上跑，输入是已经采集完的单声道 PCM。
+fn apply_record_offset(
+    samples: &mut Vec<f32>,
+    offset_ms: i32,
+    sample_rate: u32,
+) -> Result<(), String> {
+    if offset_ms == 0 || sample_rate == 0 {
+        return Ok(());
+    }
+    let frames =
+        ((i64::from(offset_ms).abs() as f64 / 1000.0) * f64::from(sample_rate)).round() as usize;
+    if frames == 0 {
+        return Ok(());
+    }
+    if offset_ms > 0 {
+        if frames >= samples.len() {
+            return Err(format!(
+                "延迟补偿 {offset_ms} ms 超过了录音长度，没有可保留的音频"
+            ));
+        }
+        samples.drain(..frames);
+    } else {
+        samples.splice(0..0, std::iter::repeat_n(0.0, frames));
+    }
+    Ok(())
 }
 
 pub struct App {
@@ -710,6 +763,9 @@ pub struct App {
     pub settings: SettingsController,
     /// 最近一次枚举到的输出设备，设置面板直接用。
     pub out_devices: Vec<OutputDeviceInfo>,
+    /// 录音输入设备；首次打开设置/开始录音时枚举，避免启动时碰声卡。
+    pub in_devices: Vec<InputDeviceInfo>,
+    in_devices_loaded: bool,
     /// 设置面板里设备列表的滚动偏移（设备多到放不下时用滚轮）。
     pub settings_scroll: f32,
     /// 设置面板里 MIDI 设备列表的滚动偏移（同上，上限 4 行）。
@@ -1177,6 +1233,8 @@ impl App {
             settings_open: false,
             settings,
             out_devices,
+            in_devices: Vec::new(),
+            in_devices_loaded: false,
             settings_scroll: 0.0,
             settings_midi_scroll: 0.0,
             value_edit: None,
@@ -3042,7 +3100,13 @@ impl App {
     }
 
     /// 音频轨录音：开事务、起后台采集、走播放；停止时才把片段落进工程。
+    ///
+    /// 有预备拍时先只敲节拍器、按住 transport，倒计时结束后才真正开采集；
+    /// 这样预备拍不会录进片段，播放头也不会提前走。
     fn start_audio_recording(&mut self, index: usize) {
+        let (device, device_warning) = self.selected_input_device();
+        let offset_ms = self.settings.record_offset_ms();
+        let count_in_bars = self.settings.count_in_bars();
         let Some(audio) = &self.audio else {
             self.status_hint = if self.audio_is_loading() {
                 "音频仍在后台加载，完成后才能录音".to_owned()
@@ -3073,6 +3137,16 @@ impl App {
             ));
             return;
         }
+        let bar_ticks = self.project().meter.ts_at(position).ticks_per_bar() as i64;
+        let count_in_end_tick = Tick(position.0 + bar_ticks * i64::from(count_in_bars));
+        let count_in_duration = if count_in_bars > 0 {
+            let seconds = (self.project().tempo.tick_to_sec(count_in_end_tick)
+                - self.project().tempo.tick_to_sec(position))
+            .max(0.0);
+            (seconds > 0.0).then(|| Duration::from_secs_f64(seconds))
+        } else {
+            None
+        };
         let project_dir = self
             .project_path
             .as_ref()
@@ -3097,31 +3171,19 @@ impl App {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(CaptureProgress::default());
-        let thread_stop = Arc::clone(&stop);
-        let thread_progress = Arc::clone(&progress);
-        let join = std::thread::Builder::new()
-            .name("motiflow-audio-record".to_owned())
-            .spawn(move || match input {
-                core::AudioInputSource::Mic => motiflow_audio::capture::record_seconds_with_stop(
-                    None,
-                    600.0,
-                    thread_stop,
-                    thread_progress,
-                ),
-                core::AudioInputSource::Loopback => {
-                    motiflow_audio::capture::record_loopback_with_stop(
-                        600.0,
-                        thread_stop,
-                        thread_progress,
-                    )
+        let (join, count_in_end) = if let Some(duration) = count_in_duration {
+            if let Some(audio) = &self.audio {
+                audio.engine.start_count_in(position, count_in_end_tick);
+            }
+            (None, Some(Instant::now() + duration))
+        } else {
+            match spawn_audio_capture(input, device, Arc::clone(&stop), Arc::clone(&progress)) {
+                Ok(join) => (Some(join), None),
+                Err(err) => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = format!("启动录音线程失败：{err}");
+                    return;
                 }
-            });
-        let join = match join {
-            Ok(join) => join,
-            Err(err) => {
-                self.finish_recording_txn(false);
-                self.status_hint = format!("启动录音线程失败：{err}");
-                return;
             }
         };
         self.record_txn = Some(txn);
@@ -3129,36 +3191,56 @@ impl App {
         self.refs.record_clip = None;
         self.recorded_events.clear();
         self.recording = true;
-        self.playing = true;
+        self.playing = count_in_end.is_none();
         self.loop_on = false;
         self.panic_live_notes();
         if let Some(audio) = &self.audio {
             audio.engine.set_loop_enabled(false);
-            audio.engine.play();
+            if count_in_end.is_none() {
+                audio.engine.play();
+            }
         }
         trace::trace(format!(
-            "audio record: start track={} input={input:?} at={position:?} path={}",
+            "audio record: start track={} input={input:?} at={position:?} count_in={count_in_bars} path={}",
             track_id.0,
             path.display()
         ));
         self.audio_recording = Some(AudioRecording {
             track: track_id,
+            track_name: track_name.clone(),
             start_tick: position,
             input,
+            device,
+            offset_ms,
+            count_in_end,
+            count_in_bars,
             stop,
             progress,
-            join: Some(join),
+            join,
             path,
             peaks: Vec::new(),
         });
-        self.status_hint = format!(
-            "录音中 → {track_name}（{}）· 再按录音停止",
-            if input == core::AudioInputSource::Loopback {
-                "系统内录"
-            } else {
-                "麦克风"
-            }
-        );
+        let input_label = if input == core::AudioInputSource::Loopback {
+            "系统内录"
+        } else {
+            "麦克风"
+        };
+        let offset_text = if offset_ms == 0 {
+            String::new()
+        } else {
+            format!(" · 补偿 {offset_ms:+} ms")
+        };
+        let warning_text = device_warning
+            .map(|warning| format!(" · {warning}"))
+            .unwrap_or_default();
+        self.status_hint = if let Some(end) = count_in_end {
+            let remaining = end.saturating_duration_since(Instant::now()).as_secs_f32();
+            format!("预备拍 {count_in_bars} 小节（{remaining:.1} 秒）→ {track_name} · 再按录音取消")
+        } else {
+            format!(
+                "录音中 → {track_name}（{input_label}）· 再按录音停止{offset_text}{warning_text}"
+            )
+        };
     }
 
     /// 停止音频轨录音：join 采集线程、写 WAV、把整段作为一个片段提交。
@@ -3167,6 +3249,18 @@ impl App {
             return;
         };
         rec.stop.store(true, Ordering::Relaxed);
+        if rec.count_in_end.is_some() {
+            // 预备拍期间停：没有采集线程，也没有文件，只要取消事务和节拍器。
+            if let Some(audio) = &self.audio {
+                audio.engine.cancel_count_in();
+                audio.engine.stop();
+            }
+            self.recording = false;
+            self.playing = false;
+            self.finish_recording_txn(false);
+            self.status_hint = "已取消录音（预备拍）".to_owned();
+            return;
+        }
         let captured = rec
             .join
             .take()
@@ -3206,7 +3300,20 @@ impl App {
                 return;
             }
         };
-        let mut frames = capture.samples.len() as u64;
+        let capture_rate = capture.sample_rate;
+        let clipped = capture.clipped;
+        let mut samples = capture.samples;
+        if let Err(err) = apply_record_offset(&mut samples, rec.offset_ms, capture_rate) {
+            self.finish_recording_txn(false);
+            self.status_hint = format!("录音失败：{err}");
+            return;
+        }
+        let mut frames = samples.len() as u64;
+        if frames == 0 {
+            self.finish_recording_txn(false);
+            self.status_hint = "录音停止：补偿后没有剩下音频".to_owned();
+            return;
+        }
         // 同轨后面还有一块：录音长度夹到它的起点，别叠上去（和 MIDI 录音一致）。
         if let Some(next) = self.project().track(rec.track).and_then(|track| {
             track
@@ -3218,7 +3325,7 @@ impl App {
         }) {
             let available = self.project().tempo.tick_to_sec(next)
                 - self.project().tempo.tick_to_sec(rec.start_tick);
-            let max_frames = (available.max(0.0) * f64::from(capture.sample_rate)).floor() as u64;
+            let max_frames = (available.max(0.0) * f64::from(capture_rate)).floor() as u64;
             if max_frames < 1 {
                 self.finish_recording_txn(false);
                 self.status_hint = "录音停止：后面的片段太近，没有空位".to_owned();
@@ -3228,9 +3335,6 @@ impl App {
                 frames = max_frames;
             }
         }
-        let capture_rate = capture.sample_rate;
-        let clipped = capture.clipped;
-        let mut samples = capture.samples;
         samples.truncate(frames as usize);
         let mut writer = match motiflow_audio::Pcm24Writer::create(&rec.path, 1, capture_rate) {
             Ok(writer) => writer,
@@ -3302,8 +3406,13 @@ impl App {
         }
         self.request_audio_rebuild();
         self.status_hint = format!(
-            "录音完成：{:.2} 秒{}（Ctrl+Z 可撤销）",
+            "录音完成：{:.2} 秒{}{}（Ctrl+Z 可撤销）",
             samples.len() as f64 / f64::from(capture_rate.max(1)),
+            if rec.offset_ms == 0 {
+                String::new()
+            } else {
+                format!("，补偿 {:+} ms", rec.offset_ms)
+            },
             if clipped > 0 {
                 format!("，削顶 {clipped} 个采样")
             } else {
@@ -4340,11 +4449,68 @@ impl App {
         }
     }
 
+    /// 预备拍倒计时到点后，才真正开采集并让 transport 走。
+    /// 放在每帧开头；采集线程起来的那一帧就开始显示实时波形。
+    fn advance_audio_count_in(&mut self) {
+        let due = self.audio_recording.as_ref().is_some_and(|rec| {
+            rec.join.is_none() && rec.count_in_end.is_some_and(|end| Instant::now() >= end)
+        });
+        if !due {
+            return;
+        }
+        let Some(mut rec) = self.audio_recording.take() else {
+            return;
+        };
+        rec.count_in_end = None;
+        match spawn_audio_capture(
+            rec.input,
+            rec.device,
+            Arc::clone(&rec.stop),
+            Arc::clone(&rec.progress),
+        ) {
+            Ok(join) => {
+                rec.join = Some(join);
+                trace::trace(format!(
+                    "audio record: count-in done, capture start track={} at={:?}",
+                    rec.track.0, rec.start_tick
+                ));
+                self.audio_recording = Some(rec);
+                self.recording = true;
+                self.playing = true;
+                if let Some(audio) = &self.audio {
+                    audio.engine.play();
+                }
+                self.status_hint = "预备拍结束，录音中… · 再按录音停止".to_owned();
+            }
+            Err(err) => {
+                if let Some(audio) = &self.audio {
+                    audio.engine.cancel_count_in();
+                    audio.engine.stop();
+                }
+                self.recording = false;
+                self.playing = false;
+                self.finish_recording_txn(false);
+                self.status_hint = format!("启动录音线程失败：{err}");
+            }
+        }
+    }
+
     /// 每帧把采集线程的块峰值追加到实时波形历史。只在 UI 侧加锁/分配。
     fn update_audio_recording_peaks(&mut self) {
+        self.advance_audio_count_in();
         let Some(rec) = &mut self.audio_recording else {
             return;
         };
+        if let Some(end) = rec.count_in_end {
+            let remaining = end.saturating_duration_since(Instant::now()).as_secs_f32();
+            let bars = rec.count_in_bars;
+            let name = rec.track_name.clone();
+            self.status_hint = format!("预备拍 {bars} 小节（{remaining:.1} 秒）→ {name}");
+            return;
+        }
+        if rec.join.is_none() {
+            return;
+        }
         rec.peaks.push(rec.progress.peak());
         if rec.peaks.len() > 8192 {
             rec.peaks.drain(..4096);
@@ -6263,6 +6429,43 @@ impl App {
         } else {
             "限幅器：关".to_owned()
         };
+    }
+
+    /// 设置面板每次打开都重新枚举一次，插拔麦克风后不用重启。
+    pub fn refresh_input_devices(&mut self) {
+        self.in_devices_loaded = false;
+        self.ensure_input_devices();
+    }
+
+    /// 枚举录音输入设备。设置面板和开始录音都会调用，只成功枚举一次。
+    pub fn ensure_input_devices(&mut self) {
+        if self.in_devices_loaded {
+            return;
+        }
+        match motiflow_audio::capture::input_devices() {
+            Ok(devices) => self.in_devices = devices,
+            Err(err) => {
+                self.in_devices.clear();
+                trace::trace(format!("input devices: 枚举失败：{err}"));
+            }
+        }
+        self.in_devices_loaded = true;
+    }
+
+    /// 设置里保存的设备名 → 本次录音使用的设备下标。
+    /// 设备被拔掉时退回系统默认，并把原因交给状态栏，不悄悄换设备。
+    pub fn selected_input_device(&mut self) -> (Option<usize>, Option<String>) {
+        self.ensure_input_devices();
+        let Some(wanted) = self.settings.input_device().map(str::to_owned) else {
+            return (None, None);
+        };
+        match self.in_devices.iter().find(|device| device.name == wanted) {
+            Some(device) => (Some(device.index), None),
+            None => (
+                None,
+                Some(format!("找不到输入设备「{wanted}」，本次用系统默认")),
+            ),
+        }
     }
 
     /// 设置写回配置目录。失败只提示，不影响当前会话。
@@ -8253,6 +8456,26 @@ mod audio_import_tests {
         assert_eq!(info.sample_rate, 48_000);
         assert!(info.frames > 0);
     }
+    #[test]
+    fn record_offset_trims_late_audio_and_pads_early_audio() {
+        let mut samples: Vec<f32> = (0..1_000).map(|i| i as f32).collect();
+        apply_record_offset(&mut samples, 10, 48_000).unwrap();
+        assert_eq!(samples.len(), 520);
+        assert_eq!(samples[0], 480.0);
+
+        let mut padded = vec![1.0f32; 1_000];
+        apply_record_offset(&mut padded, -10, 48_000).unwrap();
+        assert_eq!(padded.len(), 1_480);
+        assert!(padded[..480].iter().all(|s| *s == 0.0));
+        assert_eq!(padded[480], 1.0);
+
+        let mut too_short = vec![0.0f32; 100];
+        assert!(apply_record_offset(&mut too_short, 10, 48_000).is_err());
+        let mut untouched = vec![0.5f32; 100];
+        apply_record_offset(&mut untouched, 0, 48_000).unwrap();
+        assert_eq!(untouched.len(), 100);
+    }
+
     #[test]
     fn importing_a_wav_creates_an_audio_track_clip_and_survives_save_load() {
         use crate::ui::bench::Bench;

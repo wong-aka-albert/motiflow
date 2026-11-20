@@ -94,6 +94,7 @@ pub fn activity_bar(app: &mut App, ui: &mut Ui) {
         if app.settings_open {
             // 打开面板时重新枚举设备：插拔耳机/显示器后菜单里的列表要跟着变。
             app.refresh_output_devices();
+            app.refresh_input_devices();
             app.settings_scroll = 0.0;
             app.settings_midi_scroll = 0.0;
         }

@@ -104,6 +104,11 @@ pub enum Command {
     SetRecording {
         id: Option<TrackId>,
     },
+    StartCountIn {
+        start: i64,
+        end: i64,
+    },
+    CancelCountIn,
     Live {
         event: LiveEvent,
     },

@@ -278,7 +278,8 @@ pub fn record_seconds_with_stop(
             None => "输入流没有送出数据（设备被占用或麦克风权限没开）".to_owned(),
         });
     }
-    if len < target_frames / 2 {
+    // 用户主动停止时长度当然远小于 `max_seconds`，不能当成失败。
+    if !stop.load(Ordering::Relaxed) && len < target_frames / 2 {
         return Err(format!(
             "只录到 {:.2}/{:.2} 秒{}{}",
             len as f64 / f64::from(sample_rate),
@@ -331,7 +332,9 @@ impl Sink {
 
     fn with_progress(capacity: usize, progress: Arc<CaptureProgress>) -> Self {
         Self {
-            data: UnsafeCell::new(vec![0.0; capacity.max(1)]),
+            // 只预留容量，不把所有页面立刻写零：10 分钟上限不再等于启动就
+            // 提交 115MB 物理内存，实际用量跟录音长度走。
+            data: UnsafeCell::new(Vec::with_capacity(capacity.max(1))),
             len: AtomicUsize::new(0),
             clipped: AtomicU32::new(0),
             dropped: AtomicUsize::new(0),
@@ -345,7 +348,7 @@ impl Sink {
     /// 对齐——否则溢出一次之后后面全是错位的声道。
     fn write(&self, count: usize, mut next: impl FnMut() -> f32) {
         let start = self.len.load(Ordering::Relaxed);
-        let capacity = unsafe { (&*self.data.get()).len() };
+        let capacity = unsafe { (&*self.data.get()).capacity() };
         let room = capacity.saturating_sub(start);
         let n = room.min(count);
         let mut clipped = 0u32;
@@ -372,6 +375,9 @@ impl Sink {
         if count > n {
             self.dropped.fetch_add(count - n, Ordering::Relaxed);
         }
+        // SAFETY: 上面已经在 [start, start+n) 初始化了 n 个 f32；
+        // set_len 只扩展长度，不触碰容量。
+        unsafe { (&mut *self.data.get()).set_len(start + n) };
         self.len.store(start + n, Ordering::Release);
         if let Some(progress) = &self.progress {
             // SAFETY: 只读已发布的 [0, start+n)，没有别的写者。

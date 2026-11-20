@@ -77,8 +77,10 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
   （找不到 ffmpeg 时状态栏会说明）。已保存的工程会把素材复制到工程目录的 `audio/`，
   工程里存相对路径。
 - **录音**：选中音频轨（或先按 R 准备），按 R 开始/停止；右击轨头可切
-  「麦克风 / 系统内录（WASAPI loopback）」。录音期间显示红色区域和实时峰值历史，
-  停止后作为一个可撤销片段落进工程。
+  「麦克风 / 系统内录（WASAPI loopback）」。设置里可选输入设备、0/1/2 小节预备拍
+  和 ±100ms 延迟补偿。预备拍只敲节拍器、不推进播放头，也不录进片段；录音期间显示
+  红色区域和实时峰值历史，停止后作为一个可撤销片段落进工程。预备拍中再按 R 直接取消，
+  不会留下半段文件。
 - **波形**：从源文件算峰值，按时间轴像素绘制；裁剪后仍按源文件域取波形，
   不把采样横向拉伸。
 - **编辑**：拖中间移动、拖两端裁剪（左裁剪改源起点）、`Ctrl+E` 拆分、复制/粘贴/
@@ -89,7 +91,8 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 已知边界（v1 刻意没做）：
 
 - 没有交叉淡化/自动淡化、不做时间拉伸或变调；
-- 录音没有预备拍和输入延迟补偿，单段上限 10 分钟；
+- 录音单段上限 10 分钟；采集缓冲按需提交，短录音不会先吃满 10 分钟内存；
+- 录音仍是停止后一次性写 WAV，没有做流式写盘；
 - 音频片段增删/裁剪后走整引擎重建（会有一小段加载间隙），MIDI 音符编辑仍热更新；
 - 主程序暂不导出音频（离线渲染仍只给 CLI 排查用）。
 
@@ -111,7 +114,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 588 个测试（584 通过 / 4 ignored：core 107 / audio 99 / app 367 / architecture 8 / record 1 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 590 个测试（586 通过 / 4 ignored：core 107 / audio 100 / app 368 / architecture 8 / record 1 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有

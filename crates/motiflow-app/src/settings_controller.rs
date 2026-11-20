@@ -103,6 +103,18 @@ impl SettingsController {
         &self.values.recent_instruments
     }
 
+    pub fn input_device(&self) -> Option<&str> {
+        self.values.input_device.as_deref()
+    }
+
+    pub fn count_in_bars(&self) -> u32 {
+        self.values.count_in_bars
+    }
+
+    pub fn record_offset_ms(&self) -> i32 {
+        self.values.record_offset_ms
+    }
+
     // ------------------------------------------------------------ 写
 
     /// 主输出推子的拖动目标。界限与夹取在 [`Self::set_master_gain`]。
@@ -140,6 +152,25 @@ impl SettingsController {
 
     pub fn set_metro_gain(&mut self, gain: f32) {
         self.values.metro_gain = gain.clamp(0.0, 1.0);
+    }
+
+    pub fn set_input_device(&mut self, name: Option<String>) {
+        self.values.input_device = name;
+    }
+
+    pub fn set_count_in_bars(&mut self, bars: u32) {
+        self.values.count_in_bars = if storage::COUNT_IN_CHOICES.contains(&bars) {
+            bars
+        } else {
+            0
+        };
+    }
+
+    pub fn set_record_offset_ms(&mut self, ms: i32) {
+        self.values.record_offset_ms = ms.clamp(
+            -storage::RECORD_OFFSET_LIMIT_MS,
+            storage::RECORD_OFFSET_LIMIT_MS,
+        );
     }
 
     /// 设置音源导入的起始目录。传 `None` 清除。
@@ -241,6 +272,25 @@ mod tests {
         settings.set_master_gain(f32::NAN);
 
         assert_eq!(settings.master_gain(), before);
+    }
+
+    #[test]
+    fn recording_settings_are_validated() {
+        let mut settings = fresh();
+        settings.set_input_device(Some("麦克风".to_owned()));
+        settings.set_count_in_bars(2);
+        settings.set_record_offset_ms(1234);
+
+        assert_eq!(settings.input_device(), Some("麦克风"));
+        assert_eq!(settings.count_in_bars(), 2);
+        assert_eq!(
+            settings.record_offset_ms(),
+            storage::RECORD_OFFSET_LIMIT_MS,
+            "补偿要夹到 ±500ms"
+        );
+
+        settings.set_count_in_bars(3);
+        assert_eq!(settings.count_in_bars(), 0, "只接受 0/1/2 小节");
     }
 
     #[test]

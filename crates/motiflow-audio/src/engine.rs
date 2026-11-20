@@ -424,6 +424,13 @@ struct Shared {
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
     record_track: AtomicU64,
+    /// 预备拍：音频线程按住 transport 只敲节拍器。
+    /// 单位 tick × 1000；`count_in_done` 只用于诊断/测试。
+    count_in_active: AtomicBool,
+    count_in_start_milli: AtomicU64,
+    count_in_tick_milli: AtomicU64,
+    count_in_end_milli: AtomicU64,
+    count_in_done: AtomicBool,
     /// 暂停时要求音频线程立即 all_sound_off，连释放尾巴也不要继续。
     silence_pending: AtomicBool,
     /// 主输出增益（线性），f32 以位模式存进原子量。
@@ -493,6 +500,11 @@ impl Default for Shared {
             live_control: Arc::new(LiveControlState::new(0)),
             monitor_track: AtomicU64::new(0),
             record_track: AtomicU64::new(0),
+            count_in_active: AtomicBool::new(false),
+            count_in_start_milli: AtomicU64::new(0),
+            count_in_tick_milli: AtomicU64::new(0),
+            count_in_end_milli: AtomicU64::new(0),
+            count_in_done: AtomicBool::new(false),
             silence_pending: AtomicBool::new(false),
             master_gain: AtomicU32::new(DEFAULT_MASTER_GAIN.to_bits()),
             limiter_on: AtomicBool::new(false),
@@ -2344,76 +2356,105 @@ impl Renderer {
         self.mix_l[..frames].fill(0.0);
         self.mix_r[..frames].fill(0.0);
 
-        let playing = self.shared.playing.load(Ordering::Relaxed);
-        if playing {
+        // 预备拍：transport 不动，只让节拍器在录音起点上敲。
+        // 控制线程提前写好起止 tick；音频线程只按块推进一个 tick 计数，
+        // 到终点把 active 放下，UI 下一帧再真正 play + 开采集。
+        let count_in_active = self.shared.count_in_active.load(Ordering::Acquire);
+        if count_in_active {
+            let tick_milli = self.shared.count_in_tick_milli.load(Ordering::Relaxed);
+            let start_tick = tick_milli as f64 / 1000.0;
+            let end_tick = self.shared.count_in_end_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+            let tps = self.transport.ticks_per_sample();
             let Self {
-                transport,
-                tracks,
-                shared,
-                mix_l,
-                mix_r,
                 metronome,
-                ..
-            } = self;
-            let metro_on = shared.metronome.load(Ordering::Relaxed);
-            let mut done = 0usize;
-            while done < frames {
-                let segment = transport.next_segment((frames - done) as u32);
-                if segment.frames == 0 {
-                    break;
-                }
-                let n = segment.frames as usize;
-                let tps = transport.ticks_per_sample();
-                for track in tracks.iter_mut() {
-                    track.render_segment_at(segment, tps, Some(transport.tempo_map()));
-                    track.mix_into(&mut mix_l[done..done + n], &mut mix_r[done..done + n], n);
-                }
-                metronome.render(
-                    segment.start_tick,
-                    n,
-                    tps,
-                    metro_on,
-                    &mut mix_l[done..done + n],
-                    &mut mix_r[done..done + n],
-                );
-                done += n;
-
-                if segment.wraps {
-                    let loop_start = transport.loop_start();
-                    metronome.reset(Tick(loop_start.round() as i64));
-                    for track in tracks.iter_mut() {
-                        track.reset(loop_start);
-                        track.panic();
-                    }
-                }
-                if segment.finished {
-                    for track in tracks.iter_mut() {
-                        track.panic();
-                    }
-                    shared.playing.store(false, Ordering::Relaxed);
-                    break;
-                }
-            }
-        } else {
-            self.metronome
-                .reset(Tick(self.transport.tick_f64().round() as i64));
-            let at = Tick(self.transport.tick_f64().round() as i64);
-            for track in &mut self.tracks {
-                // 停止状态没有时间线事件参与归并，但实时事件/试听/收尾仍要按
-                // 原来的块内 offset 下发（否则间距被拍平到块首）。
-                track.flush_pending(frames);
-                track.render_tail(frames);
-                // 停止时也要读当前自动化：试听/尾音不能绕过 Read 增益。
-                track.set_read_gain(at);
-            }
-            let Self {
-                tracks,
                 mix_l,
                 mix_r,
+                shared,
                 ..
             } = self;
-            for track in tracks.iter_mut() {
-                track.mix_into(&mut mix_l[..frames], &mut mix_r[..frames], frames);
+            metronome.render(start_tick, frames, tps, true, mix_l, mix_r);
+            let next = start_tick + frames as f64 * tps;
+            shared
+                .count_in_tick_milli
+                .store((next * 1000.0).round().max(0.0) as u64, Ordering::Relaxed);
+            if next >= end_tick - 1e-9 {
+                shared.count_in_active.store(false, Ordering::Release);
+                shared.count_in_done.store(true, Ordering::Release);
+            }
+        }
+
+        if !count_in_active {
+            let playing = self.shared.playing.load(Ordering::Relaxed);
+            if playing {
+                let Self {
+                    transport,
+                    tracks,
+                    shared,
+                    mix_l,
+                    mix_r,
+                    metronome,
+                    ..
+                } = self;
+                let metro_on = shared.metronome.load(Ordering::Relaxed);
+                let mut done = 0usize;
+                while done < frames {
+                    let segment = transport.next_segment((frames - done) as u32);
+                    if segment.frames == 0 {
+                        break;
+                    }
+                    let n = segment.frames as usize;
+                    let tps = transport.ticks_per_sample();
+                    for track in tracks.iter_mut() {
+                        track.render_segment_at(segment, tps, Some(transport.tempo_map()));
+                        track.mix_into(&mut mix_l[done..done + n], &mut mix_r[done..done + n], n);
+                    }
+                    metronome.render(
+                        segment.start_tick,
+                        n,
+                        tps,
+                        metro_on,
+                        &mut mix_l[done..done + n],
+                        &mut mix_r[done..done + n],
+                    );
+                    done += n;
+
+                    if segment.wraps {
+                        let loop_start = transport.loop_start();
+                        metronome.reset(Tick(loop_start.round() as i64));
+                        for track in tracks.iter_mut() {
+                            track.reset(loop_start);
+                            track.panic();
+                        }
+                    }
+                    if segment.finished {
+                        for track in tracks.iter_mut() {
+                            track.panic();
+                        }
+                        shared.playing.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            } else {
+                self.metronome
+                    .reset(Tick(self.transport.tick_f64().round() as i64));
+                let at = Tick(self.transport.tick_f64().round() as i64);
+                for track in &mut self.tracks {
+                    // 停止状态没有时间线事件参与归并，但实时事件/试听/收尾仍要按
+                    // 原来的块内 offset 下发（否则间距被拍平到块首）。
+                    track.flush_pending(frames);
+                    track.render_tail(frames);
+                    // 停止时也要读当前自动化：试听/尾音不能绕过 Read 增益。
+                    track.set_read_gain(at);
+                }
+                let Self {
+                    tracks,
+                    mix_l,
+                    mix_r,
+                    ..
+                } = self;
+                for track in tracks.iter_mut() {
+                    track.mix_into(&mut mix_l[..frames], &mut mix_r[..frames], frames);
+                }
             }
         }
 
@@ -2933,6 +2974,35 @@ impl Engine {
         self.shared.playing.store(false, Ordering::Release);
         // 只停 transport 会留下 release 尾巴；暂停必须立即静音。
         self.shared.silence_pending.store(true, Ordering::Release);
+    }
+
+    /// 开始预备拍：transport 定位到 `start` 后按住，只让节拍器走到 `end`。
+    /// 不重建引擎、不加载音源；UI 用同一份速度/拍号算出时长并在这之后开采集。
+    pub fn start_count_in(&self, start: Tick, end: Tick) {
+        self.shared.playing.store(false, Ordering::Release);
+        self.shared
+            .count_in_start_milli
+            .store(start.0.max(0) as u64 * 1000, Ordering::Relaxed);
+        self.shared
+            .count_in_tick_milli
+            .store(start.0.max(0) as u64 * 1000, Ordering::Relaxed);
+        self.shared
+            .count_in_end_milli
+            .store(end.0.max(start.0) as u64 * 1000, Ordering::Relaxed);
+        self.shared.count_in_done.store(false, Ordering::Relaxed);
+        self.shared.count_in_active.store(true, Ordering::Release);
+        // 复用普通 seek：音频线程会在块首把节拍器 reset 到 start，
+        // 并清掉每轨游标，预备拍的第一下不会从旧位置补拍。
+        self.seek(start);
+    }
+
+    pub fn cancel_count_in(&self) {
+        self.shared.count_in_active.store(false, Ordering::Release);
+        self.shared.count_in_done.store(false, Ordering::Relaxed);
+    }
+
+    pub fn count_in_done(&self) -> bool {
+        self.shared.count_in_done.load(Ordering::Acquire)
     }
 
     fn request_live_note_off(shared: &Shared, track_index: usize, key: u8) -> bool {
@@ -4619,6 +4689,36 @@ mod tests {
     fn publish_meter_map(shared: &Shared, map: MeterMap) {
         *shared.meter_map.lock().expect("测试里没人抢锁") = Some(Arc::new(map));
         shared.meter_map_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[test]
+    fn count_in_clicks_without_moving_transport_and_stops_at_the_end() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        let (shared, mut renderer) = click_renderer(&project);
+        // click_renderer 默认在播放；预备拍必须按住 transport。
+        shared.playing.store(false, Ordering::Relaxed);
+        shared.count_in_start_milli.store(0, Ordering::Relaxed);
+        shared.count_in_tick_milli.store(0, Ordering::Relaxed);
+        shared
+            .count_in_end_milli
+            .store(3_840 * 1000, Ordering::Relaxed);
+        shared.count_in_done.store(false, Ordering::Relaxed);
+        shared.count_in_active.store(true, Ordering::Release);
+
+        // 1 小节 @120 = 2 秒 = 96k 帧；多渲染半秒，确认到点会自己停。
+        let rendered = render_samples(&mut renderer, 120_000);
+        let peak = rendered.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.01, "预备拍没有敲节拍器，peak={peak}");
+        assert!(
+            !shared.count_in_active.load(Ordering::Acquire),
+            "到 1 小节后预备拍应自动结束"
+        );
+        assert!(shared.count_in_done.load(Ordering::Acquire));
+        assert_eq!(
+            renderer.transport.tick_f64(),
+            0.0,
+            "预备拍期间 transport 不能走"
+        );
     }
 
     #[test]

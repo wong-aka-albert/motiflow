@@ -528,7 +528,18 @@ pub struct Settings {
     pub instrument_dir: Option<PathBuf>,
     /// 最近用过的音源（最近的在最前，最多 [`MAX_RECENT_INSTRUMENTS`] 条）。
     pub recent_instruments: Vec<PathBuf>,
+    /// 录音输入设备名；`None` = 系统默认。
+    pub input_device: Option<String>,
+    /// 录音预备拍小节数（0 = 不预备）。
+    pub count_in_bars: u32,
+    /// 录音延迟补偿，毫秒。正数表示把录音整体**提前**（丢掉开头）。
+    pub record_offset_ms: i32,
 }
+
+/// 预备拍可选的小节数。
+pub const COUNT_IN_CHOICES: [u32; 3] = [0, 1, 2];
+/// 延迟补偿范围：±500ms 足够覆盖常见声卡/蓝牙延迟。
+pub const RECORD_OFFSET_LIMIT_MS: i32 = 500;
 
 /// 「最近使用」最多记多少条。
 pub const MAX_RECENT_INSTRUMENTS: usize = 12;
@@ -544,6 +555,9 @@ impl Default for Settings {
             metro_gain: DEFAULT_METRO_GAIN,
             instrument_dir: None,
             recent_instruments: Vec::new(),
+            input_device: None,
+            count_in_bars: 0,
+            record_offset_ms: 0,
         }
     }
 }
@@ -607,6 +621,23 @@ impl Settings {
             .map(str::trim)
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
+        let input_device = fields
+            .get("input_device")
+            .and_then(|device| device.as_str())
+            .map(str::to_owned)
+            .filter(|device| !device.trim().is_empty());
+        let count_in_bars = fields
+            .get("count_in_bars")
+            .and_then(|bars| bars.as_u64())
+            .map(|bars| bars as u32)
+            .filter(|bars| COUNT_IN_CHOICES.contains(bars))
+            .unwrap_or(defaults.count_in_bars);
+        let record_offset_ms = fields
+            .get("record_offset_ms")
+            .and_then(|ms| ms.as_i64())
+            .map(|ms| ms as i32)
+            .filter(|ms| ms.abs() <= RECORD_OFFSET_LIMIT_MS)
+            .unwrap_or(defaults.record_offset_ms);
         let recent_instruments = fields
             .get("recent_instruments")
             .and_then(|list| list.as_array())
@@ -635,6 +666,9 @@ impl Settings {
             metro_gain,
             instrument_dir,
             recent_instruments,
+            input_device,
+            count_in_bars,
+            record_offset_ms,
         }
     }
 
@@ -654,6 +688,9 @@ impl Settings {
             "sample_rate": self.sample_rate,
             "metro_gain": ((self.metro_gain.clamp(0.0, 1.0) as f64) * 1000.0).round() / 1000.0,
             "instrument_dir": self.instrument_dir.as_ref().map(|dir| dir.display().to_string()),
+            "input_device": self.input_device,
+            "count_in_bars": self.count_in_bars,
+            "record_offset_ms": self.record_offset_ms,
             "recent_instruments": self
                 .recent_instruments
                 .iter()
@@ -1166,6 +1203,9 @@ mod tests {
             limiter: true,
             instrument_dir: Some(PathBuf::from("C:/sfz")),
             recent_instruments: vec![PathBuf::from("C:/sfz/a.sfz"), PathBuf::from("C:/sfz/b.sfz")],
+            input_device: Some("Microphone (USB)".to_owned()),
+            count_in_bars: 1,
+            record_offset_ms: -40,
         };
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file), settings);
@@ -1215,7 +1255,7 @@ mod tests {
         // 手改坏的字段逐项退回，不影响其它字段。
         fs::write(
             &file,
-            r#"{"device":"  ","buffer_size":3,"master_gain":99,"limiter":"yes"}"#,
+            r#"{"device":"  ","buffer_size":3,"master_gain":99,"limiter":"yes","count_in_bars":7,"record_offset_ms":9999,"input_device":"  "}"#,
         )
         .unwrap();
         let loaded = Settings::load_from(&file);
@@ -1223,6 +1263,9 @@ mod tests {
         assert_eq!(loaded.buffer_size, None, "3 帧缓冲是坏值");
         assert_eq!(loaded.master_gain, MASTER_MAX, "增益要夹到范围里");
         assert!(!loaded.limiter, "非布尔值按默认关闭");
+        assert_eq!(loaded.count_in_bars, 0, "不认识的预备拍小节数按关");
+        assert_eq!(loaded.record_offset_ms, 0, "超范围补偿按 0");
+        assert_eq!(loaded.input_device, None, "空白输入设备名不算选择");
         let _ = fs::remove_dir_all(&dir);
     }
 
