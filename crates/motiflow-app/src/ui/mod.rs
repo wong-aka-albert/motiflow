@@ -144,8 +144,8 @@ use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Capture, CaptureProgress, Engine, EngineOptions, InputDeviceInfo, LiveDropStats, LiveSender,
-    OutputDeviceInfo, RecordedEvent, RecordedKind, SourceStatus,
+    CaptureProgress, Engine, EngineOptions, InputDeviceInfo, LiveDropStats, LiveSender,
+    OutputDeviceInfo, RecordedEvent, RecordedKind, RecordedTake, SourceStatus,
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, TrackId};
@@ -511,13 +511,15 @@ pub struct AudioRecording {
     pub input: core::AudioInputSource,
     pub device: Option<usize>,
     pub offset_ms: i32,
+    /// 本次采集最多录多少秒（同轨后一块片段之前）。
+    pub max_seconds: f32,
     /// 预备拍结束的墙钟时间；`Some` 表示还没开始采集。
     pub count_in_end: Option<Instant>,
     pub count_in_bars: u32,
     pub stop: Arc<AtomicBool>,
     pub progress: Arc<CaptureProgress>,
-    /// 后台录音线程；停止时 join，拿回 PCM。
-    pub join: Option<JoinHandle<Result<Capture, String>>>,
+    /// 后台录音线程；停止时 join，拿回已经写好的 WAV 元数据。
+    pub join: Option<JoinHandle<Result<RecordedTake, String>>>,
     /// 收尾时写 WAV 的目标路径。
     pub path: PathBuf,
     /// UI 侧的峰值历史（实时波形）。每帧追加一个块峰值。
@@ -530,16 +532,30 @@ fn spawn_audio_capture(
     device: Option<usize>,
     stop: Arc<AtomicBool>,
     progress: Arc<CaptureProgress>,
-) -> std::io::Result<JoinHandle<Result<Capture, String>>> {
+    path: PathBuf,
+    offset_ms: i32,
+    max_seconds: f32,
+) -> std::io::Result<JoinHandle<Result<RecordedTake, String>>> {
     std::thread::Builder::new()
         .name("motiflow-audio-record".to_owned())
         .spawn(move || match input {
-            core::AudioInputSource::Mic => {
-                motiflow_audio::capture::record_seconds_with_stop(device, 600.0, stop, progress)
-            }
-            core::AudioInputSource::Loopback => {
-                motiflow_audio::capture::record_loopback_with_stop(600.0, stop, progress)
-            }
+            core::AudioInputSource::Mic => motiflow_audio::capture::record_seconds_to_wav(
+                device,
+                max_seconds,
+                stop,
+                progress,
+                &path,
+                offset_ms,
+                None,
+            ),
+            core::AudioInputSource::Loopback => motiflow_audio::capture::record_loopback_to_wav(
+                max_seconds,
+                stop,
+                progress,
+                &path,
+                offset_ms,
+                None,
+            ),
         })
 }
 
@@ -3147,6 +3163,26 @@ impl App {
         } else {
             None
         };
+        // 同轨后面已有片段：本次最多录到它的起点，别叠上去。
+        let max_seconds = match self.project().track(track_id).and_then(|track| {
+            track
+                .clips
+                .iter()
+                .filter(|clip| clip.start > position)
+                .map(|clip| clip.start)
+                .min()
+        }) {
+            Some(next) => {
+                let seconds = self.project().tempo.tick_to_sec(next)
+                    - self.project().tempo.tick_to_sec(position);
+                if seconds <= 0.05 {
+                    self.status_hint = "录音起点离后面的片段太近，没有空位".to_owned();
+                    return;
+                }
+                (seconds as f32).min(600.0)
+            }
+            None => 600.0,
+        };
         let project_dir = self
             .project_path
             .as_ref()
@@ -3177,7 +3213,15 @@ impl App {
             }
             (None, Some(Instant::now() + duration))
         } else {
-            match spawn_audio_capture(input, device, Arc::clone(&stop), Arc::clone(&progress)) {
+            match spawn_audio_capture(
+                input,
+                device,
+                Arc::clone(&stop),
+                Arc::clone(&progress),
+                path.clone(),
+                offset_ms,
+                max_seconds,
+            ) {
                 Ok(join) => (Some(join), None),
                 Err(err) => {
                     self.finish_recording_txn(false);
@@ -3212,6 +3256,7 @@ impl App {
             input,
             device,
             offset_ms,
+            max_seconds,
             count_in_end,
             count_in_bars,
             stop,
@@ -3274,16 +3319,15 @@ impl App {
         self.recording = false;
         self.playing = false;
         trace::trace(match &captured {
-            Some(Ok(capture)) => format!(
+            Some(Ok(take)) => format!(
                 "audio record: stop captured {} frames @ {} Hz",
-                capture.samples.len(),
-                capture.sample_rate
+                take.frames, take.sample_rate
             ),
             Some(Err(err)) => format!("audio record: stop failed: {err}"),
             None => "audio record: stop without result".to_owned(),
         });
-        let capture = match captured {
-            Some(Ok(capture)) if !capture.samples.is_empty() => capture,
+        let take = match captured {
+            Some(Ok(take)) if take.frames > 0 => take,
             Some(Ok(_)) => {
                 self.finish_recording_txn(false);
                 self.status_hint = "录音停止：没有收到音频".to_owned();
@@ -3300,21 +3344,10 @@ impl App {
                 return;
             }
         };
-        let capture_rate = capture.sample_rate;
-        let clipped = capture.clipped;
-        let mut samples = capture.samples;
-        if let Err(err) = apply_record_offset(&mut samples, rec.offset_ms, capture_rate) {
-            self.finish_recording_txn(false);
-            self.status_hint = format!("录音失败：{err}");
-            return;
-        }
-        let mut frames = samples.len() as u64;
-        if frames == 0 {
-            self.finish_recording_txn(false);
-            self.status_hint = "录音停止：补偿后没有剩下音频".to_owned();
-            return;
-        }
-        // 同轨后面还有一块：录音长度夹到它的起点，别叠上去（和 MIDI 录音一致）。
+        let capture_rate = take.sample_rate;
+        let clipped = take.clipped;
+        let mut frames = take.frames;
+        // 采集时已经按「下一块起点」限制目标时长；四舍五入多出的几帧在这里剪掉。
         if let Some(next) = self.project().track(rec.track).and_then(|track| {
             track
                 .clips
@@ -3327,28 +3360,12 @@ impl App {
                 - self.project().tempo.tick_to_sec(rec.start_tick);
             let max_frames = (available.max(0.0) * f64::from(capture_rate)).floor() as u64;
             if max_frames < 1 {
+                let _ = std::fs::remove_file(&rec.path);
                 self.finish_recording_txn(false);
                 self.status_hint = "录音停止：后面的片段太近，没有空位".to_owned();
                 return;
             }
-            if max_frames < frames {
-                frames = max_frames;
-            }
-        }
-        samples.truncate(frames as usize);
-        let mut writer = match motiflow_audio::Pcm24Writer::create(&rec.path, 1, capture_rate) {
-            Ok(writer) => writer,
-            Err(err) => {
-                self.finish_recording_txn(false);
-                self.status_hint = format!("保存录音失败：{err}");
-                return;
-            }
-        };
-        if let Err(err) = writer.write(&samples).and_then(|()| writer.finish()) {
-            let _ = std::fs::remove_file(&rec.path);
-            self.finish_recording_txn(false);
-            self.status_hint = format!("保存录音失败：{err}");
-            return;
+            frames = frames.min(max_frames);
         }
         let project_dir = self
             .project_path
@@ -3406,8 +3423,8 @@ impl App {
         }
         self.request_audio_rebuild();
         self.status_hint = format!(
-            "录音完成：{:.2} 秒{}{}（Ctrl+Z 可撤销）",
-            samples.len() as f64 / f64::from(capture_rate.max(1)),
+            "录音完成：{:.2} 秒{}{}{}（Ctrl+Z 可撤销）",
+            frames as f64 / f64::from(capture_rate.max(1)),
             if rec.offset_ms == 0 {
                 String::new()
             } else {
@@ -3415,6 +3432,11 @@ impl App {
             },
             if clipped > 0 {
                 format!("，削顶 {clipped} 个采样")
+            } else {
+                String::new()
+            },
+            if take.dropped > 0 {
+                format!("，实时落盘丢 {} 帧", take.dropped)
             } else {
                 String::new()
             }
@@ -4287,6 +4309,15 @@ impl App {
             self.prepare_to_close();
             return;
         }
+        // 录音事务本身没有改工程数据，`is_dirty()` 可能还是 false；但关窗会
+        // 直接拆音频宿主，必须先把录音收尾/让用户决定保存，不能留半截 take。
+        if self.recording || self.audio_recording.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.pending != Some(PendingAction::Quit) {
+                self.pending = Some(PendingAction::Quit);
+            }
+            return;
+        }
         if !self.is_dirty() {
             // 没改动就直接关，不必再弹一层；输出和 MIDI 仍要显式收尾。
             self.prepare_to_close();
@@ -4467,6 +4498,9 @@ impl App {
             rec.device,
             Arc::clone(&rec.stop),
             Arc::clone(&rec.progress),
+            rec.path.clone(),
+            rec.offset_ms,
+            rec.max_seconds,
         ) {
             Ok(join) => {
                 rec.join = Some(join);

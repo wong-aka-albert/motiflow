@@ -7,12 +7,15 @@
 //! 控制线程才去读缓冲——所以缓冲里的数据在读取时已经不会再被写入。
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+
+use crate::wav::Pcm24Writer;
 
 #[cfg(windows)]
 mod loopback;
@@ -83,6 +86,188 @@ impl CaptureProgress {
         self.frames.store(frames, Ordering::Relaxed);
         self.clipped.store(clipped, Ordering::Relaxed);
     }
+}
+
+/// 一段已经写进 WAV 的录音元数据。采集期间 PCM 不在内存里堆积。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedTake {
+    pub frames: u64,
+    pub sample_rate: u32,
+    pub clipped: u32,
+    pub dropped: u64,
+    pub xruns: u32,
+    pub warning: Option<String>,
+}
+
+/// 单生产者/单消费者的定长采样环。音频回调 push，写盘线程 pop。
+///
+/// 写入端只在回调里写自己独占的槽位；容量按 2 秒预留，写盘线程跟不上时
+/// 丢新样本并计数，绝不阻塞实时线程。
+pub(crate) struct SampleRing {
+    data: UnsafeCell<Box<[f32]>>,
+    read: AtomicUsize,
+    write: AtomicUsize,
+    dropped: AtomicUsize,
+    pushed: AtomicU64,
+}
+
+// SAFETY: `read`/`write` 的 Acquire/Release 保证生产者和消费者不会同时写
+// 同一个槽位；数据本身只由生产者写、消费者读。
+unsafe impl Sync for SampleRing {}
+
+impl SampleRing {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            data: UnsafeCell::new(vec![0.0; capacity.max(1)].into()),
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+            pushed: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn push(&self, sample: f32) {
+        self.push_slice(&[sample]);
+    }
+
+    pub(crate) fn push_slice(&self, samples: &[f32]) {
+        let len = unsafe { (&*self.data.get()).len() };
+        let write = self.write.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Acquire);
+        let free = len.saturating_sub(write.saturating_sub(read));
+        let n = free.min(samples.len());
+        if n > 0 {
+            // SAFETY: 生产者在 `[write, write+n)` 有独占写权，消费者最多读到 read。
+            let data = unsafe { &mut *self.data.get() };
+            for (i, sample) in samples[..n].iter().enumerate() {
+                data[(write + i) % len] = *sample;
+            }
+            self.write.store(write + n, Ordering::Release);
+        }
+        if n < samples.len() {
+            self.dropped.fetch_add(samples.len() - n, Ordering::Relaxed);
+        }
+        self.pushed
+            .fetch_add(samples.len() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pop_into(&self, out: &mut [f32]) -> usize {
+        let read = self.read.load(Ordering::Relaxed);
+        let write = self.write.load(Ordering::Acquire);
+        let len = unsafe { (&*self.data.get()).len() };
+        let n = out.len().min(write.saturating_sub(read));
+        if n > 0 {
+            // SAFETY: 消费者独占 [read, read+n)，生产者不会覆盖未消费槽位。
+            let data = unsafe { &*self.data.get() };
+            for (i, slot) in out[..n].iter_mut().enumerate() {
+                *slot = data[(read + i) % len];
+            }
+            self.read.store(read + n, Ordering::Release);
+        }
+        n
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.read.load(Ordering::Acquire) >= self.write.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed) as u64
+    }
+
+    pub(crate) fn pushed(&self) -> u64 {
+        self.pushed.load(Ordering::Relaxed)
+    }
+}
+
+struct WriterStats {
+    frames: u64,
+    clipped: u32,
+}
+
+/// 起一个写盘线程：从环里取 PCM，应用延迟补偿/最大帧数，写 PCM24 WAV。
+/// 返回的 `done` 由生产者收尾时置位；线程把环里剩的数据写完后 finish。
+fn spawn_wave_writer(
+    path: PathBuf,
+    sample_rate: u32,
+    ring: Arc<SampleRing>,
+    done: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+    offset_ms: i32,
+    max_frames: Option<u64>,
+) -> std::io::Result<std::thread::JoinHandle<Result<WriterStats, String>>> {
+    std::thread::Builder::new()
+        .name("motiflow-wave-writer".to_owned())
+        .spawn(move || {
+            let mut writer = Pcm24Writer::create(&path, 1, sample_rate)?;
+            let frames_per_ms = f64::from(sample_rate) / 1000.0;
+            let offset_frames = (f64::from(offset_ms.abs()) * frames_per_ms)
+                .round()
+                .max(0.0) as u64;
+            let mut trim = if offset_ms > 0 { offset_frames } else { 0 };
+            let mut pad = if offset_ms < 0 { offset_frames } else { 0 };
+            let mut frames = 0u64;
+            let mut clipped = 0u32;
+            let mut buf = [0.0f32; 4096];
+            let write = |samples: &[f32],
+                         writer: &mut Pcm24Writer,
+                         frames: &mut u64,
+                         clipped: &mut u32|
+             -> Result<(), String> {
+                if samples.is_empty() {
+                    return Ok(());
+                }
+                writer.write(samples)?;
+                *frames += samples.len() as u64;
+                let mut block_peak = 0.0f32;
+                for sample in samples {
+                    if sample.abs() >= 1.0 {
+                        *clipped += 1;
+                    }
+                    block_peak = block_peak.max(sample.abs());
+                }
+                // 进度里的是**本块**峰值；实时波形不能拿整段累计最大值。
+                progress.update(block_peak, *frames as usize, *clipped);
+                Ok(())
+            };
+            // 负补偿：先补静音，保证片段内容整体后移。
+            while pad > 0 {
+                let n = (pad.min(buf.len() as u64)) as usize;
+                write(&buf[..n], &mut writer, &mut frames, &mut clipped)?;
+                pad -= n as u64;
+            }
+            loop {
+                let n = ring.pop_into(&mut buf);
+                if n > 0 {
+                    let mut start = 0usize;
+                    if trim > 0 {
+                        start = (trim as usize).min(n);
+                        trim -= start as u64;
+                    }
+                    let mut end = n;
+                    if let Some(max) = max_frames {
+                        if frames >= max {
+                            end = start;
+                        } else {
+                            end = end.min(start + (max - frames).min(usize::MAX as u64) as usize);
+                        }
+                    }
+                    if end > start {
+                        write(&buf[start..end], &mut writer, &mut frames, &mut clipped)?;
+                    }
+                } else if done.load(Ordering::Acquire) && ring.empty() {
+                    break;
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            writer.finish()?;
+            if frames == 0 {
+                let _ = std::fs::remove_file(&path);
+                return Err("没有捕获到音频（延迟补偿把录音裁空，或输入设备没有信号）".to_owned());
+            }
+            Ok(WriterStats { frames, clipped })
+        })
 }
 
 /// 枚举输入设备。默认设备标 `is_default`，方便提示「系统默认可能是阵列麦克风」。
@@ -390,6 +575,313 @@ impl Sink {
     }
 }
 
+/// 从输入设备录音，边采边把 PCM 写进 WAV；内存只保留一个 2 秒的环。
+///
+/// 参数语义与 [`record_seconds_with_stop`] 相同，另加：
+/// - `offset_ms`：正数丢开头，负数补静音；
+/// - `max_frames`：写盘上限（给「后面已有片段」留空位）。
+pub fn record_seconds_to_wav(
+    device_index: Option<usize>,
+    max_seconds: f32,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+    path: &std::path::Path,
+    offset_ms: i32,
+    max_frames: Option<u64>,
+) -> Result<RecordedTake, String> {
+    if !max_seconds.is_finite() || max_seconds <= 0.0 {
+        return Err("录音时长必须是正数".to_owned());
+    }
+    if max_seconds > 600.0 {
+        return Err("单次录音上限 10 分钟".to_owned());
+    }
+    let host = cpal::default_host();
+    let device = match device_index {
+        Some(index) => {
+            let devices: Vec<_> = host
+                .input_devices()
+                .map_err(|err| format!("枚举输入设备失败：{err}"))?
+                .collect();
+            let count = devices.len();
+            devices
+                .into_iter()
+                .nth(index)
+                .ok_or_else(|| format!("没有第 {index} 个输入设备（共 {count} 个）"))?
+        }
+        None => host
+            .default_input_device()
+            .ok_or_else(|| "找不到默认输入设备".to_owned())?,
+    };
+    let device_name = device.to_string();
+    let supported = device
+        .default_input_config()
+        .map_err(|err| format!("读取「{device_name}」的默认输入配置失败：{err}"))?;
+    if supported.channels() == 0 {
+        return Err(format!("「{device_name}」报告了 0 个声道"));
+    }
+    let format = supported.sample_format();
+    let config = supported.config();
+    let sample_rate = supported.sample_rate();
+    let channels = usize::from(supported.channels());
+    let target_frames = (f64::from(max_seconds) * f64::from(sample_rate)).round() as u64;
+    if target_frames == 0 {
+        return Err("采样率是 0，录不了".to_owned());
+    }
+
+    let ring = Arc::new(SampleRing::new((sample_rate as usize * 2).max(4_096)));
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = spawn_wave_writer(
+        path.to_path_buf(),
+        sample_rate,
+        Arc::clone(&ring),
+        Arc::clone(&done),
+        Arc::clone(&progress),
+        offset_ms,
+        max_frames,
+    )
+    .map_err(|err| format!("启动写盘线程失败：{err}"))?;
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let xruns = Arc::new(AtomicU32::new(0));
+    let stream = {
+        let ring = Arc::clone(&ring);
+        let error = Arc::clone(&error);
+        let xruns = Arc::clone(&xruns);
+        match format {
+            SampleFormat::F32 => {
+                build_input_ring::<f32>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::F64 => {
+                build_input_ring::<f64>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::I8 => {
+                build_input_ring::<i8>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::I16 => {
+                build_input_ring::<i16>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::I32 => {
+                build_input_ring::<i32>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::I64 => {
+                build_input_ring::<i64>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::U8 => {
+                build_input_ring::<u8>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::U16 => {
+                build_input_ring::<u16>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::U32 => {
+                build_input_ring::<u32>(&device, &config, channels, ring, error, xruns)
+            }
+            SampleFormat::U64 => {
+                build_input_ring::<u64>(&device, &config, channels, ring, error, xruns)
+            }
+            other => Err(format!("输入设备用了暂不支持的采样格式 {other:?}")),
+        }
+    };
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(err) => {
+            done.store(true, Ordering::Release);
+            let _ = writer.join();
+            return Err(err);
+        }
+    };
+    if let Err(err) = stream.play() {
+        done.store(true, Ordering::Release);
+        let _ = writer.join();
+        let _ = std::fs::remove_file(path);
+        return Err(format!("启动输入流失败：{err}"));
+    }
+
+    let started = Instant::now();
+    let deadline = Duration::from_secs_f64(f64::from(max_seconds));
+    let hard_stop = deadline + Duration::from_secs(2);
+    loop {
+        if let Some(err) = error
+            .lock()
+            .map_err(|_| "输入流错误锁中毒".to_owned())?
+            .clone()
+        {
+            if ring.pushed() == 0 {
+                let _ = stream.pause();
+                done.store(true, Ordering::Release);
+                let _ = writer.join();
+                let _ = std::fs::remove_file(path);
+                return Err(format!("输入流中断：{err}"));
+            }
+            break;
+        }
+        if stop.load(Ordering::Relaxed)
+            || progress.frames() as u64 >= target_frames
+            || started.elapsed() >= hard_stop
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = stream.pause();
+    drop(stream);
+    done.store(true, Ordering::Release);
+    let stats = writer
+        .join()
+        .map_err(|_| "写盘线程崩了".to_owned())?
+        .map_err(|err| format!("保存录音失败：{err}"))?;
+    let warning = error.lock().ok().and_then(|slot| slot.clone());
+    let xrun_count = xruns.load(Ordering::Relaxed);
+    let stopped = stop.load(Ordering::Relaxed);
+    if !stopped && stats.frames < target_frames / 2 {
+        return Err(format!(
+            "只录到 {:.2}/{:.2} 秒{}{}",
+            stats.frames as f64 / f64::from(sample_rate),
+            max_seconds,
+            warning
+                .as_deref()
+                .map(|err| format!("，输入流报错：{err}"))
+                .unwrap_or_default(),
+            if xrun_count > 0 {
+                format!("（xrun {xrun_count} 次）")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    Ok(RecordedTake {
+        frames: stats.frames,
+        sample_rate,
+        clipped: stats.clipped,
+        dropped: ring.dropped(),
+        xruns: xrun_count,
+        warning,
+    })
+}
+
+/// 系统内录流式写 WAV。和 [`record_seconds_to_wav`] 的区别只是 PCM 来源。
+pub fn record_loopback_to_wav(
+    max_seconds: f32,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+    path: &std::path::Path,
+    offset_ms: i32,
+    max_frames: Option<u64>,
+) -> Result<RecordedTake, String> {
+    if !max_seconds.is_finite() || max_seconds <= 0.0 {
+        return Err("录音时长必须是正数".to_owned());
+    }
+    if max_seconds > 600.0 {
+        return Err("单次录音上限 10 分钟".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let sample_rate = loopback::sample_rate()?;
+        let ring = Arc::new(SampleRing::new((sample_rate as usize * 2).max(4_096)));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = spawn_wave_writer(
+            path.to_path_buf(),
+            sample_rate,
+            Arc::clone(&ring),
+            Arc::clone(&done),
+            Arc::clone(&progress),
+            offset_ms,
+            max_frames,
+        )
+        .map_err(|err| format!("启动写盘线程失败：{err}"))?;
+        let recorded = loopback::record_ring(max_seconds, Arc::clone(&stop), &ring);
+        done.store(true, Ordering::Release);
+        let stats = match writer.join() {
+            Ok(Ok(stats)) => stats,
+            Ok(Err(err)) => {
+                let _ = std::fs::remove_file(path);
+                return Err(format!("保存录音失败：{err}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+                return Err("写盘线程崩了".to_owned());
+            }
+        };
+        if let Err(err) = recorded {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        let target_frames = (f64::from(max_seconds) * f64::from(sample_rate)).round() as u64;
+        if !stop.load(Ordering::Relaxed) && stats.frames < target_frames / 2 {
+            return Err(format!(
+                "只捕获到 {:.2}/{:.2} 秒系统声音，检查是否刚切了输出设备",
+                stats.frames as f64 / f64::from(sample_rate),
+                max_seconds
+            ));
+        }
+        Ok(RecordedTake {
+            frames: stats.frames,
+            sample_rate,
+            clipped: stats.clipped,
+            dropped: ring.dropped(),
+            xruns: 0,
+            warning: (stats.frames < target_frames).then(|| {
+                format!(
+                    "只捕获到 {:.2} 秒",
+                    stats.frames as f64 / f64::from(sample_rate)
+                )
+            }),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stop, progress, path, offset_ms, max_frames);
+        Err("内录目前只支持 Windows（WASAPI loopback）".to_owned())
+    }
+}
+
+fn build_input_ring<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    ring: Arc<SampleRing>,
+    error: Arc<Mutex<Option<String>>>,
+    xruns: Arc<AtomicU32>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + Copy,
+    f32: FromSample<T>,
+{
+    device
+        .build_input_stream(
+            *config,
+            move |data: &[T], _| {
+                let frames = data.len() / channels;
+                if frames == 0 {
+                    return;
+                }
+                for frame in 0..frames {
+                    let mut sum = 0.0f32;
+                    for ch in 0..channels {
+                        sum += f32::from_sample(data[frame * channels + ch]);
+                    }
+                    ring.push(sum / channels as f32);
+                }
+            },
+            move |err| {
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::Xrun
+                        | cpal::ErrorKind::DeviceChanged
+                        | cpal::ErrorKind::RealtimeDenied
+                ) {
+                    xruns.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let Ok(mut slot) = error.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(err.to_string());
+                }
+            },
+            None,
+        )
+        .map_err(|err| format!("创建输入流失败：{err}"))
+}
+
 fn build_input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -461,6 +953,61 @@ mod tests {
         assert_eq!(value, 6.0);
         let data = unsafe { &*sink.data.get() };
         assert_eq!(&data[..4], &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn streaming_writer_drains_ring_and_applies_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "motiflow-stream-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("take.wav");
+        let ring = Arc::new(SampleRing::new(256));
+        let done = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(CaptureProgress::default());
+        let join = spawn_wave_writer(
+            path.clone(),
+            1_000,
+            Arc::clone(&ring),
+            Arc::clone(&done),
+            progress,
+            10, // 正补偿：丢掉开头 10ms
+            None,
+        )
+        .unwrap();
+        ring.push_slice(&(0..100).map(|i| i as f32 / 1000.0).collect::<Vec<_>>());
+        done.store(true, Ordering::Release);
+        let stats = join.join().unwrap().unwrap();
+        assert_eq!(stats.frames, 90);
+        let decoded = crate::wav::read(&path).unwrap();
+        assert_eq!(decoded.frames(), 90);
+        assert!((decoded.samples[0] - 0.010).abs() < 0.001);
+
+        // 负补偿：开头补 10ms 静音，原内容整体后移。
+        let padded_path = dir.join("padded.wav");
+        let ring = Arc::new(SampleRing::new(256));
+        ring.push_slice(&[0.5f32; 20]);
+        let done = Arc::new(AtomicBool::new(true));
+        let join = spawn_wave_writer(
+            padded_path.clone(),
+            1_000,
+            ring,
+            done,
+            Arc::new(CaptureProgress::default()),
+            -10,
+            None,
+        )
+        .unwrap();
+        let stats = join.join().unwrap().unwrap();
+        assert_eq!(stats.frames, 30);
+        let decoded = crate::wav::read(&padded_path).unwrap();
+        assert_eq!(decoded.frames(), 30);
+        assert!(decoded.samples[..10].iter().all(|s| *s == 0.0));
+        assert!((decoded.samples[10] - 0.5).abs() < 0.001);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

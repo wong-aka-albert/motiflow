@@ -30,7 +30,7 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 
-use super::{Capture, CaptureProgress};
+use super::{Capture, CaptureProgress, SampleRing};
 
 /// COM 初始化守卫：成功初始化就必须对应一次 `CoUninitialize`（S_FALSE 也算成功）。
 struct Com;
@@ -144,6 +144,114 @@ fn decode_packet(
         }
         out.push(mono);
     }
+}
+
+/// 只读默认输出设备的混音格式采样率。流式写 WAV 要在开环之前知道采样率。
+pub fn sample_rate() -> Result<u32, String> {
+    let _com = Com::init()?;
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| format!("创建 WASAPI 设备枚举器失败：{err}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|err| format!("找不到默认输出设备：{err}"))?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|err| format!("激活 IAudioClient 失败：{err}"))?;
+    let format_ptr =
+        unsafe { client.GetMixFormat() }.map_err(|err| format!("读取系统混音格式失败：{err}"))?;
+    let guard = MixFormatGuard(format_ptr);
+    let format = parse_format(format_ptr)?;
+    drop(guard);
+    Ok(format.sample_rate)
+}
+
+/// 流式内录：把解码后的单声道 PCM push 进定长环，写盘线程负责写 WAV。
+/// 返回系统混音采样率；没有捕获到包时返回错误。
+pub fn record_ring(seconds: f32, stop: Arc<AtomicBool>, ring: &SampleRing) -> Result<u32, String> {
+    let _com = Com::init()?;
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| format!("创建 WASAPI 设备枚举器失败：{err}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|err| format!("找不到默认输出设备：{err}"))?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|err| format!("激活 IAudioClient 失败：{err}"))?;
+    let format_ptr =
+        unsafe { client.GetMixFormat() }.map_err(|err| format!("读取系统混音格式失败：{err}"))?;
+    let guard = MixFormatGuard(format_ptr);
+    let format = parse_format(format_ptr)?;
+    unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            2_000_000,
+            0,
+            guard.0,
+            None,
+        )
+    }
+    .map_err(|err| format!("初始化 WASAPI loopback 失败：{err}"))?;
+    let capture: IAudioCaptureClient = unsafe { client.GetService() }
+        .map_err(|err| format!("取 IAudioCaptureClient 失败：{err}"))?;
+    unsafe { client.Start() }.map_err(|err| format!("启动 loopback 失败：{err}"))?;
+
+    let target = (f64::from(seconds) * f64::from(format.sample_rate)).round() as usize;
+    let mut pushed = 0usize;
+    let mut scratch = Vec::<f32>::new();
+    let mut clipped = 0u32;
+    let zeros = [0.0f32; 4096];
+    let started = Instant::now();
+    let deadline = Duration::from_secs_f64(f64::from(seconds) + 2.0);
+    while pushed < target && !stop.load(Ordering::Relaxed) && started.elapsed() < deadline {
+        let mut packet = match unsafe { capture.GetNextPacketSize() } {
+            Ok(size) => size,
+            Err(err) => {
+                let _ = unsafe { client.Stop() };
+                return Err(format!("读取 loopback 包大小失败：{err}"));
+            }
+        };
+        while packet > 0 {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let buffer =
+                unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) };
+            if let Err(err) = buffer {
+                let _ = unsafe { client.Stop() };
+                return Err(format!("读取 loopback 数据失败：{err}"));
+            }
+            let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            if silent {
+                let mut left = frames as usize;
+                while left > 0 {
+                    let n = left.min(zeros.len());
+                    ring.push_slice(&zeros[..n]);
+                    left -= n;
+                }
+            } else if !data.is_null() && frames > 0 {
+                scratch.clear();
+                decode_packet(data, frames, &format, &mut scratch, &mut clipped);
+                ring.push_slice(&scratch);
+            }
+            pushed += frames as usize;
+            if let Err(err) = unsafe { capture.ReleaseBuffer(frames) } {
+                let _ = unsafe { client.Stop() };
+                return Err(format!("释放 loopback 缓冲失败：{err}"));
+            }
+            packet = match unsafe { capture.GetNextPacketSize() } {
+                Ok(size) => size,
+                Err(err) => {
+                    let _ = unsafe { client.Stop() };
+                    return Err(format!("读取 loopback 包大小失败：{err}"));
+                }
+            };
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = unsafe { client.Stop() };
+    if pushed == 0 {
+        return Err("没有捕获到系统声音：确认有音频正在播放，且输出设备没有开独占模式".to_owned());
+    }
+    Ok(format.sample_rate)
 }
 
 pub fn record_with_stop(

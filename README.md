@@ -91,8 +91,8 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 已知边界（v1 刻意没做）：
 
 - 没有交叉淡化/自动淡化、不做时间拉伸或变调；
-- 录音单段上限 10 分钟；采集缓冲按需提交，短录音不会先吃满 10 分钟内存；
-- 录音仍是停止后一次性写 WAV，没有做流式写盘；
+- 录音单段上限 10 分钟；采集走 2 秒环形缓冲 + 后台流式写 WAV，写盘跟不上时
+  丢帧并在状态栏提示，不会阻塞音频回调；
 - 音频片段增删/裁剪后走整引擎重建（会有一小段加载间隙），MIDI 音符编辑仍热更新；
 - 主程序暂不导出音频（离线渲染仍只给 CLI 排查用）。
 
@@ -114,7 +114,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 590 个测试（586 通过 / 4 ignored：core 107 / audio 100 / app 368 / architecture 8 / record 1 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 592 个测试（588 通过 / 4 ignored：core 107 / audio 101 / app 369 / architecture 8 / record 1 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
