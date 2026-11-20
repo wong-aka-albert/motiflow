@@ -689,7 +689,7 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         .and_then(|index| app.project().tracks.get(index))
         .is_some_and(|track| track.instrument.is_loaded());
     let items: [(&str, &str, bool); 6] = [
-        ("添加轨道", "", true),
+        ("添加 MIDI 轨", "", true),
         ("添加音频轨", "", true),
         ("导入音频…", "", true),
         ("重命名轨道", "F2", selected.is_some()),

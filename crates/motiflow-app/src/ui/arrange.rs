@@ -2306,32 +2306,25 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let head = Rect::from_min_max(add.min, pos2(lane_left, add.bottom()));
     p.rect_filled(head, CornerRadius::ZERO, BG1);
     border_right(&p, head, BORDER);
-    let resp = ui.interact(head, ui.scope_id().with("add_track"), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let plus = Rect::from_min_size(
-        pos2(head.left() + 11.0, head.center().y - 7.5),
-        Vec2::splat(15.0),
+    // 一个按钮只能加 MIDI 轨时，音频轨藏在顶栏菜单里，用户根本找不到。
+    // 这里拆成两个明确入口；顶栏菜单同步改成「添加 MIDI 轨」。
+    let midi_head = Rect::from_min_max(head.min, pos2(head.center().x, head.bottom()));
+    let audio_head = Rect::from_min_max(pos2(head.center().x, head.top()), head.max);
+    p.line_segment(
+        [
+            pos2(head.center().x, head.top() + 5.0),
+            pos2(head.center().x, head.bottom() - 5.0),
+        ],
+        Stroke::new(1.0, BORDER),
     );
-    p.rect_stroke(
-        plus,
-        CornerRadius::same(4),
-        Stroke::new(1.0, BORDER_HI),
-        egui::StrokeKind::Inside,
-    );
-    icons::draw(&p, icons::Icon::Plus, plus.shrink(3.0), TEXT_FAINT);
-    text(
-        &p,
-        pos2(plus.right() + 6.0, head.center().y),
-        Align2::LEFT_CENTER,
-        "添加轨道",
-        f(10.5),
-        if resp.hovered() { TEXT_DIM } else { TEXT_FAINT },
-        0.0,
-    );
-    if resp.clicked() {
-        app.add_track();
+    let add_midi = add_track_button(ui, &p, midi_head, "add_track", "MIDI 轨");
+    let add_audio = add_track_button(ui, &p, audio_head, "add_audio_track", "音频轨");
+    if add_midi || add_audio {
+        if add_audio {
+            app.add_audio_track();
+        } else {
+            app.add_track();
+        }
         // 新轨在列表末尾；如果已经溢出，滚到底让它和添加按钮立即可见。
         app.scroll_y = (track_content_h + TRACK_H - track_area.height()).max(0.0);
         // 轨道行是在这行代码之前画的：不主动要一帧，新轨要等到下次鼠标动才出现
@@ -4672,6 +4665,35 @@ fn loop_brace(app: &mut App, ui: &mut Ui, view: &RulerView) {
         // 循环括号松手：区间真变了才记一层。
         app.commit_gesture();
     }
+}
+
+/// 「添加 MIDI 轨 / 添加音频轨」共用的小按钮。
+fn add_track_button(ui: &mut Ui, p: &egui::Painter, rect: Rect, id: &str, label: &str) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let plus = Rect::from_min_size(
+        pos2(rect.left() + 9.0, rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    p.rect_stroke(
+        plus,
+        CornerRadius::same(3),
+        Stroke::new(1.0, BORDER_HI),
+        egui::StrokeKind::Inside,
+    );
+    icons::draw(p, icons::Icon::Plus, plus.shrink(2.5), TEXT_FAINT);
+    text(
+        p,
+        pos2(plus.right() + 5.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        f(10.0),
+        if resp.hovered() { TEXT } else { TEXT_FAINT },
+        0.0,
+    );
+    resp.clicked()
 }
 
 #[cfg(test)]
