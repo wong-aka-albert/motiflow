@@ -12,8 +12,8 @@
 //! - 音频回调里不做分配、不加锁、不打印、不 panic。
 //! - 每个渲染段不跨循环终点；回绕时 `all_sound_off()` 并重置事件游标。
 
-#[cfg(feature = "vst3")]
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -24,7 +24,7 @@ use cpal::{FromSample, Sample, SizedSample};
 use motiflow_core::performance::{
     AutomationPoint, AutomationShape, AutomationTarget, ExpressionTarget, TrackAutomationLane,
 };
-use motiflow_core::project::{Instrument, Project, TrackId};
+use motiflow_core::project::{Instrument, Project, TrackId, TrackKind};
 use motiflow_core::schedule::{EventKind, TimedEvent, flatten_track};
 use motiflow_core::time::{MeterMap, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
@@ -37,6 +37,7 @@ use crate::live::{
 use crate::metronome::Metronome;
 use crate::record::{RecordReceiver, RecordSender, RecordedEvent, RecordedKind};
 use crate::timeline::{Segment, TrackTimeline, Transport};
+use crate::wav::{self, DecodedAudio};
 
 /// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
 const MAX_BLOCK: usize = 512;
@@ -106,6 +107,10 @@ pub struct EngineOptions {
     pub sample_rate: Option<u32>,
     /// 固定缓冲帧数；`None` 用后端默认值。
     pub buffer_size: Option<u32>,
+    /// 音频片段相对路径的解析基准（工程文件所在目录）。
+    /// 不进配置文件、不参与相等性语义之外的音频线程逻辑。
+    #[serde(default)]
+    pub project_dir: Option<std::path::PathBuf>,
 }
 
 /// 轨道音源在运行时的实际状态。
@@ -121,6 +126,11 @@ pub enum SourceStatus {
     },
     /// 轨道还没挂音源。
     Unloaded,
+    /// 音频轨：已加载的片段数 / 文件缺失或读不出来的片段数。
+    Audio {
+        clips: usize,
+        missing: usize,
+    },
     /// SFZ 找不到/DLL 加载失败等。轨道保留在工程里，但不发声。
     Offline {
         error: String,
@@ -640,6 +650,98 @@ impl InstrumentGains {
     }
 }
 
+/// 一个已经解码/重采样好的音频片段。所有时间位置都在**引擎采样率**下。
+struct AudioSegmentNode {
+    start_tick: f64,
+    source_frame: u64,
+    frames: u64,
+    data: Arc<DecodedAudio>,
+    data_frames: u64,
+    channels: u16,
+    gain: f32,
+    fade_in_frames: f64,
+    fade_out_frames: f64,
+}
+
+/// 音频轨在音频线程里的混音节点。MIDI 时间线保持空。
+struct AudioTrackNode {
+    segments: Vec<AudioSegmentNode>,
+    stereo: bool,
+    sample_rate: u32,
+}
+
+impl AudioTrackNode {
+    /// 把当前段里有声音的采样叠进 scratch。`start_tick` 是段首的工程 tick。
+    ///
+    /// 每个片段起点用当前 `TempoMap` 换算成秒：改 BPM 后片段跟着走，采样不拉伸。
+    fn render(
+        &mut self,
+        start_tick: f64,
+        frames: usize,
+        tempo: &TempoMap,
+        sample_rate: u32,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        if frames == 0 || sample_rate == 0 {
+            return;
+        }
+        let dt = 1.0 / f64::from(sample_rate);
+        let seg_sec = tempo.tick_to_sec_f(start_tick);
+        let seg_end = seg_sec + frames as f64 * dt;
+        for segment in &self.segments {
+            let clip_sec = tempo.tick_to_sec_f(segment.start_tick);
+            let clip_end = clip_sec + segment.frames as f64 * dt;
+            if clip_end <= seg_sec || clip_sec >= seg_end {
+                continue;
+            }
+            for (offset, (l, r)) in out_l.iter_mut().zip(out_r.iter_mut()).enumerate() {
+                let t = seg_sec + offset as f64 * dt;
+                if t < clip_sec || t >= clip_end {
+                    continue;
+                }
+                let local = (t - clip_sec) * f64::from(sample_rate);
+                let pos = segment.source_frame as f64 + local;
+                let i0 = pos.floor() as usize;
+                if i0 + 1 >= segment.data_frames as usize {
+                    continue;
+                }
+                let frac = (pos - i0 as f64) as f32;
+                let ch = usize::from(segment.channels);
+                let sample = |index: usize, channel: usize| {
+                    let at = index * ch + channel.min(ch - 1);
+                    segment.data.samples.get(at).copied().unwrap_or(0.0)
+                };
+                let (s_l, s_r) = if ch >= 2 {
+                    let a = sample(i0, 0);
+                    let b = sample(i0 + 1, 0);
+                    let l0 = a + (b - a) * frac;
+                    let a = sample(i0, 1);
+                    let b = sample(i0 + 1, 1);
+                    let r0 = a + (b - a) * frac;
+                    (l0, r0)
+                } else {
+                    let a = sample(i0, 0);
+                    let b = sample(i0 + 1, 0);
+                    let mono = a + (b - a) * frac;
+                    (mono, mono)
+                };
+                let mut fade = 1.0f32;
+                if segment.fade_in_frames > 0.0 {
+                    fade = fade.min((local / segment.fade_in_frames) as f32);
+                }
+                if segment.fade_out_frames > 0.0 {
+                    let left = segment.frames as f64 - local;
+                    fade = fade.min((left / segment.fade_out_frames) as f32);
+                }
+                let gain = segment.gain * fade.clamp(0.0, 1.0);
+                *l += s_l * gain;
+                *r += s_r * gain;
+            }
+        }
+    }
+}
+
 /// 一个轨道在音频线程里的节点。
 struct TrackNode {
     id: TrackId,
@@ -672,6 +774,8 @@ struct TrackNode {
     retired_source: Option<Source>,
     /// 换下来的旧时间线：里面是 `Vec`/`Arc`，同样先交给控制线程再释放。
     retired_timeline: Option<TrackTimeline>,
+    /// 音频轨的采样片段；MIDI 轨为 `None`。
+    audio: Option<AudioTrackNode>,
     audible: bool,
     /// 自上次 publish 以来本轨的 post-fader 峰值。
     peak: f32,
@@ -1073,6 +1177,7 @@ impl TrackNode {
             commands: MidiQueue::new(),
             retired_source: None,
             retired_timeline: None,
+            audio: None,
             audible,
             peak: 0.0,
         };
@@ -1256,12 +1361,43 @@ impl TrackNode {
     /// 再从 0 发时间线」——那样最新到达的实时值会被块首的旧值盖掉，音符和
     /// 时间线事件也会乱序。这里把段首命令先落，再把普通命令与时间线事件按
     /// offset 归并成一条单调的流（同 offset 时普通命令在前，稳定不翻转）。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn render_segment(&mut self, segment: Segment, ticks_per_sample: f64) {
+        self.render_segment_at(segment, ticks_per_sample, None);
+    }
+
+    /// 渲染一个段；音频轨需要调用方给出当前速度表（把 tick 起点换算成秒）。
+    fn render_segment_at(
+        &mut self,
+        segment: Segment,
+        ticks_per_sample: f64,
+        tempo: Option<&TempoMap>,
+    ) {
         let frames = segment.frames as usize;
         if frames == 0 {
             return;
         }
         debug_assert!(frames <= MAX_BLOCK);
+        if let Some(audio) = &mut self.audio {
+            if let Some(tempo) = tempo {
+                audio.render(
+                    segment.start_tick,
+                    frames,
+                    tempo,
+                    audio.sample_rate,
+                    &mut self.scratch_l[..frames],
+                    &mut self.scratch_r[..frames],
+                );
+            } else {
+                self.scratch_l[..frames].fill(0.0);
+                self.scratch_r[..frames].fill(0.0);
+            }
+            let end_tick = Tick(
+                (segment.start_tick + segment.frames as f64 * ticks_per_sample).round() as i64,
+            );
+            self.ramp_to = Some(self.gains_at(end_tick));
+            return;
+        }
         // seek / 回绕 / 恢复播放要求的状态补偿也落在段首，必须排在本段
         // offset 0 的时间线事件之前。
         self.apply_chase_at(segment.start_tick);
@@ -1433,7 +1569,10 @@ impl TrackNode {
         }
         let (from_l, from_r) = (self.applied_l, self.applied_r);
         let (to_l, to_r) = target.unwrap_or((self.gain_l, self.gain_r));
-        let stereo = self.source.is_stereo();
+        let stereo = self
+            .audio
+            .as_ref()
+            .map_or_else(|| self.source.is_stereo(), |audio| audio.stereo);
         for i in 0..frames {
             // 块内线性过渡：自动化断点和推子变化都落在这条斜坡上，
             // 不产生 10ms 一级的台阶（拉链噪声）。
@@ -2226,7 +2365,7 @@ impl Renderer {
                 let n = segment.frames as usize;
                 let tps = transport.ticks_per_sample();
                 for track in tracks.iter_mut() {
-                    track.render_segment(segment, tps);
+                    track.render_segment_at(segment, tps, Some(transport.tempo_map()));
                     track.mix_into(&mut mix_l[done..done + n], &mut mix_r[done..done + n], n);
                 }
                 metronome.render(
@@ -2403,9 +2542,35 @@ impl Engine {
         Self::render_offline_with_gains(project, sample_rate, seconds, &InstrumentGains::new())
     }
 
+    /// 带工程目录的离线渲染：音频片段的相对路径按 `project_dir` 解析。
+    pub fn render_offline_with_dir(
+        project: &Project,
+        project_dir: Option<&Path>,
+        sample_rate: u32,
+        seconds: f32,
+    ) -> Result<OfflineRender, EngineError> {
+        Self::render_offline_impl(
+            project,
+            project_dir,
+            sample_rate,
+            seconds,
+            &InstrumentGains::new(),
+        )
+    }
+
     /// 带音源校准的离线渲染。
     pub fn render_offline_with_gains(
         project: &Project,
+        sample_rate: u32,
+        seconds: f32,
+        gains: &InstrumentGains,
+    ) -> Result<OfflineRender, EngineError> {
+        Self::render_offline_impl(project, None, sample_rate, seconds, gains)
+    }
+
+    fn render_offline_impl(
+        project: &Project,
+        project_dir: Option<&Path>,
         sample_rate: u32,
         seconds: f32,
         gains: &InstrumentGains,
@@ -2431,7 +2596,14 @@ impl Engine {
             ));
         }
 
-        let (tracks, statuses) = build_tracks(project, sample_rate, MAX_BLOCK, gains, Tick::ZERO);
+        let (tracks, statuses) = build_tracks_with_dir(
+            project,
+            sample_rate,
+            MAX_BLOCK,
+            gains,
+            project_dir,
+            Tick::ZERO,
+        );
         let mut shared = Shared::default();
         shared.playing.store(true, Ordering::Relaxed);
         shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
@@ -2554,6 +2726,7 @@ impl Engine {
             sample_rate,
             MAX_BLOCK,
             gains,
+            options.project_dir.as_deref(),
             loop_start,
             Some(&mut vst3_editors),
         );
@@ -3475,6 +3648,7 @@ fn choose_config(
     Ok((config, format))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_tracks(
     project: &Project,
     sample_rate: u32,
@@ -3482,7 +3656,27 @@ fn build_tracks(
     gains: &InstrumentGains,
     start: Tick,
 ) -> (Vec<TrackNode>, Vec<TrackStatus>) {
-    build_tracks_impl(project, sample_rate, max_block, gains, start, None)
+    build_tracks_impl(project, sample_rate, max_block, gains, None, start, None)
+}
+
+/// 带工程目录的建轨：音频片段的相对路径按 `project_dir` 解析。
+fn build_tracks_with_dir(
+    project: &Project,
+    sample_rate: u32,
+    max_block: usize,
+    gains: &InstrumentGains,
+    project_dir: Option<&Path>,
+    start: Tick,
+) -> (Vec<TrackNode>, Vec<TrackStatus>) {
+    build_tracks_impl(
+        project,
+        sample_rate,
+        max_block,
+        gains,
+        project_dir,
+        start,
+        None,
+    )
 }
 
 /// 构造一条轨的音源。完整建引擎和单轨热替换共用，避免两条路径对同一个
@@ -3568,11 +3762,105 @@ fn instrument_label(instrument: &Instrument) -> String {
     }
 }
 
+/// 解码一条音频轨的全部片段。返回节点、成功加载的片段数、缺失/坏文件数。
+///
+/// 所有采样在控制线程里重采样到引擎采样率；音频线程只做读指针和线性插值。
+fn build_audio_track(
+    project: &Project,
+    track: &motiflow_core::project::Track,
+    engine_rate: u32,
+    project_dir: Option<&Path>,
+    cache: &mut HashMap<std::path::PathBuf, Arc<DecodedAudio>>,
+) -> (Option<AudioTrackNode>, usize, usize) {
+    let mut segments = Vec::new();
+    let mut missing = 0usize;
+    let mut stereo = false;
+    for clip in &track.clips {
+        let Some(audio) = &clip.audio else {
+            missing += 1;
+            continue;
+        };
+        if clip.start < Tick::ZERO || audio.sample_rate == 0 || audio.frames == 0 {
+            missing += 1;
+            continue;
+        }
+        let path = if audio.path.is_absolute() {
+            audio.path.clone()
+        } else if let Some(dir) = project_dir {
+            dir.join(&audio.path)
+        } else {
+            audio.path.clone()
+        };
+        let decoded = if let Some(cached) = cache.get(&path) {
+            Arc::clone(cached)
+        } else {
+            let Ok(decoded) = wav::read(&path) else {
+                missing += 1;
+                continue;
+            };
+            let decoded = wav::resample(&decoded, engine_rate);
+            let decoded = Arc::new(decoded);
+            cache.insert(path.clone(), Arc::clone(&decoded));
+            decoded
+        };
+        if decoded.channels == 0 || decoded.channels > 2 {
+            missing += 1;
+            continue;
+        }
+        let data_frames = decoded.frames() as u64;
+        if data_frames == 0 {
+            missing += 1;
+            continue;
+        }
+        let ratio = f64::from(engine_rate) / f64::from(audio.sample_rate.max(1));
+        let source_frame = (audio.source_frame as f64 * ratio).round() as u64;
+        let mut frames = (audio.frames as f64 * ratio).round() as u64;
+        if source_frame >= data_frames {
+            missing += 1;
+            continue;
+        }
+        frames = frames.min(data_frames - source_frame);
+        if frames == 0 {
+            missing += 1;
+            continue;
+        }
+        let gain = 10f32.powf(audio.gain_db / 20.0);
+        let face_sec = |ticks: Tick| {
+            if ticks <= Tick::ZERO {
+                0.0
+            } else {
+                (project.tempo.tick_to_sec(clip.start + ticks)
+                    - project.tempo.tick_to_sec(clip.start))
+                .max(0.0)
+            }
+        };
+        stereo |= decoded.channels == 2;
+        segments.push(AudioSegmentNode {
+            start_tick: clip.start.0 as f64,
+            source_frame,
+            frames,
+            data: Arc::clone(&decoded),
+            data_frames,
+            channels: decoded.channels,
+            gain,
+            fade_in_frames: face_sec(audio.fade_in) * f64::from(engine_rate),
+            fade_out_frames: face_sec(audio.fade_out) * f64::from(engine_rate),
+        });
+    }
+    let node = (!segments.is_empty()).then_some(AudioTrackNode {
+        segments,
+        stereo,
+        sample_rate: engine_rate,
+    });
+    (node, track.clips.len().saturating_sub(missing), missing)
+}
+
 fn build_tracks_impl(
     project: &Project,
     sample_rate: u32,
     max_block: usize,
     gains: &InstrumentGains,
+    project_dir: Option<&Path>,
     start: Tick,
     mut editors: Option<&mut Vst3Editors>,
 ) -> (Vec<TrackNode>, Vec<TrackStatus>) {
@@ -3599,9 +3887,38 @@ fn build_tracks_impl(
     let any_solo = project.any_solo();
     let mut nodes = Vec::with_capacity(project.tracks.len());
     let mut statuses = Vec::with_capacity(project.tracks.len());
+    let mut audio_cache: HashMap<std::path::PathBuf, Arc<DecodedAudio>> = HashMap::new();
 
     for track in &project.tracks {
         let audible = track.is_audible(any_solo);
+        if track.kind == TrackKind::Audio {
+            let (audio, loaded, missing) =
+                build_audio_track(project, track, sample_rate, project_dir, &mut audio_cache);
+            let mut node = TrackNode::new(
+                track.id,
+                TrackTimeline::new(Vec::new()),
+                Source::Unloaded,
+                track.volume,
+                gains.for_track(track),
+                track.pan,
+                track.automation.clone(),
+                audible,
+                start,
+            );
+            node.audio = audio;
+            statuses.push(TrackStatus {
+                id: track.id,
+                name: track.name.clone(),
+                instrument: "Audio".to_owned(),
+                audible,
+                source: SourceStatus::Audio {
+                    clips: loaded,
+                    missing,
+                },
+            });
+            nodes.push(node);
+            continue;
+        }
         let timeline = TrackTimeline::new(flatten_track(track, project.length));
         let (source, status, editor) = build_source(
             &track.instrument,
@@ -5100,6 +5417,7 @@ mod tests {
             }
             SourceStatus::Unloaded => panic!("SFZ 轨被错误地建成未加载音源"),
             SourceStatus::Vst3 { .. } => panic!("SFZ 轨被错误地建成 VST3 音源"),
+            SourceStatus::Audio { .. } => panic!("SFZ 轨被错误地建成音频轨"),
         }
 
         let shared = Arc::new(Shared::default());
@@ -6377,5 +6695,59 @@ mod tests {
             }),
             "清音之后必须留下安全踏板值：{events:?}"
         );
+    }
+    #[test]
+    fn audio_track_is_mixed_offline_and_reports_its_status() {
+        use motiflow_core::project::{AudioClip, Clip, ClipId, Track};
+        use motiflow_core::time::TimeSignature;
+
+        let dir = std::env::temp_dir().join(format!("motiflow-audio-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("take.wav");
+        let mut writer = crate::wav::Pcm24Writer::create(&path, 1, 48_000).unwrap();
+        let ramp: Vec<f32> = (0..4_800)
+            .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        writer.write(&ramp).unwrap();
+        writer.finish().unwrap();
+
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        let audio = AudioClip {
+            path: std::path::PathBuf::from("take.wav"),
+            source_frame: 0,
+            frames: ramp.len() as u64,
+            file_frames: ramp.len() as u64,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        track.clips.push(Clip::new_audio(
+            ClipId(1),
+            "take",
+            Tick::ZERO,
+            length,
+            audio,
+        ));
+        project.tracks.push(track);
+
+        let render = Engine::render_offline_with_dir(&project, Some(&dir), 48_000, 0.1).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            render.peak > 0.2,
+            "音频轨没有混进输出：peak={}",
+            render.peak
+        );
+        assert!(matches!(
+            render.statuses[0].source,
+            SourceStatus::Audio {
+                clips: 1,
+                missing: 0
+            }
+        ));
     }
 }

@@ -66,25 +66,44 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 音频宿主，主界面存活并自动重启；详细协议与已知限制见
 [`docs/VST3_HOST_PLAN.md`](docs/VST3_HOST_PLAN.md)。
 
-## 音频录制（进行中：`feature/audio-recording`）
+## 音频轨（录音 / 波形 / 混合播放 / 拖入）
 
-主程序目前**仍然只有 MIDI 轨**；音频轨和「按 R 录麦克风进工程」是这一分支的目标，
-方案见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)。
+主程序现在有**两种轨道**：MIDI 轨（SFZ/VST3 + 音符）和音频轨（采样片段）。
+音频轨不挂音源，片段直接引用 WAV；和 MIDI 轨一起走同一个混音器、音量/声像/静音/
+独奏/自动化、循环和离线渲染。
 
-已经能用的只有录音链路本身（`motiflow-audio::capture` + 独立验证工具）：
+- **导入**：轨道菜单「添加音频轨」/「导入音频…」，或把音频文件直接拖到窗口里。
+  WAV 直接进工程；MP3/FLAC/M4A/OGG 等通过本机 `ffmpeg` 转成 PCM24 WAV
+  （找不到 ffmpeg 时状态栏会说明）。已保存的工程会把素材复制到工程目录的 `audio/`，
+  工程里存相对路径。
+- **录音**：选中音频轨（或先按 R 准备），按 R 开始/停止；右击轨头可切
+  「麦克风 / 系统内录（WASAPI loopback）」。录音期间显示红色区域和实时峰值历史，
+  停止后作为一个可撤销片段落进工程。
+- **波形**：从源文件算峰值，按时间轴像素绘制；裁剪后仍按源文件域取波形，
+  不把采样横向拉伸。
+- **编辑**：拖中间移动、拖两端裁剪（左裁剪改源起点）、`Ctrl+E` 拆分、复制/粘贴/
+  再制、`Ctrl+Z` 撤销；检查器里可调片段增益和淡入/淡出。
+- **播放**：音频按秒钉在时间轴上，改 BPM 只改变它占的 tick 长度，不拉伸采样；
+  循环、seek、离线渲染和主输出限幅都走同一条路径。
+
+已知边界（v1 刻意没做）：
+
+- 没有交叉淡化/自动淡化、不做时间拉伸或变调；
+- 录音没有预备拍和输入延迟补偿，单段上限 10 分钟；
+- 音频片段增删/裁剪后走整引擎重建（会有一小段加载间隙），MIDI 音符编辑仍热更新；
+- 主程序暂不导出音频（离线渲染仍只给 CLI 排查用）。
+
+`motiflow-record` 这个独立验证工具仍然保留，用来单独测麦克风/内录链路：
 
 ```bash
 cargo run -p motiflow-record -- --seconds 8                 # 麦克风 → take-<时间>.wav
 cargo run -p motiflow-record -- --seconds 8 --loopback      # 内录系统正在播放的声音
 cargo run -p motiflow-record -- --list-inputs
-
-# 打开任意工程（主程序入口）
-target/debug/motiflow.exe projects/xxx.motiflow
 ```
 
 - 麦克风走 cpal，内录走 **WASAPI loopback**（默认输出设备，不需要「立体声混音」）。
 - xrun 只提示不中断；录音期间没有音频回调分配/加锁。
-- 当前 wav 是单声道 PCM16；音频轨需要的立体声/工程引用在计划里（S1 起）。
+- 工程里的音频统一为 PCM WAV；录音写单声道 PCM24，导入保留原声道数。
 - **识别实验（YIN 转录）已移除**：对真实素材效果不达标，不再保留。
 
 ```
@@ -92,7 +111,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 579 个测试（575 通过 / 4 ignored：core 104 / audio 95 / app 365 / architecture 8 / record 1 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 588 个测试（584 通过 / 4 ignored：core 107 / audio 99 / app 367 / architecture 8 / record 1 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有

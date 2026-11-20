@@ -22,6 +22,12 @@ pub fn add_clip(
     // 首尾相接不算重叠（半开区间），判定只有 `Track::clip_overlapping` 一份。
     {
         let track_ref = p.track(track).expect("上面刚查过轨道存在");
+        if track_ref.is_audio() != clip.is_audio() {
+            return Err(EditError::ClipKindMismatch {
+                track,
+                audio: clip.is_audio(),
+            });
+        }
         if let Some(other) = track_ref.clip_overlapping(clip.start, clip.end(), None) {
             return Err(EditError::ClipOverlap {
                 bar: p.meter.bar_index_at(clip.start) + 1,
@@ -191,6 +197,29 @@ pub fn split_clip(
     let cut_rel = cut - clip.start;
     let (left_notes, right_notes) = split_notes(&clip.notes, cut_rel);
     let (left_performance, right_performance) = split_at(&clip.performance, cut_rel);
+    // 音频按「切点换算成源文件帧」拆，左右两半共用同一个文件区间。
+    let (left_audio, right_audio) = if let Some(audio) = &clip.audio {
+        if audio.frames < 2 {
+            return Err(EditError::SplitOutsideClip { at, cut });
+        }
+        let cut_sec = p.tempo.tick_to_sec(cut) - p.tempo.tick_to_sec(clip.start);
+        let left_frames = ((cut_sec * f64::from(audio.sample_rate)).round() as u64)
+            .clamp(1, audio.frames.saturating_sub(1));
+        let mut left = audio.clone();
+        left.frames = left_frames;
+        let left_half = Tick(cut_rel.0 / 2);
+        left.fade_in = left.fade_in.clamp(Tick::ZERO, left_half);
+        left.fade_out = left.fade_out.clamp(Tick::ZERO, left_half);
+        let mut right = audio.clone();
+        right.source_frame = audio.source_frame.saturating_add(left_frames);
+        right.frames = audio.frames - left_frames;
+        let right_half = Tick((clip.end() - cut).0 / 2);
+        right.fade_in = right.fade_in.clamp(Tick::ZERO, right_half);
+        right.fade_out = right.fade_out.clamp(Tick::ZERO, right_half);
+        (Some(left), Some(right))
+    } else {
+        (None, None)
+    };
     let right = Clip {
         id: right_id,
         name: clip.name.clone(),
@@ -198,6 +227,7 @@ pub fn split_clip(
         length: clip.end() - cut,
         notes: right_notes,
         performance: right_performance,
+        audio: right_audio,
     };
 
     let track = p.track_mut(at.track).expect("上面刚查过轨道存在");
@@ -206,6 +236,7 @@ pub fn split_clip(
         clip.length = cut_rel;
         clip.notes = left_notes;
         clip.performance = left_performance;
+        clip.audio = left_audio;
     }
     track.clips.insert(index + 1, right);
 
@@ -238,6 +269,7 @@ pub fn split_clip(
 mod tests {
     use super::*;
     use crate::edit::testing::{at, project_with};
+    use motiflow_core::project::Track;
     use motiflow_core::time::Tick;
 
     #[test]
@@ -593,5 +625,65 @@ mod tests {
         clip.start = Tick(100);
         clip.length = Tick(3840);
         assert_eq!(snapped_cut(&clip, Tick(350), grid), Some(Tick(340)));
+    }
+    #[test]
+    fn splitting_an_audio_clip_splits_its_source_range() {
+        use motiflow_core::project::{AudioClip, TrackKind};
+
+        let mut project = project_with(TrackId(1), &[]);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        track.kind = TrackKind::Audio;
+        let audio = AudioClip {
+            path: "take.wav".into(),
+            source_frame: 100,
+            frames: 1000,
+            file_frames: 2000,
+            sample_rate: 1000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        let clip = Clip::new_audio(ClipId(10), "take", Tick::ZERO, length, audio.clone());
+        track.clips.push(clip);
+        project.tracks = vec![track];
+
+        let cut = Tick(length.0 / 2);
+        let changes =
+            split_clip(&mut project, at(TrackId(1), ClipId(10)), cut, ClipId(11)).unwrap();
+        let left = project.track(TrackId(1)).unwrap().clips[0]
+            .audio
+            .as_ref()
+            .unwrap();
+        let right = project.track(TrackId(1)).unwrap().clips[1]
+            .audio
+            .as_ref()
+            .unwrap();
+        assert_eq!(left.frames + right.frames, audio.frames);
+        assert_eq!(right.source_frame, audio.source_frame + left.frames);
+        assert_eq!(left.frames, 500, "半秒应切在源文件中间");
+        assert!(matches!(changes.clips[0], ClipChange::Split { .. }));
+    }
+
+    #[test]
+    fn audio_clips_cannot_be_added_to_a_midi_track() {
+        let mut project = project_with(TrackId(1), &[]);
+        let audio = motiflow_core::project::AudioClip {
+            path: "take.wav".into(),
+            source_frame: 0,
+            frames: 10,
+            file_frames: 10,
+            sample_rate: 1000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let clip = Clip::new_audio(ClipId(12), "take", Tick::ZERO, Tick(10), audio);
+        assert!(matches!(
+            add_clip(&mut project, TrackId(1), clip),
+            Err(EditError::ClipKindMismatch { .. })
+        ));
     }
 }

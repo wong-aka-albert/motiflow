@@ -6,6 +6,8 @@
 //!
 //! 整个抓取在控制线程轮询完成，不需要实时回调，所以可以直接往 `Vec` 里追加。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::{
@@ -28,7 +30,7 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 
-use super::Capture;
+use super::{Capture, CaptureProgress};
 
 /// COM 初始化守卫：成功初始化就必须对应一次 `CoUninitialize`（S_FALSE 也算成功）。
 struct Com;
@@ -144,7 +146,11 @@ fn decode_packet(
     }
 }
 
-pub fn record(seconds: f32) -> Result<Capture, String> {
+pub fn record_with_stop(
+    seconds: f32,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+) -> Result<Capture, String> {
     let _com = Com::init()?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
@@ -182,7 +188,7 @@ pub fn record(seconds: f32) -> Result<Capture, String> {
     let started = Instant::now();
     let deadline = Duration::from_secs_f64(f64::from(seconds) + 2.0);
 
-    while samples.len() < target && started.elapsed() < deadline {
+    while samples.len() < target && !stop.load(Ordering::Relaxed) && started.elapsed() < deadline {
         let mut packet = match unsafe { capture.GetNextPacketSize() } {
             Ok(size) => size,
             Err(err) => {
@@ -201,11 +207,16 @@ pub fn record(seconds: f32) -> Result<Capture, String> {
                 return Err(format!("读取 loopback 数据失败：{err}"));
             }
             let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            let before = samples.len();
             if silent {
                 samples.extend(std::iter::repeat_n(0.0, frames as usize));
             } else if !data.is_null() && frames > 0 {
                 decode_packet(data, frames, &format, &mut samples, &mut clipped);
             }
+            let peak = samples[before..]
+                .iter()
+                .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+            progress.update(peak, samples.len(), clipped);
             if let Err(err) = unsafe { capture.ReleaseBuffer(frames) } {
                 let _ = unsafe { client.Stop() };
                 return Err(format!("释放 loopback 缓冲失败：{err}"));
@@ -226,7 +237,8 @@ pub fn record(seconds: f32) -> Result<Capture, String> {
     if samples.is_empty() {
         return Err("没有捕获到系统声音：确认有音频正在播放，且输出设备没有开独占模式".to_owned());
     }
-    let short = samples.len() < target / 2;
+    let stopped = stop.load(Ordering::Relaxed);
+    let short = !stopped && samples.len() < target / 2;
     if short {
         return Err(format!(
             "只捕获到 {:.2}/{:.2} 秒系统声音，检查是否刚切了输出设备",

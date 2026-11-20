@@ -121,6 +121,11 @@ impl Transport {
         self.ticks_per_sample
     }
 
+    /// 当前速度表。音频轨按它把片段起点从 tick 换算成秒。
+    pub fn tempo_map(&self) -> &TempoMap {
+        &self.tempo
+    }
+
     /// 建 transport 时的采样率。音频线程换算块内 sample offset 要用。
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate

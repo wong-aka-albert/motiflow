@@ -12,8 +12,9 @@ pub mod live;
 pub mod metronome;
 pub mod record;
 pub mod timeline;
+pub mod wav;
 
-pub use capture::{Capture, InputDeviceInfo};
+pub use capture::{Capture, CaptureProgress, InputDeviceInfo};
 pub use engine::{
     DEFAULT_MASTER_GAIN, Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender,
     OutputDeviceInfo, SourceStatus, TrackStatus,
@@ -23,6 +24,7 @@ pub use live::{
 };
 pub use record::{RecordedEvent, RecordedKind};
 pub use timeline::{Segment, TrackTimeline, Transport};
+pub use wav::{AudioPeaks, DecodedAudio, Pcm24Writer, resample};
 
 /// 在进程退出前停掉 VST3 UI 线程。未启用 VST3 时是空操作。
 pub fn shutdown_vst3_host() {

@@ -20,6 +20,7 @@ pub fn set_tempo(p: &mut Project, bpm: f64) -> Result<ChangeSet, EditError> {
         return Ok(ChangeSet::default());
     }
     p.tempo.insert(Tick::ZERO, bpm);
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -40,6 +41,7 @@ pub fn set_tempo_at(p: &mut Project, at: Tick, bpm: f64) -> Result<ChangeSet, Ed
         return Ok(ChangeSet::default());
     }
     p.tempo.insert(at, bpm);
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -51,6 +53,7 @@ pub fn remove_tempo_at(p: &mut Project, at: Tick) -> Result<ChangeSet, EditError
     if at == Tick::ZERO || !p.tempo.remove(at) {
         return Ok(ChangeSet::default());
     }
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -74,6 +77,7 @@ pub fn set_tempo_points(
     if !p.tempo.set_points(points) {
         return Err(EditError::InvalidTempo);
     }
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -91,6 +95,7 @@ pub fn set_tempo_point_at(
     if !p.tempo.set_point(index, at, bpm) {
         return Err(EditError::InvalidTempo);
     }
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()
@@ -108,6 +113,7 @@ pub fn set_tempo_curve(p: &mut Project, at: Tick, curve: Curve) -> Result<Change
     if !p.tempo.set_curve(at, curve) {
         return Ok(ChangeSet::default());
     }
+    p.refresh_audio_lengths();
     Ok(ChangeSet {
         tempo_map: true,
         ..Default::default()

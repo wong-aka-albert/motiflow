@@ -59,6 +59,19 @@ pub fn pick_instrument(start: Option<&Path>) -> Option<PathBuf> {
         .pick_file()
 }
 
+/// 选一个音频文件导入。v1 只认 WAV；其它格式在导入时给出明确提示。
+pub fn pick_audio() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("导入音频")
+        .add_filter(
+            "音频文件",
+            &[
+                "wav", "mp3", "flac", "m4a", "aac", "aif", "aiff", "ogg", "opus", "wma",
+            ],
+        )
+        .pick_file()
+}
+
 /// 选一个 VST3 插件**文件**导入（Windows 上 `.vst3` 就是一个文件）。
 ///
 /// 起始目录优先用「音源目录」设置，否则用系统的 VST3 安装目录——

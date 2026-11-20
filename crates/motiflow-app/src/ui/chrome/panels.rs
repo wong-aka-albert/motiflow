@@ -6,6 +6,8 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2,
 };
 
+use motiflow_core::time::Tick;
+
 use crate::ui::App;
 use crate::ui::data;
 use crate::ui::icons::{self, Icon};
@@ -748,7 +750,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let Some(track) = app.project().tracks.get(ti) else {
         return;
     };
-    let (name, color, instrument, volume, pan, armed, loaded) = (
+    let (name, color, instrument, volume, pan, armed, loaded, is_audio) = (
         track.name.clone(),
         track.color,
         data::instrument_label(&track.instrument),
@@ -756,6 +758,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         track.pan,
         track.armed,
         track.instrument.is_loaded(),
+        track.kind == motiflow_core::project::TrackKind::Audio,
     );
     // VST3 有插件自己的界面（只有插件能画），SFZ 没有。
     let track_is_vst3 = matches!(
@@ -877,6 +880,193 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     );
 
     let mut y = sep_y + 10.0;
+
+    // 音频轨：属性面板换成采样参数，不显示音源/插件那一套。
+    if is_audio {
+        let track_id = app.project().tracks[ti].id;
+        let input = app.project().tracks[ti].input;
+        let input_rect = mix_row_rect(body, y);
+        let input_resp = ui.interact(
+            input_rect,
+            ui.scope_id().with("ins_audio_input"),
+            Sense::click(),
+        );
+        mix_row(
+            &p,
+            input_rect,
+            "输入",
+            if input == motiflow_core::project::AudioInputSource::Mic {
+                "麦克风（默认输入）"
+            } else {
+                "系统内录（WASAPI）"
+            },
+            ACCENT,
+            None,
+        );
+        if input_resp.hovered() {
+            p.rect_stroke(
+                input_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if input_resp.clicked() {
+            app.toggle_audio_input(ti);
+        }
+        y += 25.0;
+
+        let selected = app
+            .refs
+            .editor_clip
+            .filter(|at| at.track == track_id)
+            .and_then(|at| app.project().clip(at).map(|clip| (at, clip)))
+            .or_else(|| {
+                app.project().tracks.get(ti).and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .find(|clip| clip.audio.is_some())
+                        .map(|clip| {
+                            (
+                                motiflow_core::project::ClipRef {
+                                    track: track_id,
+                                    clip: clip.id,
+                                },
+                                clip,
+                            )
+                        })
+                })
+            });
+        let Some((at, clip)) = selected else {
+            text_elided(
+                &p,
+                pos2(body.left() + 10.0, y + 9.0),
+                Align2::LEFT_CENTER,
+                "还没有音频片段：拖 WAV 进来，或按 R 录音",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+                body.width() - 20.0,
+            );
+            return;
+        };
+        let Some(audio) = &clip.audio else {
+            return;
+        };
+        let clip_name = clip.name.clone();
+        let length = clip.length;
+        let gain = audio.gain_db;
+        let fade_in = audio.fade_in;
+        let fade_out = audio.fade_out;
+        let clip_start = clip.start;
+        let fade_in_ms = (app.project().tempo.tick_to_sec(clip_start + fade_in)
+            - app.project().tempo.tick_to_sec(clip_start))
+            * 1000.0;
+        let fade_out_ms = (app.project().tempo.tick_to_sec(clip_start + fade_out)
+            - app.project().tempo.tick_to_sec(clip_start))
+            * 1000.0;
+
+        // 片段名（只显示，不在这里改名）。
+        text_elided(
+            &p,
+            pos2(body.left() + 10.0, y + 8.0),
+            Align2::LEFT_CENTER,
+            format!("片段「{clip_name}」· {:.2} 秒", audio.duration_sec()),
+            fsb(9.5),
+            TEXT_DIM,
+            0.0,
+            body.width() - 20.0,
+        );
+        y += 20.0;
+
+        let mut drag_params: Option<(f32, Tick, Tick)> = None;
+        for (label, value, fill, kind) in [
+            (
+                "增益",
+                format!("{gain:+.1} dB"),
+                ((gain + 24.0) / 48.0).clamp(0.0, 1.0),
+                0u8,
+            ),
+            (
+                "淡入",
+                format!("{fade_in_ms:.0} ms"),
+                if length.0 > 0 {
+                    fade_in.0 as f32 / (length.0 as f32 * 0.5)
+                } else {
+                    0.0
+                },
+                1,
+            ),
+            (
+                "淡出",
+                format!("{fade_out_ms:.0} ms"),
+                if length.0 > 0 {
+                    fade_out.0 as f32 / (length.0 as f32 * 0.5)
+                } else {
+                    0.0
+                },
+                2,
+            ),
+        ] {
+            let row = mix_row_rect(body, y);
+            let resp = ui.interact(
+                row,
+                ui.scope_id().with(("ins_audio_param", kind)),
+                Sense::click_and_drag(),
+            );
+            mix_row(
+                &p,
+                row,
+                label,
+                &value,
+                TEXT,
+                Some((0.0, fill.clamp(0.0, 1.0))),
+            );
+            let dragging = crate::ui::still_dragging_by_primary(ui, app, &resp);
+            if resp.hovered() || dragging {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if (dragging || resp.clicked())
+                && let Some(ptr) = resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+            {
+                if resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked() {
+                    app.begin_gesture(crate::ui::GestureKind::Structure);
+                    app.claim_gesture(resp.id);
+                }
+                if app.in_gesture() {
+                    let t = ((ptr.x - row.left()) / row.width().max(1.0)).clamp(0.0, 1.0);
+                    let (next_gain, next_in, next_out) = match kind {
+                        0 => ((t * 48.0 - 24.0).clamp(-24.0, 24.0), fade_in, fade_out),
+                        1 => (gain, Tick((t * length.0 as f32 * 0.5) as i64), fade_out),
+                        _ => (gain, fade_in, Tick((t * length.0 as f32 * 0.5) as i64)),
+                    };
+                    drag_params = Some((next_gain, next_in, next_out));
+                }
+            }
+            y += 25.0;
+        }
+        if let Some((next_gain, next_in, next_out)) = drag_params {
+            let half = Tick(length.0 / 2);
+            app.begin_gesture(crate::ui::GestureKind::Structure);
+            app.write_project(|project| {
+                let Some(clip) = project.clip_mut(at) else {
+                    return;
+                };
+                let Some(audio) = &mut clip.audio else {
+                    return;
+                };
+                audio.gain_db = next_gain;
+                audio.fade_in = next_in.clamp(Tick::ZERO, half);
+                audio.fade_out = next_out.clamp(Tick::ZERO, half);
+            });
+        }
+        return;
+    }
+
     // 没挂音源时把「未加载音源」画淡一点，别让人以为这一轨已经能出声了；
     // 文件不在了标红（和浏览器里同一条判断：VST3 可能是 bundle 目录，用 exists）。
     let missing_file = match &app.selected_track().map(|track| track.instrument.clone()) {

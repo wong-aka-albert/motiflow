@@ -183,6 +183,10 @@ pub enum TrackChange {
     AutomationChanged {
         id: TrackId,
     },
+    /// 音频轨输入来源变了。只影响下一次录音，不碰引擎。
+    AudioInputChanged {
+        id: TrackId,
+    },
     /// 换了 `Vec` 里的位置。ID 不变、内容不变，但混音顺序变了，
     /// 所以音频侧要按新顺序重排调度表。
     Reordered {
@@ -217,6 +221,13 @@ pub enum EditError {
         bar: i64,
         name: String,
     },
+    /// 音频片段进了 MIDI 轨，或 MIDI 片段进了音频轨。
+    ClipKindMismatch {
+        track: TrackId,
+        audio: bool,
+    },
+    /// 想给音频轨挂音源。音频轨没有 MIDI 输入，挂了也不会响。
+    AudioTrackHasNoInstrument(TrackId),
     /// 拆分点不在片段内部：`start < cut < end` 不成立（切在边上等于没切）。
     SplitOutsideClip {
         at: ClipRef,
@@ -264,6 +275,16 @@ impl fmt::Display for EditError {
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
             Self::ClipOverlap { bar, name } => {
                 write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")
+            }
+            Self::ClipKindMismatch { track, audio } => {
+                if *audio {
+                    write!(f, "轨道 {} 是 MIDI 轨，不能放音频片段", track.0)
+                } else {
+                    write!(f, "轨道 {} 是音频轨，只能放音频片段", track.0)
+                }
+            }
+            Self::AudioTrackHasNoInstrument(track) => {
+                write!(f, "轨道 {} 是音频轨，不能挂音源", track.0)
             }
             Self::SplitOutsideClip { .. } => {
                 write!(f, "拆分点不在片段内部：先把播放头放进片段里")

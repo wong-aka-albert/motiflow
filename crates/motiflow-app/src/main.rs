@@ -306,6 +306,7 @@ fn run_headless(cli: Cli) {
             device_index: cli.device,
             sample_rate: cli.sample_rate,
             buffer_size: cli.buffer,
+            project_dir: None,
         },
         &gains,
     ) {
@@ -403,6 +404,12 @@ fn print_track_statuses(statuses: &[TrackStatus]) {
             }
             SourceStatus::Unloaded => {
                 println!("  [{audible}] {:<8} 未加载音源", status.name);
+            }
+            SourceStatus::Audio { clips, missing } => {
+                println!(
+                    "  [{audible}] {:<8} 音频  clips={clips} missing={missing}",
+                    status.name
+                );
             }
             SourceStatus::Offline { error } => {
                 println!("  [{audible}] {:<8} 离线: {error}", status.name);

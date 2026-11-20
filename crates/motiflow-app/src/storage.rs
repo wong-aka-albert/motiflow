@@ -12,7 +12,7 @@ use motiflow_core::project::Project;
 pub const FORMAT: &str = "motiflow-project";
 /// 改名前的工程格式。只读兼容：打开旧工程照常工作，保存时写新格式。
 pub const LEGACY_FORMAT: &str = "arranger-project";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const EXTENSION: &str = "motiflow";
 /// 改名前的扩展名。打开旧工程时认它；保存时迁移为 [`EXTENSION`]，不原地覆盖旧文件。
 pub const LEGACY_EXTENSION: &str = "arranger";
@@ -145,8 +145,10 @@ pub fn load(path: &Path) -> Result<Project, String> {
         .get("project")
         .cloned()
         .ok_or_else(|| "工程文件缺少 project 字段".to_owned())?;
-    let project: Project =
+    let mut project: Project =
         serde_json::from_value(project_value).map_err(|err| format!("工程数据不完整：{err}"))?;
+    // 音频片段的 tick 长度是缓存：按文件里的速度表重算，不能信任旧文件。
+    project.refresh_audio_lengths();
     project.validate()?;
     Ok(project)
 }

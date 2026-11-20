@@ -63,6 +63,71 @@ impl Instrument {
     }
 }
 
+/// 轨道类型：MIDI（音源 + 音符）或音频（片段 + 采样文件）。
+///
+/// 类型在**建轨时**决定，不根据片段内容反推：空轨道既可能是 MIDI 也可能是
+/// 音频，`kind` 是唯一真相。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TrackKind {
+    #[default]
+    Midi,
+    Audio,
+}
+
+/// 音频轨的输入来源。设备名本身是应用级设置，不进工程。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AudioInputSource {
+    #[default]
+    Mic,
+    /// 系统输出（Windows WASAPI loopback）。
+    Loopback,
+}
+
+/// 音频片段引用的采样文件。
+///
+/// `path` 是工程文件相对路径（也允许绝对路径）；`source_frame`/`frames` 是
+/// **文件域**的位置，不随 BPM 改变。`Clip.length` 是它换算到 tick 轴的缓存，
+/// 由 [`Project::refresh_audio_lengths`] 维护。
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AudioClip {
+    pub path: PathBuf,
+    /// 从源文件第几帧开始（左裁剪）。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_frame: u64,
+    /// 片段使用多少帧。
+    pub frames: u64,
+    /// 源文件总帧数（右裁剪的上限）。旧数据没有这个字段时按 `source_frame + frames` 读。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub file_frames: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// 片段增益（dB），-24..=+24。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gain_db: f32,
+    /// 时间线长度（tick），由 `frames / sample_rate` 换算。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fade_in: Tick,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fade_out: Tick,
+}
+
+impl AudioClip {
+    pub fn duration_sec(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames as f64 / f64::from(self.sample_rate)
+        }
+    }
+
+    pub fn end_frame(&self) -> Option<u64> {
+        self.source_frame.checked_add(self.frames)
+    }
+}
+
 /// 片段内的音符。`at` 与 `length` 都相对片段起点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -81,7 +146,7 @@ impl Note {
 }
 
 /// 一个 MIDI/音频片段。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Clip {
     pub id: ClipId,
@@ -92,6 +157,9 @@ pub struct Clip {
     /// 通道上的演奏事件（CC / Pitch Bend），时间相对片段起点。
     #[cfg_attr(feature = "serde", serde(default))]
     pub performance: Vec<PerformanceEvent>,
+    /// 音频片段。`Some` 时 `notes`/`performance` 必须为空。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub audio: Option<AudioClip>,
 }
 
 impl Clip {
@@ -103,7 +171,30 @@ impl Clip {
             length,
             notes: Vec::new(),
             performance: Vec::new(),
+            audio: None,
         }
+    }
+
+    pub fn new_audio(
+        id: ClipId,
+        name: impl Into<String>,
+        start: Tick,
+        length: Tick,
+        audio: AudioClip,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            start,
+            length,
+            notes: Vec::new(),
+            performance: Vec::new(),
+            audio: Some(audio),
+        }
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.audio.is_some()
     }
 
     pub fn end(&self) -> Tick {
@@ -119,6 +210,15 @@ pub struct Track {
     pub name: String,
     /// `0xRRGGBB`，UI 用。
     pub color: u32,
+    /// MIDI 或音频。旧工程没有这个字段时默认 MIDI。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: TrackKind,
+    /// 音频轨的输入来源（MIDI 轨忽略）。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input: AudioInputSource,
+    /// 音频轨输入监听（默认关，防啸叫）。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub monitor: bool,
     pub instrument: Instrument,
     /// 0.0..=1.0。推子位置。
     pub volume: f32,
@@ -139,6 +239,9 @@ impl Track {
             id,
             name: name.into(),
             color: 0x7aa2f7,
+            kind: TrackKind::Midi,
+            input: AudioInputSource::Mic,
+            monitor: false,
             instrument,
             volume: 0.8,
             pan: 0.0,
@@ -148,6 +251,22 @@ impl Track {
             clips: Vec::new(),
             automation: Vec::new(),
         }
+    }
+
+    /// 新建一条音频轨。音频轨不挂音源；输入默认麦克风。
+    pub fn new_audio(id: TrackId, name: impl Into<String>) -> Self {
+        let mut track = Self::new(id, name, Instrument::Unloaded);
+        track.kind = TrackKind::Audio;
+        track
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.kind == TrackKind::Audio
+    }
+
+    /// 这条轨只接受哪种片段。
+    pub fn accepts_audio(&self) -> bool {
+        self.kind == TrackKind::Audio
     }
 
     /// 有任意轨道 solo 时，只有 solo 轨可听。
@@ -384,12 +503,86 @@ impl Project {
             if !track_ids.insert(track.id) {
                 return Err(format!("轨道 ID 重复：{}", track.id.0));
             }
+            if track.kind == TrackKind::Audio && track.instrument.is_loaded() {
+                return Err(format!(
+                    "音频轨「{}」不能挂音源（只有 MIDI 轨能加载 SFZ/VST3）",
+                    track.name
+                ));
+            }
             for clip in &track.clips {
                 if !clip_ids.insert(clip.id) {
                     return Err(format!(
                         "片段 ID 重复：{}（片段「{}」）",
                         clip.id.0, clip.name
                     ));
+                }
+                if clip.length <= Tick::ZERO {
+                    return Err(format!("片段「{}」长度必须大于 0", clip.name));
+                }
+                match (&track.kind, &clip.audio) {
+                    (TrackKind::Audio, None) => {
+                        return Err(format!(
+                            "音频轨「{}」只能放音频片段（「{}」没有音频数据）",
+                            track.name, clip.name
+                        ));
+                    }
+                    (TrackKind::Midi, Some(_)) => {
+                        return Err(format!(
+                            "MIDI 轨「{}」不能放音频片段（「{}」）",
+                            track.name, clip.name
+                        ));
+                    }
+                    (_, Some(audio)) => {
+                        if !clip.notes.is_empty() || !clip.performance.is_empty() {
+                            return Err(format!(
+                                "音频片段「{}」不能同时带音符或演奏事件",
+                                clip.name
+                            ));
+                        }
+                        if audio.path.as_os_str().is_empty() {
+                            return Err(format!("音频片段「{}」的文件路径为空", clip.name));
+                        }
+                        if audio.frames == 0 {
+                            return Err(format!("音频片段「{}」的帧数为 0", clip.name));
+                        }
+                        let file_frames = if audio.file_frames == 0 {
+                            audio.source_frame.saturating_add(audio.frames)
+                        } else {
+                            audio.file_frames
+                        };
+                        if audio.end_frame().is_none_or(|end| end > file_frames) {
+                            return Err(format!(
+                                "音频片段「{}」的源范围超出文件总帧数（{}）",
+                                clip.name, file_frames
+                            ));
+                        }
+                        if audio.sample_rate == 0 {
+                            return Err(format!("音频片段「{}」的采样率为 0", clip.name));
+                        }
+                        if !(1..=2).contains(&audio.channels) {
+                            return Err(format!(
+                                "音频片段「{}」声道数必须是 1 或 2（当前 {}）",
+                                clip.name, audio.channels
+                            ));
+                        }
+                        if !audio.gain_db.is_finite() {
+                            return Err(format!("音频片段「{}」的增益不是有限数", clip.name));
+                        }
+                        if audio.end_frame().is_none() {
+                            return Err(format!("音频片段「{}」的源范围溢出", clip.name));
+                        }
+                        if audio.fade_in < Tick::ZERO
+                            || audio.fade_out < Tick::ZERO
+                            || audio.fade_in > Tick(clip.length.0 / 2)
+                            || audio.fade_out > Tick(clip.length.0 / 2)
+                        {
+                            return Err(format!(
+                                "音频片段「{}」的淡入淡出必须落在 [0, 长度/2]",
+                                clip.name
+                            ));
+                        }
+                    }
+                    (TrackKind::Midi, None) => {}
                 }
                 validate(&clip.performance)
                     .map_err(|err| format!("片段「{}」{}", clip.name, err))?;
@@ -468,6 +661,35 @@ impl Project {
         }
     }
 
+    /// 音频片段换算到 tick 轴的长度。`Clip.length` 的缓存值由此而来。
+    pub fn audio_length_ticks(&self, start: Tick, audio: &AudioClip) -> Tick {
+        let start_sec = self.tempo.tick_to_sec(start);
+        let end_sec = start_sec + audio.duration_sec();
+        (self.tempo.sec_to_tick(end_sec) - start).max(Tick(1))
+    }
+
+    /// 按当前速度表重算所有音频片段的 `Clip.length`。
+    ///
+    /// 音频钉在秒上：改 BPM 不会拉伸采样，只会改变它在 tick 轴上占的长度。
+    /// 不搬动片段、不裁剪，重叠由 UI 提示；新编辑仍禁止制造重叠。
+    pub fn refresh_audio_lengths(&mut self) {
+        let tempo = self.tempo.clone();
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                let Some(audio) = &mut clip.audio else {
+                    continue;
+                };
+                let start_sec = tempo.tick_to_sec(clip.start);
+                let end_sec = start_sec + audio.duration_sec();
+                let length = (tempo.sec_to_tick(end_sec) - clip.start).max(Tick(1));
+                clip.length = length;
+                let half = Tick(length.0 / 2);
+                audio.fade_in = audio.fade_in.clamp(Tick::ZERO, half);
+                audio.fade_out = audio.fade_out.clamp(Tick::ZERO, half);
+            }
+        }
+    }
+
     /// 估算一份快照占的堆内存，给撤销栈做预算用。
     ///
     /// 按嵌套容器的 `capacity()` + 字符串容量算，**不假装精确**：误差主要来自
@@ -494,6 +716,10 @@ impl Project {
                 bytes += clip.name.capacity();
                 bytes += clip.notes.capacity() * std::mem::size_of::<Note>();
                 bytes += clip.performance.capacity() * std::mem::size_of::<PerformanceEvent>();
+                if let Some(audio) = &clip.audio {
+                    bytes += std::mem::size_of::<AudioClip>();
+                    bytes += audio.path.capacity();
+                }
             }
             bytes += track.automation.capacity() * std::mem::size_of::<TrackAutomationLane>();
             for lane in &track.automation {
@@ -1331,5 +1557,101 @@ mod tests {
             Some(0),
             "重排之后按 ID 找，下标自己跟着变"
         );
+    }
+    #[test]
+    fn audio_clip_length_follows_tempo_and_validates_its_source_range() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        let audio = AudioClip {
+            path: PathBuf::from("audio/take.wav"),
+            source_frame: 0,
+            frames: 48_000,
+            file_frames: 48_000,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        assert_eq!(length, Tick(1920), "120 BPM、PPQ 960 下 1 秒 = 1920 tick");
+        track.clips.push(Clip::new_audio(
+            ClipId(1),
+            "take",
+            Tick::ZERO,
+            length,
+            audio,
+        ));
+        project.tracks.push(track);
+        project.validate().unwrap();
+
+        // 60 BPM：同样 1 秒变成整小节，缓存长度必须跟着速度表走。
+        project.tempo.insert(Tick::ZERO, 60.0);
+        project.refresh_audio_lengths();
+        assert_eq!(project.tracks[0].clips[0].length, Tick(960));
+        assert_eq!(
+            project.tracks[0].clips[0].audio.as_ref().unwrap().frames,
+            48_000
+        );
+    }
+
+    #[test]
+    fn audio_clips_are_rejected_on_the_wrong_track_kind() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        let audio = AudioClip {
+            path: PathBuf::from("take.wav"),
+            source_frame: 0,
+            frames: 100,
+            file_frames: 100,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let mut midi = Track::new(TrackId(1), "MIDI", Instrument::Unloaded);
+        midi.clips.push(Clip::new_audio(
+            ClipId(1),
+            "take",
+            Tick::ZERO,
+            Tick(10),
+            audio,
+        ));
+        project.tracks.push(midi);
+        assert!(project.validate().unwrap_err().contains("MIDI 轨"));
+
+        let mut audio_track = Track::new_audio(TrackId(2), "Audio");
+        audio_track
+            .clips
+            .push(Clip::new(ClipId(2), "notes", Tick::ZERO, Tick(10)));
+        project.tracks.clear();
+        project.tracks.push(audio_track);
+        assert!(project.validate().unwrap_err().contains("音频轨"));
+    }
+
+    #[test]
+    fn audio_clip_source_range_cannot_exceed_the_file() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        let audio = AudioClip {
+            path: PathBuf::from("take.wav"),
+            source_frame: 90,
+            frames: 20,
+            file_frames: 100,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        track.clips.push(Clip::new_audio(
+            ClipId(1),
+            "take",
+            Tick::ZERO,
+            Tick(10),
+            audio,
+        ));
+        project.tracks.push(track);
+        assert!(project.validate().unwrap_err().contains("源范围"));
     }
 }

@@ -688,8 +688,10 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let loaded = selected
         .and_then(|index| app.project().tracks.get(index))
         .is_some_and(|track| track.instrument.is_loaded());
-    let items: [(&str, &str, bool); 4] = [
+    let items: [(&str, &str, bool); 6] = [
         ("添加轨道", "", true),
+        ("添加音频轨", "", true),
+        ("导入音频…", "", true),
         ("重命名轨道", "F2", selected.is_some()),
         ("删除轨道", "", selected.is_some()),
         ("卸载音源", "", loaded),
@@ -777,12 +779,14 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         app.menu_open = None;
         match index {
             0 => app.add_track(),
-            1 => {
+            1 => app.add_audio_track(),
+            2 => app.import_audio_dialog(),
+            3 => {
                 if let Some(track) = selected {
                     app.begin_track_rename(track);
                 }
             }
-            2 => {
+            4 => {
                 if let Some(track) = selected {
                     app.delete_track(track);
                 }

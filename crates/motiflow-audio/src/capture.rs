@@ -7,7 +7,7 @@
 //! 控制线程才去读缓冲——所以缓冲里的数据在读取时已经不会再被写入。
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,34 @@ impl Capture {
     }
 }
 
+/// 录音进度（原子量）。UI 每帧只读峰值/帧数，不碰音频缓冲。
+#[derive(Debug, Default)]
+pub struct CaptureProgress {
+    peak_bits: AtomicU32,
+    frames: AtomicUsize,
+    clipped: AtomicU32,
+}
+
+impl CaptureProgress {
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    pub fn clipped(&self) -> u32 {
+        self.clipped.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, peak: f32, frames: usize, clipped: u32) {
+        self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        self.frames.store(frames, Ordering::Relaxed);
+        self.clipped.store(clipped, Ordering::Relaxed);
+    }
+}
+
 /// 枚举输入设备。默认设备标 `is_default`，方便提示「系统默认可能是阵列麦克风」。
 pub fn input_devices() -> Result<Vec<InputDeviceInfo>, String> {
     let host = cpal::default_host();
@@ -82,15 +110,28 @@ pub fn input_devices() -> Result<Vec<InputDeviceInfo>, String> {
 /// 和麦克风录音返回同一种 [`Capture`]，调用方不用区分来源。
 /// 采样率/声道跟随系统混音格式，最终混成单声道。
 pub fn record_loopback_seconds(seconds: f32) -> Result<Capture, String> {
-    if !seconds.is_finite() || seconds <= 0.0 {
+    record_loopback_with_stop(
+        seconds,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(CaptureProgress::default()),
+    )
+}
+
+/// 可提前停止的系统内录。参数语义同 [`record_seconds_with_stop`]。
+pub fn record_loopback_with_stop(
+    max_seconds: f32,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+) -> Result<Capture, String> {
+    if !max_seconds.is_finite() || max_seconds <= 0.0 {
         return Err("录音时长必须是正数".to_owned());
     }
-    if seconds > 600.0 {
+    if max_seconds > 600.0 {
         return Err("单次录音上限 10 分钟".to_owned());
     }
     #[cfg(windows)]
     {
-        loopback::record(seconds)
+        loopback::record_with_stop(max_seconds, stop, progress)
     }
     #[cfg(not(windows))]
     {
@@ -106,6 +147,22 @@ pub fn record_loopback_seconds(seconds: f32) -> Result<Capture, String> {
 /// **xrun 不算失败**：WASAPI 在共享模式下很常见，只要回调还在送数据就继续录，
 /// 最后通过 [`Capture::xruns`] 报告；只有设备丢失这类错误才提前结束。
 pub fn record_seconds(device_index: Option<usize>, seconds: f32) -> Result<Capture, String> {
+    record_seconds_with_stop(
+        device_index,
+        seconds,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(CaptureProgress::default()),
+    )
+}
+
+/// 可提前停止的录音。`max_seconds` 是缓冲上限；`stop` 置位后最多 10ms 收尾。
+pub fn record_seconds_with_stop(
+    device_index: Option<usize>,
+    max_seconds: f32,
+    stop: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+) -> Result<Capture, String> {
+    let seconds = max_seconds;
     if !seconds.is_finite() || seconds <= 0.0 {
         return Err("录音时长必须是正数".to_owned());
     }
@@ -148,7 +205,10 @@ pub fn record_seconds(device_index: Option<usize>, seconds: f32) -> Result<Captu
         return Err("采样率是 0，录不了".to_owned());
     }
     // 多留半秒，避免设备一次多送来一点就被判成溢出。
-    let sink = Arc::new(Sink::new(target_frames + sample_rate as usize / 2));
+    let sink = Arc::new(Sink::with_progress(
+        target_frames + sample_rate as usize / 2,
+        Arc::clone(&progress),
+    ));
     let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let xruns = Arc::new(AtomicU32::new(0));
 
@@ -191,7 +251,7 @@ pub fn record_seconds(device_index: Option<usize>, seconds: f32) -> Result<Captu
             }
             break;
         }
-        if sink.len.load(Ordering::Acquire) >= target_frames {
+        if stop.load(Ordering::Relaxed) || sink.len.load(Ordering::Acquire) >= target_frames {
             break;
         }
         if started.elapsed() >= hard_stop {
@@ -255,6 +315,7 @@ struct Sink {
     len: AtomicUsize,
     clipped: AtomicU32,
     dropped: AtomicUsize,
+    progress: Option<Arc<CaptureProgress>>,
 }
 
 // SAFETY: 只有一个音频回调线程写（cpal 保证同一设备的回调串行），控制线程
@@ -263,12 +324,18 @@ struct Sink {
 unsafe impl Sync for Sink {}
 
 impl Sink {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_progress(capacity, Arc::new(CaptureProgress::default()))
+    }
+
+    fn with_progress(capacity: usize, progress: Arc<CaptureProgress>) -> Self {
         Self {
             data: UnsafeCell::new(vec![0.0; capacity.max(1)]),
             len: AtomicUsize::new(0),
             clipped: AtomicU32::new(0),
             dropped: AtomicUsize::new(0),
+            progress: Some(progress),
         }
     }
 
@@ -306,6 +373,14 @@ impl Sink {
             self.dropped.fetch_add(count - n, Ordering::Relaxed);
         }
         self.len.store(start + n, Ordering::Release);
+        if let Some(progress) = &self.progress {
+            // SAFETY: 只读已发布的 [0, start+n)，没有别的写者。
+            let data = unsafe { &*self.data.get() };
+            let peak = data[start..start + n]
+                .iter()
+                .fold(0.0f32, |acc, sample| acc.max(sample.abs()));
+            progress.update(peak, start + n, self.clipped.load(Ordering::Relaxed));
+        }
     }
 }
 

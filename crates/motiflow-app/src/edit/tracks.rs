@@ -1,6 +1,6 @@
 //! 轨道的纯编辑。
 
-use motiflow_core::project::{Instrument, Project, Track, TrackId};
+use motiflow_core::project::{AudioInputSource, Instrument, Project, Track, TrackId};
 
 use super::{ChangeSet, EditError, TrackChange};
 
@@ -43,12 +43,34 @@ pub fn set_instrument(
     let Some(track) = p.track_mut(id) else {
         return Err(EditError::TrackMissing(id));
     };
+    if track.kind == motiflow_core::project::TrackKind::Audio {
+        return Err(EditError::AudioTrackHasNoInstrument(id));
+    }
     if track.instrument == instrument {
         return Ok(ChangeSet::default());
     }
     track.instrument = instrument;
     Ok(ChangeSet {
         tracks: vec![TrackChange::InstrumentChanged { id }],
+        ..Default::default()
+    })
+}
+
+/// 改音频轨输入（麦克风/系统内录）。只影响下一次录音；MIDI 轨忽略。
+pub fn set_audio_input(
+    p: &mut Project,
+    id: TrackId,
+    input: AudioInputSource,
+) -> Result<ChangeSet, EditError> {
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.kind != motiflow_core::project::TrackKind::Audio || track.input == input {
+        return Ok(ChangeSet::default());
+    }
+    track.input = input;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::AudioInputChanged { id }],
         ..Default::default()
     })
 }

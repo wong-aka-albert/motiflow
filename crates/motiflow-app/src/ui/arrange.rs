@@ -126,6 +126,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let mut delete_selection = false;
     let mut rename_track: Option<usize> = None;
     let mut delete_track: Option<usize> = None;
+    let mut toggle_audio_input: Option<usize> = None;
     let mut rename_section: Option<usize> = None;
     let mut delete_section: Option<usize> = None;
     let mut edit_chord: Option<usize> = None;
@@ -1432,7 +1433,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             (
                 t.id,
                 t.name.clone(),
-                data::instrument_label(&t.instrument),
+                if t.is_audio() {
+                    if t.input == core::AudioInputSource::Loopback {
+                        "音频 · 系统内录".to_owned()
+                    } else {
+                        "音频 · 麦克风".to_owned()
+                    }
+                } else {
+                    data::instrument_label(&t.instrument)
+                },
                 data::color32(t.color),
                 data::volume_percent(t.volume),
                 t.clips.clone(),
@@ -1520,11 +1529,19 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     app.set_editor_clip(ti, ci);
                 }
+                if clip.audio.is_some() {
+                    app.editor_open = false;
+                }
                 app.clear_note_selection();
                 app.note_draw = None;
                 let count = app.selected_clip_refs().len();
                 app.status_hint = if count > 1 {
                     format!("已选中 {count} 个片段 · Delete 删除，Shift+拖空白框选")
+                } else if clip.audio.is_some() {
+                    format!(
+                        "选中音频片段：{} · 拖两端裁剪，Ctrl+E 拆分，Delete 删除",
+                        clip.name
+                    )
                 } else {
                     format!(
                         "选中片段：{} · {} · 双击打开，Delete 删除，Ctrl+C/V 复制粘贴",
@@ -1535,14 +1552,21 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip && resp.double_clicked() {
                 app.set_selected_track(ti);
-                if app.editor_index() != (ti, ci) {
-                    app.editor_scroll_x = 0.0;
-                    app.editor_pitch_offset = 0.0;
+                if clip.audio.is_none() {
+                    if app.editor_index() != (ti, ci) {
+                        app.editor_scroll_x = 0.0;
+                        app.editor_pitch_offset = 0.0;
+                    }
+                    app.set_editor_clip(ti, ci);
+                    app.editor_open = true;
+                    app.note_draw = None;
+                    app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
+                } else {
+                    app.status_hint = format!(
+                        "音频片段「{}」· 拖两端裁剪，拖中间移动，Ctrl+E 拆分",
+                        clip.name
+                    );
                 }
-                app.set_editor_clip(ti, ci);
-                app.editor_open = true;
-                app.note_draw = None;
-                app.status_hint = format!("打开片段编辑器：{} · {}", tname, tinstr);
                 ui.ctx().request_repaint();
             }
             // 右键只负责选中并弹出菜单，不直接删除。
@@ -1687,11 +1711,18 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 },
                 clip_color,
             );
+            let clip_label = if recording_clip {
+                "● REC"
+            } else if clip.audio.is_some() {
+                clip.name.as_str()
+            } else {
+                &tname
+            };
             text_elided(
                 &lane_p,
                 pos2(r.left() + 5.0, r.top() + 4.0),
                 Align2::LEFT_CENTER,
-                if recording_clip { "● REC" } else { &tname },
+                clip_label,
                 fsb(8.0),
                 clip_color,
                 0.0,
@@ -1703,28 +1734,32 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 pos2(r.right() - 4.0, r.bottom() - 3.0),
             );
             if r.width() > 0.0 && inner.height() > 0.0 {
-                // 音符按**时间轴自己的比例**定位（和片段框同一个 `bar`），
-                // 不按片段长度缩放。按长度缩放时，两侧各 4px 内边距会被摊进比例里，
-                // 片段一改长，音符就跟着轻微伸缩、和网格对不上（实机反馈）。
-                //
-                // 同时只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
-                // 也就不该飘到框外面去。完整内容在卷帘里看（越界那批 40% 淡显）。
-                let notes_p = lane_p.with_clip_rect(r.intersect(track_area));
-                for n in &clip.notes {
-                    if n.at >= clip.length {
-                        continue;
+                if let Some(audio) = &clip.audio {
+                    paint_audio_waveform(app, &lane_p, inner, audio, clip_color);
+                } else {
+                    // 音符按**时间轴自己的比例**定位（和片段框同一个 `bar`），
+                    // 不按片段长度缩放。按长度缩放时，两侧各 4px 内边距会被摊进比例里，
+                    // 片段一改长，音符就跟着轻微伸缩、和网格对不上（实机反馈）。
+                    //
+                    // 同时只画在片段框里：越出片段末尾的音符不发声（P2 的裁剪），
+                    // 也就不该飘到框外面去。完整内容在卷帘里看（越界那批 40% 淡显）。
+                    let notes_p = lane_p.with_clip_rect(r.intersect(track_area));
+                    for n in &clip.notes {
+                        if n.at >= clip.length {
+                            continue;
+                        }
+                        let (note_x, nw) = mini_note_px(app.project(), clip.start, n, bar);
+                        let nx = lane_left + note_x - scroll;
+                        let ny = pitch_y(n.key as i32, inner);
+                        if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
+                            continue;
+                        }
+                        notes_p.rect_filled(
+                            Rect::from_min_size(pos2(nx, ny), Vec2::new(nw, 2.0)),
+                            CornerRadius::same(1),
+                            alpha(clip_color, 0.78),
+                        );
                     }
-                    let (note_x, nw) = mini_note_px(app.project(), clip.start, n, bar);
-                    let nx = lane_left + note_x - scroll;
-                    let ny = pitch_y(n.key as i32, inner);
-                    if ny < inner.top() - 2.0 || ny > inner.bottom() + 2.0 {
-                        continue;
-                    }
-                    notes_p.rect_filled(
-                        Rect::from_min_size(pos2(nx, ny), Vec2::new(nw, 2.0)),
-                        CornerRadius::same(1),
-                        alpha(clip_color, 0.78),
-                    );
                 }
             }
             // 范围外：虚线边（整块压暗由轨道画完后的全局遮罩负责）。
@@ -1741,6 +1776,56 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     4.0,
                     3.0,
                 ));
+            }
+        }
+
+        // 正在录的音频：还没有片段，先用一条红色区域 + 实时峰值历史显示。
+        if let Some(rec) = &app.audio_recording
+            && rec.track == tid
+        {
+            let now_tick = app
+                .audio
+                .as_ref()
+                .map(|audio| audio.engine.position())
+                .unwrap_or(app.record_start);
+            let x0 = lane_left + data::tick_to_bars(app.project(), rec.start_tick) * bar - scroll;
+            let x1 = lane_left
+                + data::tick_to_bars(app.project(), now_tick.max(rec.start_tick)) * bar
+                - scroll;
+            let r = Rect::from_min_max(
+                pos2(x0.max(lane_left), row.top() + 4.0),
+                pos2(x1.max(x0 + 1.0).min(lane_right), row.top() + TRACK_H - 5.0),
+            );
+            if r.width() > 0.0 {
+                lane_p.rect_filled(r, CornerRadius::same(4), alpha(REC, 0.16));
+                lane_p.rect_stroke(
+                    r,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, REC),
+                    egui::StrokeKind::Inside,
+                );
+                let center = r.center().y;
+                let amp = (r.height() * 0.42).max(1.0);
+                let n = rec.peaks.len().max(1);
+                let columns = r.width().round().max(1.0) as usize;
+                for column in 0..columns {
+                    let index = (column * n / columns).min(n - 1);
+                    let peak = rec.peaks.get(index).copied().unwrap_or(0.0);
+                    let x = r.left() + column as f32 + 0.5;
+                    lane_p.line_segment(
+                        [pos2(x, center - peak * amp), pos2(x, center + peak * amp)],
+                        Stroke::new(1.0, alpha(REC, 0.85)),
+                    );
+                }
+                text(
+                    &lane_p,
+                    pos2(r.left() + 5.0, r.top() + 4.0),
+                    Align2::LEFT_CENTER,
+                    "● 录音中",
+                    fsb(8.0),
+                    REC,
+                    0.0,
+                );
             }
         }
 
@@ -1805,6 +1890,18 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             if ui.button("重命名轨道").clicked() {
                 rename_track = Some(ti);
                 ui.close();
+            }
+            if app.project().tracks[ti].is_audio() {
+                let input = app.project().tracks[ti].input;
+                let label = if input == core::AudioInputSource::Mic {
+                    "输入：麦克风（点击切到系统内录）"
+                } else {
+                    "输入：系统内录（点击切到麦克风）"
+                };
+                if ui.button(label).clicked() {
+                    toggle_audio_input = Some(ti);
+                    ui.close();
+                }
             }
             if ui.button("删除轨道").clicked() {
                 delete_track = Some(ti);
@@ -2550,6 +2647,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     }
     if let Some(ti) = rename_track {
         app.begin_track_rename(ti);
+        ui.ctx().request_repaint();
+    }
+    if let Some(ti) = toggle_audio_input {
+        app.toggle_audio_input(ti);
         ui.ctx().request_repaint();
     }
     if let Some(ti) = delete_track {
@@ -4193,6 +4294,61 @@ pub(super) fn track_drop_target(project: &core::Project, drag: super::TrackDrag)
 ///
 /// 跨轨就是在这里做的：从原轨摘下、按起点插进目标轨。同一个事务里的写入，
 /// 所以一次拖动（不管跨了几条轨、改了长短）只占一层撤销。
+/// 编排区的音频波形。按当前像素列取源文件峰值，不按片段长度拉伸采样。
+///
+/// 峰值缓存由音频 worker 在解码时算好；没加载完/文件缺失时画占位，
+/// 不画假波形——假波形会让人以为「文件其实在响」。
+fn paint_audio_waveform(
+    app: &App,
+    painter: &egui::Painter,
+    rect: Rect,
+    audio: &core::AudioClip,
+    color: Color32,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let center = rect.center().y;
+    let amp = (rect.height() * 0.46).max(1.0);
+    painter.line_segment(
+        [pos2(rect.left(), center), pos2(rect.right(), center)],
+        Stroke::new(0.5, alpha(color, 0.18)),
+    );
+    let peaks = app
+        .audio
+        .as_ref()
+        .and_then(|audio_engine| audio_engine.peaks(&audio.path));
+    let Some(peaks) = peaks else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "波形加载中…",
+            fsb(8.5),
+            alpha(TEXT_FAINT, 0.9),
+        );
+        return;
+    };
+    if peaks.is_empty() || audio.frames == 0 {
+        return;
+    }
+    let columns = rect.width().round().max(1.0) as usize;
+    let stroke = Stroke::new(1.0, alpha(color, 0.82));
+    for column in 0..columns {
+        let frac = column as f64 / columns as f64;
+        let frame = audio.source_frame
+            + (frac * audio.frames as f64)
+                .round()
+                .clamp(0.0, audio.frames as f64) as u64;
+        let Some((min, max)) = peaks.around_frame(frame) else {
+            continue;
+        };
+        let x = rect.left() + column as f32 + 0.5;
+        let top = center - max.clamp(-1.0, 1.0) * amp;
+        let bottom = center - min.clamp(-1.0, 1.0) * amp;
+        painter.line_segment([pos2(x, top), pos2(x, bottom.max(top + 0.5))], stroke);
+    }
+}
+
 fn apply_clip_drag(
     project: &mut core::Project,
     drag: &super::ClipDrag,
@@ -4200,15 +4356,13 @@ fn apply_clip_drag(
     target_track: core::TrackId,
     grid: Tick,
 ) -> DragOutcome {
-    if project
-        .clip_index(core::ClipRef {
-            track: drag.track,
-            clip: drag.id,
-        })
-        .is_none()
-    {
+    let Some((ti, ci)) = project.clip_index(core::ClipRef {
+        track: drag.track,
+        clip: drag.id,
+    }) else {
         return DragOutcome::Blocked;
-    }
+    };
+    let audio = project.tracks[ti].clips[ci].audio.clone();
     // 两端的缩放下限：吸附开启时是一格，关闭时保留 1 tick 的自由精度；
     // 同时不超过现在的长度——本来就更短的块不该被「缩放」反过来撑大。
     let min_len = grid.0.max(1).min(drag.len_tick.0.max(1));
@@ -4218,7 +4372,7 @@ fn apply_clip_drag(
         .bar_start(core::MAX_PROJECT_BARS)
         .map(|tick| tick.0)
         .unwrap_or(i64::MAX);
-    let (start, length, rebase) = match drag.mode {
+    let (start, mut length, mut rebase) = match drag.mode {
         super::NoteDragMode::Move => {
             // 长度原样保留，只有起点动；不夹在工程长度里（拖出末尾就自动延长工程）。
             let desired = drag.start_tick + delta;
@@ -4239,24 +4393,86 @@ fn apply_clip_drag(
             (drag.start_tick, end - drag.start_tick, end != desired)
         }
     };
-    let end = start + length;
-    // 同轨禁止重叠：**挡住**而不是挤开邻居（P2 的出口方案 A）。
-    // 查的是**目标轨**：跨轨拖动时挡住它的是新轨上的邻居，不是原来那条轨的。
+    // 音频片段进了 MIDI 轨：不允许。轨道类型不会因为拖一下就变。
     let Some(dest_index) = project.track_index(target_track) else {
         return DragOutcome::Blocked;
     };
+    if project.tracks[dest_index].is_audio() != audio.is_some() {
+        return DragOutcome::Blocked;
+    }
+    // 音频的左右裁剪改的是源文件帧，不是 tick 长度；长度只是帧数在时间轴上的投影。
+    let mut audio = audio;
+    if let Some(patch) = &mut audio {
+        let rate = f64::from(patch.sample_rate.max(1));
+        let file_frames = if patch.file_frames == 0 {
+            patch.source_frame.saturating_add(patch.frames)
+        } else {
+            patch.file_frames
+        };
+        match drag.mode {
+            super::NoteDragMode::Move => {}
+            super::NoteDragMode::ResizeStart => {
+                // 右沿钉住，左沿往左拉 = 从源文件更早的位置开始。
+                let delta_sec =
+                    project.tempo.tick_to_sec(start) - project.tempo.tick_to_sec(drag.start_tick);
+                let delta_frames = (delta_sec * rate).round() as i64;
+                let source = patch.source_frame as i64 + delta_frames;
+                let frames = patch.frames as i64 - delta_frames;
+                if source < 0 || frames < 1 || frames > file_frames as i64 {
+                    return DragOutcome::Blocked;
+                }
+                patch.source_frame = source as u64;
+                patch.frames = frames as u64;
+            }
+            super::NoteDragMode::ResizeEnd => {
+                let end = start + length;
+                let wanted = ((project.tempo.tick_to_sec(end) - project.tempo.tick_to_sec(start))
+                    * rate)
+                    .round() as i64;
+                let max_frames = (file_frames.saturating_sub(patch.source_frame)) as i64;
+                if wanted < 1 || max_frames < 1 {
+                    return DragOutcome::Blocked;
+                }
+                let frames = wanted.min(max_frames);
+                if frames != wanted {
+                    // 源文件到头了：右沿停在源文件末尾，长度按实际帧数回算。
+                    let end_tick = project
+                        .tempo
+                        .sec_to_tick_f(project.tempo.tick_to_sec(start) + frames as f64 / rate);
+                    let end_tick = Tick(end_tick.round() as i64);
+                    length = (end_tick - start).max(Tick(1));
+                    rebase = true;
+                }
+                patch.frames = frames as u64;
+            }
+        }
+        if patch.source_frame.saturating_add(patch.frames) > file_frames {
+            return DragOutcome::Blocked;
+        }
+        // 片段在时间轴上占的长度永远由「帧数 ÷ 采样率」换算回来：
+        // 跨到另一个速度段后，同样一段采样占的 tick 会变，视觉长度必须跟着变。
+        let end_tick = project
+            .tempo
+            .sec_to_tick_f(project.tempo.tick_to_sec(start) + patch.frames as f64 / rate);
+        let actual = (Tick(end_tick.round() as i64) - start).max(Tick(1));
+        if actual != length {
+            length = actual;
+            rebase = true;
+        }
+        // 缩短片段后，原淡入淡出不能超过新长度的一半，否则存盘再读会被校验拒绝。
+        let half = Tick(length.0 / 2);
+        patch.fade_in = patch.fade_in.clamp(Tick::ZERO, half);
+        patch.fade_out = patch.fade_out.clamp(Tick::ZERO, half);
+    }
+    let end = start + length;
+    // 同轨禁止重叠：**挡住**而不是挤开邻居（P2 的出口方案 A）。
+    // 查的是**目标轨**：跨轨拖动时挡住它的是新轨上的邻居，不是原来那条轨的。
     if project.tracks[dest_index]
         .clip_overlapping(start, end, Some(drag.id))
         .is_some()
     {
         return DragOutcome::Blocked;
     }
-    let Some((ti, ci)) = project.clip_index(core::ClipRef {
-        track: drag.track,
-        clip: drag.id,
-    }) else {
-        return DragOutcome::Blocked;
-    };
 
     if dest_index != ti {
         // 跨轨：先摘下来、改好起点，再按起点插进目标轨。
@@ -4265,6 +4481,7 @@ fn apply_clip_drag(
         let mut clip = project.tracks[ti].clips.remove(ci);
         clip.start = start;
         clip.length = length;
+        clip.audio = audio;
         // 摘下之后目标轨的下标可能变了（目标在原轨后面时前移一格），重新查。
         let Some(dest_index) = project.track_index(target_track) else {
             return DragOutcome::Blocked;
@@ -4279,6 +4496,7 @@ fn apply_clip_drag(
     } else if let Some(clip) = project.tracks[ti].clips.get_mut(ci) {
         clip.start = start;
         clip.length = length;
+        clip.audio = audio;
     }
     // 工程长度只由**正在拖的这一块**决定，而且**只增不减**：
     // - 拖回来的内容不往回缩（要缩短改长度字段）——缩回去等于替用户改一个
@@ -5643,5 +5861,76 @@ mod tests {
         assert!(!scale_dim(a_minor, 0), "C 在 A 小调里");
         assert!(scale_dim(a_minor, 8), "G# 不在 A 小调里");
         assert!(!scale_dim(None, 1), "没设置调性就什么都不压");
+    }
+    #[test]
+    fn audio_trim_clamps_to_file_and_moves_the_source_window() {
+        let mut project =
+            core::Project::new(120.0, motiflow_core::time::TimeSignature::new(4, 4), 4);
+        let track = core::Track::new_audio(core::TrackId(1), "Audio");
+        project.tracks.push(track);
+        let audio = core::AudioClip {
+            path: "take.wav".into(),
+            source_frame: 0,
+            frames: 48_000,
+            file_frames: 48_000,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        edit::clips::add_clip(
+            &mut project,
+            core::TrackId(1),
+            core::Clip::new_audio(core::ClipId(10), "take", Tick::ZERO, length, audio),
+        )
+        .unwrap();
+
+        // 右端拖长：源文件只有 1 秒，长度必须停在源文件末尾，不能凭空延长。
+        let outcome = apply_clip_drag(
+            &mut project,
+            &clip_drag(
+                core::ClipId(10),
+                super::super::NoteDragMode::ResizeEnd,
+                0,
+                length.0,
+            ),
+            Tick(length.0 / 2),
+            core::TrackId(1),
+            Tick(GRID),
+        );
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let clip = project
+            .track(core::TrackId(1))
+            .unwrap()
+            .clip(core::ClipId(10))
+            .unwrap();
+        assert_eq!(clip.length, length, "不能超过源文件长度");
+        assert_eq!(clip.audio.as_ref().unwrap().frames, 48_000);
+
+        // 左端拖后 0.5 秒：源起点前移、使用帧数变少，右沿保持不动。
+        let outcome = apply_clip_drag(
+            &mut project,
+            &clip_drag(
+                core::ClipId(10),
+                super::super::NoteDragMode::ResizeStart,
+                0,
+                length.0,
+            ),
+            Tick(length.0 / 2),
+            core::TrackId(1),
+            Tick(GRID),
+        );
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let clip = project
+            .track(core::TrackId(1))
+            .unwrap()
+            .clip(core::ClipId(10))
+            .unwrap();
+        let audio = clip.audio.as_ref().unwrap();
+        assert_eq!(clip.start, Tick(length.0 / 2));
+        assert_eq!(audio.source_frame, 24_000);
+        assert_eq!(audio.frames, 24_000);
     }
 }

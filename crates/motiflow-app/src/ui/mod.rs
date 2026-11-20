@@ -10,6 +10,109 @@
 
 mod arrange;
 mod automation;
+
+/// 能导入的音频扩展名。非 WAV 走 ffmpeg 转成 PCM24 WAV 后再进工程。
+fn is_supported_audio_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "wav" | "mp3" | "flac" | "m4a" | "aac" | "aif" | "aiff" | "ogg" | "opus" | "wma"
+    )
+}
+
+/// 用 ffmpeg 把任意常见音频转成工程内部统一的 PCM24 WAV。
+///
+/// 不链接解码库：ffmpeg 在用户机器上很常见，转码失败会把 stderr 原样带回来；
+/// 找不到 ffmpeg 时给出可执行的提示，而不是「导入失败」四个字。
+fn convert_audio_to_wav(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(source)
+        .args(["-vn", "-c:a", "pcm_s24le"])
+        .arg(target)
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!(
+                "ffmpeg 返回失败：{}",
+                stderr.trim().lines().last().unwrap_or("未知错误")
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err("找不到 ffmpeg；安装 ffmpeg 并加入 PATH 后才能导入 MP3/FLAC 等格式".to_owned())
+        }
+        Err(err) => Err(format!("启动 ffmpeg 失败：{err}")),
+    }
+}
+
+/// 保存前把音频片段引用的素材复制到目标工程同目录的 `audio/`，并把快照里的
+/// 路径改成相对路径。源文件缺失时保留原路径，不让「素材被手动删掉」阻止存工程。
+fn materialize_audio_assets(
+    project: &mut core::Project,
+    old_dir: Option<&Path>,
+    project_path: &Path,
+) -> Result<(), String> {
+    let Some(target_dir) = project_path.parent() else {
+        return Ok(());
+    };
+    let asset_dir = target_dir.join("audio");
+    for track in &mut project.tracks {
+        if track.kind != core::TrackKind::Audio {
+            continue;
+        }
+        for clip in &mut track.clips {
+            let Some(audio) = &mut clip.audio else {
+                continue;
+            };
+            let source = if audio.path.is_absolute() {
+                audio.path.clone()
+            } else if let Some(dir) = old_dir {
+                dir.join(&audio.path)
+            } else {
+                continue;
+            };
+            if !source.is_file() {
+                continue;
+            }
+            if source.starts_with(&asset_dir) {
+                audio.path = source
+                    .strip_prefix(target_dir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or(source);
+                continue;
+            }
+            let stem = source
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "audio".to_owned());
+            let target = unique_asset_path(&asset_dir, &stem, clip.id);
+            if source != target {
+                std::fs::create_dir_all(&asset_dir)
+                    .map_err(|err| format!("创建音频目录失败：{err}"))?;
+                std::fs::copy(&source, &target)
+                    .map_err(|err| format!("复制音频素材失败：{err}"))?;
+            }
+            audio.path = target
+                .strip_prefix(target_dir)
+                .map(Path::to_path_buf)
+                .unwrap_or(target);
+        }
+    }
+    Ok(())
+}
+
+/// 给音频素材挑一个不覆盖已有文件的路径；重名时带片段 ID/序号。
+fn unique_asset_path(dir: &std::path::Path, stem: &str, clip_id: core::ClipId) -> PathBuf {
+    let mut target = dir.join(format!("{stem}-{}.wav", clip_id.0));
+    let mut suffix = 2;
+    while target.exists() {
+        target = dir.join(format!("{stem}-{}-{suffix}.wav", clip_id.0));
+        suffix += 1;
+    }
+    target
+}
+
 #[cfg(test)]
 pub(crate) mod bench;
 mod chrome;
@@ -25,6 +128,8 @@ mod widgets;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio_controller::{AudioController, AudioSync};
@@ -39,8 +144,8 @@ use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Engine, EngineOptions, LiveDropStats, LiveSender, OutputDeviceInfo, RecordedEvent,
-    RecordedKind, SourceStatus,
+    Capture, CaptureProgress, Engine, EngineOptions, LiveDropStats, LiveSender, OutputDeviceInfo,
+    RecordedEvent, RecordedKind, SourceStatus,
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, TrackId};
@@ -398,6 +503,21 @@ pub struct TempoDrag {
     pub band_hi: f64,
 }
 
+/// 正在录的一段音频。采在后台线程里跑，UI 每帧只读进度峰值。
+pub struct AudioRecording {
+    pub track: TrackId,
+    pub start_tick: Tick,
+    pub input: core::AudioInputSource,
+    pub stop: Arc<AtomicBool>,
+    pub progress: Arc<CaptureProgress>,
+    /// 后台录音线程；停止时 join，拿回 PCM。
+    pub join: Option<JoinHandle<Result<Capture, String>>>,
+    /// 收尾时写 WAV 的目标路径。
+    pub path: PathBuf,
+    /// UI 侧的峰值历史（实时波形）。每帧追加一个块峰值。
+    pub peaks: Vec<f32>,
+}
+
 pub struct App {
     /// `None` 表示音频设备/引擎没起来或正在后台构建；UI 仍然可编辑。
     pub audio: Option<AudioController>,
@@ -620,6 +740,8 @@ pub struct App {
     gesture_owner: Option<egui::Id>,
     /// 录音事务的句柄。录音和手势各自持有自己的句柄，谁也写不进对方那段。
     record_txn: Option<Txn>,
+    /// 正在进行的一整段音频录音（MIDI 录音不走这里）。
+    pub audio_recording: Option<AudioRecording>,
     /// 上次发给窗口的标题。`send_viewport_cmd` 本身会请求重绘，
     /// 每帧无条件发就等于让界面永不停帧，所以只在标题真的变了才发。
     pub window_title_sent: Option<String>,
@@ -900,6 +1022,7 @@ impl App {
             // 采样率也跟设置：`None` = 让设备自己挑。
             sample_rate: settings.sample_rate(),
             buffer_size: settings.buffer_size(),
+            project_dir: None,
         };
         // 启动也不能同步加载：大 SFZ 在 App::new 里卡住同样会表现为窗口假死。
         let audio: Option<AudioController> = None;
@@ -1068,6 +1191,7 @@ impl App {
             gesture_kind: None,
             gesture_owner: None,
             record_txn: None,
+            audio_recording: None,
             window_title_sent: None,
             live,
             held_notes: HashSet::new(),
@@ -2783,6 +2907,10 @@ impl App {
         if index >= self.project().tracks.len() {
             return;
         }
+        if self.project().tracks[index].is_audio() {
+            self.start_audio_recording(index);
+            return;
+        }
         let (track_id, position, clip_start_tick, bar_ticks) = {
             let Some(audio) = &self.audio else {
                 let reason = if self.audio_is_loading() {
@@ -2864,6 +2992,7 @@ impl App {
             length: Tick(bar_ticks),
             notes: Vec::new(),
             performance: Vec::new(),
+            audio: None,
         };
         let placed = self.write_recording(move |project| {
             edit::clips::add_clip(project, track_id, clip).map(|(at, _)| at)
@@ -2912,7 +3041,282 @@ impl App {
         );
     }
 
+    /// 音频轨录音：开事务、起后台采集、走播放；停止时才把片段落进工程。
+    fn start_audio_recording(&mut self, index: usize) {
+        let Some(audio) = &self.audio else {
+            self.status_hint = if self.audio_is_loading() {
+                "音频仍在后台加载，完成后才能录音".to_owned()
+            } else {
+                "音频未就绪，无法录音".to_owned()
+            };
+            return;
+        };
+        let Some(track) = self.project().tracks.get(index) else {
+            return;
+        };
+        if track.kind != core::TrackKind::Audio {
+            return;
+        }
+        let track_id = track.id;
+        let track_name = track.name.clone();
+        let input = track.input;
+        let position = audio.engine.position();
+        if let Some(other) = track.clip_overlapping(position, position + Tick(1), None) {
+            let name = track
+                .clip(other)
+                .map(|clip| clip.name.clone())
+                .unwrap_or_default();
+            let bar = self.project().meter.bar_index_at(position) + 1;
+            self.status_hint = format!("第 {bar} 小节已有「{name}」，先把播放头移到空位再录");
+            trace::trace(format!(
+                "audio record: start 被拒（第 {bar} 小节被「{name}」占用）"
+            ));
+            return;
+        }
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(std::path::Path::to_path_buf);
+        let asset_dir = project_dir
+            .as_ref()
+            .map(|dir| dir.join("audio"))
+            .unwrap_or_else(|| std::env::temp_dir().join("motiflow-recordings"));
+        if let Err(err) = std::fs::create_dir_all(&asset_dir) {
+            self.status_hint = format!("创建录音目录失败：{err}");
+            return;
+        }
+        let path = asset_dir.join(format!(
+            "take-{}-{}.wav",
+            data::next_clip_id(self.project()).0,
+            std::process::id()
+        ));
+        let Some(txn) = self.session.begin(&self.refs) else {
+            self.status_hint = "上一段拖动还没收尾，稍后再录".to_owned();
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(CaptureProgress::default());
+        let thread_stop = Arc::clone(&stop);
+        let thread_progress = Arc::clone(&progress);
+        let join = std::thread::Builder::new()
+            .name("motiflow-audio-record".to_owned())
+            .spawn(move || match input {
+                core::AudioInputSource::Mic => motiflow_audio::capture::record_seconds_with_stop(
+                    None,
+                    600.0,
+                    thread_stop,
+                    thread_progress,
+                ),
+                core::AudioInputSource::Loopback => {
+                    motiflow_audio::capture::record_loopback_with_stop(
+                        600.0,
+                        thread_stop,
+                        thread_progress,
+                    )
+                }
+            });
+        let join = match join {
+            Ok(join) => join,
+            Err(err) => {
+                self.finish_recording_txn(false);
+                self.status_hint = format!("启动录音线程失败：{err}");
+                return;
+            }
+        };
+        self.record_txn = Some(txn);
+        self.record_start = position;
+        self.refs.record_clip = None;
+        self.recorded_events.clear();
+        self.recording = true;
+        self.playing = true;
+        self.loop_on = false;
+        self.panic_live_notes();
+        if let Some(audio) = &self.audio {
+            audio.engine.set_loop_enabled(false);
+            audio.engine.play();
+        }
+        trace::trace(format!(
+            "audio record: start track={} input={input:?} at={position:?} path={}",
+            track_id.0,
+            path.display()
+        ));
+        self.audio_recording = Some(AudioRecording {
+            track: track_id,
+            start_tick: position,
+            input,
+            stop,
+            progress,
+            join: Some(join),
+            path,
+            peaks: Vec::new(),
+        });
+        self.status_hint = format!(
+            "录音中 → {track_name}（{}）· 再按录音停止",
+            if input == core::AudioInputSource::Loopback {
+                "系统内录"
+            } else {
+                "麦克风"
+            }
+        );
+    }
+
+    /// 停止音频轨录音：join 采集线程、写 WAV、把整段作为一个片段提交。
+    fn stop_audio_recording(&mut self) {
+        let Some(mut rec) = self.audio_recording.take() else {
+            return;
+        };
+        rec.stop.store(true, Ordering::Relaxed);
+        let captured = rec
+            .join
+            .take()
+            .map(|join| join.join())
+            .transpose()
+            .ok()
+            .flatten();
+        if let Some(audio) = &self.audio {
+            audio.engine.stop();
+        }
+        self.recording = false;
+        self.playing = false;
+        trace::trace(match &captured {
+            Some(Ok(capture)) => format!(
+                "audio record: stop captured {} frames @ {} Hz",
+                capture.samples.len(),
+                capture.sample_rate
+            ),
+            Some(Err(err)) => format!("audio record: stop failed: {err}"),
+            None => "audio record: stop without result".to_owned(),
+        });
+        let capture = match captured {
+            Some(Ok(capture)) if !capture.samples.is_empty() => capture,
+            Some(Ok(_)) => {
+                self.finish_recording_txn(false);
+                self.status_hint = "录音停止：没有收到音频".to_owned();
+                return;
+            }
+            Some(Err(err)) => {
+                self.finish_recording_txn(false);
+                self.status_hint = format!("录音失败：{err}");
+                return;
+            }
+            None => {
+                self.finish_recording_txn(false);
+                self.status_hint = "录音线程没有返回结果".to_owned();
+                return;
+            }
+        };
+        let mut frames = capture.samples.len() as u64;
+        // 同轨后面还有一块：录音长度夹到它的起点，别叠上去（和 MIDI 录音一致）。
+        if let Some(next) = self.project().track(rec.track).and_then(|track| {
+            track
+                .clips
+                .iter()
+                .filter(|clip| clip.start > rec.start_tick)
+                .map(|clip| clip.start)
+                .min()
+        }) {
+            let available = self.project().tempo.tick_to_sec(next)
+                - self.project().tempo.tick_to_sec(rec.start_tick);
+            let max_frames = (available.max(0.0) * f64::from(capture.sample_rate)).floor() as u64;
+            if max_frames < 1 {
+                self.finish_recording_txn(false);
+                self.status_hint = "录音停止：后面的片段太近，没有空位".to_owned();
+                return;
+            }
+            if max_frames < frames {
+                frames = max_frames;
+            }
+        }
+        let capture_rate = capture.sample_rate;
+        let clipped = capture.clipped;
+        let mut samples = capture.samples;
+        samples.truncate(frames as usize);
+        let mut writer = match motiflow_audio::Pcm24Writer::create(&rec.path, 1, capture_rate) {
+            Ok(writer) => writer,
+            Err(err) => {
+                self.finish_recording_txn(false);
+                self.status_hint = format!("保存录音失败：{err}");
+                return;
+            }
+        };
+        if let Err(err) = writer.write(&samples).and_then(|()| writer.finish()) {
+            let _ = std::fs::remove_file(&rec.path);
+            self.finish_recording_txn(false);
+            self.status_hint = format!("保存录音失败：{err}");
+            return;
+        }
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(std::path::Path::to_path_buf);
+        let stored_path = project_dir
+            .as_ref()
+            .and_then(|dir| rec.path.strip_prefix(dir).ok())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| rec.path.clone());
+        let audio = core::AudioClip {
+            path: stored_path,
+            source_frame: 0,
+            frames,
+            file_frames: frames,
+            sample_rate: capture_rate,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = self.project().audio_length_ticks(rec.start_tick, &audio);
+        let clip_id = data::next_clip_id(self.project());
+        let clip = core::Clip::new_audio(
+            clip_id,
+            format!("录音 {}", clip_id.0),
+            rec.start_tick,
+            length,
+            audio,
+        );
+        let end = clip.end();
+        let placed = self
+            .write_recording(|project| {
+                if let Some(length) = project
+                    .meter
+                    .bar_start(data::tick_to_bars(project, end).ceil().max(1.0) as i64)
+                    && length > project.length
+                {
+                    project.set_length(length);
+                }
+                edit::clips::add_clip(project, rec.track, clip).map(|(at, _)| at)
+            })
+            .and_then(|result| result.ok());
+        let Some(at) = placed else {
+            let _ = std::fs::remove_file(&rec.path);
+            self.finish_recording_txn(false);
+            self.status_hint = "录音没有落进工程：目标轨已删除或被占用".to_owned();
+            return;
+        };
+        self.finish_recording_txn(true);
+        self.repair_refs();
+        if let Some((ti, _)) = self.project().clip_index(at) {
+            self.set_selected_track(ti);
+        }
+        self.request_audio_rebuild();
+        self.status_hint = format!(
+            "录音完成：{:.2} 秒{}（Ctrl+Z 可撤销）",
+            samples.len() as f64 / f64::from(capture_rate.max(1)),
+            if clipped > 0 {
+                format!("，削顶 {clipped} 个采样")
+            } else {
+                String::new()
+            }
+        );
+    }
+
     pub fn stop_recording(&mut self) {
+        if self.audio_recording.is_some() {
+            self.stop_audio_recording();
+            return;
+        }
         if !self.recording {
             return;
         }
@@ -3801,12 +4205,34 @@ impl App {
         if self.file_action_blocked() {
             return false;
         }
-        match storage::save(self.project(), path) {
+        // 另存为换目录时把音频素材一起搬过去，工程里仍写新目录下的相对路径。
+        let mut snapshot = self.project().clone();
+        if let Err(err) = materialize_audio_assets(
+            &mut snapshot,
+            self.project_path.as_deref().and_then(Path::parent),
+            path,
+        ) {
+            self.status_hint = format!("保存失败：{err}");
+            return false;
+        }
+        match storage::save(&snapshot, path) {
             Ok(()) => {
                 let path = storage::absolute(&storage::with_extension(path));
                 self.project_path = Some(path.clone());
+                self.sync_audio_project_dir();
+                self.session.replace_paths_after_save(snapshot);
                 self.session.mark_saved();
                 self.recent = storage::remember_in(recent_file, &path);
+                // 音频素材路径可能刚被规范化到新目录；让引擎按新基准重载一次，
+                // 否则波形缓存还会按旧路径找文件。
+                if self
+                    .project()
+                    .tracks
+                    .iter()
+                    .any(|track| track.is_audio() && !track.clips.is_empty())
+                {
+                    self.request_audio_rebuild();
+                }
                 self.status_hint = format!("已保存：{}", path.display());
                 // 「保存并继续」：保存成功后接着执行用户原本要做的操作。
                 if let Some(action) = self.save_then.take() {
@@ -3864,6 +4290,9 @@ impl App {
                                 SourceStatus::Offline { error } => {
                                     Some(format!("{}: {error}", status.name))
                                 }
+                                SourceStatus::Audio { missing, .. } if *missing > 0 => {
+                                    Some(format!("{}: {missing} 个音频文件缺失", status.name))
+                                }
                                 _ => None,
                             })
                             .collect()
@@ -3911,10 +4340,80 @@ impl App {
         }
     }
 
+    /// 每帧把采集线程的块峰值追加到实时波形历史。只在 UI 侧加锁/分配。
+    fn update_audio_recording_peaks(&mut self) {
+        let Some(rec) = &mut self.audio_recording else {
+            return;
+        };
+        rec.peaks.push(rec.progress.peak());
+        if rec.peaks.len() > 8192 {
+            rec.peaks.drain(..4096);
+        }
+    }
+
+    /// 把窗口拖进来的 WAV 导入到松手位置的音频轨；单帧处理一次。
+    ///
+    /// 落点用上一帧的轨头矩形和当前缩放换算，不依赖 arrange 内部变量。
+    fn handle_dropped_audio(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let mut row = None;
+        if let Some(pos) = pointer
+            && let Some((index, head)) = self
+                .track_heads
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, rect)| rect.contains(pos))
+        {
+            row = Some((index, head));
+        }
+        if let Some((index, _)) = row
+            && self
+                .project()
+                .tracks
+                .get(index)
+                .is_some_and(|track| track.kind == core::TrackKind::Audio)
+        {
+            self.set_selected_track(index);
+        }
+        let at = row.and_then(|(_, head)| {
+            let pos = pointer?;
+            let lane_left = head.left() + theme::HEADER_W;
+            let bars = ((pos.x - lane_left + self.scroll_x) / self.bar_w.max(1.0)).max(0.0);
+            Some(data::bars_to_ticks(self.project(), bars))
+        });
+        for path in dropped {
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !is_supported_audio_extension(&ext) {
+                self.status_hint = format!(
+                    "不支持的音频格式：{}（支持 WAV / MP3 / FLAC / M4A / OGG）",
+                    path.display()
+                );
+                continue;
+            }
+            self.import_audio_file_at(&path, at);
+        }
+    }
+
     /// 替换工程并重置所有与旧工程绑定的选择/录音/撤销状态。
     fn replace_project(&mut self, path: Option<PathBuf>) {
         self.session.mark_saved();
         self.project_path = path;
+        self.sync_audio_project_dir();
 
         self.clear_note_selection();
         self.note_drag = None;
@@ -3998,6 +4497,15 @@ impl App {
 
     /// 把一份拥有所有权的工程快照交给唯一后台 worker。旧引擎先停止/清音，
     /// 再随请求交给 worker 销毁；UI 线程不执行 SFZ 加载、建流或等待释放。
+    /// 音频片段的相对路径以工程文件所在目录为基准；换文件/换目录后必须同步。
+    fn sync_audio_project_dir(&mut self) {
+        self.audio_options.project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+    }
+
     fn audio_state_key(&self) -> String {
         match self.project_path.as_ref() {
             Some(path) => format!("saved:{}", path.display()),
@@ -4258,6 +4766,13 @@ impl App {
                     }
                     Some(SourceStatus::Unloaded) => {
                         format!("{track_name}：未加载音源（不发声）")
+                    }
+                    Some(SourceStatus::Audio { clips, missing }) => {
+                        if missing == 0 {
+                            format!("{track_name}：音频轨，{clips} 个片段")
+                        } else {
+                            format!("{track_name}：音频轨，{clips} 个片段，{missing} 个缺失")
+                        }
                     }
                     None => format!("「{name}」→ {track_name}"),
                 };
@@ -5141,6 +5656,263 @@ impl App {
         // （实机：点「添加轨道」之后编辑器里正在编的片段凭空消失）。
         self.after_edit(&commit.changes);
         self.status_hint = format!("已添加轨道 {}", index + 1);
+    }
+
+    /// 新建一条音频轨并选中它。音频轨不挂音源，只放采样片段。
+    pub fn add_audio_track(&mut self) {
+        let index = self.project().tracks.len();
+        let id = data::next_track_id(self.project());
+        let mut track = core::Track::new_audio(id, format!("音频轨 {}", index + 1));
+        track.color = data::color_u32(data::next_track_color(self.project()));
+        track.volume = 0.85;
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::add_track(project, track)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        self.set_selected_track(index);
+        self.after_edit(&commit.changes);
+        self.status_hint = format!("已添加音频轨 {} · 拖 WAV 进去或按 R 录音", index + 1);
+    }
+
+    /// 导入一个 WAV。文件会复制到工程的 `audio/` 目录（工程已保存时），
+    /// 片段落在当前播放头所在小节；当前选中的是音频轨就直接用它。
+    pub fn import_audio_file(&mut self, source: &std::path::Path) -> bool {
+        self.import_audio_file_at(source, None)
+    }
+
+    /// 导入 WAV；`at = Some(tick)` 用于拖放落点，`None` 落在播放头所在小节。
+    fn import_audio_file_at(&mut self, source: &std::path::Path, at: Option<Tick>) -> bool {
+        if self.recording {
+            self.status_hint = "录音中不能导入音频".to_owned();
+            return false;
+        }
+        if !source.is_file() {
+            self.status_hint = format!("找不到音频文件：{}", source.display());
+            return false;
+        }
+        let stem = source
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "音频".to_owned());
+        let extension = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !is_supported_audio_extension(&extension) {
+            self.status_hint = format!(
+                "不支持的音频格式 .{extension}：支持 WAV / MP3 / FLAC / M4A / OGG 等（需 ffmpeg）"
+            );
+            return false;
+        }
+
+        // 已保存的工程：素材放进工程目录下的 audio/，工程里存相对路径。
+        // 未保存的工程：WAV 先存绝对路径；需要转码的格式放临时目录。
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(std::path::Path::to_path_buf);
+        let clip_id = data::next_clip_id(self.project());
+        let asset_dir = project_dir
+            .as_ref()
+            .map(|dir| dir.join("audio"))
+            .unwrap_or_else(|| std::env::temp_dir().join("motiflow-imports"));
+        let convert = extension != "wav";
+        let (target, stored_path, copied, info) = if convert {
+            if let Err(err) = std::fs::create_dir_all(&asset_dir) {
+                self.status_hint = format!("创建音频目录失败：{err}");
+                return false;
+            }
+            let target = unique_asset_path(&asset_dir, &stem, clip_id);
+            if let Err(err) = convert_audio_to_wav(source, &target) {
+                let _ = std::fs::remove_file(&target);
+                self.status_hint = format!("转码失败：{err}");
+                return false;
+            }
+            let info = match motiflow_audio::wav::probe(&target) {
+                Ok(info) => info,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&target);
+                    self.status_hint = format!("转码结果不可读：{err}");
+                    return false;
+                }
+            };
+            let stored = project_dir
+                .as_ref()
+                .and_then(|dir| target.strip_prefix(dir).ok())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| target.clone());
+            (target, stored, true, info)
+        } else {
+            let info = match motiflow_audio::wav::probe(source) {
+                Ok(info) => info,
+                Err(err) => {
+                    self.status_hint = format!("导入失败：{err}");
+                    return false;
+                }
+            };
+            if let Some(dir) = project_dir {
+                if let Err(err) = std::fs::create_dir_all(&asset_dir) {
+                    self.status_hint = format!("创建音频目录失败：{err}");
+                    return false;
+                }
+                let target = unique_asset_path(&asset_dir, &stem, clip_id);
+                if let Err(err) = std::fs::copy(source, &target) {
+                    self.status_hint = format!("复制音频到工程目录失败：{err}");
+                    return false;
+                }
+                let relative = target
+                    .strip_prefix(&dir)
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|_| target.clone());
+                (target, relative, true, info)
+            } else {
+                (source.to_path_buf(), source.to_path_buf(), false, info)
+            }
+        };
+        if info.frames == 0 {
+            if copied {
+                let _ = std::fs::remove_file(&target);
+            }
+            self.status_hint = "导入失败：音频文件是空的".to_owned();
+            return false;
+        }
+
+        let audio = core::AudioClip {
+            path: stored_path,
+            source_frame: 0,
+            frames: info.frames,
+            file_frames: info.frames,
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let start = at
+            .unwrap_or_else(|| data::bars_to_ticks(self.project(), self.playhead.floor().max(0.0)));
+        let length = self.project().audio_length_ticks(start, &audio);
+        let clip = core::Clip::new_audio(clip_id, stem.clone(), start, length, audio);
+        let selected = self
+            .selected_track_index()
+            .filter(|index| self.project().tracks[*index].kind == core::TrackKind::Audio);
+        let existing_audio = selected.is_some();
+        let track_id = selected
+            .and_then(|index| self.project().tracks.get(index))
+            .map(|track| track.id)
+            .unwrap_or_else(|| data::next_track_id(self.project()));
+        let track_index = selected.unwrap_or(self.project().tracks.len());
+        let track_name = if existing_audio {
+            self.project().tracks[track_index].name.clone()
+        } else {
+            format!("音频轨 {}", track_index + 1)
+        };
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            let mut changes = edit::ChangeSet::default();
+            if !existing_audio {
+                let mut track = core::Track::new_audio(track_id, track_name.clone());
+                track.color = data::color_u32(data::next_track_color(project));
+                track.volume = 0.85;
+                let (_, added) = edit::tracks::add_track(project, track)?;
+                changes.tracks = added.tracks;
+            }
+            // 片段落在工程末尾之外时，把工程长度撑到完整小节。
+            let end = clip.end();
+            if end > project.length {
+                let end_bars = data::tick_to_bars(project, end).ceil().max(1.0) as i64;
+                if let Some(length) = project.meter.bar_start(end_bars)
+                    && length > project.length
+                {
+                    project.set_length(length);
+                    changes.project_length = true;
+                }
+            }
+            let (at, clip_changes) = edit::clips::add_clip(project, track_id, clip)?;
+            changes.clips = clip_changes.clips;
+            Ok((at, changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                if copied {
+                    let _ = std::fs::remove_file(&target);
+                }
+                self.note_edit_error(&err);
+                return false;
+            }
+        };
+        if !commit.changed {
+            if copied {
+                let _ = std::fs::remove_file(&target);
+            }
+            return false;
+        }
+        let at = commit.value;
+        let placed = self.project().clip_index(at).map(|(ti, ci)| (ti, ci));
+        self.set_selected_track(track_index);
+        if let Some((ti, ci)) = placed {
+            self.set_editor_clip(ti, ci);
+        }
+        self.editor_open = false;
+        self.after_edit(&commit.changes);
+        self.status_hint = format!(
+            "已导入「{stem}」到{t} · {:.2} 秒（Ctrl+Z 可撤销）",
+            info.frames as f64 / f64::from(info.sample_rate.max(1)),
+            t = if existing_audio {
+                "当前音频轨"
+            } else {
+                "新音频轨"
+            },
+        );
+        true
+    }
+
+    /// 从系统对话框选一个 WAV 导入。
+    pub fn import_audio_dialog(&mut self) {
+        if let Some(path) = crate::dialogs::pick_audio() {
+            self.import_audio_file(&path);
+        }
+    }
+
+    /// 切换音频轨输入：麦克风 ↔ 系统内录。只影响下一次录音。
+    pub fn toggle_audio_input(&mut self, index: usize) {
+        let Some(track) = self.project().tracks.get(index) else {
+            return;
+        };
+        if !track.is_audio() {
+            return;
+        }
+        let input = match track.input {
+            core::AudioInputSource::Mic => core::AudioInputSource::Loopback,
+            core::AudioInputSource::Loopback => core::AudioInputSource::Mic,
+        };
+        let id = track.id;
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            edit::tracks::set_audio_input(project, id, input).map(|changes| ((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return;
+            }
+        };
+        if commit.changed {
+            self.after_edit(&commit.changes);
+        }
+        self.status_hint = format!(
+            "音频输入：{}",
+            if input == core::AudioInputSource::Mic {
+                "麦克风（系统默认输入）"
+            } else {
+                "系统内录（WASAPI loopback）"
+            }
+        );
     }
 
     /// 改轨道颜色（属性面板的色块）。只影响 UI/存盘，不碰音频。
@@ -6149,6 +6921,7 @@ fn recording_clip_from_events(
         length: (clip_end - clip_start).max(Tick(1)),
         notes: clip_notes,
         performance,
+        audio: None,
     }
 }
 
@@ -6491,6 +7264,11 @@ impl App {
     pub(crate) fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
+        self.update_audio_recording_peaks();
+        if self.audio_recording.is_some() {
+            ctx.request_repaint();
+        }
+        self.handle_dropped_audio(&ctx);
         // 撤销被裁剪过：提示一次就够，别每帧刷。
         if self.session.take_trimmed_notice() {
             self.status_hint = "撤销历史已达上限，最早的一步已丢弃".to_owned();
@@ -7437,5 +8215,106 @@ mod tests {
         assert!(error.contains("HDMI") && error.contains("设备已断开"));
         assert!(app.status_hint.contains("音频流中断"));
         assert!(!app.audio_pending_rebuild, "测试台不能借机碰声卡");
+    }
+}
+
+#[cfg(test)]
+mod audio_import_tests {
+    use super::*;
+
+    #[test]
+    fn mp3_conversion_uses_ffmpeg_and_writes_a_readable_wav() {
+        let ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output();
+        if ffmpeg.is_err() {
+            eprintln!("跳过：本机没有 ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("motiflow-mp3-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("source.wav");
+        let mp3 = dir.join("source.mp3");
+        let out = dir.join("converted.wav");
+        let mut writer = motiflow_audio::Pcm24Writer::create(&wav, 1, 48_000).unwrap();
+        writer.write(&vec![0.1; 4800]).unwrap();
+        writer.finish().unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&wav)
+            .arg(&mp3)
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 mp3 失败");
+        convert_audio_to_wav(&mp3, &out).unwrap();
+        let info = motiflow_audio::wav::probe(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(info.sample_rate, 48_000);
+        assert!(info.frames > 0);
+    }
+    #[test]
+    fn importing_a_wav_creates_an_audio_track_clip_and_survives_save_load() {
+        use crate::ui::bench::Bench;
+
+        let dir = std::env::temp_dir().join(format!("motiflow-import-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("take.wav");
+        let mut writer = motiflow_audio::Pcm24Writer::create(&wav, 1, 48_000).unwrap();
+        let sine: Vec<f32> = (0..4_800)
+            .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.4)
+            .collect();
+        writer.write(&sine).unwrap();
+        writer.finish().unwrap();
+
+        let mut bench = Bench::new();
+        let project_file = dir.join("test.motiflow");
+        bench.app.project_path = Some(project_file.clone());
+        bench.app.sync_audio_project_dir();
+        assert!(bench.app.import_audio_file(&wav));
+        let track = bench.app.project().tracks.last().unwrap();
+        assert!(track.is_audio(), "导入应新建音频轨（或落进已选中的音频轨）");
+        assert!(track.clips[0].audio.is_some());
+
+        assert!(bench.app.save_project_to(&project_file));
+        let loaded = crate::storage::load(&project_file).unwrap();
+        loaded.validate().unwrap();
+        let audio = loaded.tracks.last().unwrap().clips[0]
+            .audio
+            .as_ref()
+            .unwrap();
+        assert_eq!(audio.frames, 4_800);
+        assert!(audio.path.is_relative(), "工程内应存相对路径");
+
+        // 另存到子目录：素材要跟着搬，工程里仍指向新目录下的相对路径。
+        let moved_dir = dir.join("moved");
+        let moved = moved_dir.join("copy.motiflow");
+        assert!(bench.app.save_project_to(&moved));
+        let loaded_moved = crate::storage::load(&moved).unwrap();
+        loaded_moved.validate().unwrap();
+        assert!(
+            moved_dir.join("audio").is_dir(),
+            "另存为没有把音频素材搬过去"
+        );
+        let moved_audio = loaded_moved.tracks.last().unwrap().clips[0]
+            .audio
+            .as_ref()
+            .unwrap();
+        assert!(moved_audio.path.is_relative());
+
+        let render = motiflow_audio::Engine::render_offline_with_dir(
+            &loaded_moved,
+            Some(&moved_dir),
+            48_000,
+            0.05,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            render.peak > 0.1,
+            "导入的音频没有进离线混音：{}",
+            render.peak
+        );
     }
 }

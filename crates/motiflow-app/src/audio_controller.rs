@@ -14,7 +14,11 @@
 //!
 //! 重建由调用方攒到帧末再执行一次：同一帧里连做几次结构编辑只重建一次。
 
-use motiflow_audio::{Engine, EngineError, EngineOptions, InstrumentGains};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use motiflow_audio::{AudioPeaks, Engine, EngineError, EngineOptions, InstrumentGains};
 use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::schedule::flatten_track;
 use motiflow_core::time::Tick;
@@ -31,6 +35,10 @@ pub struct AudioController {
     /// 远程音频宿主命令入口（播放、定位、下发混音）。
     pub engine: RemoteEngine,
     snapshot: Project,
+    /// 音频片段路径 → 波形峰值。建引擎的 worker 上解码，UI 只读。
+    peaks: HashMap<PathBuf, Arc<AudioPeaks>>,
+    /// 相对音频路径的解析基准（打开工程时的目录）。
+    project_dir: Option<PathBuf>,
 }
 
 impl AudioController {
@@ -46,6 +54,8 @@ impl AudioController {
     ) -> Result<Self, EngineError> {
         Ok(Self {
             engine: RemoteEngine::open(project, options, gains, state_key)?,
+            peaks: load_peaks(project, options.project_dir.as_deref()),
+            project_dir: options.project_dir.clone(),
             snapshot: project.clone(),
         })
     }
@@ -53,6 +63,18 @@ impl AudioController {
     /// 引擎里现在装着的工程。只读。
     pub fn snapshot(&self) -> &Project {
         &self.snapshot
+    }
+
+    /// 某个音频片段路径的峰值缓存。同时认工程相对路径和绝对路径。
+    pub fn peaks(&self, path: &Path) -> Option<Arc<AudioPeaks>> {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(dir) = &self.project_dir {
+            dir.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        self.peaks.get(&path).cloned()
     }
 
     /// 只换一条轨的音源：引擎里的其它实例和编辑器保持不动，快照只改这一轨。
@@ -83,7 +105,10 @@ impl AudioController {
                 .iter()
                 .zip(&project.tracks)
                 .any(|(current, next)| {
-                    current.id != next.id || current.instrument != next.instrument
+                    current.id != next.id
+                        || current.instrument != next.instrument
+                        || current.kind != next.kind
+                        || current.input != next.input
                 })
         {
             return false;
@@ -95,6 +120,11 @@ impl AudioController {
             };
             if current.clips == track.clips {
                 continue;
+            }
+            // 音频片段要重新解码/建节点；v1 先退到整引擎重建。MIDI 片段仍走
+            // 调度表热更新，不碰 Kontakt。
+            if track.kind == motiflow_core::project::TrackKind::Audio {
+                return false;
             }
             self.engine
                 .set_track_timeline(track.id, flatten_track(track, project.length));
@@ -181,6 +211,7 @@ impl AudioController {
                 TrackChange::Renamed { id }
                 | TrackChange::MixChanged { id }
                 | TrackChange::AutomationChanged { id }
+                | TrackChange::AudioInputChanged { id }
                 | TrackChange::ArmedChanged { id } => *id,
                 _ => continue,
             };
@@ -204,10 +235,40 @@ impl AudioController {
                         .set_track_automation(source.id, &source.automation);
                 }
                 TrackChange::ArmedChanged { .. } => track.armed = source.armed,
+                TrackChange::AudioInputChanged { .. } => track.input = source.input,
                 _ => {}
             }
         }
     }
+}
+
+/// 在 worker 上读音频头/峰值。文件缺失只跳过：引擎会把它报成 missing。
+fn load_peaks(project: &Project, project_dir: Option<&Path>) -> HashMap<PathBuf, Arc<AudioPeaks>> {
+    let mut peaks = HashMap::new();
+    for track in &project.tracks {
+        for clip in &track.clips {
+            let Some(audio) = &clip.audio else {
+                continue;
+            };
+            let path = if audio.path.is_absolute() {
+                audio.path.clone()
+            } else if let Some(dir) = project_dir {
+                dir.join(&audio.path)
+            } else {
+                continue;
+            };
+            if peaks.contains_key(&path) {
+                continue;
+            }
+            if let Ok(decoded) = motiflow_audio::wav::read(&path) {
+                peaks.insert(
+                    path,
+                    Arc::new(motiflow_audio::wav::compute_peaks(&decoded, 256)),
+                );
+            }
+        }
+    }
+    peaks
 }
 
 /// 建引擎的唯一入口：`App` 和 headless CLI 都从这里进。

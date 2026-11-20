@@ -357,6 +357,15 @@ impl Session {
         true
     }
 
+    /// 保存时把音频素材路径规范化成新目录下的相对路径。
+    ///
+    /// 只允许内容完全相同的换入（片段 ID/位置/内容都不变），所以不压撤销、
+    /// 不动状态号；撤销栈里的旧快照仍然指向旧路径，但旧路径依然有效。
+    pub fn replace_paths_after_save(&mut self, project: Project) {
+        debug_assert_eq!(project.tracks.len(), self.project.tracks.len());
+        self.project = project;
+    }
+
     /// 取走「撤销被裁剪过」的提示（读一次就清）。
     pub fn take_trimmed_notice(&mut self) -> bool {
         std::mem::take(&mut self.trimmed)
