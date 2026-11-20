@@ -342,6 +342,10 @@ impl RemoteEngine {
         self.send(Command::SetRecording { id });
     }
 
+    pub fn set_record_mute(&self, on: bool) {
+        self.send(Command::SetRecordMute { on });
+    }
+
     pub fn start_count_in(&self, start: Tick, end: Tick) {
         self.send(Command::StartCountIn {
             start: start.0,

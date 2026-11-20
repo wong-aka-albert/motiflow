@@ -104,6 +104,9 @@ pub enum Command {
     SetRecording {
         id: Option<TrackId>,
     },
+    SetRecordMute {
+        on: bool,
+    },
     StartCountIn {
         start: i64,
         end: i64,

@@ -218,6 +218,11 @@ fn run_inner() -> Result<(), String> {
                     engine.set_recording(id);
                 }
             }
+            Ok(Command::SetRecordMute { on }) => {
+                if let Some(engine) = &engine {
+                    engine.set_record_mute(on);
+                }
+            }
             Ok(Command::StartCountIn { start, end }) => {
                 if let Some(engine) = &engine {
                     engine.start_count_in(Tick(start), Tick(end));

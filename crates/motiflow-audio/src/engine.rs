@@ -424,6 +424,8 @@ struct Shared {
     monitor_track: AtomicU64,
     /// 当前录音目标轨，存 `TrackId + 1`，0 表示未录音。
     record_track: AtomicU64,
+    /// 录音时临时静音工程回放，避免内录/麦克风把自身输出录进去。
+    record_mute: AtomicBool,
     /// 预备拍：音频线程按住 transport 只敲节拍器。
     /// 单位 tick × 1000；`count_in_done` 只用于诊断/测试。
     count_in_active: AtomicBool,
@@ -500,6 +502,7 @@ impl Default for Shared {
             live_control: Arc::new(LiveControlState::new(0)),
             monitor_track: AtomicU64::new(0),
             record_track: AtomicU64::new(0),
+            record_mute: AtomicBool::new(false),
             count_in_active: AtomicBool::new(false),
             count_in_start_milli: AtomicU64::new(0),
             count_in_tick_milli: AtomicU64::new(0),
@@ -2466,11 +2469,16 @@ impl Renderer {
         let master = f32::from_bits(self.shared.master_gain.load(Ordering::Relaxed));
         let master = if master.is_finite() { master } else { 0.0 };
         let limiter_on = self.shared.limiter_on.load(Ordering::Relaxed);
+        let record_mute = self.shared.record_mute.load(Ordering::Acquire);
         for i in 0..frames {
             let mut l = self.mix_l[i] * master;
             let mut r = self.mix_r[i] * master;
             if limiter_on {
                 (l, r) = self.limiter.process(l, r);
+            }
+            if record_mute {
+                l = 0.0;
+                r = 0.0;
             }
             self.mix_l[i] = l;
             self.mix_r[i] = r;
@@ -2994,6 +3002,12 @@ impl Engine {
         // 复用普通 seek：音频线程会在块首把节拍器 reset 到 start，
         // 并清掉每轨游标，预备拍的第一下不会从旧位置补拍。
         self.seek(start);
+    }
+
+    /// 录音期间静音工程回放。只影响送进设备的输出，不影响录音采集，
+    /// 也不改用户的主输出设置；停止录音后由调用方恢复。
+    pub fn set_record_mute(&self, on: bool) {
+        self.shared.record_mute.store(on, Ordering::Release);
     }
 
     pub fn cancel_count_in(&self) {
@@ -4689,6 +4703,19 @@ mod tests {
     fn publish_meter_map(shared: &Shared, map: MeterMap) {
         *shared.meter_map.lock().expect("测试里没人抢锁") = Some(Arc::new(map));
         shared.meter_map_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[test]
+    fn record_mute_silences_output_but_keeps_transport_moving() {
+        let project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        let (shared, mut renderer) = click_renderer(&project);
+        shared.record_mute.store(true, Ordering::Release);
+        renderer.render_chunk(MAX_BLOCK);
+        assert!(chunk_peak(&renderer) < 1e-6, "录音静音没有生效");
+        assert!(renderer.transport.tick_f64() > 0.0, "静音不能停 transport");
+        shared.record_mute.store(false, Ordering::Release);
+        renderer.render_chunk(MAX_BLOCK);
+        assert!(chunk_peak(&renderer) > 0.01, "解除静音后应恢复输出");
     }
 
     #[test]

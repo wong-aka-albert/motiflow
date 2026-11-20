@@ -3241,6 +3241,9 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.engine.set_loop_enabled(false);
             if count_in_end.is_none() {
+                // 录音时工程回放必须静音：否则 loopback 会把工程自己的声音
+                // 录回去，麦克风也会从音箱收到一层“杂音”。
+                audio.engine.set_record_mute(true);
                 audio.engine.play();
             }
         }
@@ -3297,6 +3300,7 @@ impl App {
         if rec.count_in_end.is_some() {
             // 预备拍期间停：没有采集线程，也没有文件，只要取消事务和节拍器。
             if let Some(audio) = &self.audio {
+                audio.engine.set_record_mute(false);
                 audio.engine.cancel_count_in();
                 audio.engine.stop();
             }
@@ -3314,6 +3318,7 @@ impl App {
             .ok()
             .flatten();
         if let Some(audio) = &self.audio {
+            audio.engine.set_record_mute(false);
             audio.engine.stop();
         }
         self.recording = false;
@@ -4512,12 +4517,15 @@ impl App {
                 self.recording = true;
                 self.playing = true;
                 if let Some(audio) = &self.audio {
+                    audio.engine.set_record_mute(true);
                     audio.engine.play();
                 }
-                self.status_hint = "预备拍结束，录音中… · 再按录音停止".to_owned();
+                self.status_hint =
+                    "预备拍结束，录音中（工程回放已静音）… · 再按录音停止".to_owned();
             }
             Err(err) => {
                 if let Some(audio) = &self.audio {
+                    audio.engine.set_record_mute(false);
                     audio.engine.cancel_count_in();
                     audio.engine.stop();
                 }
