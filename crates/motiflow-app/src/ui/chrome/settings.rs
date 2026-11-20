@@ -541,15 +541,6 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
             let input_label = input_current.as_deref().unwrap_or("系统默认");
             let input_row = Rect::from_min_size(pos2(left, y), Vec2::new(inner_w, ROW_H));
             record("record_input", input_row);
-            let resp = ui.interact(
-                input_row,
-                ui.scope_id().with("settings_record_input"),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                p.rect_filled(input_row, CornerRadius::same(4), HOVER);
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
             text(
                 &p,
                 pos2(left, y + ROW_H * 0.5),
@@ -559,34 +550,31 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 TEXT_FAINT,
                 0.0,
             );
-            text_elided(
-                &p,
-                pos2(left + 42.0, y + ROW_H * 0.5),
-                Align2::LEFT_CENTER,
-                if app.in_devices.is_empty() {
-                    "没有枚举到输入设备".to_owned()
-                } else {
-                    format!("{input_label}  ·  点击切换")
-                },
-                f(9.0),
-                TEXT_DIM,
-                0.0,
-                inner_w - 52.0,
-            );
-            if resp.clicked() && !app.in_devices.is_empty() {
-                // None（系统默认）→ 第 0 个 → 第 1 个 → … → 回到默认。
-                let current_index = input_current
-                    .as_deref()
-                    .and_then(|name| app.in_devices.iter().position(|d| d.name == name));
-                let next = match current_index {
-                    None => Some(0),
-                    Some(index) if index + 1 < app.in_devices.len() => Some(index + 1),
-                    Some(_) => None,
-                };
-                let name = next.map(|index| app.in_devices[index].name.clone());
-                app.settings.set_input_device(name);
-                app.save_settings();
-            }
+            let combo_rect = Rect::from_min_max(pos2(left + 42.0, input_row.top()), input_row.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(combo_rect), |ui| {
+                let mut selected = input_current.clone();
+                egui::ComboBox::from_id_salt("settings_record_input")
+                    .selected_text(if app.in_devices.is_empty() {
+                        "没有枚举到输入设备"
+                    } else {
+                        input_label
+                    })
+                    .width(combo_rect.width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, None, "系统默认");
+                        for device in &app.in_devices {
+                            ui.selectable_value(
+                                &mut selected,
+                                Some(device.name.clone()),
+                                &device.name,
+                            );
+                        }
+                    });
+                if selected != input_current {
+                    app.settings.set_input_device(selected);
+                    app.save_settings();
+                }
+            });
             y += ROW_H;
 
             // ---- 预备拍

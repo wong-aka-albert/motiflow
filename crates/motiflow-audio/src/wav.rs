@@ -51,7 +51,7 @@ impl AudioPeaks {
         self.len() == 0
     }
 
-    /// 取一段源帧对应的峰值范围（给 UI 按像素采样）。
+    /// 取单个源帧所在的峰值桶。
     pub fn around_frame(&self, frame: u64) -> Option<(f32, f32)> {
         if self.frames_per_bucket == 0 {
             return None;
@@ -61,6 +61,29 @@ impl AudioPeaks {
             return None;
         }
         Some((self.min[index], self.max[index]))
+    }
+
+    /// 汇总半开源帧区间 `[start_frame, end_frame)` 覆盖的所有峰值桶。
+    /// 一个像素列通常覆盖很多帧，不能只抽查列首的一个桶，否则会漏掉响度峰值。
+    pub fn range(&self, start_frame: u64, end_frame: u64) -> Option<(f32, f32)> {
+        let bucket = u64::from(self.frames_per_bucket);
+        if bucket == 0 || start_frame >= end_frame || self.is_empty() {
+            return None;
+        }
+        let first = usize::try_from(start_frame / bucket).ok()?;
+        if first >= self.len() {
+            return None;
+        }
+        let last = usize::try_from((end_frame - 1) / bucket)
+            .ok()?
+            .min(self.len() - 1);
+        let mut lo = self.min[first];
+        let mut hi = self.max[first];
+        for index in first + 1..=last {
+            lo = lo.min(self.min[index]);
+            hi = hi.max(self.max[index]);
+        }
+        Some((lo, hi))
     }
 }
 
@@ -537,5 +560,28 @@ mod tests {
         assert_eq!(peaks.max[1], 1.0);
         assert_eq!(peaks.min[2], -1.0);
         assert_eq!(peaks.max[2], -1.0);
+    }
+
+    #[test]
+    fn peak_range_keeps_loud_buckets_that_single_column_sampling_missed() {
+        let mut samples = vec![0.01f32; 1_024];
+        samples[600] = 0.9;
+        samples[700] = -0.8;
+        let peaks = compute_peaks(
+            &DecodedAudio {
+                sample_rate: 48_000,
+                channels: 1,
+                samples,
+            },
+            256,
+        );
+
+        // 旧画法一列只看列首：这里只能看到 0.01，误以为整列都很安静。
+        assert_eq!(peaks.around_frame(0), Some((0.01, 0.01)));
+        // 同一列覆盖 1024 帧时必须汇总所有桶，不能漏掉中间的 ±0.9 峰值。
+        assert_eq!(peaks.range(0, 1_024), Some((-0.8, 0.9)));
+        assert_eq!(peaks.range(256, 512), Some((0.01, 0.01)));
+        assert_eq!(peaks.range(512, 768), Some((-0.8, 0.9)));
+        assert_eq!(peaks.range(1_024, 1_025), None);
     }
 }

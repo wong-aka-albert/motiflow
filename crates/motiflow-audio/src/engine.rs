@@ -80,11 +80,11 @@ const _: () = assert!(
     MAX_HEAD_COMMANDS
         >= MAX_HEAD_RESET_COMMANDS + MAX_HEAD_SAFETY_COMMANDS + MAX_HEAD_CHASE_COMMANDS
 );
-/// 主输出增益的默认值（线性，0.8 ≈ -1.9 dB）。
+/// 主输出增益的默认值（线性，1.0 = 0 dB）。
 ///
 /// 这不是「安全余量」的魔法数：它只是主推子的初始位置，用户可以在设置/状态栏里改，
-/// 削顶由限幅器和过载灯负责。
-pub const DEFAULT_MASTER_GAIN: f32 = 0.8;
+/// 削顶由限幅器和过载灯负责。默认回放不该凭空比源文件小一截。
+pub const DEFAULT_MASTER_GAIN: f32 = 1.0;
 /// 原子量发布间隔（frame）。UI 每帧读取，不需要每个采样都写。
 const PUBLISH_EVERY: u64 = 512;
 /// 单轨换音源后，控制线程等待音频线程在块边界确认应用的上限。
@@ -701,6 +701,10 @@ impl AudioTrackNode {
         if frames == 0 || sample_rate == 0 {
             return;
         }
+        // scratch 在轨道里跨块复用。这里必须先把本块清零，后面的多个片段再在
+        // 同一块内叠加；否则上一块的尾部会逐块累积，正弦波也会变成削顶蜂鸣。
+        out_l[..frames].fill(0.0);
+        out_r[..frames].fill(0.0);
         let dt = 1.0 / f64::from(sample_rate);
         let seg_sec = tempo.tick_to_sec_f(start_tick);
         let seg_end = seg_sec + frames as f64 * dt;
@@ -1236,7 +1240,26 @@ impl TrackNode {
             .as_ref()
             .and_then(|lane| lane.value_at(tick))
             .unwrap_or(self.pan);
-        track_gains(volume, self.instrument_gain, pan)
+        if self.is_mono_audio() {
+            mono_track_gains(volume, self.instrument_gain, pan)
+        } else {
+            track_gains(volume, self.instrument_gain, pan)
+        }
+    }
+
+    fn is_mono_audio(&self) -> bool {
+        self.audio.as_ref().is_some_and(|audio| !audio.stereo)
+    }
+
+    /// 建轨时装上音频节点，并按真实声道数重算初始增益。
+    /// 单声道录音不能再套一次双声道乐器的中央声像 -3 dB。
+    fn set_audio(&mut self, audio: Option<AudioTrackNode>, start: Tick) {
+        self.audio = audio;
+        let (l, r) = self.gains_at(start);
+        self.gain_l = l;
+        self.gain_r = r;
+        self.applied_l = l;
+        self.applied_r = r;
     }
 
     fn reset(&mut self, at_tick: f64) {
@@ -1947,6 +1970,11 @@ impl Renderer {
             // `gains_at` 每块都用它重新求值，漏同步就会退回旧校准。
             if instrument_gain.is_finite() && instrument_gain > 0.0 {
                 track.instrument_gain = instrument_gain;
+            }
+            if track.is_mono_audio() {
+                let (l, r) = mono_track_gains(track.volume, track.instrument_gain, track.pan);
+                track.gain_l = l;
+                track.gain_r = r;
             }
             track.sync_automation(
                 &shared.track_automation_volume[index],
@@ -3989,7 +4017,7 @@ fn build_tracks_impl(
                 audible,
                 start,
             );
-            node.audio = audio;
+            node.set_audio(audio, start);
             statuses.push(TrackStatus {
                 id: track.id,
                 name: track.name.clone(),
@@ -4066,6 +4094,18 @@ fn track_gains(volume: f32, gain: f32, pan: f32) -> (f32, f32) {
     (l * gain, r * gain)
 }
 
+/// 单声道素材复制到左右声道：中央时 L/R 等幅，不再套双声道恒功率声像的
+/// 0.707 衰减。声像用线性平衡，推到一端时另一声道归零。
+fn mono_track_gains(volume: f32, gain: f32, pan: f32) -> (f32, f32) {
+    let volume = volume.clamp(0.0, 1.0);
+    let pan = pan.clamp(-1.0, 1.0);
+    let gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+    (
+        volume * (1.0 - pan.max(0.0)) * gain,
+        volume * (1.0 + pan.min(0.0)) * gain,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4135,6 +4175,14 @@ mod tests {
         // 非有限补偿值不能让节点增益变成 NaN。
         let (l, _) = track_gains(1.0, f32::NAN, 0.0);
         assert!(l.is_finite());
+    }
+
+    #[test]
+    fn mono_audio_is_unity_at_zero_db_and_pans_without_gain_surprises() {
+        assert_eq!(mono_track_gains(1.0, 1.0, 0.0), (1.0, 1.0));
+        assert_eq!(mono_track_gains(1.0, 1.0, -1.0), (1.0, 0.0));
+        assert_eq!(mono_track_gains(1.0, 1.0, 1.0), (0.0, 1.0));
+        assert_eq!(mono_track_gains(0.5, 1.0, 0.0), (0.5, 0.5));
     }
 
     #[test]
@@ -4762,7 +4810,11 @@ mod tests {
             .store(0.4f32.to_bits(), Ordering::Relaxed);
         quieter.render_chunk(MAX_BLOCK);
         let ratio = chunk_peak(&quieter) / base;
-        assert!((ratio - 0.5).abs() < 1e-3, "主增益没生效：ratio={ratio}");
+        let expected = 0.4 / DEFAULT_MASTER_GAIN;
+        assert!(
+            (ratio - expected).abs() < 1e-3,
+            "主增益没生效：ratio={ratio}, expected={expected}"
+        );
     }
 
     #[test]
@@ -6841,6 +6893,7 @@ mod tests {
 
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 1);
         let mut track = Track::new_audio(TrackId(1), "Audio");
+        track.volume = 1.0;
         let audio = AudioClip {
             path: std::path::PathBuf::from("take.wav"),
             source_frame: 0,
@@ -6876,5 +6929,21 @@ mod tests {
                 missing: 0
             }
         ));
+        // 0.1 秒横跨多个 512 帧块：每块都必须从源采样重新渲染，不能把
+        // 上一块的 scratch 再累进来，否则正弦波会迅速变成削顶蜂鸣。
+        let expected_gain = mono_track_gains(1.0, 1.0, 0.0).0 * DEFAULT_MASTER_GAIN;
+        for (frame, (&actual, &source)) in render
+            .left
+            .iter()
+            .zip(&ramp)
+            .enumerate()
+            .take(ramp.len() - 1)
+        {
+            let expected = source * expected_gain;
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "音频轨第 {frame} 帧失真：actual={actual}, expected={expected}"
+            );
+        }
     }
 }

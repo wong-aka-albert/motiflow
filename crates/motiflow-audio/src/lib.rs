@@ -14,7 +14,7 @@ pub mod record;
 pub mod timeline;
 pub mod wav;
 
-pub use capture::{Capture, CaptureProgress, InputDeviceInfo, RecordedTake};
+pub use capture::{Capture, CaptureProgress, InputDeviceInfo};
 pub use engine::{
     DEFAULT_MASTER_GAIN, Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender,
     OutputDeviceInfo, SourceStatus, TrackStatus,

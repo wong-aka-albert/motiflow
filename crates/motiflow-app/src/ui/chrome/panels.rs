@@ -887,34 +887,64 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         let track_id = app.project().tracks[ti].id;
         let input = app.project().tracks[ti].input;
         let input_rect = mix_row_rect(body, y);
-        let input_resp = ui.interact(
-            input_rect,
-            ui.scope_id().with("ins_audio_input"),
-            Sense::click(),
-        );
-        mix_row(
+        #[cfg(test)]
+        crate::ui::probe::record_inspector_row("audio_input", input_rect);
+        let input_label = if input == motiflow_core::project::AudioInputSource::Mic {
+            "麦克风"
+        } else {
+            "系统内录"
+        };
+        if let Some(selected) = inspector_combo_row(
+            ui,
             &p,
             input_rect,
             "输入",
-            if input == motiflow_core::project::AudioInputSource::Mic {
-                "麦克风 · 点击切到系统内录"
-            } else {
-                "系统内录 · 点击切到麦克风"
-            },
-            ACCENT,
-            None,
-        );
-        if input_resp.hovered() {
-            p.rect_stroke(
-                input_rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, ACCENT),
-                egui::StrokeKind::Inside,
-            );
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            input_label,
+            input,
+            &[
+                (
+                    motiflow_core::project::AudioInputSource::Mic,
+                    "麦克风（系统默认输入）",
+                ),
+                (
+                    motiflow_core::project::AudioInputSource::Loopback,
+                    "系统内录（WASAPI loopback）",
+                ),
+            ],
+        ) {
+            app.set_audio_input(ti, selected);
         }
-        if input_resp.clicked() {
-            app.toggle_audio_input(ti);
+        y += 25.0;
+
+        let waveform_zoom = app.waveform_zoom(track_id);
+        let zoom_rect = mix_row_rect(body, y);
+        #[cfg(test)]
+        crate::ui::probe::record_inspector_row("waveform_zoom", zoom_rect);
+        let zoom_label = match waveform_zoom {
+            1.0 => "×1",
+            2.0 => "×2",
+            4.0 => "×4",
+            8.0 => "×8",
+            16.0 => "×16",
+            _ => "×32",
+        };
+        if let Some(selected) = inspector_combo_row(
+            ui,
+            &p,
+            zoom_rect,
+            "波形",
+            zoom_label,
+            waveform_zoom,
+            &[
+                (1.0, "×1"),
+                (2.0, "×2"),
+                (4.0, "×4"),
+                (8.0, "×8"),
+                (16.0, "×16"),
+                (32.0, "×32"),
+            ],
+        ) {
+            app.set_waveform_zoom(ti, selected);
         }
         y += 25.0;
 
@@ -1379,6 +1409,84 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         if armed { "ON" } else { "OFF" },
         if armed { REC } else { TEXT_FAINT },
     );
+}
+
+/// 检查器的紧凑下拉行：外观与音色行一致，整行可点，菜单只在点击后展开。
+///
+/// 不在这里塞默认 `ComboBox`：它的按钮 padding、字号和圆角都属于表单控件，
+/// 放进这组 22px 自绘属性行会突兀地变成一个大输入框。
+fn inspector_combo_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    value: &str,
+    selected: T,
+    options: &[(T, &str)],
+) -> Option<T> {
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("inspector_combo", label)),
+        Sense::click(),
+    );
+    mix_row(p, rect, label, "", TEXT, None);
+    if response.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        // `mix_row` 已经写了标签；悬停底色后补写一次，避免被底色盖住。
+        text(
+            p,
+            pos2(rect.left() + 7.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            f(11.0),
+            TEXT_FAINT,
+            0.0,
+        );
+    }
+
+    let caret = pos2(rect.right() - 10.0, rect.center().y);
+    let value_right = caret.x - 10.0;
+    text_elided(
+        p,
+        pos2(value_right, rect.center().y),
+        Align2::RIGHT_CENTER,
+        value,
+        f(11.0),
+        TEXT,
+        0.0,
+        (value_right - (rect.left() + 41.0)).max(0.0),
+    );
+    let caret_color = if response.hovered() { TEXT } else { TEXT_FAINT };
+    p.line_segment(
+        [
+            pos2(caret.x - 3.0, caret.y - 1.5),
+            pos2(caret.x, caret.y + 1.5),
+        ],
+        Stroke::new(1.2, caret_color),
+    );
+    p.line_segment(
+        [
+            pos2(caret.x, caret.y + 1.5),
+            pos2(caret.x + 3.0, caret.y - 1.5),
+        ],
+        Stroke::new(1.2, caret_color),
+    );
+
+    let mut picked = None;
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(rect.width());
+        for (candidate, option_label) in options {
+            if ui
+                .selectable_label(selected == *candidate, *option_label)
+                .clicked()
+            {
+                picked = Some(*candidate);
+                ui.close();
+            }
+        }
+    });
+    picked
 }
 
 /// 检查器里一行「标签 + 值」的只读行。

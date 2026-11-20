@@ -257,6 +257,8 @@ impl Track {
     pub fn new_audio(id: TrackId, name: impl Into<String>) -> Self {
         let mut track = Self::new(id, name, Instrument::Unloaded);
         track.kind = TrackKind::Audio;
+        // 录音/导入的默认回放从 0 dB 开始；用户仍可显式拉低推子。
+        track.volume = 1.0;
         track
     }
 

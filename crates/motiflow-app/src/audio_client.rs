@@ -41,7 +41,10 @@ pub struct RemoteEngine {
 
 struct SharedState {
     position: AtomicI64,
+    loop_start: AtomicI64,
     playing: AtomicBool,
+    /// 已发 Stop、还没等到宿主确认；期间到达的 playing=true 是旧上报。
+    stop_pending: AtomicBool,
     master_l: AtomicU32,
     master_r: AtomicU32,
     active_voices: AtomicU32,
@@ -70,7 +73,9 @@ impl SharedState {
     fn new() -> Self {
         Self {
             position: AtomicI64::new(0),
+            loop_start: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            stop_pending: AtomicBool::new(false),
             master_l: AtomicU32::new(0.0f32.to_bits()),
             master_r: AtomicU32::new(0.0f32.to_bits()),
             active_voices: AtomicU32::new(0),
@@ -214,6 +219,9 @@ impl RemoteEngine {
         match reply_rx.recv_timeout(LOAD_TIMEOUT) {
             Ok(Ok(info)) => {
                 self.store_loaded(&info);
+                self.state
+                    .loop_start
+                    .store(project.loop_bounds().0.0, Ordering::Relaxed);
                 Ok(())
             }
             Ok(Err(error)) => Err(EngineError::UnsupportedConfig(error)),
@@ -252,10 +260,16 @@ impl RemoteEngine {
 
     pub fn stop(&self) {
         self.send(Command::Stop);
+        // 状态上报有周期延迟；停止必须像本地 Engine 一样立即可见。
+        // 否则同一帧的重建会把旧 playing=true 当成续播意图。
+        apply_local_stop(&self.state);
     }
 
     pub fn play(&self) {
         self.send(Command::Play);
+        // 用户在停止确认前重新播放，是新的明确意图，不能继续压旧状态。
+        self.state.stop_pending.store(false, Ordering::Release);
+        self.state.playing.store(true, Ordering::Release);
     }
 
     pub fn pause(&self) {
@@ -279,6 +293,8 @@ impl RemoteEngine {
     }
 
     pub fn set_loop_range(&self, range: Option<(Tick, Tick)>) {
+        let start = range.map_or(Tick::ZERO, |(start, _)| start.max(Tick::ZERO));
+        self.state.loop_start.store(start.0, Ordering::Relaxed);
         self.send(Command::SetLoopRange { range });
     }
 
@@ -728,9 +744,27 @@ fn read_events(stream: TcpStream, state: Arc<SharedState>) {
     }
 }
 
+fn apply_local_stop(state: &SharedState) {
+    state.stop_pending.store(true, Ordering::Release);
+    state.playing.store(false, Ordering::Release);
+    let start = state.loop_start.load(Ordering::Relaxed);
+    state.position.store(start, Ordering::Relaxed);
+}
+
 fn apply_status(state: &SharedState, status: Status) {
-    state.position.store(status.position.0, Ordering::Relaxed);
-    state.playing.store(status.playing, Ordering::Relaxed);
+    if state.stop_pending.load(Ordering::Acquire) {
+        if !status.playing {
+            // 第一次宿主确认停止后才解除保护；播放位置继续停在本地循环起点。
+            state.stop_pending.store(false, Ordering::Release);
+            state.playing.store(false, Ordering::Release);
+            let start = state.loop_start.load(Ordering::Relaxed);
+            state.position.store(start, Ordering::Relaxed);
+        }
+        // playing=true 是 Stop 前已经在链路上的旧状态，绝不能把停止覆盖回去。
+    } else {
+        state.position.store(status.position.0, Ordering::Relaxed);
+        state.playing.store(status.playing, Ordering::Relaxed);
+    }
     state
         .master_l
         .store(status.master_peaks.0.to_bits(), Ordering::Relaxed);
@@ -764,5 +798,56 @@ fn apply_status(state: &SharedState, status: Status) {
     }
     if let Some(error) = status.stream_error {
         state.push_error(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_is_visible_before_the_next_host_status() {
+        let state = SharedState::new();
+        state.playing.store(true, Ordering::Relaxed);
+        state.position.store(98_765, Ordering::Relaxed);
+        state.loop_start.store(4_800, Ordering::Relaxed);
+
+        apply_local_stop(&state);
+
+        assert!(!state.playing.load(Ordering::Relaxed));
+        assert_eq!(state.position.load(Ordering::Relaxed), 4_800);
+    }
+
+    #[test]
+    fn stale_host_status_cannot_undo_stop() {
+        let state = SharedState::new();
+        state.playing.store(true, Ordering::Relaxed);
+        state.position.store(9_600, Ordering::Relaxed);
+        state.loop_start.store(4_800, Ordering::Relaxed);
+        apply_local_stop(&state);
+
+        apply_status(
+            &state,
+            Status {
+                position: Tick(12_000),
+                playing: true,
+                ..Status::default()
+            },
+        );
+        assert!(!state.playing.load(Ordering::Relaxed), "旧上报不能撤销停止");
+        assert_eq!(state.position.load(Ordering::Relaxed), 4_800);
+        assert!(state.stop_pending.load(Ordering::Relaxed));
+
+        apply_status(
+            &state,
+            Status {
+                position: Tick(12_000),
+                playing: false,
+                ..Status::default()
+            },
+        );
+        assert!(!state.stop_pending.load(Ordering::Relaxed));
+        assert!(!state.playing.load(Ordering::Relaxed));
+        assert_eq!(state.position.load(Ordering::Relaxed), 4_800);
     }
 }

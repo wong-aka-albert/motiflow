@@ -536,16 +536,12 @@ fn spawn_audio_capture(
 ) -> std::io::Result<JoinHandle<Result<Capture, String>>> {
     std::thread::Builder::new()
         .name("motiflow-audio-record".to_owned())
-        .spawn(move || match input {
-            core::AudioInputSource::Mic => motiflow_audio::capture::record_seconds_with_stop(
-                device,
-                max_seconds,
-                stop,
-                progress,
-            ),
-            core::AudioInputSource::Loopback => {
-                motiflow_audio::capture::record_loopback_with_stop(max_seconds, stop, progress)
-            }
+        .spawn(move || {
+            let source = match input {
+                core::AudioInputSource::Mic => motiflow_audio::capture::RecordSource::Mic(device),
+                core::AudioInputSource::Loopback => motiflow_audio::capture::RecordSource::Loopback,
+            };
+            motiflow_audio::capture::record(source, max_seconds, stop, progress)
         })
 }
 /// 录音延迟补偿：正数丢掉开头（录音比实际晚），负数在开头补静音。
@@ -600,6 +596,8 @@ pub struct App {
     pub menu_open: Option<usize>,
     /// 编排区每帧写入的轨道头矩形（屏幕坐标），内联改名用。
     pub track_heads: Vec<egui::Rect>,
+    /// 每轨波形视觉增益（Audacity/Ardour 同类只读显示缩放），不改音频/工程。
+    pub waveform_zooms: HashMap<TrackId, f32>,
     /// 编排区每帧写入的段落块/和弦块矩形（屏幕坐标），就地编辑用。
     pub section_rects: Vec<egui::Rect>,
     pub chord_rects: Vec<egui::Rect>,
@@ -1170,6 +1168,7 @@ impl App {
             project_path: None,
             menu_open: None,
             track_heads: Vec::new(),
+            waveform_zooms: HashMap::new(),
             section_rects: Vec::new(),
             chord_rects: Vec::new(),
             arrange_lane: None,
@@ -3284,15 +3283,25 @@ impl App {
             return;
         };
         rec.stop.store(true, Ordering::Relaxed);
+        // 先停 transport 再等采集线程收尾。无论写盘/插入片段成功还是失败，
+        // 本次停止都不能被后续状态上报或引擎重建解释成续播。
+        self.recording = false;
+        self.playing = false;
+        let stopped_at = if let Some(audio) = &self.audio {
+            audio.engine.set_record_mute(false);
+            audio.engine.cancel_count_in();
+            audio.engine.stop();
+            audio.engine.position()
+        } else {
+            self.project().loop_bounds().0
+        };
+        self.audio_resume = ResumeIntent {
+            playing: false,
+            position: stopped_at,
+        };
+        self.playhead = data::tick_to_bars(self.project(), stopped_at);
         if rec.count_in_end.is_some() {
             // 预备拍期间停：没有采集线程，也没有文件，只要取消事务和节拍器。
-            if let Some(audio) = &self.audio {
-                audio.engine.set_record_mute(false);
-                audio.engine.cancel_count_in();
-                audio.engine.stop();
-            }
-            self.recording = false;
-            self.playing = false;
             self.finish_recording_txn(false);
             self.status_hint = "已取消录音（预备拍）".to_owned();
             return;
@@ -3304,12 +3313,6 @@ impl App {
             .transpose()
             .ok()
             .flatten();
-        if let Some(audio) = &self.audio {
-            audio.engine.set_record_mute(false);
-            audio.engine.stop();
-        }
-        self.recording = false;
-        self.playing = false;
         trace::trace(match &captured {
             Some(Ok(capture)) => format!(
                 "audio record: stop captured {} frames @ {} Hz",
@@ -3373,15 +3376,9 @@ impl App {
             }
         }
         samples.truncate(frames as usize);
-        let mut writer = match motiflow_audio::Pcm24Writer::create(&rec.path, 1, capture_rate) {
-            Ok(writer) => writer,
-            Err(err) => {
-                self.finish_recording_txn(false);
-                self.status_hint = format!("保存录音失败：{err}");
-                return;
-            }
-        };
-        if let Err(err) = writer.write(&samples).and_then(|()| writer.finish()) {
+        if let Err(err) =
+            motiflow_audio::capture::write_mono_pcm24(&rec.path, &samples, capture_rate)
+        {
             let _ = std::fs::remove_file(&rec.path);
             self.finish_recording_txn(false);
             self.status_hint = format!("保存录音失败：{err}");
@@ -4674,6 +4671,7 @@ impl App {
         self.browser_drag = None;
         self.instrument_slot = None;
         self.track_heads.clear();
+        self.waveform_zooms.clear();
         self.section_rects.clear();
         self.chord_rects.clear();
         self.recording = false;
@@ -4762,9 +4760,10 @@ impl App {
         if let Some(audio) = &mut old
             && !keep_engine
         {
-            // 必须先于 stop 捕获；stop 会立即把公开位置改到循环起点。
+            // 必须先于 stop 捕获位置。播放/停止意图以 UI 的明确操作为准：
+            // 远程 Status 可能滞后，录音停止后不能再把缓存里的 true 续播出去。
             self.audio_resume = ResumeIntent {
-                playing: audio.engine.is_playing(),
+                playing: self.playing,
                 position: audio.engine.position(),
             };
             audio.engine.stop();
@@ -5880,7 +5879,7 @@ impl App {
         let id = data::next_track_id(self.project());
         let mut track = core::Track::new_audio(id, format!("音频轨 {}", index + 1));
         track.color = data::color_u32(data::next_track_color(self.project()));
-        track.volume = 0.85;
+        track.volume = 1.0;
         let commit = match self.session.apply(&mut self.refs, |project| {
             edit::tracks::add_track(project, track)
         }) {
@@ -5893,7 +5892,7 @@ impl App {
         self.set_selected_track(index);
         self.after_edit(&commit.changes);
         self.status_hint = format!(
-            "已添加音频轨 {} · 拖 WAV 或按 R 录音；右键轨头可切麦克风/系统内录",
+            "已添加音频轨 {} · 拖 WAV 或按 R 录音；右键轨头可选择麦克风/系统内录",
             index + 1
         );
     }
@@ -6038,7 +6037,6 @@ impl App {
             if !existing_audio {
                 let mut track = core::Track::new_audio(track_id, track_name.clone());
                 track.color = data::color_u32(data::next_track_color(project));
-                track.volume = 0.85;
                 let (_, added) = edit::tracks::add_track(project, track)?;
                 changes.tracks = added.tracks;
             }
@@ -6099,18 +6097,14 @@ impl App {
         }
     }
 
-    /// 切换音频轨输入：麦克风 ↔ 系统内录。只影响下一次录音。
-    pub fn toggle_audio_input(&mut self, index: usize) {
+    /// 明确选择音频轨输入。只影响下一次录音，不做点击轮转。
+    pub fn set_audio_input(&mut self, index: usize, input: core::AudioInputSource) {
         let Some(track) = self.project().tracks.get(index) else {
             return;
         };
-        if !track.is_audio() {
+        if !track.is_audio() || track.input == input {
             return;
         }
-        let input = match track.input {
-            core::AudioInputSource::Mic => core::AudioInputSource::Loopback,
-            core::AudioInputSource::Loopback => core::AudioInputSource::Mic,
-        };
         let id = track.id;
         let commit = match self.session.apply(&mut self.refs, |project| {
             edit::tracks::set_audio_input(project, id, input).map(|changes| ((), changes))
@@ -6132,6 +6126,27 @@ impl App {
                 "系统内录（WASAPI loopback）"
             }
         );
+    }
+
+    /// 只读波形视觉缩放；默认与 Audacity/Ardour 一样是 ×1。
+    pub fn waveform_zoom(&self, track: TrackId) -> f32 {
+        self.waveform_zooms.get(&track).copied().unwrap_or(1.0)
+    }
+
+    /// 设置每轨视觉缩放。只改绘制，不写工程、不进撤销、不重建音频。
+    pub fn set_waveform_zoom(&mut self, index: usize, zoom: f32) {
+        if !zoom.is_finite() {
+            return;
+        }
+        let Some(track) = self.project().tracks.get(index) else {
+            return;
+        };
+        if !track.is_audio() {
+            return;
+        }
+        let zoom = zoom.clamp(1.0, 32.0);
+        self.waveform_zooms.insert(track.id, zoom);
+        self.status_hint = format!("波形视觉缩放 ×{zoom}（不影响音量）");
     }
 
     /// 改轨道颜色（属性面板的色块）。只影响 UI/存盘，不碰音频。
@@ -8530,6 +8545,79 @@ mod audio_import_tests {
     }
 
     #[test]
+    fn audio_input_is_chosen_explicitly_and_new_tracks_start_at_unity() {
+        let mut app = App::for_test(egui::Context::default());
+        app.add_audio_track();
+        let index = app.project().tracks.len() - 1;
+        assert_eq!(app.project().tracks[index].volume, 1.0);
+
+        app.set_audio_input(index, core::AudioInputSource::Loopback);
+        assert_eq!(
+            app.project().tracks[index].input,
+            core::AudioInputSource::Loopback
+        );
+        app.set_audio_input(index, core::AudioInputSource::Mic);
+        assert_eq!(
+            app.project().tracks[index].input,
+            core::AudioInputSource::Mic
+        );
+    }
+
+    #[test]
+    fn stopping_audio_recording_clears_resume_intent_even_when_finalization_fails() {
+        let mut app = App::for_test(egui::Context::default());
+        app.add_audio_track();
+        let track = app.project().tracks.last().unwrap().id;
+        app.recording = true;
+        app.playing = true;
+        app.audio_resume.playing = true;
+        app.audio_recording = Some(AudioRecording {
+            track,
+            track_name: "Audio".to_owned(),
+            start_tick: Tick::ZERO,
+            input: core::AudioInputSource::Loopback,
+            device: None,
+            offset_ms: 0,
+            max_seconds: 10.0,
+            count_in_end: None,
+            count_in_bars: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(CaptureProgress::default()),
+            join: Some(std::thread::spawn(|| {
+                Err::<Capture, String>("模拟收尾失败".to_owned())
+            })),
+            path: std::env::temp_dir().join("unused-take.wav"),
+            peaks: Vec::new(),
+        });
+
+        app.stop_audio_recording();
+
+        assert!(!app.recording);
+        assert!(!app.playing);
+        assert!(!app.audio_resume.playing, "失败后也不能留下续播意图");
+        assert!(app.audio_recording.is_none());
+        assert_eq!(app.audio_resume.position, app.project().loop_bounds().0);
+    }
+
+    #[test]
+    fn waveform_zoom_changes_only_visual_state() {
+        let mut app = App::for_test(egui::Context::default());
+        app.add_audio_track();
+        let index = app.project().tracks.len() - 1;
+        let id = app.project().tracks[index].id;
+        assert_eq!(app.waveform_zoom(id), 1.0, "开源 DAW 的默认范围也是 ×1");
+
+        let before = app.project().clone();
+        app.audio_pending_rebuild = false;
+        app.set_waveform_zoom(index, 16.0);
+
+        assert_eq!(app.waveform_zoom(id), 16.0);
+        assert_eq!(app.project(), &before, "视觉缩放不能写工程或音频数据");
+        assert!(!app.audio_pending_rebuild, "视觉缩放不能重建引擎");
+        assert!((0.055_418 * app.waveform_zoom(id) - 0.886_688).abs() < 1e-5);
+    }
+
+    #[test]
     fn importing_a_wav_creates_an_audio_track_clip_and_survives_save_load() {
         use crate::ui::bench::Bench;
 
@@ -8551,6 +8639,7 @@ mod audio_import_tests {
         assert!(bench.app.import_audio_file(&wav));
         let track = bench.app.project().tracks.last().unwrap();
         assert!(track.is_audio(), "导入应新建音频轨（或落进已选中的音频轨）");
+        assert_eq!(track.volume, 1.0, "新音频轨默认推子应为 0 dB");
         assert!(track.clips[0].audio.is_some());
 
         assert!(bench.app.save_project_to(&project_file));

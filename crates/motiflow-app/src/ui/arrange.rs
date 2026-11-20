@@ -126,7 +126,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let mut delete_selection = false;
     let mut rename_track: Option<usize> = None;
     let mut delete_track: Option<usize> = None;
-    let mut toggle_audio_input: Option<usize> = None;
+    let mut audio_input: Option<(usize, core::AudioInputSource)> = None;
     let mut rename_section: Option<usize> = None;
     let mut delete_section: Option<usize> = None;
     let mut edit_chord: Option<usize> = None;
@@ -1735,7 +1735,14 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             );
             if r.width() > 0.0 && inner.height() > 0.0 {
                 if let Some(audio) = &clip.audio {
-                    paint_audio_waveform(app, &lane_p, inner, audio, clip_color);
+                    paint_audio_waveform(
+                        app,
+                        &lane_p,
+                        inner,
+                        audio,
+                        clip_color,
+                        app.waveform_zoom(tid),
+                    );
                 } else {
                     // 音符按**时间轴自己的比例**定位（和片段框同一个 `bar`），
                     // 不按片段长度缩放。按长度缩放时，两侧各 4px 内边距会被摊进比例里，
@@ -1808,9 +1815,11 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 let amp = (r.height() * 0.42).max(1.0);
                 let n = rec.peaks.len().max(1);
                 let columns = r.width().round().max(1.0) as usize;
+                let waveform_zoom = app.waveform_zoom(rec.track);
                 for column in 0..columns {
                     let index = (column * n / columns).min(n - 1);
-                    let peak = rec.peaks.get(index).copied().unwrap_or(0.0);
+                    let peak = (rec.peaks.get(index).copied().unwrap_or(0.0) * waveform_zoom)
+                        .clamp(0.0, 1.0);
                     let x = r.left() + column as f32 + 0.5;
                     lane_p.line_segment(
                         [pos2(x, center - peak * amp), pos2(x, center + peak * amp)],
@@ -1893,14 +1902,27 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if app.project().tracks[ti].is_audio() {
                 let input = app.project().tracks[ti].input;
-                let label = if input == core::AudioInputSource::Mic {
-                    "输入：麦克风（点击切到系统内录）"
-                } else {
-                    "输入：系统内录（点击切到麦克风）"
-                };
-                if ui.button(label).clicked() {
-                    toggle_audio_input = Some(ti);
-                    ui.close();
+                let mut selected = input;
+                egui::ComboBox::from_id_salt(("track_audio_input", tid))
+                    .selected_text(if input == core::AudioInputSource::Mic {
+                        "输入：麦克风"
+                    } else {
+                        "输入：系统内录"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut selected,
+                            core::AudioInputSource::Mic,
+                            "麦克风（系统默认输入）",
+                        );
+                        ui.selectable_value(
+                            &mut selected,
+                            core::AudioInputSource::Loopback,
+                            "系统内录（WASAPI loopback）",
+                        );
+                    });
+                if selected != input {
+                    audio_input = Some((ti, selected));
                 }
             }
             if ui.button("删除轨道").clicked() {
@@ -2642,8 +2664,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.begin_track_rename(ti);
         ui.ctx().request_repaint();
     }
-    if let Some(ti) = toggle_audio_input {
-        app.toggle_audio_input(ti);
+    if let Some((ti, input)) = audio_input {
+        app.set_audio_input(ti, input);
         ui.ctx().request_repaint();
     }
     if let Some(ti) = delete_track {
@@ -4297,6 +4319,7 @@ fn paint_audio_waveform(
     rect: Rect,
     audio: &core::AudioClip,
     color: Color32,
+    waveform_zoom: f32,
 ) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -4326,19 +4349,30 @@ fn paint_audio_waveform(
     }
     let columns = rect.width().round().max(1.0) as usize;
     let stroke = Stroke::new(1.0, alpha(color, 0.82));
+    let frame_at = |column: usize| {
+        let offset = (column as u128 * u128::from(audio.frames) / columns as u128) as u64;
+        audio.source_frame.saturating_add(offset)
+    };
     for column in 0..columns {
-        let frac = column as f64 / columns as f64;
-        let frame = audio.source_frame
-            + (frac * audio.frames as f64)
-                .round()
-                .clamp(0.0, audio.frames as f64) as u64;
-        let Some((min, max)) = peaks.around_frame(frame) else {
+        let start = frame_at(column);
+        // 每列汇总自己覆盖的整个源帧区间；列宽大于帧数时至少看一帧。
+        let end = frame_at(column + 1).max(start.saturating_add(1));
+        let Some((min, max)) = peaks.range(start, end) else {
             continue;
         };
         let x = rect.left() + column as f32 + 0.5;
-        let top = center - max.clamp(-1.0, 1.0) * amp;
-        let bottom = center - min.clamp(-1.0, 1.0) * amp;
+        let top = center - (max * waveform_zoom).clamp(-1.0, 1.0) * amp;
+        let bottom = center - (min * waveform_zoom).clamp(-1.0, 1.0) * amp;
         painter.line_segment([pos2(x, top), pos2(x, bottom.max(top + 0.5))], stroke);
+    }
+    if waveform_zoom != 1.0 {
+        painter.text(
+            pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+            Align2::RIGHT_BOTTOM,
+            format!("×{waveform_zoom}"),
+            fsb(7.0),
+            alpha(TEXT_FAINT, 0.7),
+        );
     }
 }
 

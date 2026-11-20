@@ -3,8 +3,6 @@
 //! 这是音频轨功能的验证入口：先确认两种输入都能稳定落盘，再把采样接进工程。
 //! 识别实验已移除，这里不碰 MIDI/工程。
 
-mod wav;
-
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -67,18 +65,19 @@ fn run() -> Result<(), String> {
     let out = out.unwrap_or_else(|| PathBuf::from(format!("take-{}.wav", timestamp())));
 
     countdown_to(countdown);
-    let capture = if loopback {
+    let source = if loopback {
         println!("内录 {seconds:.1} 秒（系统正在播放的声音）…");
-        capture::record_loopback_seconds(seconds)?
+        capture::RecordSource::Loopback
     } else {
         println!("录音 {seconds:.1} 秒（麦克风）…");
-        capture::record_seconds(device, seconds)?
+        capture::RecordSource::Mic(device)
     };
+    let capture = capture::record_once(source, seconds)?;
     if capture.samples.is_empty() {
         return Err("没录到任何采样".to_owned());
     }
 
-    wav::write_mono_i16(&out, &capture.samples, capture.sample_rate)?;
+    capture::write_mono_pcm24(&out, &capture.samples, capture.sample_rate)?;
     println!(
         "已写入 {}：{} / {} Hz / {:.2} 秒 / 峰值 {:.3}",
         out.display(),
