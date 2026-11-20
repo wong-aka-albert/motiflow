@@ -897,9 +897,9 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             input_rect,
             "输入",
             if input == motiflow_core::project::AudioInputSource::Mic {
-                "麦克风（默认输入）"
+                "麦克风 · 点击切到系统内录"
             } else {
-                "系统内录（WASAPI）"
+                "系统内录 · 点击切到麦克风"
             },
             ACCENT,
             None,
