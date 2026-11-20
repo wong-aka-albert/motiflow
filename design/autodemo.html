@@ -314,12 +314,21 @@ body.tempo-demo .tempo-row{display:flex}
   background:var(--bg-1);border-right:1px solid var(--border)}
 .add-track .plus{width:15px;height:15px;display:grid;place-items:center;
   border:1px dashed var(--border-hi);border-radius:4px;font-size:10px;line-height:1}
-.add-track .add-audio{display:inline-flex;align-items:center;gap:4px;height:17px;
-  margin-left:auto;padding:0 6px;border-radius:4px;font-size:9.5px;
-  color:var(--cyan);border:1px solid rgba(79,195,217,.4);
-  background:rgba(79,195,217,.08);white-space:nowrap}
-.add-track .add-audio:hover{background:rgba(79,195,217,.18);color:var(--text)}
-.add-track .wave-mini{font-size:12px;line-height:1;font-weight:700}
+.add-track .add-sub{font-size:8.5px;color:var(--text-faint);margin-left:2px}
+.add-track .add-caret{margin-left:auto;font-size:9px;color:var(--text-faint)}
+.add-track:hover .add-caret{color:var(--accent)}
+.add-pop{position:fixed;z-index:7100;width:196px;padding:4px;
+  background:var(--bg-3);border:1px solid var(--border-hi);border-radius:7px;
+  box-shadow:0 14px 34px rgba(0,0,0,.7)}
+.add-pop .opt{display:flex;align-items:center;gap:8px;padding:7px 8px;
+  border-radius:5px;cursor:pointer}
+.add-pop .opt:hover{background:var(--accent-soft)}
+.add-pop .opt .ic{width:22px;height:22px;flex:none;display:grid;place-items:center;
+  border-radius:5px;background:var(--bg-0);border:1px solid var(--border);
+  color:var(--cyan);font-size:12px;line-height:1}
+.add-pop .opt[data-kind="midi"] .ic{color:var(--accent)}
+.add-pop .opt .t{font-size:11.5px;color:var(--text)}
+.add-pop .opt .d{font-size:8.5px;color:var(--text-faint)}
 
 .playhead{position:absolute;top:0;bottom:0;width:0;margin-left:var(--header-w);
   border-left:1.5px solid var(--accent);pointer-events:none;z-index:40;
@@ -844,12 +853,10 @@ body.tempo-demo .tempo-row{display:flex}
            时序一乱就会留下第二个，看起来就是「两个框」。 -->
       <div class="clip draft" id="clip-draft"></div>
 
-      <div class="add-track" id="add-track">
+      <div class="add-track" id="add-track" title="选择 MIDI 轨或音频轨">
         <div class="cell"><span class="plus">+</span><span>添加轨道</span>
-          <button class="add-audio" id="add-audio-track"
-                  title="音频轨：麦克风 / 系统内录 + 波形">
-            <span class="wave-mini">∿</span>音频轨
-          </button>
+          <span class="add-sub">MIDI / 音频</span>
+          <span class="add-caret">▾</span>
         </div>
       </div>
 
@@ -1034,6 +1041,7 @@ let audioRec = null;
 let importingAudio = null;
 let inputPop = null;
 let fileMenu = null;
+let addMenu = null;
 let clipboardNotes = null;
 let histStack = [], redoStack = [];
 
@@ -2127,6 +2135,22 @@ function addAudioTrack(){
   return tr;
 }
 
+/* 和音频轨同一个入口：+ 添加轨道 → MIDI 轨 / 音频轨。
+   类型是点出来的，不根据工程内容猜。 */
+function addMidiTrack(){
+  const n = S.tracks.filter(t => t.kind !== 'audio').length + 1;
+  const tr = {
+    id: `midi${n}`, name: `轨道 ${S.tracks.length + 1}`, kind: 'midi', input: 'mic',
+    armed: false, monitor: false, color: COLORS[S.tracks.length % COLORS.length],
+    vol: 82, instr: '未选择', clips: [],
+  };
+  S.tracks.push(tr);
+  selected = tr.id;
+  renderTracks(); renderBrowser(); renderInspector();
+  $('status-hint').textContent = `已添加 MIDI 轨：${tr.name}`;
+  return tr;
+}
+
 function startAudioRecording(trackId){
   if(audioRec) return false;
   const tr = S.tracks.find(t => t.id === trackId);
@@ -2237,11 +2261,44 @@ function openInputPop(trackId, anchor){
 }
 
 function closePopups(){
-  document.querySelectorAll('.input-pop,.menu-pop,.drop-ghost').forEach(e => e.remove());
+  document.querySelectorAll('.input-pop,.menu-pop,.add-pop,.drop-ghost').forEach(e => e.remove());
   document.querySelectorAll('.lane.drop-target,.add-track.drop-target')
           .forEach(e => e.classList.remove('drop-target'));
   inputPop = null;
   fileMenu = null;
+  addMenu = null;
+}
+
+function toggleAddMenu(){
+  if(addMenu){ closePopups(); return; }
+  closePopups();
+  const anchor = $('add-track');
+  if(!anchor) return;
+  const pop = document.createElement('div');
+  pop.className = 'add-pop';
+  pop.innerHTML = `
+    <div class="opt" data-kind="midi">
+      <span class="ic">♬</span>
+      <span><div class="t">MIDI 轨</div><div class="d">音符 / 音源</div></span>
+    </div>
+    <div class="opt" data-kind="audio">
+      <span class="ic">∿</span>
+      <span><div class="t">音频轨</div><div class="d">麦克风 / 系统内录</div></span>
+    </div>`;
+  document.body.appendChild(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = `${r.left}px`;
+  pop.style.top = `${Math.max(8, r.top - 104)}px`;
+  addMenu = pop;
+  pop.addEventListener('mousedown', e => {
+    const opt = e.target.closest('.opt');
+    if(!opt) return;
+    e.preventDefault(); e.stopPropagation();
+    const kind = opt.dataset.kind;
+    closePopups();
+    if(kind === 'audio') addAudioTrack();
+    else addMidiTrack();
+  });
 }
 
 function toggleFileMenu(){
@@ -2349,19 +2406,19 @@ $('btn-loop').addEventListener('click', () => {
 
 $('btn-rec').addEventListener('click', toggleRecord);
 
-$('add-audio-track').addEventListener('click', e => {
+$('add-track').addEventListener('click', e => {
   e.stopPropagation();
-  addAudioTrack();
+  toggleAddMenu();
 });
 
 document.querySelector('.menu > button[data-menu="file"]')
   .addEventListener('click', e => { e.stopPropagation(); toggleFileMenu(); });
 
-/* 点弹层外面收掉。输入 chip 和文件菜单按钮不算「外面」——
+/* 点弹层外面收掉。输入 chip、文件菜单和添加轨道按钮不算「外面」——
    否则 mousedown 先关、click 又开，表现为点了没反应。 */
 document.addEventListener('mousedown', e => {
-  if(!inputPop && !fileMenu) return;
-  if(e.target.closest('.input-pop,.menu-pop,.input-chip,[data-menu="file"]')) return;
+  if(!inputPop && !fileMenu && !addMenu) return;
+  if(e.target.closest('.input-pop,.menu-pop,.add-pop,.input-chip,#add-track,[data-menu="file"]')) return;
   closePopups();
 });
 
@@ -4728,13 +4785,14 @@ const STEPS = [
   }},
 
 /* 12 */ { phase:'③ 做律动', title:'添加鼓轨并命名',
-  desc:'点「添加轨道」，新轨默认叫 <b>轨道 1</b>。然后<b>双击这个名字</b>改成「Drums」——名字是用户起的。',
-  label:[['移动','「添加轨道」'],['单击','新建一条轨'],['移动','轨道名'],['双击','进入改名'],['输入','Drums'],['回车','确认']],
+  desc:'点「添加轨道」→ 选 <b>MIDI 轨</b>，新轨默认叫 <b>轨道 1</b>。然后<b>双击这个名字</b>改成「Drums」——名字是用户起的。',
+  label:[['移动','「添加轨道」'],['单击','打开类型菜单'],['选择','MIDI 轨'],['双击','轨道名'],['输入','Drums'],['回车','确认']],
   run: async (t) => {
     await moveTo('#add-track');
     check(t); await doClick('#add-track');
-    S.tracks.push({ id:'drums', name:`轨道 ${S.tracks.length+1}`, color:COLORS[0],
-                    vol:90, instr:'未选择', clips:[] });
+    check(t); await doClick('.add-pop .opt[data-kind="midi"]');
+    const tr = S.tracks[S.tracks.length - 1];
+    tr.id = 'drums'; tr.vol = 90; selected = tr.id;
     renderTracks();
     check(t);
     await moveTo('.track-row[data-track="drums"] .tname');
@@ -4765,13 +4823,14 @@ const STEPS = [
   }},
 
 /* 15 */ { phase:'③ 做律动', title:'添加贝斯轨并命名',
-  desc:'新建 → 双击名字 → 输入「Bass」。',
-  label:[['移动','「添加轨道」'],['单击','新建'],['双击','轨道名'],['输入','Bass'],['回车','确认']],
+  desc:'添加轨道 → MIDI 轨 → 双击名字 → 输入「Bass」。',
+  label:[['移动','「添加轨道」'],['单击','打开类型菜单'],['选择','MIDI 轨'],['双击','轨道名'],['输入','Bass'],['回车','确认']],
   run: async (t) => {
     await moveTo('#add-track');
     check(t); await doClick('#add-track');
-    S.tracks.push({ id:'bass', name:`轨道 ${S.tracks.length+1}`, color:COLORS[1],
-                    vol:82, instr:'未选择', clips:[] });
+    check(t); await doClick('.add-pop .opt[data-kind="midi"]');
+    const tr = S.tracks[S.tracks.length - 1];
+    tr.id = 'bass'; selected = tr.id;
     renderTracks();
     check(t);
     await moveTo('.track-row[data-track="bass"] .tname');
@@ -4802,13 +4861,14 @@ const STEPS = [
   }},
 
 /* 18 */ { phase:'④ 铺织体', title:'添加 Pad 轨并命名',
-  desc:'新建第三条轨，命名为「Pad」。',
-  label:[['移动','「添加轨道」'],['单击','新建'],['双击','轨道名'],['输入','Pad'],['回车','确认']],
+  desc:'添加轨道 → MIDI 轨，第三条轨命名为「Pad」。',
+  label:[['移动','「添加轨道」'],['单击','打开类型菜单'],['选择','MIDI 轨'],['双击','轨道名'],['输入','Pad'],['回车','确认']],
   run: async (t) => {
     await moveTo('#add-track');
     check(t); await doClick('#add-track');
-    S.tracks.push({ id:'pad', name:`轨道 ${S.tracks.length+1}`, color:COLORS[2],
-                    vol:74, instr:'未选择', clips:[] });
+    check(t); await doClick('.add-pop .opt[data-kind="midi"]');
+    const tr = S.tracks[S.tracks.length - 1];
+    tr.id = 'pad'; tr.vol = 74; selected = tr.id;
     renderTracks();
     check(t);
     await moveTo('.track-row[data-track="pad"] .tname');
@@ -4839,13 +4899,14 @@ const STEPS = [
   }},
 
 /* 21 */ { phase:'⑤ 写主题', title:'添加 Lead 轨并命名',
-  desc:'最后一条轨——主旋律。',
-  label:[['移动','「添加轨道」'],['单击','新建'],['双击','轨道名'],['输入','Lead'],['回车','确认']],
+  desc:'最后一条 MIDI 轨——主旋律。',
+  label:[['移动','「添加轨道」'],['单击','打开类型菜单'],['选择','MIDI 轨'],['双击','轨道名'],['输入','Lead'],['回车','确认']],
   run: async (t) => {
     await moveTo('#add-track');
     check(t); await doClick('#add-track');
-    S.tracks.push({ id:'lead', name:`轨道 ${S.tracks.length+1}`, color:COLORS[3],
-                    vol:78, instr:'未选择', clips:[] });
+    check(t); await doClick('.add-pop .opt[data-kind="midi"]');
+    const tr = S.tracks[S.tracks.length - 1];
+    tr.id = 'lead'; tr.vol = 78; selected = tr.id;
     renderTracks();
     check(t);
     await moveTo('.track-row[data-track="lead"] .tname');
@@ -5351,17 +5412,18 @@ const STEPS = [
   run: async () => { await wait(900); } },
 
 /* 47 */ { phase:'⑯ 音频轨', title:'添加音频轨：输入来自麦克风',
-  desc:'「添加轨道」旁边多了 <b>音频轨</b>。它没有音源槽，轨头显示输入源、R 和电平表；'
+  desc:'只有一个「添加轨道」入口，点开选 <b>音频轨</b>。它没有音源槽，轨头显示输入源、R 和电平表；'
       +'工程数据里是 <code>TrackKind::Audio</code> + <code>input = Mic</code>，'
       +'设备名不写进工程（换机器仍然成立）。',
-  label:[['关闭','卷帘与自动化'],['移动','「音频轨」'],['单击','新建音频轨'],
+  label:[['关闭','卷帘与自动化'],['单击','添加轨道'],['选择','音频轨'],
          ['双击','轨道名'],['输入','人声'],['回车','确认']],
   run: async () => {
     /* 上一步停在 Pad 的卷帘和自动化车道上：先收干净，再进音频轨。 */
     await doClick('#ce-close');
     await doClick('.track-row[data-track="pad"] .mini.a');
-    await moveTo('#add-audio-track');
-    await doClick('#add-audio-track');
+    await moveTo('#add-track');
+    await doClick('#add-track');
+    await doClick('.add-pop .opt[data-kind="audio"]');
     await wait(420);
     await moveTo('.track-row[data-track="audio1"] .tname');
     await doClick('.track-row[data-track="audio1"] .tname', 2);
