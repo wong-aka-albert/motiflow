@@ -1,6 +1,7 @@
 # 音频轨设计稿：录音、波形、混合播放、拖入音频
 
 > 状态：**设计稿，未实现**。分支 `feature/audio-recording`。
+> 可交互原型：`design/autodemo.html` 第 **47–53** 步（BUILD `1200-AUDIO-TRACK`）。
 > 本稿定义范围、数据、文件、引擎、录音、UI、交互与验收；按 §10 切片落地。
 > 导出（混音/分轨）只做规划，见 §12，本轮不实现。
 
@@ -524,3 +525,33 @@ Finalizing ──(写文件尾、算峰值、插入片段)──▶ Idle
 | 波形缓存 | 内存重算，不落 sidecar |
 | 内存上限 | 1 GB，超出标离线并提示 |
 | 音频导出 | 规划见 §12，不实现 |
+
+## 14. 可交互原型（`design/autodemo.html`）
+
+第 47–53 步把本稿的主链路做成可点的原型：
+
+- [第 47 步 · 添加音频轨](../design/autodemo.html?step=47)
+- [第 48 步 · 麦克风录音与实时波形](../design/autodemo.html?step=48)
+- [第 49 步 · 系统内录与第二段](../design/autodemo.html?step=49)
+- [第 50 步 · MIDI + 波形混合播放](../design/autodemo.html?step=50)
+- [第 51 步 · 拖入 wav / 导入占位](../design/autodemo.html?step=51)
+- [第 52 步 · 音频片段左裁剪](../design/autodemo.html?step=52)
+- [第 53 步 · 导出规划入口](../design/autodemo.html?step=53)
+
+| 步 | 演示 | 对应实现 |
+|---|---|---|
+| 47 | 添加音频轨，输入 = 麦克风，轨头 R/电平表，检查器显示输入 | `TrackKind::Audio`、`Track.input` |
+| 48 | 按 R → 1 小节倒计时 → 红色录音区 + 实时波形 → 停止成片段 | `record` 状态机、环形缓冲、writer、峰值 |
+| 49 | 输入 chip 切系统内录，从第 3 小节再录 2 小节 | `AudioInputSource::Loopback`、`record_offset_ms` |
+| 50 | MIDI + 两段波形一起播放，播放中片段发光、轨头电平表动 | 音频调度 + 混音链 |
+| 51 | 拖入 `vocal.wav`：ghost → 落点高亮 → 导入占位 → 波形片段 | 拖放、复制/转码、异步导入 |
+| 52 | 左裁剪：右边界钉住，`start/source_frame/frames` 一起改 | `AudioClip` 裁剪 |
+| 53 | 文件菜单中的「导出混音…（规划中）」 | §12 |
+
+说明：
+
+- 录音/拖入是**模拟**：不打开真实设备、不读磁盘；波形用固定种子生成，保证跳步/重开一致；
+- 数据形状与本文一致（`Track.kind/input`、`Clip.audio`），步骤自检 `verifySteps` 比对的就是它；
+- 原型里的 `audio.seed` 和 `fadeIn/fadeOut` 的 0–1 比例只用于画波形/淡入淡出；
+  真实模型是 `path/source_frame/frames/sample_rate/channels` + 以 Tick 计的淡入淡出（§4.2）；
+- 旧步骤（0–46）保持原样；`node --check` + 无头 Chrome 的 `verifySteps(1,53)` 应返回空数组（53 步数据 + UI 现场）。
