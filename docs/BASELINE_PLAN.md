@@ -1072,7 +1072,7 @@ egui drag-and-drop payload：拖起时 `data_mut(|d| d.insert_temp(Id::new("sfz_
 
 - 音频轨 / 音频录制 / 音频导出 / 波形显示；
   > 本轮基线仍然不做。`motiflow-record` 只是录音链路的验证工具（只写 wav，不进口）；
-  > 音频轨方案见 `docs/AUDIO_RECORDING_PLAN.md`，在 `feature/audio-recording` 分支单独推进。
+  > 音频轨设计稿见 `docs/AUDIO_TRACK_DESIGN.md`，在 `feature/audio-recording` 分支单独推进。
 - 自动化包络、MPE、MIDI CC 录制；
 - VST3 宿主、多输出 Rack、Kontakt；
 - pattern 引用（「改一处全变」的共享片段）；

@@ -61,7 +61,7 @@
 - **音频录制（`feature/audio-recording` 分支）**：主程序仍然只有 MIDI 轨；
   `motiflow-audio::capture` 提供麦克风（cpal）和系统内录（WASAPI loopback），
   `motiflow-record` 是验证工具（→ wav，不碰工程）。音频轨的数据模型、引擎混音、
-  UI 波形和录音进轨方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)，
+  UI 波形和录音进轨设计稿见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)，
   按 S1–S3 落地。识别实验已移除，不再维护。`motiflow <工程.motiflow>` 命令行入口保留。
 
 ## 1. 分层与硬约束

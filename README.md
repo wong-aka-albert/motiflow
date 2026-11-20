@@ -42,7 +42,7 @@
 - 大 SFZ 在专用后台 worker 加载，旧引擎的销毁也不阻塞 UI；加载时显示状态、合并连续编辑，完成后按最新播放/定位意图恢复；
 - 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐；
 - 音频录制（`feature/audio-recording` 分支进行中）：`motiflow-record` 已能把麦克风或系统内录
-  写成 wav；主程序仍只有 MIDI 轨，音频轨方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)。
+  写成 wav；主程序仍只有 MIDI 轨，音频轨设计稿见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)。
 
 拍号变化点已接 core、编辑事务、标尺 UI 和实时节拍器：拍距与小节重音都按当前位置的
 `MeterMap` 计算，播放中换表、seek 和循环回跳会重新对齐；音符的 tick 调度不变。
@@ -69,7 +69,7 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 ## 音频录制（进行中：`feature/audio-recording`）
 
 主程序目前**仍然只有 MIDI 轨**；音频轨和「按 R 录麦克风进工程」是这一分支的目标，
-方案见 [`docs/AUDIO_RECORDING_PLAN.md`](docs/AUDIO_RECORDING_PLAN.md)。
+方案见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)。
 
 已经能用的只有录音链路本身（`motiflow-audio::capture` + 独立验证工具）：
 
@@ -108,7 +108,7 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 - [基础功能补齐方案](docs/BASELINE_PLAN.md)
 - [E0–E7 执行计划](docs/EXECUTION_PLAN.md)
 - [表情功能补全方案（M5）](docs/EXPRESSION_PLAN.md)
-- [音频轨与麦克风录音方案](docs/AUDIO_RECORDING_PLAN.md)
+- [音频轨设计稿（录音/波形/混合播放/拖入）](docs/AUDIO_TRACK_DESIGN.md)
 - [操作演示原型（HTML，46 步）](design/autodemo.html)
 - [E5 验收方视角验收报告](docs/E5_ACCEPTANCE.md)
 - [缺口清单（P0/P1/P2，带证据与关掉标准）](docs/GAPS.md)
