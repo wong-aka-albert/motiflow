@@ -70,6 +70,28 @@ pub fn replace_notes(
     super::performance::set_clip_content(p, at, notes, performance, length)
 }
 
+/// 补录完成后替换同一片段的音频引用。ID、起点、名字和选区都保持不变，
+/// 旧 WAV 不删除；撤销由 Session 的工程快照恢复旧引用。
+pub fn replace_audio(
+    p: &mut Project,
+    at: ClipRef,
+    audio: motiflow_core::project::AudioClip,
+    length: Tick,
+) -> Result<ChangeSet, EditError> {
+    if length <= Tick::ZERO {
+        return Err(EditError::InvalidClipLength(at));
+    }
+    let Some(clip) = p.clip_mut(at) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    clip.audio = Some(audio);
+    clip.length = length;
+    Ok(ChangeSet {
+        clips: vec![ClipChange::AudioChanged { at }],
+        ..Default::default()
+    })
+}
+
 /// 删掉一块片段。轨道还在、片段没了——只删片段，不碰轨道。
 pub fn delete_clip(p: &mut Project, at: ClipRef) -> Result<ChangeSet, EditError> {
     let Some(track) = p.track_mut(at.track) else {
@@ -199,24 +221,35 @@ pub fn split_clip(
     let (left_performance, right_performance) = split_at(&clip.performance, cut_rel);
     // 音频按「切点换算成源文件帧」拆，左右两半共用同一个文件区间。
     let (left_audio, right_audio) = if let Some(audio) = &clip.audio {
-        if audio.frames < 2 {
-            return Err(EditError::SplitOutsideClip { at, cut });
-        }
-        let cut_sec = p.tempo.tick_to_sec(cut) - p.tempo.tick_to_sec(clip.start);
-        let left_frames = ((cut_sec * f64::from(audio.sample_rate)).round() as u64)
-            .clamp(1, audio.frames.saturating_sub(1));
-        let mut left = audio.clone();
-        left.frames = left_frames;
         let left_half = Tick(cut_rel.0 / 2);
-        left.fade_in = left.fade_in.clamp(Tick::ZERO, left_half);
-        left.fade_out = left.fade_out.clamp(Tick::ZERO, left_half);
-        let mut right = audio.clone();
-        right.source_frame = audio.source_frame.saturating_add(left_frames);
-        right.frames = audio.frames - left_frames;
         let right_half = Tick((clip.end() - cut).0 / 2);
-        right.fade_in = right.fade_in.clamp(Tick::ZERO, right_half);
-        right.fade_out = right.fade_out.clamp(Tick::ZERO, right_half);
-        (Some(left), Some(right))
+        if audio.is_empty() {
+            // 空白区域没有源帧可切；两块仍各自表示一段时间线范围。
+            let mut left = audio.clone();
+            left.fade_in = left.fade_in.clamp(Tick::ZERO, left_half);
+            left.fade_out = left.fade_out.clamp(Tick::ZERO, left_half);
+            let mut right = audio.clone();
+            right.fade_in = right.fade_in.clamp(Tick::ZERO, right_half);
+            right.fade_out = right.fade_out.clamp(Tick::ZERO, right_half);
+            (Some(left), Some(right))
+        } else {
+            if audio.frames < 2 {
+                return Err(EditError::SplitOutsideClip { at, cut });
+            }
+            let cut_sec = p.tempo.tick_to_sec(cut) - p.tempo.tick_to_sec(clip.start);
+            let left_frames = ((cut_sec * f64::from(audio.sample_rate)).round() as u64)
+                .clamp(1, audio.frames.saturating_sub(1));
+            let mut left = audio.clone();
+            left.frames = left_frames;
+            left.fade_in = left.fade_in.clamp(Tick::ZERO, left_half);
+            left.fade_out = left.fade_out.clamp(Tick::ZERO, left_half);
+            let mut right = audio.clone();
+            right.source_frame = audio.source_frame.saturating_add(left_frames);
+            right.frames = audio.frames - left_frames;
+            right.fade_in = right.fade_in.clamp(Tick::ZERO, right_half);
+            right.fade_out = right.fade_out.clamp(Tick::ZERO, right_half);
+            (Some(left), Some(right))
+        }
     } else {
         (None, None)
     };
@@ -664,6 +697,38 @@ mod tests {
         assert_eq!(right.source_frame, audio.source_frame + left.frames);
         assert_eq!(left.frames, 500, "半秒应切在源文件中间");
         assert!(matches!(changes.clips[0], ClipChange::Split { .. }));
+    }
+
+    #[test]
+    fn empty_audio_regions_split_on_the_timeline_without_source_frames() {
+        let mut project = project_with(TrackId(1), &[]);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        track.clips.push(Clip::new_audio(
+            ClipId(10),
+            "empty",
+            Tick::ZERO,
+            Tick(3840),
+            motiflow_core::project::AudioClip::empty(),
+        ));
+        project.tracks = vec![track];
+
+        split_clip(
+            &mut project,
+            at(TrackId(1), ClipId(10)),
+            Tick(1920),
+            ClipId(11),
+        )
+        .unwrap();
+
+        let clips = &project.track(TrackId(1)).unwrap().clips;
+        assert_eq!(clips[0].length, Tick(1920));
+        assert_eq!(clips[1].start, Tick(1920));
+        assert_eq!(clips[1].length, Tick(1920));
+        assert!(
+            clips
+                .iter()
+                .all(|clip| clip.audio.as_ref().unwrap().is_empty())
+        );
     }
 
     #[test]

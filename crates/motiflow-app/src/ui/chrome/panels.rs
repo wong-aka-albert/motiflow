@@ -999,12 +999,23 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             - app.project().tempo.tick_to_sec(clip_start))
             * 1000.0;
 
-        // 片段名（只显示，不在这里改名）。
+        // 片段名（只显示，不在这里改名）。空白区域没有 0 秒 WAV，
+        // 它显示的是用户保留的时间线范围。
+        let clip_description = if audio.is_empty() {
+            let bars = data::tick_span_to_bars(app.project(), clip.start, clip.length);
+            if clip_name.is_empty() {
+                format!("音频片段 · {bars:.2} 小节")
+            } else {
+                format!("片段「{clip_name}」· {bars:.2} 小节")
+            }
+        } else {
+            format!("片段「{clip_name}」· {:.2} 秒", audio.duration_sec())
+        };
         text_elided(
             &p,
             pos2(body.left() + 10.0, y + 8.0),
             Align2::LEFT_CENTER,
-            format!("片段「{clip_name}」· {:.2} 秒", audio.duration_sec()),
+            clip_description,
             fsb(9.5),
             TEXT_DIM,
             0.0,

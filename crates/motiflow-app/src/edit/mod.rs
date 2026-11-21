@@ -142,6 +142,10 @@ pub enum ClipChange {
     Removed {
         from: ClipRef,
     },
+    /// 音频补录完成：同一个 ClipRef 保留，源文件/帧范围被替换。
+    AudioChanged {
+        at: ClipRef,
+    },
     /// 拆成左右两块。`left` 和 `source` 是同一块（ID 不变），分开列出是为了
     /// 让「谁变成了谁」在报告里读得出来，不用去翻拆分规则。
     Split {
@@ -216,6 +220,8 @@ pub enum EditError {
     InvalidAutomation(String),
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
+    /// 音频替换后的时间线长度必须为正。
+    InvalidClipLength(ClipRef),
     /// 这一小节已经有一块片段了（同一轨同时只该有一块在响）。
     ClipOverlap {
         bar: i64,
@@ -272,6 +278,9 @@ impl fmt::Display for EditError {
             ),
             Self::InvalidPerformance(reason) => write!(f, "表情事件不合法：{reason}"),
             Self::InvalidAutomation(reason) => write!(f, "轨道自动化不合法：{reason}"),
+            Self::InvalidClipLength(at) => {
+                write!(f, "片段 {} 的长度必须大于 0", at.clip.0)
+            }
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
             Self::ClipOverlap { bar, name } => {
                 write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")

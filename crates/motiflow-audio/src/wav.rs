@@ -341,6 +341,49 @@ pub fn resample(audio: &DecodedAudio, target_rate: u32) -> DecodedAudio {
     }
 }
 
+/// 把一段单声道补录写进已有片段，保留补录区之前和之后的采样。
+///
+/// `base` 必须已经裁到片段使用的源范围、重采样到 `sample_rate`；`None` 表示
+/// 手动建立的空白区域，此时用 `empty_frames` 个静音帧作为底。原片段是双声道时，
+/// 新输入等幅写入左右声道，不会把其余旧采样折叠成单声道。
+pub fn punch_in_mono(
+    base: Option<&DecodedAudio>,
+    empty_frames: usize,
+    replacement: &[f32],
+    at: usize,
+    sample_rate: u32,
+) -> Result<DecodedAudio, String> {
+    if sample_rate == 0 {
+        return Err("补录采样率为 0".to_owned());
+    }
+    let channels = base.map_or(1, |audio| usize::from(audio.channels));
+    if !(1..=2).contains(&channels) {
+        return Err("补录只支持单声道或双声道片段".to_owned());
+    }
+    if base.is_some_and(|audio| audio.sample_rate != sample_rate) {
+        return Err("补录前必须先把原片段重采样到录音采样率".to_owned());
+    }
+    let frames = base.map_or(empty_frames, DecodedAudio::frames);
+    if at > frames || replacement.len() > frames - at {
+        return Err("补录范围超出目标片段".to_owned());
+    }
+    let sample_count = frames
+        .checked_mul(channels)
+        .ok_or_else(|| "补录片段过长".to_owned())?;
+    let mut samples = base.map_or_else(|| vec![0.0; sample_count], |audio| audio.samples.clone());
+    for (offset, sample) in replacement.iter().copied().enumerate() {
+        let frame = at + offset;
+        for channel in 0..channels {
+            samples[frame * channels + channel] = sample;
+        }
+    }
+    Ok(DecodedAudio {
+        sample_rate,
+        channels: channels as u16,
+        samples,
+    })
+}
+
 /// 计算波形峰值。多声道先混成单声道（等权平均），每 `frames_per_bucket` 帧一个桶。
 pub fn compute_peaks(audio: &DecodedAudio, frames_per_bucket: u32) -> AudioPeaks {
     let bucket = frames_per_bucket.max(1) as usize;
@@ -560,6 +603,29 @@ mod tests {
         assert_eq!(peaks.max[1], 1.0);
         assert_eq!(peaks.min[2], -1.0);
         assert_eq!(peaks.max[2], -1.0);
+    }
+
+    #[test]
+    fn punch_in_preserves_the_prefix_suffix_and_stereo_channels() {
+        let base = DecodedAudio {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4],
+        };
+        let out = punch_in_mono(Some(&base), 0, &[0.8, -0.8], 1, 48_000).unwrap();
+        assert_eq!(
+            out.samples,
+            vec![0.1, -0.1, 0.8, 0.8, -0.8, -0.8, 0.4, -0.4]
+        );
+        assert_eq!(out.channels, 2);
+    }
+
+    #[test]
+    fn punching_an_empty_region_keeps_the_unrecorded_tail_silent() {
+        let out = punch_in_mono(None, 5, &[0.5, -0.5], 1, 48_000).unwrap();
+        assert_eq!(out.samples, vec![0.0, 0.5, -0.5, 0.0, 0.0]);
+        assert_eq!(out.frames(), 5);
+        assert!(punch_in_mono(None, 2, &[0.5, -0.5], 1, 48_000).is_err());
     }
 
     #[test]

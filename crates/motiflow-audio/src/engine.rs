@@ -3885,6 +3885,7 @@ fn build_audio_track(
     cache: &mut HashMap<std::path::PathBuf, Arc<DecodedAudio>>,
 ) -> (Option<AudioTrackNode>, usize, usize) {
     let mut segments = Vec::new();
+    let mut loaded = 0usize;
     let mut missing = 0usize;
     let mut stereo = false;
     for clip in &track.clips {
@@ -3892,6 +3893,10 @@ fn build_audio_track(
             missing += 1;
             continue;
         };
+        if audio.is_empty() {
+            // 手动画的空白区域是合法片段，不是缺失文件。
+            continue;
+        }
         if clip.start < Tick::ZERO || audio.sample_rate == 0 || audio.frames == 0 {
             missing += 1;
             continue;
@@ -3947,6 +3952,7 @@ fn build_audio_track(
             }
         };
         stereo |= decoded.channels == 2;
+        loaded += 1;
         segments.push(AudioSegmentNode {
             start_tick: clip.start.0 as f64,
             source_frame,
@@ -3964,7 +3970,7 @@ fn build_audio_track(
         stereo,
         sample_rate: engine_rate,
     });
-    (node, track.clips.len().saturating_sub(missing), missing)
+    (node, loaded, missing)
 }
 
 fn build_tracks_impl(

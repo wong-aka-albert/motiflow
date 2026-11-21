@@ -3374,6 +3374,98 @@ mod tests {
         out
     }
 
+    #[test]
+    fn audio_insert_mode_adds_on_the_first_primary_press() {
+        let mut bench = Bench::new();
+        bench.app.add_audio_track();
+        bench.frame(Vec::new());
+        let index = bench.app.project().tracks.len() - 1;
+        let head = bench.app.track_heads[index];
+        let point = egui::pos2(head.right() + 180.0, head.center().y);
+        let desired = crate::ui::data::bars_to_ticks(
+            bench.project(),
+            (point.x - head.right() + bench.app.scroll_x) / bench.app.bar_w,
+        );
+        let expected = crate::ui::data::snap_tick(desired, bench.app.edit_snap_grid());
+
+        let add_rect = bench.toolbar_rect("add_clip");
+        assert!(add_rect.left() >= bench.toolbar_rect("redo").right());
+        assert!(add_rect.right() <= bench.toolbar_rect("magnet").left());
+        bench.click_with(add_rect.center(), Modifiers::default());
+        assert!(bench.app.clip_insert_mode);
+        bench.press(point);
+
+        let track = &bench.app.project().tracks[index];
+        assert_eq!(
+            track.clips.len(),
+            1,
+            "添加模式下第一次主键按下就必须建立片段"
+        );
+        assert!(track.clips[0].audio.as_ref().unwrap().is_empty());
+        assert!(track.clips[0].name.is_empty(), "空白区域不该挂名称");
+        assert_eq!(track.clips[0].start, expected, "必须落在鼠标位置");
+        assert!(track.clips[0].length > Tick::ZERO);
+        assert!(bench.app.status_hint.contains("已添加空白音频片段"));
+        bench.release(point);
+        assert_eq!(bench.app.project().tracks[index].clips.len(), 1);
+
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(!bench.app.clip_insert_mode, "Esc 必须退出添加模式");
+    }
+
+    #[test]
+    fn clip_insert_mode_adds_an_empty_midi_clip_on_a_midi_track() {
+        let mut bench = Bench::new();
+        bench.app.add_track();
+        bench.frame(Vec::new());
+        let index = bench.app.project().tracks.len() - 1;
+        assert!(!bench.app.project().tracks[index].is_audio());
+        let head = bench.app.track_heads[index];
+        let point = egui::pos2(head.right() + 220.0, head.center().y);
+        let desired = crate::ui::data::bars_to_ticks(
+            bench.project(),
+            (point.x - head.right() + bench.app.scroll_x) / bench.app.bar_w,
+        );
+        let expected = crate::ui::data::snap_tick(desired, bench.app.edit_snap_grid());
+
+        let add = bench.toolbar_rect("add_clip").center();
+        bench.click_with(add, Modifiers::default());
+        bench.click_with(point, Modifiers::default());
+
+        let track = &bench.app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1, "MIDI 轨必须也能单击添加片段");
+        let clip = &track.clips[0];
+        assert!(!clip.is_audio());
+        assert!(clip.notes.is_empty());
+        assert!(clip.performance.is_empty());
+        assert!(clip.name.is_empty());
+        assert_eq!(clip.start, expected);
+        assert!(clip.length > Tick::ZERO);
+        assert!(bench.app.status_hint.contains("已添加空白 MIDI 片段"));
+    }
+
+    #[test]
+    fn ordinary_audio_lane_gestures_no_longer_create_clips() {
+        let mut bench = Bench::new();
+        bench.app.add_audio_track();
+        bench.frame(Vec::new());
+        let index = bench.app.project().tracks.len() - 1;
+        let head = bench.app.track_heads[index];
+        let point = egui::pos2(head.right() + 260.0, head.center().y);
+
+        bench.click_with(point, Modifiers::default());
+        bench.click_with(point, Modifiers::default());
+        bench.press_button(point, egui::PointerButton::Secondary);
+        bench.release_button(point, egui::PointerButton::Secondary);
+
+        assert!(bench.app.project().tracks[index].clips.is_empty());
+        assert!(
+            !texts_in_frame(&bench.frame_capture())
+                .iter()
+                .any(|(text, _)| text == "在此添加空白音频片段")
+        );
+    }
+
     /// 拖动中按 Esc：回到按下之前，拖动状态清空。
     #[test]
     fn escape_cancels_a_clip_drag() {

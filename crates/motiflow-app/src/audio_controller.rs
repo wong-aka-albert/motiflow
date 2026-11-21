@@ -250,6 +250,9 @@ fn load_peaks(project: &Project, project_dir: Option<&Path>) -> HashMap<PathBuf,
             let Some(audio) = &clip.audio else {
                 continue;
             };
+            if audio.is_empty() {
+                continue;
+            }
             let path = if audio.path.is_absolute() {
                 audio.path.clone()
             } else if let Some(dir) = project_dir {

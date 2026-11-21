@@ -98,7 +98,17 @@ pub fn record_once(source: RecordSource, seconds: f32) -> Result<Capture, String
 /// 桌面应用和 `motiflow-record` **必须共用这个函数**：采集完的样本统一走
 /// 同一套量化/写盘，避免测试工具干净、应用里却有另一套 WAV 编码的鬼故事。
 pub fn write_mono_pcm24(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
-    let mut writer = Pcm24Writer::create(path, 1, sample_rate)?;
+    write_pcm24(path, samples, 1, sample_rate)
+}
+
+/// 写单/双声道交错 PCM24；补录保留原片段声道数时也走同一个量化器。
+pub fn write_pcm24(
+    path: &Path,
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+) -> Result<(), String> {
+    let mut writer = Pcm24Writer::create(path, channels, sample_rate)?;
     writer.write(samples)?;
     writer.finish()
 }

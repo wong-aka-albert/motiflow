@@ -65,6 +65,9 @@ fn materialize_audio_assets(
             let Some(audio) = &mut clip.audio else {
                 continue;
             };
+            if audio.is_empty() {
+                continue;
+            }
             let source = if audio.path.is_absolute() {
                 audio.path.clone()
             } else if let Some(dir) = old_dir {
@@ -144,11 +147,11 @@ use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Capture, CaptureProgress, Engine, EngineOptions, InputDeviceInfo, LiveDropStats, LiveSender,
-    OutputDeviceInfo, RecordedEvent, RecordedKind, SourceStatus,
+    Capture, CaptureProgress, DecodedAudio, Engine, EngineOptions, InputDeviceInfo, LiveDropStats,
+    LiveSender, OutputDeviceInfo, RecordedEvent, RecordedKind, SourceStatus,
 };
 use motiflow_core::performance::AutomationTarget;
-use motiflow_core::project::{self as core, TrackId};
+use motiflow_core::project::{self as core, ClipRef, TrackId};
 use motiflow_core::time::{Curve, MeterMap, Tick, TimeSignature, parse_bpm};
 
 use crate::midi::{LiveRelay, MidiState};
@@ -508,10 +511,12 @@ pub struct AudioRecording {
     pub track: TrackId,
     pub track_name: String,
     pub start_tick: Tick,
+    /// 播放头落在已有片段内时，收尾更新这个 ClipRef；否则新建片段。
+    pub target: Option<ClipRef>,
     pub input: core::AudioInputSource,
     pub device: Option<usize>,
     pub offset_ms: i32,
-    /// 本次采集最多录多少秒（同轨后一块片段之前）。
+    /// 本次采集最多录多少秒（补录目标右缘或同轨后一块片段之前）。
     pub max_seconds: f32,
     /// 预备拍结束的墙钟时间；`Some` 表示还没开始采集。
     pub count_in_end: Option<Instant>,
@@ -570,6 +575,50 @@ fn apply_record_offset(
         samples.splice(0..0, std::iter::repeat_n(0.0, frames));
     }
     Ok(())
+}
+
+/// 读取补录目标实际使用的源范围，并重采样到本次采集率。空白区域返回 `None`，
+/// 由 `punch_in_mono` 以等长静音为底；这里只处理控制线程的文件 IO。
+fn decode_clip_for_punch(
+    project_dir: Option<&Path>,
+    clip: &core::Clip,
+    sample_rate: u32,
+) -> Result<Option<motiflow_audio::DecodedAudio>, String> {
+    let audio = clip
+        .audio
+        .as_ref()
+        .ok_or_else(|| "补录目标不是音频片段".to_owned())?;
+    if audio.is_empty() {
+        return Ok(None);
+    }
+    let path = if audio.path.is_absolute() {
+        audio.path.clone()
+    } else if let Some(dir) = project_dir {
+        dir.join(&audio.path)
+    } else {
+        audio.path.clone()
+    };
+    let decoded = motiflow_audio::wav::read(&path)?;
+    let channels = usize::from(decoded.channels);
+    let start =
+        usize::try_from(audio.source_frame).map_err(|_| "补录源起点超出当前平台范围".to_owned())?;
+    let frames =
+        usize::try_from(audio.frames).map_err(|_| "补录源长度超出当前平台范围".to_owned())?;
+    let end = start
+        .checked_add(frames)
+        .ok_or_else(|| "补录源范围溢出".to_owned())?;
+    if end > decoded.frames() {
+        return Err(format!(
+            "原片段超出 WAV 实际长度（需要 {end} 帧，文件只有 {} 帧）",
+            decoded.frames()
+        ));
+    }
+    let segment = motiflow_audio::DecodedAudio {
+        sample_rate: decoded.sample_rate,
+        channels: decoded.channels,
+        samples: decoded.samples[start * channels..end * channels].to_vec(),
+    };
+    Ok(Some(motiflow_audio::resample(&segment, sample_rate)))
 }
 
 pub struct App {
@@ -737,6 +786,8 @@ pub struct App {
     pub clip_selection_cleared: bool,
     /// 标尺右键菜单打开的那一小节（0 起）。只在菜单打开期间有意义。
     pub tempo_menu_bar: Option<i64>,
+    /// 独立的 MIDI/音频片段添加模式。创建与定位/选择分流，不占双击或右键。
+    pub clip_insert_mode: bool,
     /// 上一帧搜索框有没有焦点。
     ///
     /// 不能现问：egui 在 `begin_pass` 里就把 Esc 的焦点收走了，等到快捷键层
@@ -825,6 +876,8 @@ pub struct App {
     pub recording: bool,
     pub record_start: Tick,
     pub recorded_events: Vec<RecordedEvent>,
+    /// MIDI 补录开始时的原片段。预览和停止都以它为底合并，不能丢旧音符。
+    pub record_base_clip: Option<core::Clip>,
     /// 这一段录音里有多少事件**没进录音**。三类来源集中在这个小结构里，
     /// 不在 App 上摊开四五个计数（见 [`RecordDrops`]）。
     pub record_drops: RecordDrops,
@@ -1265,6 +1318,7 @@ impl App {
             note_velocity: 100,
             record_start: Tick::ZERO,
             recorded_events: Vec::new(),
+            record_base_clip: None,
             browser_query: String::new(),
             browser_recent_only: false,
             focus_browser_search: false,
@@ -1276,6 +1330,7 @@ impl App {
             clip_marquee_base: BTreeSet::new(),
             clip_selection_cleared: false,
             tempo_menu_bar: None,
+            clip_insert_mode: false,
             audio_enabled: boot.audio,
             settings_persist: boot.disk,
             registry_persist: boot.disk,
@@ -1576,6 +1631,12 @@ impl App {
             } else if touched {
                 self.refuse("正在拖动轨道，先松开鼠标再操作".to_owned());
             }
+            return;
+        }
+        if self.clip_insert_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.clip_insert_mode = false;
+            self.status_hint = "已退出添加片段模式".to_owned();
+            ctx.request_repaint();
             return;
         }
         let (
@@ -2714,15 +2775,26 @@ impl App {
             self.refs.record_clip = None;
             return;
         };
-        let preview = recording_clip_from_events(
-            &self.recorded_events,
-            self.record_start,
-            end_at,
-            meter,
-            data::project_bars(self.project()),
-            id,
-            self.record_quantize_grid(),
-        );
+        let preview =
+            if let Some(base) = self.record_base_clip.as_ref().filter(|base| base.id == id) {
+                overdub_clip_from_events(
+                    base,
+                    &self.recorded_events,
+                    end_at,
+                    self.record_quantize_grid(),
+                )
+                .0
+            } else {
+                recording_clip_from_events(
+                    &self.recorded_events,
+                    self.record_start,
+                    end_at,
+                    meter,
+                    data::project_bars(self.project()),
+                    id,
+                    self.record_quantize_grid(),
+                )
+            };
         // 越录越长时可能撞上后面那块：长度夹住，不制造重叠。
         let preview = clamp_to_next_clip(self.project(), ti, preview);
         let written = self
@@ -2958,6 +3030,7 @@ impl App {
     }
 
     pub fn start_recording(&mut self) {
+        self.record_base_clip = None;
         let Some(index) = self
             .armed_track_index()
             .or_else(|| self.selected_track_index())
@@ -2999,9 +3072,22 @@ impl App {
                 meter.ticks_per_bar_at(clip_start).max(1),
             )
         };
-        // 落点那一小节要是已经被占了，这段录音没地方放：直接拒绝，并说清是谁占的。
-        // 覆盖录音（削掉旧片段一段）要定义削哪段、撤销怎么合并，MVP 不做。
-        {
+        // 播放头在已有 MIDI 片段内 = 续录进同一片段；只有新建片段才需要检查落点。
+        let target = self.project().tracks[index]
+            .clips
+            .iter()
+            .find(|clip| clip.start <= position && position < clip.end())
+            .map(|clip| {
+                (
+                    ClipRef {
+                        track: track_id,
+                        clip: clip.id,
+                    },
+                    clip.clone(),
+                )
+            });
+        // 新片段仍从所在小节开始；该小节被别的片段占了才拒绝。
+        if target.is_none() {
             let start = clip_start_tick;
             if let Some(track) = self.project().tracks.get(index)
                 && let Some(other) = track.clip_overlapping(start, start + Tick(bar_ticks), None)
@@ -3044,33 +3130,38 @@ impl App {
             let _ =
                 self.write_recording(|project| edit::tracks::set_armed(project, track_id, true));
         }
-        // 先把空 clip 放进工程（事务内的写，不进历史）。录音期间不重建引擎，
-        // 所以它不会回放，但编排区和钢琴卷帘能立刻看到它，并随音符输入实时变长。
-        let clip_id = data::next_clip_id(self.project());
-        let clip = core::Clip {
-            id: clip_id,
-            name: "录音".to_owned(),
-            start: clip_start_tick,
-            length: Tick(bar_ticks),
-            notes: Vec::new(),
-            performance: Vec::new(),
-            audio: None,
-        };
-        let placed = self.write_recording(move |project| {
-            edit::clips::add_clip(project, track_id, clip).map(|(at, _)| at)
-        });
-        let clip_ref = match placed {
-            Some(Ok(clip_ref)) => clip_ref,
-            // 目标轨在 armed 之后消失 / 位置被占：整段事务作废，别留下半套状态。
-            Some(Err(err)) => {
-                self.finish_recording_txn(false);
-                self.status_hint = err.to_string();
-                return;
-            }
-            None => {
-                self.finish_recording_txn(false);
-                self.status_hint = "录音目标轨已不存在".to_owned();
-                return;
+        let clip_ref = if let Some((at, base)) = target {
+            // 已有片段直接成为预览目标；原内容保存在 base，后续只合并新事件。
+            self.record_base_clip = Some(base);
+            at
+        } else {
+            // 空白处先放空 clip（事务内的写，不进历史），让预览立即可见。
+            let clip_id = data::next_clip_id(self.project());
+            let clip = core::Clip {
+                id: clip_id,
+                name: "录音".to_owned(),
+                start: clip_start_tick,
+                length: Tick(bar_ticks),
+                notes: Vec::new(),
+                performance: Vec::new(),
+                audio: None,
+            };
+            let placed = self.write_recording(move |project| {
+                edit::clips::add_clip(project, track_id, clip).map(|(at, _)| at)
+            });
+            match placed {
+                Some(Ok(clip_ref)) => clip_ref,
+                // 目标轨在 armed 之后消失 / 位置被占：整段事务作废，别留下半套状态。
+                Some(Err(err)) => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = err.to_string();
+                    return;
+                }
+                None => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = "录音目标轨已不存在".to_owned();
+                    return;
+                }
             }
         };
         let clip_index = self
@@ -3097,8 +3188,13 @@ impl App {
             audio.engine.set_recording(Some(track_id));
             audio.engine.play();
         }
+        let action = if self.record_base_clip.is_some() {
+            "补录中"
+        } else {
+            "录音中"
+        };
         self.status_hint = format!(
-            "录音中 → {} · 再按录音停止",
+            "{action} → {} · 再按录音停止",
             self.project().tracks[index].name
         );
     }
@@ -3129,19 +3225,17 @@ impl App {
         let track_name = track.name.clone();
         let input = track.input;
         let position = audio.engine.position();
-        if let Some(other) = track.clip_overlapping(position, position + Tick(1), None) {
-            let name = track
-                .clip(other)
-                .map(|clip| clip.name.clone())
-                .unwrap_or_default();
-            let bar = self.project().meter.bar_index_at(position) + 1;
-            self.status_hint = format!("第 {bar} 小节已有「{name}」，先把播放头移到空位再录");
-            trace::trace(format!(
-                "audio record: start 被拒（第 {bar} 小节被「{name}」占用）"
-            ));
-            return;
-        }
-        let bar_ticks = self.project().meter.ts_at(position).ticks_per_bar() as i64;
+        // 播放头在片段内 = 补录这个片段，而不是因为落点被占就拒绝。
+        // 片段右缘是半开区间，停在 end 仍然是在空白处开始一段新录音。
+        let target = track
+            .clips
+            .iter()
+            .find(|clip| clip.start <= position && position < clip.end())
+            .map(|clip| ClipRef {
+                track: track_id,
+                clip: clip.id,
+            });
+        let bar_ticks = self.project().meter.ts_at(position).ticks_per_bar();
         let count_in_end_tick = Tick(position.0 + bar_ticks * i64::from(count_in_bars));
         let count_in_duration = if count_in_bars > 0 {
             let seconds = (self.project().tempo.tick_to_sec(count_in_end_tick)
@@ -3151,20 +3245,25 @@ impl App {
         } else {
             None
         };
-        // 同轨后面已有片段：本次最多录到它的起点，别叠上去。
-        let max_seconds = match self.project().track(track_id).and_then(|track| {
-            track
-                .clips
-                .iter()
-                .filter(|clip| clip.start > position)
-                .map(|clip| clip.start)
-                .min()
-        }) {
-            Some(next) => {
-                let seconds = self.project().tempo.tick_to_sec(next)
+        // 补录最多到目标片段右缘；新录音最多到下一片段起点。
+        let recording_end = target
+            .and_then(|at| self.project().clip(at).map(|clip| clip.end()))
+            .or_else(|| {
+                self.project().track(track_id).and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .filter(|clip| clip.start > position)
+                        .map(|clip| clip.start)
+                        .min()
+                })
+            });
+        let max_seconds = match recording_end {
+            Some(end) => {
+                let seconds = self.project().tempo.tick_to_sec(end)
                     - self.project().tempo.tick_to_sec(position);
                 if seconds <= 0.05 {
-                    self.status_hint = "录音起点离后面的片段太近，没有空位".to_owned();
+                    self.status_hint = "录音起点离片段边界太近，没有可录范围".to_owned();
                     return;
                 }
                 (seconds as f32).min(600.0)
@@ -3234,7 +3333,7 @@ impl App {
             }
         }
         trace::trace(format!(
-            "audio record: start track={} input={input:?} at={position:?} count_in={count_in_bars} path={}",
+            "audio record: start track={} input={input:?} at={position:?} target={target:?} count_in={count_in_bars} path={}",
             track_id.0,
             path.display()
         ));
@@ -3242,6 +3341,7 @@ impl App {
             track: track_id,
             track_name: track_name.clone(),
             start_tick: position,
+            target,
             input,
             device,
             offset_ms,
@@ -3267,12 +3367,17 @@ impl App {
         let warning_text = device_warning
             .map(|warning| format!(" · {warning}"))
             .unwrap_or_default();
+        let action = if target.is_some() {
+            "补录中"
+        } else {
+            "录音中"
+        };
         self.status_hint = if let Some(end) = count_in_end {
             let remaining = end.saturating_duration_since(Instant::now()).as_secs_f32();
             format!("预备拍 {count_in_bars} 小节（{remaining:.1} 秒）→ {track_name} · 再按录音取消")
         } else {
             format!(
-                "录音中 → {track_name}（{input_label}）· 再按录音停止{offset_text}{warning_text}"
+                "{action} → {track_name}（{input_label}）· 再按录音停止{offset_text}{warning_text}"
             )
         };
     }
@@ -3354,69 +3459,149 @@ impl App {
             self.status_hint = "录音停止：补偿后没有剩下音频".to_owned();
             return;
         }
-        // 同轨后面还有一块：录音长度夹到它的起点，别叠上去（和 MIDI 录音一致）。
-        if let Some(next) = self.project().track(rec.track).and_then(|track| {
-            track
-                .clips
-                .iter()
-                .filter(|clip| clip.start > rec.start_tick)
-                .map(|clip| clip.start)
-                .min()
-        }) {
-            let available = self.project().tempo.tick_to_sec(next)
+        let target = match rec.target {
+            Some(at) => match self.project().clip(at) {
+                Some(clip) => Some((at, clip.clone())),
+                None => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = "补录失败：目标片段已不存在".to_owned();
+                    return;
+                }
+            },
+            None => None,
+        };
+        // 补录夹到目标右缘；普通录音夹到下一片段起点，仍不制造重叠。
+        let recording_end = target.as_ref().map(|(_, clip)| clip.end()).or_else(|| {
+            self.project().track(rec.track).and_then(|track| {
+                track
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.start > rec.start_tick)
+                    .map(|clip| clip.start)
+                    .min()
+            })
+        });
+        if let Some(end) = recording_end {
+            let available = self.project().tempo.tick_to_sec(end)
                 - self.project().tempo.tick_to_sec(rec.start_tick);
             let max_frames = (available.max(0.0) * f64::from(capture_rate)).floor() as u64;
             if max_frames < 1 {
                 self.finish_recording_txn(false);
-                self.status_hint = "录音停止：后面的片段太近，没有空位".to_owned();
+                self.status_hint = "录音停止：片段边界太近，没有可录范围".to_owned();
                 return;
             }
-            if max_frames < frames {
-                frames = max_frames;
-            }
+            frames = frames.min(max_frames);
         }
         samples.truncate(frames as usize);
-        if let Err(err) =
-            motiflow_audio::capture::write_mono_pcm24(&rec.path, &samples, capture_rate)
-        {
-            let _ = std::fs::remove_file(&rec.path);
-            self.finish_recording_txn(false);
-            self.status_hint = format!("保存录音失败：{err}");
-            return;
-        }
+        let mut recorded_frames = samples.len();
+
         let project_dir = self
             .project_path
             .as_ref()
             .and_then(|path| path.parent())
             .map(std::path::Path::to_path_buf);
-        let stored_path = project_dir
+        let (start_tick, mut audio, output_samples) = if let Some((_, clip)) = &target {
+            let old = clip.audio.as_ref().expect("音频轨目标必带音频");
+            let base = match decode_clip_for_punch(project_dir.as_deref(), clip, capture_rate) {
+                Ok(base) => base,
+                Err(err) => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = format!("补录失败：{err}");
+                    return;
+                }
+            };
+            let prefix_sec = (self.project().tempo.tick_to_sec(rec.start_tick)
+                - self.project().tempo.tick_to_sec(clip.start))
+            .max(0.0);
+            let prefix = (prefix_sec * f64::from(capture_rate)).round() as usize;
+            let empty_frames = ((self.project().tempo.tick_to_sec(clip.end())
+                - self.project().tempo.tick_to_sec(clip.start))
+                * f64::from(capture_rate))
+            .ceil() as usize;
+            let target_frames = base.as_ref().map_or(empty_frames, DecodedAudio::frames);
+            let available = target_frames.saturating_sub(prefix);
+            let replacement = &samples[..samples.len().min(available)];
+            recorded_frames = replacement.len();
+            if replacement.is_empty() {
+                self.finish_recording_txn(false);
+                self.status_hint = "补录失败：目标片段内没有可写范围".to_owned();
+                return;
+            }
+            let merged = match motiflow_audio::wav::punch_in_mono(
+                base.as_ref(),
+                empty_frames,
+                replacement,
+                prefix,
+                capture_rate,
+            ) {
+                Ok(merged) => merged,
+                Err(err) => {
+                    self.finish_recording_txn(false);
+                    self.status_hint = format!("补录失败：{err}");
+                    return;
+                }
+            };
+            let frames = merged.frames() as u64;
+            (
+                clip.start,
+                core::AudioClip {
+                    path: PathBuf::new(),
+                    source_frame: 0,
+                    frames,
+                    file_frames: frames,
+                    sample_rate: capture_rate,
+                    channels: merged.channels,
+                    gain_db: old.gain_db,
+                    fade_in: old.fade_in,
+                    fade_out: old.fade_out,
+                },
+                merged.samples,
+            )
+        } else {
+            (
+                rec.start_tick,
+                core::AudioClip {
+                    path: PathBuf::new(),
+                    source_frame: 0,
+                    frames,
+                    file_frames: frames,
+                    sample_rate: capture_rate,
+                    channels: 1,
+                    gain_db: 0.0,
+                    fade_in: Tick::ZERO,
+                    fade_out: Tick::ZERO,
+                },
+                samples,
+            )
+        };
+        if let Err(err) = motiflow_audio::capture::write_pcm24(
+            &rec.path,
+            &output_samples,
+            audio.channels,
+            capture_rate,
+        ) {
+            let _ = std::fs::remove_file(&rec.path);
+            self.finish_recording_txn(false);
+            self.status_hint = format!("保存录音失败：{err}");
+            return;
+        }
+        audio.path = project_dir
             .as_ref()
             .and_then(|dir| rec.path.strip_prefix(dir).ok())
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| rec.path.clone());
-        let audio = core::AudioClip {
-            path: stored_path,
-            source_frame: 0,
-            frames,
-            file_frames: frames,
-            sample_rate: capture_rate,
-            channels: 1,
-            gain_db: 0.0,
-            fade_in: Tick::ZERO,
-            fade_out: Tick::ZERO,
-        };
-        let length = self.project().audio_length_ticks(rec.start_tick, &audio);
-        let clip_id = data::next_clip_id(self.project());
-        let clip = core::Clip::new_audio(
-            clip_id,
-            format!("录音 {}", clip_id.0),
-            rec.start_tick,
-            length,
-            audio,
-        );
-        let end = clip.end();
-        let placed = self
-            .write_recording(|project| {
+        let length = self.project().audio_length_ticks(start_tick, &audio);
+        let placed = if let Some((at, _)) = target {
+            self.write_recording(|project| {
+                edit::clips::replace_audio(project, at, audio, length).map(|_| at)
+            })
+            .and_then(|result| result.ok())
+        } else {
+            let clip_id = data::next_clip_id(self.project());
+            let name = format!("录音 {}", clip_id.0);
+            let clip = core::Clip::new_audio(clip_id, name, start_tick, length, audio);
+            let end = clip.end();
+            self.write_recording(|project| {
                 if let Some(length) = project
                     .meter
                     .bar_start(data::tick_to_bars(project, end).ceil().max(1.0) as i64)
@@ -3426,7 +3611,8 @@ impl App {
                 }
                 edit::clips::add_clip(project, rec.track, clip).map(|(at, _)| at)
             })
-            .and_then(|result| result.ok());
+            .and_then(|result| result.ok())
+        };
         let Some(at) = placed else {
             let _ = std::fs::remove_file(&rec.path);
             self.finish_recording_txn(false);
@@ -3439,9 +3625,14 @@ impl App {
             self.set_selected_track(ti);
         }
         self.request_audio_rebuild();
+        let action = if rec.target.is_some() {
+            "补录完成"
+        } else {
+            "录音完成"
+        };
         self.status_hint = format!(
-            "录音完成：{:.2} 秒{}{}（Ctrl+Z 可撤销）",
-            samples.len() as f64 / f64::from(capture_rate.max(1)),
+            "{action}：{:.2} 秒{}{}（Ctrl+Z 可撤销）",
+            recorded_frames as f64 / f64::from(capture_rate.max(1)),
             if rec.offset_ms == 0 {
                 String::new()
             } else {
@@ -3478,6 +3669,7 @@ impl App {
         self.recording = false;
         self.playing = false;
         let events = std::mem::take(&mut self.recorded_events);
+        let record_base = self.record_base_clip.take();
         // 录音目标按引用解析：录的过程中删过别的片段也不会错位（下标版本要手工 -1）。
         let preview_clip = self.refs.record_clip.take();
         let preview_index = preview_clip.and_then(|at| self.project().clip_index(at));
@@ -3513,15 +3705,23 @@ impl App {
             })
             .map(|clip| clip.id)
             .unwrap_or_else(|| data::next_clip_id(self.project()));
-        let clip = recording_clip_from_events(
-            &events,
-            self.record_start,
-            stop_at,
-            meter,
-            data::project_bars(self.project()),
-            clip_id,
-            self.record_quantize_grid(),
-        );
+        let (clip, note_count, event_count) = if let Some(base) =
+            record_base.filter(|base| preview_index.is_some() && base.id == clip_id)
+        {
+            overdub_clip_from_events(&base, &events, stop_at, self.record_quantize_grid())
+        } else {
+            let clip = recording_clip_from_events(
+                &events,
+                self.record_start,
+                stop_at,
+                meter,
+                data::project_bars(self.project()),
+                clip_id,
+                self.record_quantize_grid(),
+            );
+            let counts = (clip.notes.len(), clip.performance.len());
+            (clip, counts.0, counts.1)
+        };
         // 同一轨后面还有一块：录音长度夹到它的起点，别叠上去。
         let clip = clamp_to_next_clip(self.project(), index, clip);
         trace::trace(format!(
@@ -3530,8 +3730,8 @@ impl App {
             clip.notes.len(),
             self.record_start
         ));
-        if clip.notes.is_empty() && clip.performance.is_empty() {
-            // 空录音：整段事务作废。工程回到按下录音之前，一次历史都不占，
+        if note_count == 0 && event_count == 0 {
+            // 空录音/补录：整段事务作废。已有片段的旧内容不算本次新录内容。
             // 标题也不会因为「录了个寂寞」出现星号。
             self.finish_recording_txn(false);
             self.repair_refs();
@@ -3553,9 +3753,6 @@ impl App {
         let len_bars = data::tick_span_to_bars(self.project(), clip.start, clip.length)
             .round()
             .max(1.0) as i64;
-        let note_count = clip.notes.len();
-        let event_count = clip.performance.len();
-
         // 录音期间已经有一根临时 clip；原地收尾，避免停止时突然多出一根重复的。
         let existing_at = preview_index.and_then(|(ti, ci)| self.project().clip_ref(ti, ci));
         let placed = self
@@ -3987,6 +4184,7 @@ impl App {
     ///
     /// 返回是否真的动了工程（回滚时 = 是否真的退回去过）。
     fn finish_recording_txn(&mut self, keep: bool) -> bool {
+        self.record_base_clip = None;
         let Some(txn) = self.record_txn.take() else {
             return false;
         };
@@ -4518,6 +4716,7 @@ impl App {
                     "audio record: count-in done, capture start track={} at={:?}",
                     rec.track.0, rec.start_tick
                 ));
+                let punching = rec.target.is_some();
                 self.audio_recording = Some(rec);
                 self.recording = true;
                 self.playing = true;
@@ -4525,8 +4724,9 @@ impl App {
                     audio.engine.set_record_mute(true);
                     audio.engine.play();
                 }
+                let action = if punching { "补录" } else { "录音" };
                 self.status_hint =
-                    "预备拍结束，录音中（工程回放已静音）… · 再按录音停止".to_owned();
+                    format!("预备拍结束，{action}中（工程回放已静音）… · 再按录音停止");
             }
             Err(err) => {
                 if let Some(audio) = &self.audio {
@@ -4640,6 +4840,7 @@ impl App {
         self.clip_marquee = None;
         self.clip_marquee_base.clear();
         self.tempo_menu_bar = None;
+        self.clip_insert_mode = false;
         self.time_sig_popup = None;
         self.time_sig_tick = Tick::ZERO;
         self.time_sig_text.clear();
@@ -4676,6 +4877,7 @@ impl App {
         self.chord_rects.clear();
         self.recording = false;
         self.recorded_events.clear();
+        self.record_base_clip = None;
         // 旧录音的丢弃统计不能留给新工程：下一次「录音完成」里不能冒出
         // 上一次的「丢了 N 个事件」。
         self.record_drops = RecordDrops::default();
@@ -5895,6 +6097,69 @@ impl App {
             "已添加音频轨 {} · 拖 WAV 或按 R 录音；右键轨头可选择麦克风/系统内录",
             index + 1
         );
+    }
+
+    /// 在任意轨道手动建立一小节空白片段：音频轨没有 WAV，MIDI 轨没有音符。
+    /// 两者共用同一个 Session/add_clip 入口、类型检查和重叠规则。
+    pub fn add_empty_clip(&mut self, index: usize, desired_start: Tick) -> bool {
+        if self.recording {
+            self.status_hint = "录音中不能添加片段".to_owned();
+            return false;
+        }
+        let Some(track) = self.project().tracks.get(index) else {
+            return false;
+        };
+        let track_id = track.id;
+        let is_audio = track.is_audio();
+        // 鼠标落点就是创建位置；只应用当前编辑网格，不强制跳回小节线或播放头。
+        let start = data::snap_tick(desired_start.max(Tick::ZERO), self.edit_snap_grid());
+        let length = Tick(self.project().meter.ticks_per_bar_at(start).max(1));
+        let clip_id = data::next_clip_id(self.project());
+        let clip = if is_audio {
+            core::Clip::new_audio(clip_id, "", start, length, core::AudioClip::empty())
+        } else {
+            core::Clip::new(clip_id, "", start, length)
+        };
+        let commit = match self.session.apply(&mut self.refs, |project| {
+            let end = clip.end();
+            let mut changes = edit::ChangeSet::default();
+            if end > project.length
+                && let Some(end) = project
+                    .meter
+                    .bar_start(data::tick_to_bars(project, end).ceil().max(1.0) as i64)
+                && end > project.length
+            {
+                project.set_length(end);
+                changes.project_length = true;
+            }
+            let (_, added) = edit::clips::add_clip(project, track_id, clip)?;
+            changes.clips = added.clips;
+            Ok(((), changes))
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return false;
+            }
+        };
+        self.set_selected_track(index);
+        // 按稳定 ID 找回下标，不把 Vec 的位置存成后续编辑状态。
+        if let Some(ci) = self.project().tracks[index]
+            .clips
+            .iter()
+            .position(|clip| clip.id == clip_id)
+        {
+            self.set_editor_clip(index, ci);
+        }
+        self.editor_open = false;
+        self.after_edit(&commit.changes);
+        self.status_hint = if is_audio {
+            "已添加空白音频片段"
+        } else {
+            "已添加空白 MIDI 片段"
+        }
+        .to_owned();
+        true
     }
 
     /// 导入一个 WAV。文件会复制到工程的 `audio/` 目录（工程已保存时），
@@ -7136,6 +7401,45 @@ struct RecordedNote {
     length: Tick,
 }
 
+/// 把本次 MIDI 事件合并到已有片段。原音符、表情、名称和起点保持不变；
+/// 返回值附带本次新增的音符/表情数，空补录仍可回滚而不是误提交旧内容。
+fn overdub_clip_from_events(
+    base: &core::Clip,
+    events: &[RecordedEvent],
+    stop_at: Tick,
+    quantize: Option<Tick>,
+) -> (core::Clip, usize, usize) {
+    let mut clip = base.clone();
+    let mut new_notes: Vec<core::Note> = pair_recorded_notes(events, stop_at)
+        .into_iter()
+        .filter(|note| note.at >= base.start)
+        .map(|note| core::Note {
+            at: note.at - base.start,
+            key: note.key,
+            velocity: note.velocity,
+            length: note.length.max(Tick(1)),
+        })
+        .collect();
+    if let Some(grid) = quantize {
+        motiflow_core::quantize::quantize_notes(&mut new_notes, grid);
+    }
+    let new_performance = recorded_performance(events, base.start, stop_at);
+    let note_count = new_notes.len();
+    let event_count = new_performance.len();
+    if note_count > 0 || event_count > 0 {
+        let mut end = base.end().max(stop_at);
+        for note in &new_notes {
+            end = end.max(base.start + note.at + note.length);
+        }
+        clip.length = (end - base.start).max(Tick(1));
+    }
+    clip.notes.extend(new_notes);
+    clip.notes.sort_by_key(|note| (note.at, note.key));
+    clip.performance.extend(new_performance);
+    motiflow_core::performance::sort_by_at(&mut clip.performance);
+    (clip, note_count, event_count)
+}
+
 /// 把录音事件压成一根 UI clip。录音预览和停止收尾共用同一套转换，
 /// 避免“预览里有、停止后少一拍”的两套逻辑。
 fn recording_clip_from_events(
@@ -8282,6 +8586,48 @@ mod tests {
     }
 
     #[test]
+    fn midi_overdub_preserves_the_base_and_offsets_new_notes_from_its_start() {
+        let mut base = core::Clip::new(core::ClipId(7), "保留原名", Tick(3_840), Tick(3_840));
+        base.notes.push(core::Note {
+            at: Tick(120),
+            key: 60,
+            velocity: 90,
+            length: Tick(240),
+        });
+        let events = [note_on(3_840 + 960, 64), note_off(3_840 + 1_200, 64)];
+
+        let (clip, notes, performance) =
+            overdub_clip_from_events(&base, &events, Tick(3_840 + 1_920), None);
+
+        assert_eq!((notes, performance), (1, 0));
+        assert_eq!(clip.id, base.id);
+        assert_eq!(clip.name, "保留原名");
+        assert_eq!(clip.start, base.start);
+        assert_eq!(clip.length, base.length);
+        assert_eq!(clip.notes.len(), 2);
+        assert_eq!(clip.notes[0], base.notes[0]);
+        assert_eq!(clip.notes[1].at, Tick(960));
+        assert_eq!(clip.notes[1].key, 64);
+        assert_eq!(clip.notes[1].length, Tick(240));
+    }
+
+    #[test]
+    fn empty_midi_overdub_reports_no_new_content_and_leaves_the_base_unchanged() {
+        let mut base = core::Clip::new(core::ClipId(8), "原片段", Tick::ZERO, Tick(3_840));
+        base.notes.push(core::Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 100,
+            length: Tick(480),
+        });
+
+        let (clip, notes, performance) = overdub_clip_from_events(&base, &[], Tick(1_920), None);
+
+        assert_eq!((notes, performance), (0, 0));
+        assert_eq!(clip, base);
+    }
+
+    #[test]
     fn recording_clip_uses_the_meter_map_after_a_meter_change() {
         let change = Tick(4 * 3840);
         let mut meter = MeterMap::constant(TimeSignature::new(4, 4));
@@ -8493,6 +8839,49 @@ mod tests {
 mod audio_import_tests {
     use super::*;
 
+    fn begin_fake_audio_recording(
+        app: &mut App,
+        target: Option<ClipRef>,
+        start_tick: Tick,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        path: PathBuf,
+    ) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        app.record_txn = Some(app.session.begin(&app.refs).unwrap());
+        app.recording = true;
+        app.playing = true;
+        app.audio_recording = Some(AudioRecording {
+            track: target.map_or_else(|| app.project().tracks.last().unwrap().id, |at| at.track),
+            track_name: "Audio".to_owned(),
+            start_tick,
+            target,
+            input: core::AudioInputSource::Mic,
+            device: None,
+            offset_ms: 0,
+            max_seconds: 10.0,
+            count_in_end: None,
+            count_in_bars: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(CaptureProgress::default()),
+            join: Some(std::thread::spawn(move || {
+                Ok(Capture {
+                    samples,
+                    sample_rate,
+                    device_name: "fake".to_owned(),
+                    clipped: 0,
+                    dropped: 0,
+                    xruns: 0,
+                    warning: None,
+                })
+            })),
+            path,
+            peaks: Vec::new(),
+        });
+    }
+
     #[test]
     fn mp3_conversion_uses_ffmpeg_and_writes_a_readable_wav() {
         let ffmpeg = std::process::Command::new("ffmpeg")
@@ -8575,6 +8964,7 @@ mod audio_import_tests {
             track,
             track_name: "Audio".to_owned(),
             start_tick: Tick::ZERO,
+            target: None,
             input: core::AudioInputSource::Loopback,
             device: None,
             offset_ms: 0,
@@ -8597,6 +8987,155 @@ mod audio_import_tests {
         assert!(!app.audio_resume.playing, "失败后也不能留下续播意图");
         assert!(app.audio_recording.is_none());
         assert_eq!(app.audio_resume.position, app.project().loop_bounds().0);
+    }
+
+    #[test]
+    fn empty_audio_region_can_be_filled_and_undone_as_one_recording() {
+        let dir = std::env::temp_dir().join(format!("motiflow-empty-punch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::for_test(egui::Context::default());
+        app.project_path = Some(dir.join("song.motiflow"));
+        app.add_audio_track();
+        let index = app.project().tracks.len() - 1;
+        assert!(app.add_empty_clip(index, Tick(100)));
+        let track = &app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].start, Tick::ZERO);
+        assert!(track.clips[0].audio.as_ref().unwrap().is_empty());
+        let at = ClipRef {
+            track: track.id,
+            clip: track.clips[0].id,
+        };
+        let clip_start = track.clips[0].start;
+        let clip_end = track.clips[0].end();
+        app.project().validate().unwrap();
+        assert!(app.save_project_to(&dir.join("song.motiflow")));
+        let loaded = crate::storage::load(&dir.join("song.motiflow")).unwrap();
+        loaded.validate().unwrap();
+        assert!(
+            loaded.tracks[index].clips[0]
+                .audio
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(loaded.tracks[index].clips[0].length, Tick(3840));
+        let expected_frames = ((app.project().tempo.tick_to_sec(clip_end)
+            - app.project().tempo.tick_to_sec(clip_start))
+            * 48_000.0)
+            .ceil() as usize;
+        let prefix_frames =
+            (app.project().tempo.tick_to_sec(Tick(1920)) * 48_000.0).round() as usize;
+
+        begin_fake_audio_recording(
+            &mut app,
+            Some(at),
+            Tick(1920),
+            vec![0.5; 480],
+            48_000,
+            dir.join("audio/fill.wav"),
+        );
+        app.stop_audio_recording();
+
+        let track = &app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1, "补录必须更新原片段，不能再叠一块");
+        assert_eq!(track.clips[0].id, at.clip);
+        let audio = track.clips[0].audio.as_ref().unwrap();
+        assert!(!audio.is_empty());
+        assert_eq!(audio.frames, expected_frames as u64);
+        let decoded = motiflow_audio::wav::read(&dir.join(&audio.path)).unwrap();
+        assert_eq!(decoded.samples[0], 0.0);
+        assert!((decoded.samples[prefix_frames] - 0.5).abs() < 1e-5);
+        assert!((decoded.samples[prefix_frames + 479] - 0.5).abs() < 1e-5);
+        assert_eq!(decoded.samples[prefix_frames + 480], 0.0);
+        assert_eq!(decoded.samples[expected_frames - 1], 0.0);
+
+        app.undo();
+        assert!(
+            app.project().tracks[index].clips[0]
+                .audio
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        app.redo();
+        assert_eq!(app.project().tracks[index].clips[0].id, at.clip);
+        assert!(
+            !app.project().tracks[index].clips[0]
+                .audio
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn punch_in_replaces_only_the_recorded_range_and_keeps_the_old_wav() {
+        let dir =
+            std::env::temp_dir().join(format!("motiflow-existing-punch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.wav");
+        let old_samples: Vec<f32> = (0..96_000).flat_map(|_| [0.1, -0.1]).collect();
+        motiflow_audio::capture::write_pcm24(&source, &old_samples, 2, 48_000).unwrap();
+
+        let mut app = App::for_test(egui::Context::default());
+        app.project_path = Some(dir.join("song.motiflow"));
+        app.add_audio_track();
+        let index = app.project().tracks.len() - 1;
+        assert!(app.import_audio_file(&source));
+        let track = &app.project().tracks[index];
+        let at = ClipRef {
+            track: track.id,
+            clip: track.clips[0].id,
+        };
+        let old_path = track.clips[0].audio.as_ref().unwrap().path.clone();
+        let old_absolute = dir.join(&old_path);
+        let prefix_frames =
+            (app.project().tempo.tick_to_sec(Tick(1920)) * 48_000.0).round() as usize;
+
+        begin_fake_audio_recording(
+            &mut app,
+            Some(at),
+            Tick(1920),
+            vec![-0.5; 480],
+            48_000,
+            dir.join("audio/punch.wav"),
+        );
+        app.stop_audio_recording();
+
+        let track = &app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].id, at.clip);
+        let audio = track.clips[0].audio.as_ref().unwrap();
+        assert_ne!(audio.path, old_path, "补录不能覆盖原 WAV");
+        assert_eq!(audio.channels, 2);
+        assert!(old_absolute.is_file());
+        let decoded = motiflow_audio::wav::read(&dir.join(&audio.path)).unwrap();
+        assert_eq!(decoded.frames(), 96_000);
+        assert!((decoded.samples[0] - 0.1).abs() < 1e-5);
+        assert!((decoded.samples[1] + 0.1).abs() < 1e-5);
+        let punch_sample = prefix_frames * 2;
+        for sample in &decoded.samples[punch_sample..punch_sample + 960] {
+            assert!((*sample + 0.5).abs() < 1e-5);
+        }
+        assert!((decoded.samples[punch_sample + 960] - 0.1).abs() < 1e-5);
+        assert!((decoded.samples[punch_sample + 961] + 0.1).abs() < 1e-5);
+        let unchanged = motiflow_audio::wav::read(&old_absolute).unwrap();
+        assert!((unchanged.samples[punch_sample] - 0.1).abs() < 1e-5);
+
+        app.undo();
+        assert_eq!(
+            app.project().tracks[index].clips[0]
+                .audio
+                .as_ref()
+                .unwrap()
+                .path,
+            old_path
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

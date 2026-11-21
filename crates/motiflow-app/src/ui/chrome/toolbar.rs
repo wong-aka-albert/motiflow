@@ -179,6 +179,26 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     );
     x += 11.0;
 
+    // 添加片段是编辑工具，和吸附/网格同组；不能混进前面的走带控制。
+    if btn(
+        ui,
+        &mut x,
+        "add_clip",
+        Icon::Plus,
+        app.clip_insert_mode,
+        TEXT_DIM,
+    )
+    .on_hover_text("添加片段：在 MIDI 或音频轨空白处单击创建；Esc 或再点此按钮退出")
+    .clicked()
+    {
+        app.clip_insert_mode = !app.clip_insert_mode;
+        app.status_hint = if app.clip_insert_mode {
+            "添加片段：在 MIDI 或音频轨空白处单击创建 · Esc 退出".to_owned()
+        } else {
+            "已退出添加片段模式".to_owned()
+        };
+        ui.ctx().request_repaint();
+    }
     let magnet = btn(
         ui,
         &mut x,

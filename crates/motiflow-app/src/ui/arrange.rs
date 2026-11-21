@@ -251,12 +251,36 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     // 轨道空白处：单击定位；Shift+拖动 = 框选片段（和卷帘同一套手势）。
     // 平移两个方向都归中键。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
+    // 和 Ardour 的 MouseDraw 一样，把创建放在独立模式里：主键按下就直接创建，
+    // 不与定位、框选、双击或右键共享手势，也不需要等松开再猜点击次数。
+    if app.clip_insert_mode
+        && let Some(pos) = hover_pos.filter(|pos| lane_hit.contains(*pos))
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        if ui.input(|i| i.pointer.primary_pressed()) && !ui.ctx().any_popup_open() {
+            let target = empty_clip_lane_point(
+                app,
+                pos,
+                track_top - app.scroll_y,
+                lane_left,
+                bar,
+                bars as f32,
+            );
+            if let Some((track_id, at)) = target
+                && let Some(index) = app.project().track_index(track_id)
+            {
+                app.add_empty_clip(index, at);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     let lane_resp = ui.interact(
         lane_hit,
         ui.scope_id().with("arrange_lane"),
         Sense::click_and_drag(),
     );
-    if lane_resp.drag_started_by(egui::PointerButton::Primary)
+    if !app.clip_insert_mode
+        && lane_resp.drag_started_by(egui::PointerButton::Primary)
         && ui.input(|i| i.modifiers.shift)
         && let Some(pos) = lane_resp.interact_pointer_pos()
     {
@@ -298,7 +322,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         app.clip_marquee = Some((start, pos));
         finish_marquee = true;
     }
-    if lane_resp.clicked()
+    if !app.clip_insert_mode
+        && lane_resp.clicked()
         && let Some(pointer) = lane_resp.interact_pointer_pos()
     {
         let seek = ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, bars as f32);
@@ -1539,7 +1564,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     format!("已选中 {count} 个片段 · Delete 删除，Shift+拖空白框选")
                 } else if clip.audio.is_some() {
                     format!(
-                        "选中音频片段：{} · 拖两端裁剪，Ctrl+E 拆分，Delete 删除",
+                        "选中音频片段：{} · 播放头置于片段内按 R 补录，拖两端裁剪，Ctrl+E 拆分",
                         clip.name
                     )
                 } else {
@@ -4270,6 +4295,42 @@ fn row_at(pointer_y: f32, track_origin: f32, heights: &[f32]) -> Option<usize> {
     Some(heights.len() - 1)
 }
 
+/// 时间线点击落在哪条实际轨道行；不像拖放那样把界外位置夹到最后一行。
+fn lane_track_index(app: &App, pointer_y: f32, track_origin: f32) -> Option<usize> {
+    let heights: Vec<f32> = app
+        .project()
+        .tracks
+        .iter()
+        .map(|track| TRACK_H + automation::track_extra_h(app, track.id))
+        .collect();
+    let index = row_at(pointer_y, track_origin, &heights)?;
+    let top = track_origin + heights[..index].iter().sum::<f32>();
+    (pointer_y >= top && pointer_y < top + heights[index]).then_some(index)
+}
+
+/// 任意轨道空白点的稳定轨道 ID 与原始时间位置。已有片段不是创建目标。
+fn empty_clip_lane_point(
+    app: &App,
+    pos: egui::Pos2,
+    track_origin: f32,
+    lane_left: f32,
+    bar: f32,
+    bars: f32,
+) -> Option<(core::TrackId, Tick)> {
+    let track = app
+        .project()
+        .tracks
+        .get(lane_track_index(app, pos.y, track_origin)?)?;
+    let at = data::bars_to_ticks(
+        app.project(),
+        ((pos.x - lane_left + app.scroll_x) / bar.max(1.0)).clamp(0.0, bars),
+    );
+    track
+        .clip_overlapping(at, at + Tick(1), None)
+        .is_none()
+        .then_some((track.id, at))
+}
+
 /// 指针纵坐标落在哪条轨上。
 ///
 /// 返回的是 **`TrackId`**：行号只在当帧有效，拖动期间删轨/重排都能让它指错人。
@@ -4321,7 +4382,7 @@ fn paint_audio_waveform(
     color: Color32,
     waveform_zoom: f32,
 ) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || audio.is_empty() {
         return;
     }
     let center = rect.center().y;
@@ -4430,66 +4491,74 @@ fn apply_clip_drag(
     // 音频的左右裁剪改的是源文件帧，不是 tick 长度；长度只是帧数在时间轴上的投影。
     let mut audio = audio;
     if let Some(patch) = &mut audio {
-        let rate = f64::from(patch.sample_rate.max(1));
-        let file_frames = if patch.file_frames == 0 {
-            patch.source_frame.saturating_add(patch.frames)
+        if patch.is_empty() {
+            // 空白区域没有源帧，左右把手直接改时间线长度。
+            let half = Tick(length.0 / 2);
+            patch.fade_in = patch.fade_in.clamp(Tick::ZERO, half);
+            patch.fade_out = patch.fade_out.clamp(Tick::ZERO, half);
         } else {
-            patch.file_frames
-        };
-        match drag.mode {
-            super::NoteDragMode::Move => {}
-            super::NoteDragMode::ResizeStart => {
-                // 右沿钉住，左沿往左拉 = 从源文件更早的位置开始。
-                let delta_sec =
-                    project.tempo.tick_to_sec(start) - project.tempo.tick_to_sec(drag.start_tick);
-                let delta_frames = (delta_sec * rate).round() as i64;
-                let source = patch.source_frame as i64 + delta_frames;
-                let frames = patch.frames as i64 - delta_frames;
-                if source < 0 || frames < 1 || frames > file_frames as i64 {
-                    return DragOutcome::Blocked;
+            let rate = f64::from(patch.sample_rate.max(1));
+            let file_frames = if patch.file_frames == 0 {
+                patch.source_frame.saturating_add(patch.frames)
+            } else {
+                patch.file_frames
+            };
+            match drag.mode {
+                super::NoteDragMode::Move => {}
+                super::NoteDragMode::ResizeStart => {
+                    // 右沿钉住，左沿往左拉 = 从源文件更早的位置开始。
+                    let delta_sec = project.tempo.tick_to_sec(start)
+                        - project.tempo.tick_to_sec(drag.start_tick);
+                    let delta_frames = (delta_sec * rate).round() as i64;
+                    let source = patch.source_frame as i64 + delta_frames;
+                    let frames = patch.frames as i64 - delta_frames;
+                    if source < 0 || frames < 1 || frames > file_frames as i64 {
+                        return DragOutcome::Blocked;
+                    }
+                    patch.source_frame = source as u64;
+                    patch.frames = frames as u64;
                 }
-                patch.source_frame = source as u64;
-                patch.frames = frames as u64;
+                super::NoteDragMode::ResizeEnd => {
+                    let end = start + length;
+                    let wanted = ((project.tempo.tick_to_sec(end)
+                        - project.tempo.tick_to_sec(start))
+                        * rate)
+                        .round() as i64;
+                    let max_frames = (file_frames.saturating_sub(patch.source_frame)) as i64;
+                    if wanted < 1 || max_frames < 1 {
+                        return DragOutcome::Blocked;
+                    }
+                    let frames = wanted.min(max_frames);
+                    if frames != wanted {
+                        // 源文件到头了：右沿停在源文件末尾，长度按实际帧数回算。
+                        let end_tick = project
+                            .tempo
+                            .sec_to_tick_f(project.tempo.tick_to_sec(start) + frames as f64 / rate);
+                        let end_tick = Tick(end_tick.round() as i64);
+                        length = (end_tick - start).max(Tick(1));
+                        rebase = true;
+                    }
+                    patch.frames = frames as u64;
+                }
             }
-            super::NoteDragMode::ResizeEnd => {
-                let end = start + length;
-                let wanted = ((project.tempo.tick_to_sec(end) - project.tempo.tick_to_sec(start))
-                    * rate)
-                    .round() as i64;
-                let max_frames = (file_frames.saturating_sub(patch.source_frame)) as i64;
-                if wanted < 1 || max_frames < 1 {
-                    return DragOutcome::Blocked;
-                }
-                let frames = wanted.min(max_frames);
-                if frames != wanted {
-                    // 源文件到头了：右沿停在源文件末尾，长度按实际帧数回算。
-                    let end_tick = project
-                        .tempo
-                        .sec_to_tick_f(project.tempo.tick_to_sec(start) + frames as f64 / rate);
-                    let end_tick = Tick(end_tick.round() as i64);
-                    length = (end_tick - start).max(Tick(1));
-                    rebase = true;
-                }
-                patch.frames = frames as u64;
+            if patch.source_frame.saturating_add(patch.frames) > file_frames {
+                return DragOutcome::Blocked;
             }
+            // 片段在时间轴上占的长度永远由「帧数 ÷ 采样率」换算回来：
+            // 跨到另一个速度段后，同样一段采样占的 tick 会变，视觉长度必须跟着变。
+            let end_tick = project
+                .tempo
+                .sec_to_tick_f(project.tempo.tick_to_sec(start) + patch.frames as f64 / rate);
+            let actual = (Tick(end_tick.round() as i64) - start).max(Tick(1));
+            if actual != length {
+                length = actual;
+                rebase = true;
+            }
+            // 缩短片段后，原淡入淡出不能超过新长度的一半，否则存盘再读会被校验拒绝。
+            let half = Tick(length.0 / 2);
+            patch.fade_in = patch.fade_in.clamp(Tick::ZERO, half);
+            patch.fade_out = patch.fade_out.clamp(Tick::ZERO, half);
         }
-        if patch.source_frame.saturating_add(patch.frames) > file_frames {
-            return DragOutcome::Blocked;
-        }
-        // 片段在时间轴上占的长度永远由「帧数 ÷ 采样率」换算回来：
-        // 跨到另一个速度段后，同样一段采样占的 tick 会变，视觉长度必须跟着变。
-        let end_tick = project
-            .tempo
-            .sec_to_tick_f(project.tempo.tick_to_sec(start) + patch.frames as f64 / rate);
-        let actual = (Tick(end_tick.round() as i64) - start).max(Tick(1));
-        if actual != length {
-            length = actual;
-            rebase = true;
-        }
-        // 缩短片段后，原淡入淡出不能超过新长度的一半，否则存盘再读会被校验拒绝。
-        let half = Tick(length.0 / 2);
-        patch.fade_in = patch.fade_in.clamp(Tick::ZERO, half);
-        patch.fade_out = patch.fade_out.clamp(Tick::ZERO, half);
     }
     let end = start + length;
     // 同轨禁止重叠：**挡住**而不是挤开邻居（P2 的出口方案 A）。
@@ -5918,6 +5987,45 @@ mod tests {
         assert!(scale_dim(a_minor, 8), "G# 不在 A 小调里");
         assert!(!scale_dim(None, 1), "没设置调性就什么都不压");
     }
+    #[test]
+    fn empty_audio_region_resizes_on_the_timeline_without_a_source_file() {
+        let mut project =
+            core::Project::new(120.0, motiflow_core::time::TimeSignature::new(4, 4), 4);
+        project
+            .tracks
+            .push(core::Track::new_audio(core::TrackId(1), "Audio"));
+        edit::clips::add_clip(
+            &mut project,
+            core::TrackId(1),
+            core::Clip::new_audio(
+                core::ClipId(10),
+                "empty",
+                Tick::ZERO,
+                Tick(3840),
+                core::AudioClip::empty(),
+            ),
+        )
+        .unwrap();
+
+        let outcome = apply_clip_drag(
+            &mut project,
+            &clip_drag(
+                core::ClipId(10),
+                super::super::NoteDragMode::ResizeEnd,
+                0,
+                3840,
+            ),
+            Tick(1920),
+            core::TrackId(1),
+            Tick(GRID),
+        );
+
+        assert!(matches!(outcome, DragOutcome::Applied { .. }));
+        let clip = project.tracks[0].clips.first().unwrap();
+        assert_eq!(clip.length, Tick(5760));
+        assert!(clip.audio.as_ref().unwrap().is_empty());
+    }
+
     #[test]
     fn audio_trim_clamps_to_file_and_moves_the_source_window() {
         let mut project =

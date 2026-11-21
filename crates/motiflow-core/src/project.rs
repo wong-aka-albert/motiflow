@@ -115,6 +115,26 @@ pub struct AudioClip {
 }
 
 impl AudioClip {
+    /// 手动在时间线上建立的空白音频区域。它还没有源文件，长度由 `Clip.length` 决定；
+    /// 第一次补录后才获得真实采样与采样率。
+    pub fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+            source_frame: 0,
+            frames: 0,
+            file_frames: 0,
+            sample_rate: 0,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames == 0 && self.path.as_os_str().is_empty()
+    }
+
     pub fn duration_sec(&self) -> f64 {
         if self.sample_rate == 0 {
             0.0
@@ -541,31 +561,45 @@ impl Project {
                                 clip.name
                             ));
                         }
-                        if audio.path.as_os_str().is_empty() {
-                            return Err(format!("音频片段「{}」的文件路径为空", clip.name));
-                        }
-                        if audio.frames == 0 {
-                            return Err(format!("音频片段「{}」的帧数为 0", clip.name));
-                        }
-                        let file_frames = if audio.file_frames == 0 {
-                            audio.source_frame.saturating_add(audio.frames)
+                        if audio.is_empty() {
+                            // 空白区域没有文件域；只检查它没有被伪装成半个无效文件引用。
+                            if audio.source_frame != 0
+                                || audio.file_frames != 0
+                                || audio.sample_rate != 0
+                                || audio.channels != 1
+                            {
+                                return Err(format!(
+                                    "空白音频片段「{}」含有无效的源文件参数",
+                                    clip.name
+                                ));
+                            }
                         } else {
-                            audio.file_frames
-                        };
-                        if audio.end_frame().is_none_or(|end| end > file_frames) {
-                            return Err(format!(
-                                "音频片段「{}」的源范围超出文件总帧数（{}）",
-                                clip.name, file_frames
-                            ));
-                        }
-                        if audio.sample_rate == 0 {
-                            return Err(format!("音频片段「{}」的采样率为 0", clip.name));
-                        }
-                        if !(1..=2).contains(&audio.channels) {
-                            return Err(format!(
-                                "音频片段「{}」声道数必须是 1 或 2（当前 {}）",
-                                clip.name, audio.channels
-                            ));
+                            if audio.path.as_os_str().is_empty() {
+                                return Err(format!("音频片段「{}」的文件路径为空", clip.name));
+                            }
+                            if audio.frames == 0 {
+                                return Err(format!("音频片段「{}」的帧数为 0", clip.name));
+                            }
+                            let file_frames = if audio.file_frames == 0 {
+                                audio.source_frame.saturating_add(audio.frames)
+                            } else {
+                                audio.file_frames
+                            };
+                            if audio.end_frame().is_none_or(|end| end > file_frames) {
+                                return Err(format!(
+                                    "音频片段「{}」的源范围超出文件总帧数（{}）",
+                                    clip.name, file_frames
+                                ));
+                            }
+                            if audio.sample_rate == 0 {
+                                return Err(format!("音频片段「{}」的采样率为 0", clip.name));
+                            }
+                            if !(1..=2).contains(&audio.channels) {
+                                return Err(format!(
+                                    "音频片段「{}」声道数必须是 1 或 2（当前 {}）",
+                                    clip.name, audio.channels
+                                ));
+                            }
                         }
                         if !audio.gain_db.is_finite() {
                             return Err(format!("音频片段「{}」的增益不是有限数", clip.name));
@@ -681,6 +715,13 @@ impl Project {
                 let Some(audio) = &mut clip.audio else {
                     continue;
                 };
+                if audio.is_empty() {
+                    // 空白区域的长度是用户画的时间线范围，不是 0 秒采样。
+                    let half = Tick(clip.length.0 / 2);
+                    audio.fade_in = audio.fade_in.clamp(Tick::ZERO, half);
+                    audio.fade_out = audio.fade_out.clamp(Tick::ZERO, half);
+                    continue;
+                }
                 let start_sec = tempo.tick_to_sec(clip.start);
                 let end_sec = start_sec + audio.duration_sec();
                 let length = (tempo.sec_to_tick(end_sec) - clip.start).max(Tick(1));
@@ -1595,6 +1636,28 @@ mod tests {
             project.tracks[0].clips[0].audio.as_ref().unwrap().frames,
             48_000
         );
+    }
+
+    #[test]
+    fn empty_audio_region_keeps_its_timeline_length() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 2);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        track.clips.push(Clip::new_audio(
+            ClipId(1),
+            "空白",
+            Tick(3840),
+            Tick(3840),
+            AudioClip::empty(),
+        ));
+        project.tracks.push(track);
+        project.validate().unwrap();
+
+        project.tempo.insert(Tick::ZERO, 60.0);
+        project.refresh_audio_lengths();
+
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.length, Tick(3840), "没有采样也不能缩成 1 tick");
+        assert!(clip.audio.as_ref().unwrap().is_empty());
     }
 
     #[test]
