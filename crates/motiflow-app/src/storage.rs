@@ -534,6 +534,12 @@ pub struct Settings {
     pub count_in_bars: u32,
     /// 录音延迟补偿，毫秒。正数表示把录音整体**提前**（丢掉开头）。
     pub record_offset_ms: i32,
+    /// 上次导出用的采样率 / 位深 / 格式 / 收尾余量 / 分轨开关。
+    pub export_sample_rate: u32,
+    pub export_bits: u16,
+    pub export_format: String,
+    pub export_tail: f32,
+    pub export_stems: bool,
 }
 
 /// 预备拍可选的小节数。
@@ -558,6 +564,11 @@ impl Default for Settings {
             input_device: None,
             count_in_bars: 0,
             record_offset_ms: 0,
+            export_sample_rate: 48_000,
+            export_bits: 24,
+            export_format: "wav".to_owned(),
+            export_tail: 2.0,
+            export_stems: false,
         }
     }
 }
@@ -632,6 +643,34 @@ impl Settings {
             .map(|bars| bars as u32)
             .filter(|bars| COUNT_IN_CHOICES.contains(bars))
             .unwrap_or(defaults.count_in_bars);
+        let export_sample_rate = fields
+            .get("export_sample_rate")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as u32)
+            .filter(|rate| [44_100, 48_000, 96_000].contains(rate))
+            .unwrap_or(defaults.export_sample_rate);
+        let export_bits = fields
+            .get("export_bits")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as u16)
+            .filter(|bits| [16, 24, 32].contains(bits))
+            .unwrap_or(defaults.export_bits);
+        let export_format = fields
+            .get("export_format")
+            .and_then(|value| value.as_str())
+            .filter(|value| ["wav", "flac", "mp3"].contains(value))
+            .map(str::to_owned)
+            .unwrap_or_else(|| defaults.export_format.clone());
+        let export_tail = fields
+            .get("export_tail")
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite())
+            .map(|value| (value as f32).clamp(0.0, 30.0))
+            .unwrap_or(defaults.export_tail);
+        let export_stems = fields
+            .get("export_stems")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(defaults.export_stems);
         let record_offset_ms = fields
             .get("record_offset_ms")
             .and_then(|ms| ms.as_i64())
@@ -669,6 +708,11 @@ impl Settings {
             input_device,
             count_in_bars,
             record_offset_ms,
+            export_sample_rate,
+            export_bits,
+            export_format,
+            export_tail,
+            export_stems,
         }
     }
 
@@ -690,6 +734,11 @@ impl Settings {
             "instrument_dir": self.instrument_dir.as_ref().map(|dir| dir.display().to_string()),
             "input_device": self.input_device,
             "count_in_bars": self.count_in_bars,
+            "export_sample_rate": self.export_sample_rate,
+            "export_bits": self.export_bits,
+            "export_format": self.export_format,
+            "export_tail": self.export_tail,
+            "export_stems": self.export_stems,
             "record_offset_ms": self.record_offset_ms,
             "recent_instruments": self
                 .recent_instruments
@@ -1206,6 +1255,11 @@ mod tests {
             input_device: Some("Microphone (USB)".to_owned()),
             count_in_bars: 1,
             record_offset_ms: -40,
+            export_sample_rate: 96_000,
+            export_bits: 16,
+            export_format: "flac".to_owned(),
+            export_tail: 0.5,
+            export_stems: true,
         };
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file), settings);

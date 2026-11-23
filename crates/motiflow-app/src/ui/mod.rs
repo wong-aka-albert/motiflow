@@ -665,6 +665,8 @@ pub struct App {
     pub allow_close: bool,
     /// 「导出音频…」弹窗里的选项；`None` = 关着。只存 UI，不写工程、不占撤销。
     pub export_dialog: Option<ExportDialog>,
+    /// 最近一次成功导出的文件（文件菜单里「打开导出文件夹」用）。
+    pub last_export_path: Option<PathBuf>,
     /// 正在跑的导出任务。同一时间最多一个。
     pub export_job: Option<ExportJob>,
     /// 确认后要主动发 `ViewportCommand::Close`（`perform_action` 里没有 ctx）。
@@ -928,6 +930,10 @@ pub struct ExportDialog {
     pub range: ExportRange,
     pub sample_rate: u32,
     pub encoding: WavEncoding,
+    /// 输出格式：WAV 直接写；FLAC/MP3 走 ffmpeg。
+    pub format: crate::export_job::AudioFormat,
+    /// 分轨导出：混音 + 每轨一个文件（只支持 WAV）。
+    pub stems: bool,
     /// 收尾余量（秒）：给最后一段音符的释放尾巴留时间。
     pub tail_seconds: f32,
 }
@@ -943,8 +949,28 @@ impl ExportDialog {
             range: ExportRange::Project,
             sample_rate,
             encoding: WavEncoding::Pcm24,
+            format: crate::export_job::AudioFormat::Wav,
+            stems: false,
             tail_seconds: 2.0,
         }
+    }
+
+    /// 用上次导出的设置开头；采样率跟当前引擎走。
+    fn from_prefs(engine_rate: u32, bits: u16, format: &str, stems: bool, tail: f32) -> Self {
+        let mut dialog = Self::new(engine_rate);
+        dialog.encoding = match bits {
+            16 => WavEncoding::Pcm16,
+            32 => WavEncoding::Float32,
+            _ => WavEncoding::Pcm24,
+        };
+        dialog.format = match format {
+            "flac" => crate::export_job::AudioFormat::Flac,
+            "mp3" => crate::export_job::AudioFormat::Mp3,
+            _ => crate::export_job::AudioFormat::Wav,
+        };
+        dialog.stems = stems;
+        dialog.tail_seconds = tail;
+        dialog
     }
 }
 
@@ -1266,6 +1292,7 @@ impl App {
             save_then: None,
             allow_close: false,
             export_dialog: None,
+            last_export_path: None,
             export_job: None,
             close_now: false,
             inline_edit: None,
@@ -4446,7 +4473,13 @@ impl App {
             return;
         }
         let sample_rate = self.default_export_sample_rate();
-        self.export_dialog = Some(ExportDialog::new(sample_rate));
+        self.export_dialog = Some(ExportDialog::from_prefs(
+            sample_rate,
+            self.settings.export_bits(),
+            self.settings.export_format(),
+            self.settings.export_stems(),
+            self.settings.export_tail(),
+        ));
         self.menu_open = None;
         trace::trace("export: 打开导出弹窗");
     }
@@ -4462,6 +4495,52 @@ impl App {
             .unwrap_or(48_000)
     }
 
+    /// 文件 →「打开导出文件夹」：打开最近一次导出所在目录。
+    pub fn reveal_last_export(&mut self) {
+        let Some(path) = self.last_export_path.clone() else {
+            self.status_hint = "还没有导出过文件".to_owned();
+            return;
+        };
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        };
+        if !crate::dialogs::reveal_in_file_manager(&dir) {
+            self.status_hint = format!("打不开文件管理器：{}", dir.display());
+        }
+    }
+
+    /// 文件 →「导出 MIDI…」：直接写 type 1 的 .mid（速度/拍号/段落/和弦标记都在里面）。
+    pub fn export_midi(&mut self) {
+        if self.file_action_blocked() {
+            return;
+        }
+        let dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        let Some(path) = crate::dialogs::pick_midi_path(&self.project_name(), dir.as_deref())
+        else {
+            self.status_hint = "已取消导出 MIDI".to_owned();
+            return;
+        };
+        let bytes = motiflow_core::midi::smf_bytes(self.project());
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => {
+                self.status_hint = format!(
+                    "已导出 MIDI：{}（{} 条轨 / {:.1} KB）",
+                    path.display(),
+                    self.project().tracks.len(),
+                    bytes.len() as f64 / 1024.0
+                );
+                trace::trace("export: MIDI 完成");
+            }
+            Err(err) => self.refuse(format!("写 MIDI 失败：{}（{err}）", path.display())),
+        }
+    }
+
     /// 弹窗里点「选择位置并导出…」：系统另存为对话框（UI 线程阻塞执行）。
     pub fn choose_export_path(&mut self) {
         let Some(dialog) = self.export_dialog else {
@@ -4473,8 +4552,15 @@ impl App {
             .as_ref()
             .and_then(|path| path.parent())
             .map(Path::to_path_buf);
+        if dialog.stems {
+            self.export_with_picker(dialog, || {
+                crate::dialogs::pick_stems_dir(&name, project_dir.as_deref())
+            });
+            return;
+        }
+        let extension = dialog.format.extension();
         self.export_with_picker(dialog, || {
-            crate::dialogs::pick_export_path(&name, project_dir.as_deref())
+            crate::dialogs::pick_export_path(&name, extension, project_dir.as_deref())
         });
     }
 
@@ -4496,6 +4582,14 @@ impl App {
     }
 
     fn start_export(&mut self, dialog: ExportDialog, path: PathBuf) {
+        self.settings.set_export_prefs(
+            dialog.sample_rate,
+            dialog.encoding.bits(),
+            dialog.format.extension(),
+            dialog.tail_seconds,
+            dialog.stems,
+        );
+        self.save_settings();
         let project = self.project().clone();
         let project_dir = self
             .project_path
@@ -4505,7 +4599,12 @@ impl App {
         let gains = self.instruments.engine_gains();
         let options = ExportOptions {
             sample_rate: dialog.sample_rate,
-            encoding: dialog.encoding,
+            // 压缩格式统一渲染 24 位 WAV 再编码；
+            encoding: if dialog.format == crate::export_job::AudioFormat::Wav {
+                dialog.encoding
+            } else {
+                WavEncoding::Pcm24
+            },
             range: dialog.range,
             tail_seconds: dialog.tail_seconds,
             // 和播放一致：主推子 + 限幅开关都取当前设置。
@@ -4513,12 +4612,17 @@ impl App {
             limiter: self.settings.limiter(),
         };
         let repaint = Arc::clone(&self.repaint);
+        if dialog.stems {
+            self.start_export_stems(path, options);
+            return;
+        }
         match ExportJob::start(
             project,
             project_dir,
             gains,
             path.clone(),
             options,
+            dialog.format,
             move || repaint(),
         ) {
             Ok(job) => {
@@ -4526,6 +4630,36 @@ impl App {
                 self.export_job = Some(job);
                 self.export_dialog = None;
                 trace::trace("export: 开始");
+            }
+            Err(err) => {
+                self.refuse(format!("导不出来：{err}"));
+            }
+        }
+    }
+
+    /// 分轨导出：和混音导出同一套进度/取消，只是 worker 换成分轨。
+    fn start_export_stems(&mut self, dir: PathBuf, options: ExportOptions) {
+        let project = self.project().clone();
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        let gains = self.instruments.engine_gains();
+        let repaint = Arc::clone(&self.repaint);
+        match ExportJob::start_stems(
+            project,
+            project_dir,
+            gains,
+            dir.clone(),
+            options,
+            move || repaint(),
+        ) {
+            Ok(job) => {
+                self.status_hint = format!("正在导出分轨：{}", dir.display());
+                self.export_job = Some(job);
+                self.export_dialog = None;
+                trace::trace("export: 分轨开始");
             }
             Err(err) => {
                 self.refuse(format!("导不出来：{err}"));
@@ -4546,7 +4680,9 @@ impl App {
             return;
         };
         match outcome {
-            ExportOutcome::Done(summary) => {
+            ExportOutcome::Done(done) => {
+                let summary = done.summary;
+                let format = done.format.label();
                 let offline = summary
                     .statuses
                     .iter()
@@ -4558,10 +4694,9 @@ impl App {
                     data::db_text(summary.peak)
                 };
                 self.status_hint = format!(
-                    "导出完成：{}（{:.1}s / {} / {} Hz / 峰值 {peak}）{}",
+                    "导出完成：{}（{:.1}s / {format} / {} Hz / 峰值 {peak}）{}",
                     summary.path.display(),
                     summary.duration_sec,
-                    summary.encoding.label(),
                     summary.sample_rate,
                     if offline > 0 {
                         format!("，{offline} 轨离线未进文件")
@@ -4569,7 +4704,22 @@ impl App {
                         String::new()
                     }
                 );
+                self.last_export_path = Some(summary.path.clone());
                 trace::trace("export: 完成");
+            }
+            ExportOutcome::DoneStems(stems) => {
+                self.status_hint = format!(
+                    "分轨导出完成：{} 个文件 → {}（峰值 {}）",
+                    stems.stems.len() + 1,
+                    stems.mix.path.parent().unwrap_or(&stems.mix.path).display(),
+                    if stems.mix.peak <= 1e-6 {
+                        "静音".to_owned()
+                    } else {
+                        data::db_text(stems.mix.peak)
+                    }
+                );
+                self.last_export_path = Some(stems.mix.path.clone());
+                trace::trace("export: 分轨完成");
             }
             ExportOutcome::Cancelled => {
                 self.status_hint = "已取消导出（没有写文件）".to_owned();
@@ -8237,6 +8387,17 @@ impl App {
 mod tests {
     use super::*;
     use motiflow_core::time::PPQ;
+
+    /// 导出对话框用上次的设置开头：位深/格式/分轨/余量都要还原。
+    #[test]
+    fn export_dialog_restores_last_prefs() {
+        let dialog = ExportDialog::from_prefs(96_000, 16, "mp3", true, 0.5);
+        assert_eq!(dialog.sample_rate, 96_000);
+        assert_eq!(dialog.encoding, WavEncoding::Pcm16);
+        assert_eq!(dialog.format, crate::export_job::AudioFormat::Mp3);
+        assert!(dialog.stems);
+        assert!((dialog.tail_seconds - 0.5).abs() < 1e-6);
+    }
 
     /// 松手时该挪到哪一行：前提变了就放弃（review 2.3 的兜底那一层）。
     #[test]

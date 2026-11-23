@@ -48,7 +48,36 @@ pub fn pick_save_path(name: &str) -> Option<PathBuf> {
 ///
 /// 起始目录优先工程所在目录（导出的文件通常就该和工程放一起），
 /// 没有工程路径时用默认工程目录。
-pub fn pick_export_path(name: &str, project_dir: Option<&Path>) -> Option<PathBuf> {
+pub fn pick_export_path(
+    name: &str,
+    extension: &str,
+    project_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = project_dir
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(storage::default_dir);
+    let name = if name.trim().is_empty() {
+        "未命名工程"
+    } else {
+        name.trim()
+    };
+    let extension = extension.trim_start_matches('.');
+    let (title, filter) = match extension {
+        "flac" => ("导出 FLAC", "FLAC 无损音频"),
+        "mp3" => ("导出 MP3", "MP3 音频"),
+        _ => ("导出音频", "WAV 音频"),
+    };
+    rfd::FileDialog::new()
+        .set_title(title)
+        .set_directory(&dir)
+        .set_file_name(format!("{name}.{extension}"))
+        .add_filter(filter, &[extension])
+        .save_file()
+}
+
+/// 选导出 MIDI 的保存路径。和音频导出一样，优先落在工程目录。
+pub fn pick_midi_path(name: &str, project_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = project_dir
         .filter(|dir| dir.is_dir())
         .map(Path::to_path_buf)
@@ -59,11 +88,29 @@ pub fn pick_export_path(name: &str, project_dir: Option<&Path>) -> Option<PathBu
         name.trim()
     };
     rfd::FileDialog::new()
-        .set_title("导出音频")
+        .set_title("导出 MIDI")
         .set_directory(&dir)
-        .set_file_name(format!("{name}.wav"))
-        .add_filter("WAV 音频", &["wav"])
+        .set_file_name(format!("{name}.mid"))
+        .add_filter("MIDI 文件", &["mid", "midi"])
         .save_file()
+}
+
+/// 选分轨导出的目录。
+pub fn pick_stems_dir(name: &str, project_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = project_dir
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(storage::default_dir);
+    let name = if name.trim().is_empty() {
+        "未命名工程"
+    } else {
+        name.trim()
+    };
+    rfd::FileDialog::new()
+        .set_title("选择分轨导出目录")
+        .set_directory(&dir)
+        .set_file_name(format!("{name}_stems"))
+        .pick_folder()
 }
 
 /// 选一个音源文件导入：`.sfz` 音色，或 `.vst3` 插件文件。

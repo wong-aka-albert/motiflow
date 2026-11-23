@@ -73,19 +73,20 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
             progress,
             rate,
             job.path().to_path_buf(),
-            job.options().encoding.label(),
+            job.format().label(),
         )
     });
     let mut cancel_export = false;
-    if let Some((progress, rate, path, encoding)) = &export {
-        let label = if progress.rendering {
+    if let Some((progress, rate, path, format)) = &export {
+        let label = if progress.encoding {
+            format!("导出：正在编码 {format}…")
+        } else if progress.rendering {
             format!(
-                "导出 {:>3.0}% · {} / {} · {} Hz {}",
+                "导出 {:>3.0}% · {} / {} · {} Hz {format}",
                 progress.percent() * 100.0,
                 clock_text(progress.duration_done_sec(*rate)),
                 clock_text(progress.duration_total_sec(*rate)),
                 rate,
-                encoding,
             )
         } else {
             "导出：正在加载音源…".to_owned()

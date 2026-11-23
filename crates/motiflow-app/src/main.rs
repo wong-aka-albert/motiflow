@@ -59,7 +59,9 @@ fn main() {
         return;
     }
 
-    if cli.render_stems.is_some() {
+    if cli.export_midi.is_some() {
+        run_export_midi(cli);
+    } else if cli.render_stems.is_some() {
         run_render_stems(cli);
     } else if cli.render.is_some() {
         run_render(cli);
@@ -83,6 +85,7 @@ fn print_usage() {
   motiflow --offline             离线渲染，不开声卡
   motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.motiflow）
   motiflow --render-stems <dir>  分轨导出：00_Mix.wav + 每轨 NN_轨名.wav
+  motiflow --export-midi <out.mid>  导出 MIDI（type 1，含速度/拍号/段落/和弦）
   motiflow --list-devices        列出音频输出设备
   motiflow --list-patches        列出已导入的音源
 
@@ -125,6 +128,8 @@ struct Cli {
     render: Option<PathBuf>,
     /// `--render-stems <dir>`：分轨导出（混音 + 每轨一个文件）。
     render_stems: Option<PathBuf>,
+    /// `--export-midi <path>`：写 type 1 的 .mid。
+    export_midi: Option<PathBuf>,
     /// 导出位深：16 / 24 / 32f。
     render_bits: motiflow_audio::WavEncoding,
     /// 导出范围：整首或循环区。
@@ -192,6 +197,9 @@ impl Cli {
                 "--render-stems" => {
                     cli.render_stems =
                         Some(PathBuf::from(next_value(&mut args, "--render-stems")?));
+                }
+                "--export-midi" => {
+                    cli.export_midi = Some(PathBuf::from(next_value(&mut args, "--export-midi")?));
                 }
                 "--render-bits" => {
                     let value = next_value(&mut args, "--render-bits")?;
@@ -533,6 +541,27 @@ fn run_render_stems(cli: Cli) {
         }
         Err(err) => {
             eprintln!("分轨导出失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `--export-midi <path>`：写 type 1 的 .mid（和 UI 菜单同一条转换）。
+fn run_export_midi(cli: Cli) {
+    let Some(path) = cli.export_midi.clone() else {
+        return;
+    };
+    let (project, _) = cli_project(&cli);
+    let bytes = motiflow_core::midi::smf_bytes(&project);
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => println!(
+            "完成: {} 条轨 / {:.1} KB / {}",
+            project.tracks.len(),
+            bytes.len() as f64 / 1024.0,
+            path.display()
+        ),
+        Err(err) => {
+            eprintln!("写 MIDI 失败: {}（{err}）", path.display());
             std::process::exit(1);
         }
     }

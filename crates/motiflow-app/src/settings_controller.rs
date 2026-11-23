@@ -188,6 +188,31 @@ impl SettingsController {
     /// **应用级设置只在这里列一份。** 早先 `rebuild_engine` 自己手写了
     /// master + limiter 两行，漏了节拍器音量：换音源/改采样率之后节拍器回到 50%。
     /// 新增设置项只要加到这里，就不会再有第二个列表可以漏。
+    pub fn export_bits(&self) -> u16 {
+        self.values.export_bits
+    }
+
+    pub fn export_format(&self) -> &str {
+        &self.values.export_format
+    }
+
+    pub fn export_tail(&self) -> f32 {
+        self.values.export_tail
+    }
+
+    pub fn export_stems(&self) -> bool {
+        self.values.export_stems
+    }
+
+    /// 记下这次导出的选项（下次打开对话框用同一套）。
+    pub fn set_export_prefs(&mut self, rate: u32, bits: u16, format: &str, tail: f32, stems: bool) {
+        self.values.export_sample_rate = rate;
+        self.values.export_bits = bits;
+        self.values.export_format = format.to_owned();
+        self.values.export_tail = tail;
+        self.values.export_stems = stems;
+    }
+
     pub fn apply_to(&self, engine: &impl EngineSettings) {
         engine.set_master_gain(self.values.master_gain);
         engine.set_limiter(self.values.limiter);

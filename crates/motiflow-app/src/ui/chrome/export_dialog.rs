@@ -7,6 +7,7 @@ use crate::ui::theme::*;
 use crate::ui::{App, ExportDialog};
 
 use motiflow_audio::{ExportOptions, ExportRange, WavEncoding};
+use motiflow_core::time::Tick;
 
 /// 导出弹窗。模态：点外面不关闭，Esc 由 `handle_clip_shortcuts` 统一收口。
 pub fn export_audio(app: &mut App, ctx: &egui::Context) {
@@ -15,6 +16,20 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     };
     let project = app.project().clone();
     let loop_available = project.loop_range.is_some_and(|(start, end)| end > start);
+    // 「选中片段」导出：取所有选中片段的首尾，没选就是 None。
+    let selection_range = app.selected_clip_refs().into_iter().fold(
+        None::<(Tick, Tick)>,
+        |range: Option<(Tick, Tick)>, at| {
+            let Some(clip) = project.clip(at) else {
+                return range;
+            };
+            let end = clip.end();
+            Some(match range {
+                None => (clip.start, end),
+                Some((start0, end0)) => (start0.min(clip.start), end0.max(end)),
+            })
+        },
+    );
     let mut next = dialog;
     // 工程里没有循环区时不能停在「循环区」上（换工程/删循环之后会残留）。
     if !loop_available && next.range == ExportRange::Loop {
@@ -22,7 +37,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     }
 
     let screen = ctx.content_rect();
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(420.0, 306.0));
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(430.0, 384.0));
     let mut close = false;
     let mut confirm = false;
 
@@ -64,8 +79,20 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 0.0,
             );
             let note = format!(
-                "{} · 主输出/限幅沿用播放设置 · 立体声 WAV",
-                app.project_name()
+                "{} · 主输出/限幅沿用播放设置 · {}{}",
+                app.project_name(),
+                if next.stems {
+                    "分轨 WAV".to_owned()
+                } else if next.format.needs_ffmpeg() {
+                    format!("{}（ffmpeg 编码）", next.format.label())
+                } else {
+                    "立体声 WAV".to_owned()
+                },
+                if next.stems {
+                    " · 每轨一个文件"
+                } else {
+                    ""
+                }
             );
             text(
                 p,
@@ -80,6 +107,69 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             let label_x = rect.left() + 18.0;
             let chips_x = rect.left() + 96.0;
             let mut y = rect.top() + 66.0;
+
+            // 格式
+            text(
+                p,
+                pos2(label_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                "格式",
+                f(10.5),
+                TEXT_DIM,
+                0.0,
+            );
+            let mut x = chips_x;
+            for format in crate::export_job::AudioFormat::ALL {
+                let chip = Rect::from_min_size(pos2(x, y), Vec2::new(66.0, 26.0));
+                if choice_chip(
+                    ui,
+                    p,
+                    chip,
+                    &format!("export_format_{}", format.extension()),
+                    format.label(),
+                    !next.stems && next.format == format,
+                    !next.stems,
+                ) {
+                    next.format = format;
+                }
+                x += 72.0;
+            }
+            y += 38.0;
+
+            // 分轨：混音 + 每轨一个文件（固定 WAV，避免「分轨再压缩」的歧义）
+            text(
+                p,
+                pos2(label_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                "输出",
+                f(10.5),
+                TEXT_DIM,
+                0.0,
+            );
+            if choice_chip(
+                ui,
+                p,
+                Rect::from_min_size(pos2(chips_x, y), Vec2::new(78.0, 26.0)),
+                "export_single",
+                "单文件",
+                !next.stems,
+                true,
+            ) {
+                next.stems = false;
+            }
+            if choice_chip(
+                ui,
+                p,
+                Rect::from_min_size(pos2(chips_x + 84.0, y), Vec2::new(78.0, 26.0)),
+                "export_stems",
+                "分轨",
+                next.stems,
+                true,
+            ) {
+                next.stems = true;
+                next.format = crate::export_job::AudioFormat::Wav;
+            }
+            y += 38.0;
 
             // 范围
             text(
@@ -111,6 +201,19 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 }
                 x += 84.0;
             }
+            if choice_chip(
+                ui,
+                p,
+                Rect::from_min_size(pos2(x, y), Vec2::new(84.0, 26.0)),
+                "export_range_selection",
+                "选中片段",
+                matches!(next.range, ExportRange::Ticks { .. }),
+                selection_range.is_some(),
+            ) && let Some((start, end)) = selection_range
+            {
+                next.range = ExportRange::Ticks { start, end };
+            }
+            x += 90.0;
             if !loop_available {
                 text(
                     p,
@@ -182,7 +285,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                     &format!("export_bits_{}", encoding.bits()),
                     label,
                     next.encoding == encoding,
-                    true,
+                    !next.stems && next.format == crate::export_job::AudioFormat::Wav,
                 ) {
                     next.encoding = encoding;
                 }
@@ -228,10 +331,28 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             let summary = motiflow_audio::plan_export(&project, &options);
             let (summary_text, summary_color) = match &summary {
                 Ok(plan) => {
-                    let bytes = plan.frames * 2 * u64::from(next.encoding.bits() / 8) + 44;
+                    let mut bytes = plan.frames * 2 * u64::from(next.encoding.bits() / 8) + 44;
+                    let mut extra = String::new();
+                    match next.format {
+                        crate::export_job::AudioFormat::Mp3 => {
+                            // 320 kbps 定码率
+                            bytes = plan.frames * 2 * 40_000 / 480;
+                            extra = " · MP3 320k".to_owned();
+                        }
+                        crate::export_job::AudioFormat::Flac => {
+                            // 无损大概估：24 位的 55%
+                            bytes = bytes * 55 / 100;
+                            extra = " · FLAC 无损".to_owned();
+                        }
+                        crate::export_job::AudioFormat::Wav => {}
+                    }
+                    if next.stems {
+                        bytes *= project.tracks.len() as u64 + 1;
+                        extra = format!(" · 共 {} 个文件", project.tracks.len() + 1);
+                    }
                     (
                         format!(
-                            "预计 {:.1} 秒 · {} 帧 · 约 {:.1} MB",
+                            "预计 {:.1} 秒 · {} 帧 · 约 {:.1} MB{extra}",
                             plan.duration_sec,
                             plan.frames,
                             bytes as f64 / (1024.0 * 1024.0)
@@ -274,7 +395,11 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                     p,
                     export_rect,
                     "export_dialog_go",
-                    "选择位置并导出…",
+                    if next.stems {
+                        "选择目录并导出…"
+                    } else {
+                        "选择位置并导出…"
+                    },
                     true,
                 )
             {
@@ -293,6 +418,8 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     } else if next.range != dialog.range
         || next.sample_rate != dialog.sample_rate
         || next.encoding != dialog.encoding
+        || next.format != dialog.format
+        || next.stems != dialog.stems
         || (next.tail_seconds - dialog.tail_seconds).abs() > 1e-6
     {
         app.export_dialog = Some(next);
