@@ -352,6 +352,128 @@ pub fn probe_export(path: &Path) -> Result<wav::AudioInfo, ExportError> {
     wav::probe(path).map_err(ExportError::Io)
 }
 
+/// 分轨导出的结果。
+#[derive(Clone, Debug)]
+pub struct StemsSummary {
+    /// 整轨混音：和普通导出同一套选项（主增益 + 限幅）。
+    pub mix: ExportSummary,
+    /// 每条轨道一份。**预主总线**：过轨道推子/声像，不套主增益、不套限幅。
+    pub stems: Vec<ExportSummary>,
+    /// 所有文件加起来的帧数（进度条的分母）。
+    pub frames_total: u64,
+}
+
+/// 分轨导出：`00_Mix.wav` + 每轨 `NN_<轨名>.wav`。
+///
+/// 每条轨用「其他轨静音」的工程副本走同一条 [`export_mixdown`] 路径——
+/// 不另写一套混音，分轨相加才可能和整轨逐采样对上（测试
+/// `stems_sum_back_to_the_mix` 就锁这一条）。**不能**用「只保留这一轨」的
+/// 工程副本：demo 上实测那样会让 Bass/Lead 的输出和混音里不一致（音源实例
+/// 与轨道集合有关），而静音方案相加后残差只有 4e-8。
+///
+/// 代价是每条轨重建一次离线会话、所有音源都加载 N 遍（SFZ 可接受；
+/// Kontakt 这类重量级音源的单遍分轨留作优化项）。
+/// 静音/独奏开关不影响分轨：分轨导出的是「这条轨自己的声音」。
+pub fn export_stems(
+    project: &Project,
+    project_dir: Option<&Path>,
+    gains: &InstrumentGains,
+    dir: &Path,
+    options: ExportOptions,
+    mut on_progress: impl FnMut(ExportProgress) -> bool,
+) -> Result<StemsSummary, ExportError> {
+    if dir.as_os_str().is_empty() {
+        return Err(ExportError::Io("分轨目录不能为空".to_owned()));
+    }
+    let plan = plan(project, &options)?;
+    let frames_total = plan.frames.saturating_mul(project.tracks.len() as u64 + 1);
+    fs::create_dir_all(dir)
+        .map_err(|err| ExportError::Io(format!("创建分轨目录 {} 失败：{err}", dir.display())))?;
+
+    let mix = export_mixdown(
+        project,
+        project_dir,
+        gains,
+        &dir.join("00_Mix.wav"),
+        options,
+        |progress| {
+            // 进度是跨文件的累计值：UI 只看到一条进度条，不跳来跳去。
+            on_progress(ExportProgress {
+                frames_done: progress.frames_done.min(plan.frames),
+                frames_total,
+                peak: progress.peak,
+            })
+        },
+    )?;
+    let mut done = plan.frames;
+
+    let mut stems = Vec::with_capacity(project.tracks.len());
+    for (index, track) in project.tracks.iter().enumerate() {
+        // 分轨 = 混音里把其他轨静音。保留完整轨道集合，别删：删除会让
+        // 某些音源/轨道的输出变样（见函数注释），相加就对不上混音了。
+        let mut single = project.clone();
+        for other in &mut single.tracks {
+            other.muted = other.id != track.id;
+            // 静音/独奏开关不该把这条轨自己变成哑轨。
+            other.solo = false;
+        }
+
+        let file = format!(
+            "{:02}_{}.wav",
+            index + 1,
+            safe_file_name(&track.name, index + 1)
+        );
+        let stem = export_mixdown(
+            &single,
+            project_dir,
+            gains,
+            &dir.join(file),
+            ExportOptions {
+                // 主增益和限幅只属于整轨混音，分轨是预主总线信号。
+                master_gain: 1.0,
+                limiter: false,
+                ..options
+            },
+            |progress| {
+                on_progress(ExportProgress {
+                    frames_done: done + progress.frames_done.min(plan.frames),
+                    frames_total,
+                    peak: progress.peak,
+                })
+            },
+        )?;
+        done += plan.frames;
+        stems.push(stem);
+    }
+
+    Ok(StemsSummary {
+        mix,
+        stems,
+        frames_total,
+    })
+}
+
+/// 轨名当文件名：去掉 Windows 不允许的字符；空名字退回序号。
+fn safe_file_name(name: &str, index: usize) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.').to_owned();
+    if trimmed.is_empty() {
+        format!("Track{index}")
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +519,225 @@ mod tests {
             range,
             ..ExportOptions::default()
         }
+    }
+
+    #[test]
+    fn stems_write_mix_and_one_file_per_track() {
+        // 全部用未加载音源的轨：这里只验文件布局、命名和累计进度，
+        // 不把 sfizz 实例数再往上堆（并行测试时它们本身就不便宜）。
+        let mut project = project();
+        project.tracks.push(Track::new(
+            TrackId(2),
+            "No Sound/Test",
+            Instrument::Unloaded,
+        ));
+        let dir = temp("stems");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut last = 0u64;
+        let out = export_stems(
+            &project,
+            None,
+            &InstrumentGains::new(),
+            &dir,
+            options(ExportRange::Project),
+            |progress| {
+                assert!(
+                    progress.frames_done >= last,
+                    "累计进度不能倒退：{} < {last}",
+                    progress.frames_done
+                );
+                last = progress.frames_done;
+                true
+            },
+        )
+        .expect("分轨导出");
+
+        assert_eq!(out.stems.len(), 2, "每条轨一个文件");
+        assert_eq!(out.frames_total, out.mix.frames * 3);
+        assert_eq!(last, out.frames_total, "进度要走到终点");
+        assert!(out.mix.path.ends_with("00_Mix.wav"));
+        let names: Vec<String> = out
+            .stems
+            .iter()
+            .map(|stem| {
+                stem.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["01_Lead.wav", "02_No Sound_Test.wav"]);
+        assert!(out.stems.iter().all(|stem| stem.peak == 0.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stems_keep_the_track_signal() {
+        let Some(project) = sounding_project() else {
+            return;
+        };
+        let dir = temp("stems-sound");
+        let _ = fs::remove_dir_all(&dir);
+        let out = export_stems(
+            &project,
+            None,
+            &InstrumentGains::new(),
+            &dir,
+            options(ExportRange::Project),
+            |_| true,
+        )
+        .expect("分轨导出");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(out.stems.len(), 1);
+        assert!(
+            out.stems[0].peak > 0.0,
+            "有音源的轨分轨不能是静音：{:?}",
+            out.stems[0]
+        );
+        assert!(out.mix.peak > 0.0);
+    }
+
+    #[test]
+    fn stems_sum_back_to_the_mix() {
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
+        // 第二轨：同一音源的另一个音高，错开起音。
+        let mut harmony = Track::new(TrackId(2), "Harmony", project.tracks[0].instrument.clone());
+        let mut clip = Clip::new(ClipId(2), "Harmony", Tick::ZERO, Tick(3840));
+        clip.notes.push(Note {
+            at: Tick(480),
+            key: 67,
+            velocity: 90,
+            length: Tick(960),
+        });
+        harmony.clips.push(clip);
+        project.tracks.push(harmony);
+
+        let dir = temp("stems-sum");
+        let _ = fs::remove_dir_all(&dir);
+        let options = ExportOptions {
+            master_gain: 1.0,
+            limiter: false,
+            ..options(ExportRange::Project)
+        };
+        let out = export_stems(
+            &project,
+            None,
+            &InstrumentGains::new(),
+            &dir,
+            options,
+            |_| true,
+        )
+        .expect("分轨导出");
+
+        let mix = wav::read(&out.mix.path).expect("读混音");
+        let stems: Vec<wav::DecodedAudio> = out
+            .stems
+            .iter()
+            .map(|stem| wav::read(&stem.path).expect("读分轨"))
+            .collect();
+        let mut worst = 0.0f32;
+        for (index, sample) in mix.samples.iter().enumerate() {
+            let sum: f32 = stems
+                .iter()
+                .map(|stem| stem.samples.get(index).copied().unwrap_or(0.0))
+                .sum();
+            worst = worst.max((sample - sum).abs());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(worst < 1e-3, "分轨相加应与混音逐采样一致，最大差 {worst}");
+    }
+
+    #[test]
+    fn a_track_renders_the_same_alone_as_with_others_muted() {
+        let Some(mut project) = sounding_project() else {
+            return;
+        };
+        // 给这条轨一个非 1 的 TrackId：分轨会话里轨道下标和 TrackId 不再相等。
+        let mut extra = Track::new(TrackId(2), "Extra", Instrument::Unloaded);
+        let mut clip = Clip::new(ClipId(2), "Extra", Tick::ZERO, Tick(3840));
+        clip.notes.push(Note {
+            at: Tick(240),
+            key: 72,
+            velocity: 80,
+            length: Tick(480),
+        });
+        extra.clips.push(clip);
+        project.tracks.push(extra);
+        project.tracks[1].instrument = project.tracks[0].instrument.clone();
+
+        let dir = temp("single-vs-full");
+        let _ = fs::remove_dir_all(&dir);
+        let opts = ExportOptions {
+            master_gain: 1.0,
+            limiter: false,
+            ..options(ExportRange::Project)
+        };
+
+        let mut single = project.clone();
+        single.tracks = vec![project.tracks[1].clone()];
+        let a = export_mixdown(
+            &single,
+            None,
+            &InstrumentGains::new(),
+            &dir.join("a.wav"),
+            opts,
+            |_| true,
+        )
+        .unwrap();
+        let mut only_solo = project.clone();
+        for track in &mut only_solo.tracks {
+            track.muted = track.id != TrackId(2);
+        }
+        let b = export_mixdown(
+            &only_solo,
+            None,
+            &InstrumentGains::new(),
+            &dir.join("b.wav"),
+            opts,
+            |_| true,
+        )
+        .unwrap();
+
+        let aa = wav::read(&a.path).unwrap();
+        let bb = wav::read(&b.path).unwrap();
+        let mut worst = 0.0f32;
+        for (x, y) in aa.samples.iter().zip(&bb.samples) {
+            worst = worst.max((x - y).abs());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(worst < 1e-4, "单独渲染和整工程渲染不一致：{worst}");
+    }
+
+    #[test]
+    fn stems_cancel_leaves_no_files() {
+        let Some(project) = sounding_project() else {
+            return;
+        };
+        let dir = temp("stems-cancel");
+        let _ = fs::remove_dir_all(&dir);
+
+        let err = export_stems(
+            &project,
+            None,
+            &InstrumentGains::new(),
+            &dir,
+            options(ExportRange::Project),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Cancelled));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .map(|entries| entries.filter_map(|entry| entry.ok()).collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "取消后不应留下文件：{leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -59,7 +59,9 @@ fn main() {
         return;
     }
 
-    if cli.render.is_some() {
+    if cli.render_stems.is_some() {
+        run_render_stems(cli);
+    } else if cli.render.is_some() {
         run_render(cli);
     } else if cli.offline {
         run_offline(cli);
@@ -80,6 +82,7 @@ fn print_usage() {
   motiflow --headless            跑 4 轨音频 demo
   motiflow --offline             离线渲染，不开声卡
   motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.motiflow）
+  motiflow --render-stems <dir>  分轨导出：00_Mix.wav + 每轨 NN_轨名.wav
   motiflow --list-devices        列出音频输出设备
   motiflow --list-patches        列出已导入的音源
 
@@ -120,6 +123,8 @@ struct Cli {
     vst3: Option<PathBuf>,
     /// `--render <path>`：离线渲染并写成 WAV，不开窗、不开声卡。
     render: Option<PathBuf>,
+    /// `--render-stems <dir>`：分轨导出（混音 + 每轨一个文件）。
+    render_stems: Option<PathBuf>,
     /// 导出位深：16 / 24 / 32f。
     render_bits: motiflow_audio::WavEncoding,
     /// 导出范围：整首或循环区。
@@ -183,6 +188,10 @@ impl Cli {
                 }
                 "--render" => {
                     cli.render = Some(PathBuf::from(next_value(&mut args, "--render")?));
+                }
+                "--render-stems" => {
+                    cli.render_stems =
+                        Some(PathBuf::from(next_value(&mut args, "--render-stems")?));
                 }
                 "--render-bits" => {
                     let value = next_value(&mut args, "--render-bits")?;
@@ -331,13 +340,9 @@ fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
 ///
 /// 和 UI 导出共用 `motiflow_audio::export_mixdown`（离线渲染 → WAV），
 /// 所以两边写出来的文件是同一套代码。命令行没有 UI，不给取消入口。
-fn run_render(cli: Cli) {
-    let Some(path) = cli.render.clone() else {
-        return;
-    };
-    let settings = storage::Settings::load();
-    // 给了工程就导那个工程；没给就用 demo（和 --offline 同一个 demo）。
-    let (project, project_dir) = match cli.project.as_deref() {
+/// 命令行导出用的工程：给了路径就打开，没给就用 demo（和 `--offline` 同一个）。
+fn cli_project(cli: &Cli) -> (Project, Option<PathBuf>) {
+    match cli.project.as_deref() {
         Some(file) => match storage::load(file) {
             Ok(project) => {
                 println!("工程: {}", file.display());
@@ -354,16 +359,28 @@ fn run_render(cli: Cli) {
             print_project(&d.project, &d.sfz_path);
             (d.project, None)
         }
-    };
-    let options = motiflow_audio::ExportOptions {
+    }
+}
+
+/// 命令行导出参数：和播放一致的主输出增益/限幅。
+fn cli_export_options(cli: &Cli) -> motiflow_audio::ExportOptions {
+    let settings = storage::Settings::load();
+    motiflow_audio::ExportOptions {
         sample_rate: cli.sample_rate.unwrap_or(48_000),
         encoding: cli.render_bits,
         range: cli.render_range,
         tail_seconds: cli.render_tail.unwrap_or(0.0),
-        // 和播放一致：用设置里的主输出增益与限幅开关。
         master_gain: settings.master_gain,
         limiter: settings.limiter,
+    }
+}
+
+fn run_render(cli: Cli) {
+    let Some(path) = cli.render.clone() else {
+        return;
     };
+    let (project, project_dir) = cli_project(&cli);
+    let options = cli_export_options(&cli);
     let plan = match motiflow_audio::plan_export(&project, &options) {
         Ok(plan) => plan,
         Err(err) => {
@@ -435,6 +452,87 @@ fn run_render(cli: Cli) {
         }
         Err(err) => {
             eprintln!("导出失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `--render-stems <dir>`：分轨导出。混音一份，每轨一份，全部走同一条离线渲染路径。
+fn run_render_stems(cli: Cli) {
+    let Some(dir) = cli.render_stems.clone() else {
+        return;
+    };
+    let (project, project_dir) = cli_project(&cli);
+    let options = cli_export_options(&cli);
+    let plan = match motiflow_audio::plan_export(&project, &options) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("导出范围不可用: {err}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "分轨: {} / {} 个文件 / {} / {} / {:.1}s（每轨 {} 帧）",
+        dir.display(),
+        project.tracks.len() + 1,
+        options.encoding.label(),
+        options.sample_rate,
+        plan.duration_sec,
+        plan.frames,
+    );
+
+    let gains = storage::Registry::load().engine_gains();
+    let mut last_printed = u64::MAX;
+    let result = motiflow_audio::export_stems(
+        &project,
+        project_dir.as_deref(),
+        &gains,
+        &dir,
+        options,
+        |progress| {
+            let pct = (progress.frames_done * 100)
+                .checked_div(progress.frames_total)
+                .unwrap_or(100);
+            if pct >= last_printed.saturating_add(5) || pct == 100 && last_printed != 100 {
+                last_printed = pct;
+                println!(
+                    "  {pct:>3}%  {:.1}s  peak {:.3}",
+                    progress.frames_done as f64 / f64::from(options.sample_rate),
+                    progress.peak
+                );
+            }
+            true
+        },
+    );
+    match result {
+        Ok(stems) => {
+            println!(
+                "完成: 混音 + {} 条轨 / 共 {} 帧",
+                stems.stems.len(),
+                stems.frames_total
+            );
+            println!(
+                "  {} · peak {:.3} / rms {:.4}",
+                stems.mix.path.display(),
+                stems.mix.peak,
+                stems.mix.rms
+            );
+            for stem in &stems.stems {
+                println!(
+                    "  {} · peak {:.3} / rms {:.4}{}",
+                    stem.path.display(),
+                    stem.peak,
+                    stem.rms,
+                    if stem.peak <= 1e-6 {
+                        "  ← 静音（音源没加载？）"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("分轨导出失败: {err}");
             std::process::exit(1);
         }
     }

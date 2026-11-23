@@ -22,7 +22,7 @@ pub use engine::{
 };
 pub use export::{
     ExportError, ExportOptions, ExportPlan, ExportProgress, ExportRange, ExportSummary,
-    export_mixdown, plan as plan_export, planned_frames,
+    StemsSummary, export_mixdown, export_stems, plan as plan_export, planned_frames,
 };
 pub use live::{
     LiveDropStats, LiveEvent, LiveEventKind, LiveSendOutcome, LiveSender, QueuedLiveEvent,
