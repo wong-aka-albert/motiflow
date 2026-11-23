@@ -44,6 +44,28 @@ pub fn pick_save_path(name: &str) -> Option<PathBuf> {
         .save_file()
 }
 
+/// 选导出音频的保存路径。
+///
+/// 起始目录优先工程所在目录（导出的文件通常就该和工程放一起），
+/// 没有工程路径时用默认工程目录。
+pub fn pick_export_path(name: &str, project_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = project_dir
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(storage::default_dir);
+    let name = if name.trim().is_empty() {
+        "未命名工程"
+    } else {
+        name.trim()
+    };
+    rfd::FileDialog::new()
+        .set_title("导出音频")
+        .set_directory(&dir)
+        .set_file_name(format!("{name}.wav"))
+        .add_filter("WAV 音频", &["wav"])
+        .save_file()
+}
+
 /// 选一个音源文件导入：`.sfz` 音色，或 `.vst3` 插件文件。
 ///
 /// `start` 是设置里存的「音源目录」；它不存在/没设置时退回随程序自带的音色目录。

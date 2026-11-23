@@ -87,7 +87,7 @@ pub fn value_editor(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn dialog_button(
+pub(super) fn dialog_button(
     ui: &Ui,
     p: &egui::Painter,
     rect: Rect,

@@ -352,6 +352,7 @@ mod tests {
     use motiflow_audio::LiveDropStats;
     use motiflow_core::project::{ClipId, ClipRef, Project, TrackId};
     use motiflow_core::time::Tick;
+    use std::time::{Duration, Instant};
 
     /// 造一批实时 FIFO 丢弃计数（参数顺序：音符 / CC 与弯音 / 其它）。
     fn live(note: u64, control: u64, other: u64) -> LiveDropStats {
@@ -3486,5 +3487,130 @@ mod tests {
 
         assert_eq!(start_of(&bench, at), before, "取消 = 回到按下之前");
         assert!(!bench.app.session.can_undo(), "取消不该留下撤销层");
+    }
+
+    /// 导出弹窗是模态的：选项不写工程、空格不穿透、Esc 关弹窗。
+    #[test]
+    fn export_dialog_is_modal_and_does_not_touch_the_project() {
+        use motiflow_audio::WavEncoding;
+
+        let mut bench = Bench::new();
+        let tracks_before = bench.app.project().tracks.len();
+        let notes_before: usize = bench
+            .app
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| clip.notes.len())
+            .sum();
+
+        bench.app.open_export_dialog();
+        assert!(
+            bench.app.export_dialog.is_some(),
+            "文件菜单应能打开导出弹窗"
+        );
+        bench.app.export_dialog.as_mut().unwrap().encoding = WavEncoding::Float32;
+        bench.app.export_dialog.as_mut().unwrap().tail_seconds = 0.0;
+        // 新建的 Area 第一帧还没尺寸，egui 下一帧才真正画出来。
+        bench.frame(Vec::new());
+        let texts: Vec<String> = texts_in_frame(&bench.frame_capture())
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        for expected in ["导出音频", "范围", "采样率", "位深", "收尾余量"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "导出弹窗应画出「{expected}」，实际：{texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("选择位置并导出")),
+            "导出弹窗应有确认按钮：{texts:?}"
+        );
+
+        assert_eq!(bench.app.project().tracks.len(), tracks_before);
+        let notes: usize = bench
+            .app
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| clip.notes.len())
+            .sum();
+        assert_eq!(notes, notes_before, "改导出选项不能碰音符");
+        assert!(!bench.app.is_dirty(), "导出选项不进工程，也不应弄脏工程");
+        assert!(!bench.app.session.can_undo(), "导出选项不占撤销层");
+
+        let playing = bench.app.playing;
+        bench.key(egui::Key::Space, Modifiers::default());
+        assert_eq!(bench.app.playing, playing, "弹窗打开时空格不能穿透到播放");
+
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(bench.app.export_dialog.is_none(), "Esc 应关掉导出弹窗");
+        assert!(bench.app.status_hint.contains("已取消导出设置"));
+    }
+
+    /// 导出真的在后台跑：结束后写文件、状态栏给出结果。
+    #[test]
+    fn export_runs_in_the_background_and_writes_a_wav() {
+        let mut bench = Bench::new();
+        let path = std::env::temp_dir().join(format!(
+            "motiflow-ui-export-{}-{}.wav",
+            std::process::id(),
+            bench.app.project().length.0
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        bench.app.open_export_dialog();
+        let mut dialog = bench.app.export_dialog.expect("导出弹窗应打开");
+        // 收尾余量留给音频 crate 的测试；这里要精确的 19.2 秒。
+        dialog.tail_seconds = 0.0;
+        bench.app.export_with_picker(dialog, || Some(path.clone()));
+        assert!(bench.app.export_job.is_some(), "应该起了后台导出任务");
+        assert!(bench.app.status_hint.contains("正在导出"));
+        // 状态栏要画出进度行和取消按钮，不能只写进状态字符串。
+        let texts: Vec<String> = texts_in_frame(&bench.frame_capture())
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.starts_with("导出")),
+            "状态栏应显示导出进度：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "取消"),
+            "状态栏应有取消按钮：{texts:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bench.app.export_job.is_some() && Instant::now() < deadline {
+            bench.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bench.app.export_job.is_none(), "导出应在超时前结束");
+        assert!(
+            bench.app.status_hint.contains("导出完成"),
+            "状态栏应报告完成：{}",
+            bench.app.status_hint
+        );
+
+        let info = motiflow_audio::wav::probe(&path).expect("导出的 WAV 应能读");
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.sample_rate, 48_000);
+        // demo 是 8 小节 100 BPM = 19.2 秒，收尾余量设成 0 后应精确等于 921600 帧。
+        assert_eq!(info.frames, 921_600, "导出长度应是 19.2 秒");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 取消系统另存为对话框：回到选项弹窗，不启动任务、不丢选项。
+    #[test]
+    fn cancelling_the_save_dialog_returns_to_the_export_options() {
+        let mut bench = Bench::new();
+        bench.app.open_export_dialog();
+        let dialog = bench.app.export_dialog.expect("导出弹窗应打开");
+        bench.app.export_with_picker(dialog, || None);
+        assert!(bench.app.export_job.is_none(), "取消选路径不应起任务");
+        assert_eq!(bench.app.export_dialog, Some(dialog), "选项要保留");
     }
 }

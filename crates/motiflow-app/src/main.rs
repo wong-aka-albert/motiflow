@@ -10,6 +10,7 @@ mod audio_loader;
 mod demo;
 mod dialogs;
 mod edit;
+mod export_job;
 mod gain;
 mod library;
 mod logging;
@@ -58,7 +59,9 @@ fn main() {
         return;
     }
 
-    if cli.offline {
+    if cli.render.is_some() {
+        run_render(cli);
+    } else if cli.offline {
         run_offline(cli);
     } else if cli.headless {
         run_headless(cli);
@@ -76,6 +79,7 @@ fn print_usage() {
   motiflow <工程.motiflow>       打开指定工程
   motiflow --headless            跑 4 轨音频 demo
   motiflow --offline             离线渲染，不开声卡
+  motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.motiflow）
   motiflow --list-devices        列出音频输出设备
   motiflow --list-patches        列出已导入的音源
 
@@ -86,6 +90,13 @@ fn print_usage() {
   --seconds <秒>                 播放/渲染指定时长后退出
   --sfz <path>                   覆盖 demo 的 SFZ 音色路径
   --vst3 <path>                  把 Piano 轨换成 VST3 乐器
+
+导出选项（--render）:
+  --sample-rate <Hz>             导出采样率（默认 48 kHz）
+  --render-bits <16|24|32f>      位深（默认 24）
+  --render-range <whole|loop>    整首或循环区（默认整首）
+  --render-tail <秒>             收尾余量，0–30 秒（默认 0）
+  --sfz / --vst3                 同上，只影响没有指定工程时的 demo
 
 环境变量:
   MOTIFLOW_SFIZZ_DLL             sfizz.dll 路径
@@ -107,6 +118,14 @@ struct Cli {
     seconds: Option<f32>,
     sfz: Option<PathBuf>,
     vst3: Option<PathBuf>,
+    /// `--render <path>`：离线渲染并写成 WAV，不开窗、不开声卡。
+    render: Option<PathBuf>,
+    /// 导出位深：16 / 24 / 32f。
+    render_bits: motiflow_audio::WavEncoding,
+    /// 导出范围：整首或循环区。
+    render_range: motiflow_audio::ExportRange,
+    /// 收尾余量（秒）。
+    render_tail: Option<f32>,
     /// 命令行直接打开的工程（`motiflow foo.motiflow`）。
     project: Option<PathBuf>,
 }
@@ -161,6 +180,44 @@ impl Cli {
                 }
                 "--vst3" => {
                     cli.vst3 = Some(PathBuf::from(next_value(&mut args, "--vst3")?));
+                }
+                "--render" => {
+                    cli.render = Some(PathBuf::from(next_value(&mut args, "--render")?));
+                }
+                "--render-bits" => {
+                    let value = next_value(&mut args, "--render-bits")?;
+                    cli.render_bits = match value.as_str() {
+                        "16" => motiflow_audio::WavEncoding::Pcm16,
+                        "24" => motiflow_audio::WavEncoding::Pcm24,
+                        "32f" | "32" => motiflow_audio::WavEncoding::Float32,
+                        other => {
+                            return Err(format!(
+                                "--render-bits 只认 16 / 24 / 32f，收到 {other:?}"
+                            ));
+                        }
+                    };
+                }
+                "--render-range" => {
+                    let value = next_value(&mut args, "--render-range")?;
+                    cli.render_range = match value.as_str() {
+                        "whole" | "project" | "all" => motiflow_audio::ExportRange::Project,
+                        "loop" => motiflow_audio::ExportRange::Loop,
+                        other => {
+                            return Err(format!(
+                                "--render-range 只认 whole / loop，收到 {other:?}"
+                            ));
+                        }
+                    };
+                }
+                "--render-tail" => {
+                    let value = next_value(&mut args, "--render-tail")?;
+                    let seconds: f32 = value
+                        .parse()
+                        .map_err(|_| format!("--render-tail 需要数字，收到 {value:?}"))?;
+                    if !seconds.is_finite() || !(0.0..=30.0).contains(&seconds) {
+                        return Err("--render-tail 必须在 0 到 30 秒之间".to_owned());
+                    }
+                    cli.render_tail = Some(seconds);
                 }
                 other if !other.starts_with('-') => {
                     if cli.project.is_some() {
@@ -266,6 +323,119 @@ fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
             println!("VST3: {} → {}", path.display(), track.name);
             track.instrument = Instrument::Vst3 { plugin_path: path };
             break;
+        }
+    }
+}
+
+/// `--render <path>`：整首/循环区渲染成 WAV，打印进度与结果。
+///
+/// 和 UI 导出共用 `motiflow_audio::export_mixdown`（离线渲染 → WAV），
+/// 所以两边写出来的文件是同一套代码。命令行没有 UI，不给取消入口。
+fn run_render(cli: Cli) {
+    let Some(path) = cli.render.clone() else {
+        return;
+    };
+    let settings = storage::Settings::load();
+    // 给了工程就导那个工程；没给就用 demo（和 --offline 同一个 demo）。
+    let (project, project_dir) = match cli.project.as_deref() {
+        Some(file) => match storage::load(file) {
+            Ok(project) => {
+                println!("工程: {}", file.display());
+                (project, file.parent().map(Path::to_path_buf))
+            }
+            Err(err) => {
+                eprintln!("打开工程失败: {err}");
+                std::process::exit(1);
+            }
+        },
+        None => {
+            let mut d = demo::build(cli.sfz.clone());
+            apply_vst3(&mut d, cli.vst3.clone());
+            print_project(&d.project, &d.sfz_path);
+            (d.project, None)
+        }
+    };
+    let options = motiflow_audio::ExportOptions {
+        sample_rate: cli.sample_rate.unwrap_or(48_000),
+        encoding: cli.render_bits,
+        range: cli.render_range,
+        tail_seconds: cli.render_tail.unwrap_or(0.0),
+        // 和播放一致：用设置里的主输出增益与限幅开关。
+        master_gain: settings.master_gain,
+        limiter: settings.limiter,
+    };
+    let plan = match motiflow_audio::plan_export(&project, &options) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("导出范围不可用: {err}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "导出: {} / {} / {} / {:.1}s（{} 帧）{}",
+        path.display(),
+        options.encoding.label(),
+        options.sample_rate,
+        plan.duration_sec,
+        plan.frames,
+        if options.limiter { " / 限幅开" } else { "" },
+    );
+
+    let gains = storage::Registry::load().engine_gains();
+    let mut last_printed = u64::MAX;
+    let result = motiflow_audio::export_mixdown(
+        &project,
+        project_dir.as_deref(),
+        &gains,
+        &path,
+        options,
+        |progress| {
+            // 每 5% 打一行，避免刷屏；最后一块一定打（100%）。
+            let pct = (progress.frames_done * 100)
+                .checked_div(progress.frames_total)
+                .unwrap_or(100);
+            if pct >= last_printed.saturating_add(5) || pct == 100 && last_printed != 100 {
+                last_printed = pct;
+                println!(
+                    "  {pct:>3}%  {:.1}s  peak {:.3}",
+                    progress.frames_done as f64 / f64::from(options.sample_rate),
+                    progress.peak
+                );
+            }
+            true
+        },
+    );
+    match result {
+        Ok(summary) => {
+            println!(
+                "完成: {} frames / {:.2}s / peak {:.3} / rms {:.4} / {}",
+                summary.frames,
+                summary.duration_sec,
+                summary.peak,
+                summary.rms,
+                summary.path.display()
+            );
+            let silent: Vec<&TrackStatus> = summary
+                .statuses
+                .iter()
+                .filter(|status| {
+                    !status.audible || matches!(status.source, SourceStatus::Offline { .. })
+                })
+                .collect();
+            print_track_statuses(&summary.statuses);
+            if !silent.is_empty() {
+                eprintln!(
+                    "注意: {} 条轨在导出里是静音/离线（音源没加载成功），文件里不会有它们",
+                    silent.len()
+                );
+            }
+            if summary.peak <= 1e-6 {
+                eprintln!("注意: 导出峰值是 0，所有轨都没出声（检查音源路径或工程内容）");
+            }
+        }
+        Err(err) => {
+            eprintln!("导出失败: {err}");
+            std::process::exit(1);
         }
     }
 }

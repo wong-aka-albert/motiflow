@@ -1,11 +1,22 @@
 //! 状态栏：就绪 / 录音状态、提示文本、主输出推子 + 电平、设备与播放位置。
 
-use eframe::egui::{Align2, CornerRadius, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Ui, Vec2};
 
 use crate::storage;
 use crate::ui::theme::*;
 use crate::ui::widgets;
 use crate::ui::{App, data};
+
+/// 秒 → `m:ss`（超过一小时才带小时），进度行用。
+fn clock_text(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
 
 pub fn statusbar(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
@@ -53,15 +64,99 @@ pub fn statusbar(app: &mut App, ui: &mut Ui) {
         0.0,
     );
     let status_w = text_size(&p, status_text, fsb(9.5), 0.0).x;
-    text(
-        &p,
-        pos2(rect.left() + 21.0 + status_w + 14.0, cy),
-        Align2::LEFT_CENTER,
-        &app.status_hint,
-        f(9.5),
-        TEXT_FAINT,
-        0.0,
-    );
+    let hint_x = rect.left() + 21.0 + status_w + 14.0;
+    // 导出中：进度 + 取消按钮顶掉普通提示。后台线程只写原子量，这里只读。
+    let export = app.export_job.as_ref().map(|job| {
+        let progress = job.progress();
+        let rate = job.options().sample_rate;
+        (
+            progress,
+            rate,
+            job.path().to_path_buf(),
+            job.options().encoding.label(),
+        )
+    });
+    let mut cancel_export = false;
+    if let Some((progress, rate, path, encoding)) = &export {
+        let label = if progress.rendering {
+            format!(
+                "导出 {:>3.0}% · {} / {} · {} Hz {}",
+                progress.percent() * 100.0,
+                clock_text(progress.duration_done_sec(*rate)),
+                clock_text(progress.duration_total_sec(*rate)),
+                rate,
+                encoding,
+            )
+        } else {
+            "导出：正在加载音源…".to_owned()
+        };
+        text(
+            &p,
+            pos2(hint_x, cy),
+            Align2::LEFT_CENTER,
+            &label,
+            f(9.5),
+            ACCENT,
+            0.0,
+        );
+        let label_w = text_size(&p, &label, f(9.5), 0.0).x;
+        let cancel_rect = Rect::from_min_size(
+            pos2(hint_x + label_w + 10.0, cy - 8.0),
+            Vec2::new(40.0, 16.0),
+        );
+        let resp = ui.interact(cancel_rect, egui::Id::new("export_cancel"), Sense::click());
+        p.rect_filled(
+            cancel_rect,
+            CornerRadius::same(4),
+            if resp.hovered() { HOVER } else { BG3 },
+        );
+        p.rect_stroke(
+            cancel_rect,
+            CornerRadius::same(4),
+            egui::Stroke::new(1.0, BORDER_HI),
+            egui::StrokeKind::Inside,
+        );
+        text(
+            &p,
+            cancel_rect.center(),
+            Align2::CENTER_CENTER,
+            "取消",
+            f(9.0),
+            TEXT,
+            0.0,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let clicked = resp.clicked();
+        let peak = if progress.peak <= 1e-6 {
+            "静音".to_owned()
+        } else {
+            data::db_text(progress.peak)
+        };
+        resp.on_hover_text(format!(
+            "导出到 {}
+峰值 {peak}
+点这里或按 Esc 取消（不会损坏已有文件）",
+            path.display()
+        ));
+        if clicked {
+            cancel_export = true;
+        }
+    } else {
+        text(
+            &p,
+            pos2(hint_x, cy),
+            Align2::LEFT_CENTER,
+            &app.status_hint,
+            f(9.5),
+            TEXT_FAINT,
+            0.0,
+        );
+    }
+    if cancel_export {
+        app.cancel_export();
+    }
 
     let pos_text = app.position_text();
     let audio_text = app.audio_status_text();

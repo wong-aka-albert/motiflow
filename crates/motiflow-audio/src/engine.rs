@@ -2584,6 +2584,116 @@ pub struct Engine {
     next_source_generation: u64,
 }
 
+/// 离线渲染会话：和实时引擎共用建轨、调度、混音与主总线，但不打开声卡。
+///
+/// `Engine::render_offline`（CLI 排查）和音频导出（[`crate::export`]）都走这里，
+/// 不另写一套「离线能响、导出不响」的路径。
+pub(crate) struct OfflineSession {
+    renderer: Renderer,
+    statuses: Vec<TrackStatus>,
+}
+
+impl OfflineSession {
+    /// `start` 既是播放头起点，也是建轨游标：区间前的事件不触发，表情/自动化
+    /// 按起点后的第一条状态补齐（和实时引擎 seek 的语义一致）。
+    ///
+    /// `transport_end` 是时间线的终点。导出带尾音时调用方把它放在范围终点之后，
+    /// 让 transport 在尾音里继续推进，而不是在工程末尾 `panic()` 掉释放尾巴。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        project: &Project,
+        project_dir: Option<&Path>,
+        sample_rate: u32,
+        gains: &InstrumentGains,
+        start: Tick,
+        loop_range: Option<(Tick, Tick)>,
+        transport_end: Tick,
+        master_gain: f32,
+        limiter: bool,
+    ) -> Result<Self, EngineError> {
+        if project.length <= Tick::ZERO {
+            return Err(EngineError::EmptyProject);
+        }
+        if sample_rate == 0 {
+            return Err(EngineError::UnsupportedConfig(
+                "离线渲染采样率不能为 0".to_owned(),
+            ));
+        }
+        let transport_end = transport_end.max(Tick(start.0.max(0) + 1));
+        let (tracks, statuses) =
+            build_tracks_with_dir(project, sample_rate, MAX_BLOCK, gains, project_dir, start);
+        let mut shared = Shared::default();
+        shared.playing.store(true, Ordering::Relaxed);
+        let master_gain = if master_gain.is_finite() {
+            master_gain.clamp(0.0, 2.0)
+        } else {
+            DEFAULT_MASTER_GAIN
+        };
+        shared
+            .master_gain
+            .store(master_gain.to_bits(), Ordering::Relaxed);
+        shared.limiter_on.store(limiter, Ordering::Relaxed);
+        shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
+        shared.tempo_map_gen.store(1, Ordering::Relaxed);
+        shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
+        shared.meter_map_gen.store(1, Ordering::Relaxed);
+        let shared = Arc::new(shared);
+        shared
+            .loop_enabled
+            .store(loop_range.is_some(), Ordering::Relaxed);
+        let bpm = project.tempo.bpm_at(start);
+        let transport = Transport::new(start, loop_range, transport_end, bpm, sample_rate);
+        let mut renderer = Renderer {
+            transport,
+            tracks,
+            shared,
+            live: None,
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::with_map(sample_rate, Arc::new(project.meter.clone()), start),
+            limiter: Limiter::new(sample_rate),
+            limiter_gr_db: 0.0,
+            frames_since_publish: 0,
+            level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
+            clock: BlockClock::default(),
+            was_playing: false,
+        };
+        // 新节点的事件游标默认在 0；从区间中间开始时必须按 seek 复位，
+        // 否则区间前的事件会全部被夹到第一帧上一起触发。
+        for track in &mut renderer.tracks {
+            track.reset(start.0.max(0) as f64);
+        }
+        Ok(Self { renderer, statuses })
+    }
+
+    pub(crate) fn block_frames(&self) -> usize {
+        MAX_BLOCK
+    }
+
+    /// 渲染一块并借出左右声道。
+    pub(crate) fn render_block(&mut self, frames: usize) -> (&[f32], &[f32]) {
+        let frames = frames.min(MAX_BLOCK);
+        self.renderer.render_chunk(frames);
+        (
+            &self.renderer.mix_l[..frames],
+            &self.renderer.mix_r[..frames],
+        )
+    }
+
+    pub(crate) fn statuses(&self) -> &[TrackStatus] {
+        &self.statuses
+    }
+}
+
 impl Engine {
     /// 枚举所有输出设备。默认设备会标 `is_default`，方便 UI 提示
     /// “系统默认可能是显示器 HDMI”。
@@ -2673,61 +2783,18 @@ impl Engine {
             ));
         }
 
-        let (tracks, statuses) = build_tracks_with_dir(
-            project,
-            sample_rate,
-            MAX_BLOCK,
-            gains,
-            project_dir,
-            Tick::ZERO,
-        );
-        let mut shared = Shared::default();
-        shared.playing.store(true, Ordering::Relaxed);
-        shared.tempo_map = Mutex::new(Some(Arc::new(project.tempo.clone())));
-        shared.tempo_map_gen.store(1, Ordering::Relaxed);
-        shared.meter_map = Mutex::new(Some(Arc::new(project.meter.clone())));
-        shared.meter_map_gen.store(1, Ordering::Relaxed);
-        let shared = Arc::new(shared);
-        shared
-            .loop_enabled
-            .store(project.is_looping(), Ordering::Relaxed);
-        let bpm = project.tempo.bpm_at(Tick::ZERO);
         let (loop_start, _) = project.loop_bounds();
-        let transport = Transport::new(
+        let mut session = OfflineSession::new(
+            project,
+            project_dir,
+            sample_rate,
+            gains,
             loop_start,
             project.loop_range,
             project.length,
-            bpm,
-            sample_rate,
-        );
-        let mut renderer = Renderer {
-            transport,
-            tracks,
-            shared,
-            live: None,
-            recorded: None,
-            mix_l: vec![0.0; MAX_BLOCK],
-            mix_r: vec![0.0; MAX_BLOCK],
-            metronome: Metronome::with_map(
-                sample_rate,
-                Arc::new(project.meter.clone()),
-                loop_start,
-            ),
-            limiter: Limiter::new(sample_rate),
-            limiter_gr_db: 0.0,
-            frames_since_publish: 0,
-            level_acc: 0.0,
-            peak_l: 0.0,
-            peak_r: 0.0,
-            auditions: Auditions::default(),
-            held: HeldKeys::default(),
-            tempo_gen: 0,
-            tempo_retired: None,
-            meter_gen: 0,
-            meter_retired: None,
-            clock: BlockClock::default(),
-            was_playing: false,
-        };
+            DEFAULT_MASTER_GAIN,
+            false,
+        )?;
 
         let mut left = vec![0.0f32; frames];
         let mut right = vec![0.0f32; frames];
@@ -2735,11 +2802,11 @@ impl Engine {
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f64;
         while done < frames {
-            let n = (frames - done).min(MAX_BLOCK);
-            renderer.render_chunk(n);
+            let n = (frames - done).min(session.block_frames());
+            let (mix_l, mix_r) = session.render_block(n);
             for i in 0..n {
-                let l = renderer.mix_l[i];
-                let r = renderer.mix_r[i];
+                let l = mix_l[i];
+                let r = mix_r[i];
                 left[done + i] = l;
                 right[done + i] = r;
                 peak = peak.max(l.abs()).max(r.abs());
@@ -2753,7 +2820,7 @@ impl Engine {
             frames,
             peak,
             rms,
-            statuses,
+            statuses: session.statuses().to_vec(),
             left,
             right,
         })

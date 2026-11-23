@@ -5,6 +5,7 @@
 //! `menubar` / `toolbar` / `statusbar` 这些入口，调用点不用改。
 
 mod dialogs;
+mod export_dialog;
 mod keyboard;
 mod menus;
 mod panels;
@@ -13,6 +14,7 @@ mod statusbar;
 mod toolbar;
 
 pub use dialogs::{confirm_unsaved, inline_editor, key_menu, time_signature_menu, value_editor};
+pub use export_dialog::export_audio;
 pub use keyboard::keyboard;
 pub use menus::menubar;
 pub use panels::{activity_bar, inspector, sidebar};

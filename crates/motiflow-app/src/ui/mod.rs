@@ -138,6 +138,7 @@ use std::time::{Duration, Instant};
 use crate::audio_controller::{AudioController, AudioSync};
 use crate::audio_loader::{AudioLoader, BuildRequest, InstrumentReplace};
 use crate::edit;
+use crate::export_job::{ExportJob, ExportOutcome};
 use crate::refs::EditorRefs;
 use crate::session::{Session, Txn};
 use crate::settings_controller::SettingsController;
@@ -147,8 +148,9 @@ use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Sense, Stroke, Ui};
 use motiflow_audio::{
-    Capture, CaptureProgress, DecodedAudio, Engine, EngineOptions, InputDeviceInfo, LiveDropStats,
-    LiveSender, OutputDeviceInfo, RecordedEvent, RecordedKind, SourceStatus,
+    Capture, CaptureProgress, DecodedAudio, Engine, EngineOptions, ExportOptions, ExportRange,
+    InputDeviceInfo, LiveDropStats, LiveSender, OutputDeviceInfo, RecordedEvent, RecordedKind,
+    SourceStatus, WavEncoding,
 };
 use motiflow_core::performance::AutomationTarget;
 use motiflow_core::project::{self as core, ClipRef, TrackId};
@@ -661,6 +663,10 @@ pub struct App {
     pub save_then: Option<PendingAction>,
     /// 用户已经确认关窗，不再拦第二次。
     pub allow_close: bool,
+    /// 「导出音频…」弹窗里的选项；`None` = 关着。只存 UI，不写工程、不占撤销。
+    pub export_dialog: Option<ExportDialog>,
+    /// 正在跑的导出任务。同一时间最多一个。
+    pub export_job: Option<ExportJob>,
     /// 确认后要主动发 `ViewportCommand::Close`（`perform_action` 里没有 ctx）。
     pub close_now: bool,
     /// 盖在原位上的内联输入框（轨道名/段落名/和弦符号）。
@@ -914,6 +920,32 @@ pub struct App {
     monitor_track: Option<TrackId>,
     /// 电平表显示值（峰值保持 + 回落都在 UI 侧算）。
     pub meters: Meters,
+}
+
+/// 「导出音频…」弹窗里选的选项。只存在 UI 里：不写工程、不占撤销。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportDialog {
+    pub range: ExportRange,
+    pub sample_rate: u32,
+    pub encoding: WavEncoding,
+    /// 收尾余量（秒）：给最后一段音符的释放尾巴留时间。
+    pub tail_seconds: f32,
+}
+
+impl ExportDialog {
+    /// 采样率候选。48 kHz 是默认——和工程内部/录音保持同一档。
+    pub const SAMPLE_RATES: [u32; 3] = [44_100, 48_000, 96_000];
+    /// 收尾余量候选（秒）。
+    pub const TAILS: [f32; 4] = [0.0, 0.5, 1.0, 2.0];
+
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            range: ExportRange::Project,
+            sample_rate,
+            encoding: WavEncoding::Pcm24,
+            tail_seconds: 2.0,
+        }
+    }
 }
 
 /// 手势收尾时音频侧该做多大的动作。
@@ -1233,6 +1265,8 @@ impl App {
             pending: None,
             save_then: None,
             allow_close: false,
+            export_dialog: None,
+            export_job: None,
             close_now: false,
             inline_edit: None,
             marker_drag: None,
@@ -1365,6 +1399,8 @@ impl App {
         self.hint_locked = false;
         // 大 SFZ 在后台 worker 加载；这里只接收已经完成的拥有权，不做 I/O。
         self.poll_audio_loader();
+        // 导出也在后台线程；这里只读进度/结果，不阻塞帧循环。
+        self.poll_export(ctx);
         // 流错误回调只负责唤醒；停止、清音和设备恢复都在 UI/控制线程执行。
         self.poll_stream_error();
         // 播放头归音频线程所有；UI 只读原子量，绝不再用 stable_dt 推进。
@@ -1569,6 +1605,14 @@ impl App {
             self.browser_drag = None;
             self.status_hint = "已取消拖动音源".to_owned();
             ctx.request_repaint();
+        }
+        // 导出弹窗是模态的：只响应 Esc（关弹窗），其它快捷键一律不穿透。
+        if self.export_dialog.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.export_dialog = None;
+                self.status_hint = "已取消导出设置".to_owned();
+            }
+            return;
         }
         // 确认弹窗/内联输入打开时只响应 Esc，避免空格/Delete 等穿透到工程。
         if self.pending.is_some() || self.inline_edit.is_some() {
@@ -4392,6 +4436,167 @@ impl App {
         }
     }
 
+    /// 「导出音频…」：打开选项弹窗。录音/拖动/已有导出时拒绝。
+    pub fn open_export_dialog(&mut self) {
+        if self.file_action_blocked() {
+            return;
+        }
+        if self.export_job.is_some() {
+            self.refuse("已经在导出了，等它结束或先取消".to_owned());
+            return;
+        }
+        let sample_rate = self.default_export_sample_rate();
+        self.export_dialog = Some(ExportDialog::new(sample_rate));
+        self.menu_open = None;
+        trace::trace("export: 打开导出弹窗");
+    }
+
+    /// 默认采样率跟当前引擎走；不在候选里就用 48 kHz，不造一档奇怪的数字。
+    fn default_export_sample_rate(&self) -> u32 {
+        let rate = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.sample_rate())
+            .or_else(|| self.settings.sample_rate());
+        rate.filter(|rate| ExportDialog::SAMPLE_RATES.contains(rate))
+            .unwrap_or(48_000)
+    }
+
+    /// 弹窗里点「选择位置并导出…」：系统另存为对话框（UI 线程阻塞执行）。
+    pub fn choose_export_path(&mut self) {
+        let Some(dialog) = self.export_dialog else {
+            return;
+        };
+        let name = self.project_name();
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        self.export_with_picker(dialog, || {
+            crate::dialogs::pick_export_path(&name, project_dir.as_deref())
+        });
+    }
+
+    /// 把「选路径」拆出来：测试注入 `None`（取消）或临时路径，走真实的取消分支。
+    fn export_with_picker(&mut self, dialog: ExportDialog, pick: impl FnOnce() -> Option<PathBuf>) {
+        if self.file_action_blocked() {
+            return;
+        }
+        if self.export_job.is_some() {
+            self.refuse("已经在导出了，等它结束或先取消".to_owned());
+            return;
+        }
+        let Some(path) = pick() else {
+            // 取消系统对话框：回到选项弹窗，不吞掉用户已经选的参数。
+            self.export_dialog = Some(dialog);
+            return;
+        };
+        self.start_export(dialog, path);
+    }
+
+    fn start_export(&mut self, dialog: ExportDialog, path: PathBuf) {
+        let project = self.project().clone();
+        let project_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        let gains = self.instruments.engine_gains();
+        let options = ExportOptions {
+            sample_rate: dialog.sample_rate,
+            encoding: dialog.encoding,
+            range: dialog.range,
+            tail_seconds: dialog.tail_seconds,
+            // 和播放一致：主推子 + 限幅开关都取当前设置。
+            master_gain: self.settings.master_gain(),
+            limiter: self.settings.limiter(),
+        };
+        let repaint = Arc::clone(&self.repaint);
+        match ExportJob::start(
+            project,
+            project_dir,
+            gains,
+            path.clone(),
+            options,
+            move || repaint(),
+        ) {
+            Ok(job) => {
+                self.status_hint = format!("正在导出：{}", path.display());
+                self.export_job = Some(job);
+                self.export_dialog = None;
+                trace::trace("export: 开始");
+            }
+            Err(err) => {
+                self.refuse(format!("导不出来：{err}"));
+            }
+        }
+    }
+
+    /// 每帧 poll 一次：完成/失败/取消都落到状态栏，任务随即释放。
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(outcome) = self.export_job.as_ref().and_then(ExportJob::poll) else {
+            if self.export_job.is_some() {
+                // 后台线程不会自己刷帧：导出期间保持 ~20 fps 的进度刷新。
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            return;
+        };
+        let Some(job) = self.export_job.take() else {
+            return;
+        };
+        match outcome {
+            ExportOutcome::Done(summary) => {
+                let offline = summary
+                    .statuses
+                    .iter()
+                    .filter(|status| matches!(status.source, SourceStatus::Offline { .. }))
+                    .count();
+                let peak = if summary.peak <= 1e-6 {
+                    "静音".to_owned()
+                } else {
+                    data::db_text(summary.peak)
+                };
+                self.status_hint = format!(
+                    "导出完成：{}（{:.1}s / {} / {} Hz / 峰值 {peak}）{}",
+                    summary.path.display(),
+                    summary.duration_sec,
+                    summary.encoding.label(),
+                    summary.sample_rate,
+                    if offline > 0 {
+                        format!("，{offline} 轨离线未进文件")
+                    } else {
+                        String::new()
+                    }
+                );
+                trace::trace("export: 完成");
+            }
+            ExportOutcome::Cancelled => {
+                self.status_hint = "已取消导出（没有写文件）".to_owned();
+                trace::trace("export: 取消");
+            }
+            ExportOutcome::Failed(err) => {
+                self.status_hint = format!("导出失败：{err}");
+                trace::trace("export: 失败");
+            }
+        }
+        drop(job);
+        ctx.request_repaint();
+    }
+
+    /// 取消正在跑的导出。`.part` 由音频 crate 收尾删除，旧文件不受影响。
+    pub fn cancel_export(&mut self) {
+        let Some(job) = &self.export_job else {
+            return;
+        };
+        if job.cancel_requested() {
+            return;
+        }
+        job.cancel();
+        self.status_hint = "正在取消导出…".to_owned();
+        trace::trace("export: 请求取消");
+    }
+
     pub fn save_project(&mut self) {
         if self.file_action_blocked() {
             return;
@@ -4488,6 +4693,10 @@ impl App {
     }
 
     fn prepare_to_close(&mut self) {
+        // 导出先停：取消位每块检查一次，等一小会儿让 worker 删掉 `.part`。
+        if let Some(job) = self.export_job.take() {
+            crate::export_job::wait_for_shutdown(job, Duration::from_secs(2));
+        }
         self.audio_closing = true;
         if let Some(mut audio) = self.audio.take() {
             audio.engine.pause();
@@ -8006,6 +8215,7 @@ impl App {
                 paint_panel(ui, |ui| arrange::arrangement(self, ui))
             });
 
+        chrome::export_audio(self, &ctx);
         chrome::confirm_unsaved(self, &ctx);
         chrome::inline_editor(self, &ctx);
         chrome::value_editor(self, &ctx);

@@ -499,17 +499,19 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         Open,
         Save,
         SaveAs,
+        ExportAudio,
         ImportInstrument,
         ImportInstrumentDir,
         ImportVst3,
         ImportVst3Bundle,
         Recent(PathBuf),
     }
-    let commands: [(&str, &str, Action); 8] = [
+    let commands: [(&str, &str, Action); 9] = [
         ("新建工程", "Ctrl+N", Action::New),
         ("打开工程…", "Ctrl+O", Action::Open),
         ("保存", "Ctrl+S", Action::Save),
         ("另存为…", "Ctrl+Shift+S", Action::SaveAs),
+        ("导出音频…", "", Action::ExportAudio),
         ("导入音源…", "", Action::ImportInstrument),
         ("导入音源目录…", "", Action::ImportInstrumentDir),
         ("导入 VST3 插件…", "", Action::ImportVst3),
@@ -672,6 +674,7 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
             Action::Open => app.open_dialog(),
             Action::Save => app.save_project(),
             Action::SaveAs => app.save_as_dialog(),
+            Action::ExportAudio => app.open_export_dialog(),
             Action::ImportInstrument => app.open_import_dialog(),
             Action::ImportInstrumentDir => app.open_import_dir_dialog(),
             Action::ImportVst3 => app.open_import_vst3_dialog(),

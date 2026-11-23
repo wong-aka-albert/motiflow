@@ -418,18 +418,73 @@ pub fn compute_peaks(audio: &DecodedAudio, frames_per_bucket: u32) -> AudioPeaks
     }
 }
 
-/// 流式写 PCM24 WAV。录音时先写占位头，收尾时回填长度。
+/// 写文件的采样编码。录音固定 PCM24；导出可选。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WavEncoding {
+    /// 16 bit 定点：兼容性最好、体积最小（量化噪声约 -96 dBFS）。
+    Pcm16,
+    /// 24 bit 定点：工程内部统一格式，录音和导入都用它。
+    #[default]
+    Pcm24,
+    /// 32 bit 浮点：不再量化，但部分老播放器不认。
+    Float32,
+}
+
+impl WavEncoding {
+    pub const ALL: [Self; 3] = [Self::Pcm16, Self::Pcm24, Self::Float32];
+
+    pub fn bits(self) -> u16 {
+        match self {
+            Self::Pcm16 => 16,
+            Self::Pcm24 => 24,
+            Self::Float32 => 32,
+        }
+    }
+
+    pub fn bytes_per_sample(self) -> usize {
+        usize::from(self.bits() / 8)
+    }
+
+    /// RIFF `fmt` 里的编码 tag：1 = 整数 PCM，3 = IEEE float。
+    fn tag(self) -> u16 {
+        match self {
+            Self::Pcm16 | Self::Pcm24 => 1,
+            Self::Float32 => 3,
+        }
+    }
+
+    /// 给 UI/日志看的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pcm16 => "16 bit PCM",
+            Self::Pcm24 => "24 bit PCM",
+            Self::Float32 => "32 bit 浮点",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        "wav"
+    }
+}
+
+/// 流式写 WAV。先写占位头，收尾时回填长度。
 ///
-/// 24 bit 是小端、无扩展头；所有播放器和常见工具都能读。
-pub struct Pcm24Writer {
+/// 小端、无扩展头；PCM/Float 都能被常见播放器和本文件的 [`read`] 读回来。
+pub struct WavWriter {
     file: File,
     channels: u16,
     sample_rate: u32,
+    encoding: WavEncoding,
     data_bytes: u64,
 }
 
-impl Pcm24Writer {
-    pub fn create(path: &Path, channels: u16, sample_rate: u32) -> Result<Self, String> {
+impl WavWriter {
+    pub fn create(
+        path: &Path,
+        channels: u16,
+        sample_rate: u32,
+        encoding: WavEncoding,
+    ) -> Result<Self, String> {
         if channels == 0 || channels > 2 {
             return Err(format!("声道数必须是 1 或 2（当前 {channels}）"));
         }
@@ -442,11 +497,12 @@ impl Pcm24Writer {
         }
         let mut file =
             File::create(path).map_err(|err| format!("创建 {} 失败：{err}", path.display()))?;
-        write_header(&mut file, channels, sample_rate, 0)?;
+        write_header(&mut file, channels, sample_rate, encoding, 0)?;
         Ok(Self {
             file,
             channels,
             sample_rate,
+            encoding,
             data_bytes: 0,
         })
     }
@@ -459,21 +515,33 @@ impl Pcm24Writer {
         self.sample_rate
     }
 
-    pub fn frames(&self) -> u64 {
-        let block = u64::from(self.channels) * 3;
-        if block == 0 {
-            0
-        } else {
-            self.data_bytes / block
-        }
+    pub fn encoding(&self) -> WavEncoding {
+        self.encoding
     }
 
-    /// 追加交错 f32 采样。超出 `[-1, 1]` 的样本会被硬削顶（录音已经太响）。
+    pub fn frames(&self) -> u64 {
+        let block = u64::from(self.channels) * self.encoding.bytes_per_sample() as u64;
+        self.data_bytes.checked_div(block).unwrap_or(0)
+    }
+
+    /// 追加交错 f32 采样。定点格式超出 `[-1, 1]` 会被硬削顶（录音已经太响）；
+    /// 浮点格式原样写，NaN/Inf 记为 0，避免写坏文件头之外的数据。
     pub fn write(&mut self, interleaved: &[f32]) -> Result<(), String> {
-        let mut bytes = Vec::with_capacity(interleaved.len() * 3);
+        let width = self.encoding.bytes_per_sample();
+        let mut bytes = Vec::with_capacity(interleaved.len() * width);
         for sample in interleaved {
-            let value = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-            bytes.extend_from_slice(&value.to_le_bytes()[..3]);
+            let sample = if sample.is_finite() { *sample } else { 0.0 };
+            match self.encoding {
+                WavEncoding::Pcm16 => {
+                    let value = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                WavEncoding::Pcm24 => {
+                    let value = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                    bytes.extend_from_slice(&value.to_le_bytes()[..3]);
+                }
+                WavEncoding::Float32 => bytes.extend_from_slice(&sample.to_le_bytes()),
+            }
         }
         self.file
             .write_all(&bytes)
@@ -481,9 +549,9 @@ impl Pcm24Writer {
         self.data_bytes = self
             .data_bytes
             .checked_add(bytes.len() as u64)
-            .ok_or_else(|| "录音太长，WAV 超过 4 GB".to_owned())?;
+            .ok_or_else(|| "音频太长，WAV 超过 4 GB".to_owned())?;
         if self.data_bytes + 36 > u64::from(u32::MAX) {
-            return Err("录音太长，WAV 超过 4 GB".to_owned());
+            return Err("音频太长，WAV 超过 4 GB".to_owned());
         }
         Ok(())
     }
@@ -497,6 +565,7 @@ impl Pcm24Writer {
             &mut self.file,
             self.channels,
             self.sample_rate,
+            self.encoding,
             self.data_bytes,
         )?;
         self.file
@@ -505,13 +574,48 @@ impl Pcm24Writer {
     }
 }
 
+/// 流式写 PCM24 WAV。录音路径专用；等价于固定 [`WavEncoding::Pcm24`] 的
+/// [`WavWriter`]，保留这个名字是为了不动已验证的录音调用点。
+pub struct Pcm24Writer {
+    inner: WavWriter,
+}
+
+impl Pcm24Writer {
+    pub fn create(path: &Path, channels: u16, sample_rate: u32) -> Result<Self, String> {
+        Ok(Self {
+            inner: WavWriter::create(path, channels, sample_rate, WavEncoding::Pcm24)?,
+        })
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+
+    pub fn write(&mut self, interleaved: &[f32]) -> Result<(), String> {
+        self.inner.write(interleaved)
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        self.inner.finish()
+    }
+}
+
 fn write_header(
     file: &mut File,
     channels: u16,
     sample_rate: u32,
+    encoding: WavEncoding,
     data_bytes: u64,
 ) -> Result<(), String> {
-    let block_align = u32::from(channels) * 3;
+    let block_align = u32::from(channels) * encoding.bytes_per_sample() as u32;
     let byte_rate = sample_rate
         .checked_mul(block_align)
         .ok_or_else(|| "采样率/声道数组合溢出".to_owned())?;
@@ -525,12 +629,12 @@ fn write_header(
     header.extend_from_slice(b"WAVE");
     header.extend_from_slice(b"fmt ");
     header.extend_from_slice(&16u32.to_le_bytes());
-    header.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    header.extend_from_slice(&encoding.tag().to_le_bytes());
     header.extend_from_slice(&channels.to_le_bytes());
     header.extend_from_slice(&sample_rate.to_le_bytes());
     header.extend_from_slice(&byte_rate.to_le_bytes());
     header.extend_from_slice(&(block_align as u16).to_le_bytes());
-    header.extend_from_slice(&24u16.to_le_bytes());
+    header.extend_from_slice(&encoding.bits().to_le_bytes());
     header.extend_from_slice(b"data");
     header.extend_from_slice(&(data_bytes.min(u64::from(u32::MAX)) as u32).to_le_bytes());
     file.write_all(&header)
@@ -559,6 +663,54 @@ mod tests {
         for (a, b) in decoded.samples.iter().zip(input.iter()) {
             assert!((a - b).abs() < 1e-5, "{a} != {b}");
         }
+    }
+
+    #[test]
+    fn every_encoding_roundtrips_through_the_reader() {
+        let input = [0.0f32, 0.5, -0.5, 1.0, -1.0, 0.25];
+        for encoding in WavEncoding::ALL {
+            let path = temp(&format!("encoding-{}", encoding.bits()));
+            let mut writer = WavWriter::create(&path, 2, 48_000, encoding).unwrap();
+            assert_eq!(writer.encoding(), encoding);
+            writer.write(&input).unwrap();
+            writer.finish().unwrap();
+
+            let info = probe(&path).unwrap();
+            assert_eq!(info.sample_rate, 48_000, "{encoding:?}");
+            assert_eq!(info.channels, 2, "{encoding:?}");
+            assert_eq!(info.frames, 3, "{encoding:?}");
+
+            let decoded = read(&path).unwrap();
+            let _ = fs::remove_file(&path);
+            assert_eq!(decoded.channels, 2, "{encoding:?}");
+            assert_eq!(decoded.frames(), 3, "{encoding:?}");
+            // 16 bit 的量化步长约 3e-5；24 bit / 浮点要精确得多。
+            let tolerance = if encoding == WavEncoding::Pcm16 {
+                1e-4
+            } else {
+                1e-6
+            };
+            for (a, b) in decoded.samples.iter().zip(input.iter()) {
+                assert!(
+                    (a - b).abs() <= tolerance,
+                    "{encoding:?}: {a} != {b}（容差 {tolerance}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn float_encoding_keeps_samples_above_full_scale() {
+        let path = temp("float-overs");
+        let mut writer = WavWriter::create(&path, 1, 48_000, WavEncoding::Float32).unwrap();
+        writer.write(&[1.5, -1.5]).unwrap();
+        writer.finish().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        // 头 44 字节之后就是两个 f32；浮点不做削顶，过载原样留在文件里。
+        assert_eq!(bytes.len(), 44 + 8);
+        let first = f32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        assert_eq!(first, 1.5);
     }
 
     #[test]

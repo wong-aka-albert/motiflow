@@ -6,6 +6,7 @@
 pub mod audition;
 pub mod capture;
 pub mod engine;
+pub mod export;
 pub mod ipc;
 mod limiter;
 pub mod live;
@@ -19,12 +20,16 @@ pub use engine::{
     DEFAULT_MASTER_GAIN, Engine, EngineError, EngineOptions, InstrumentGains, OfflineRender,
     OutputDeviceInfo, SourceStatus, TrackStatus,
 };
+pub use export::{
+    ExportError, ExportOptions, ExportPlan, ExportProgress, ExportRange, ExportSummary,
+    export_mixdown, plan as plan_export, planned_frames,
+};
 pub use live::{
     LiveDropStats, LiveEvent, LiveEventKind, LiveSendOutcome, LiveSender, QueuedLiveEvent,
 };
 pub use record::{RecordedEvent, RecordedKind};
 pub use timeline::{Segment, TrackTimeline, Transport};
-pub use wav::{AudioPeaks, DecodedAudio, Pcm24Writer, resample};
+pub use wav::{AudioPeaks, DecodedAudio, Pcm24Writer, WavEncoding, WavWriter, resample};
 
 /// 在进程退出前停掉 VST3 UI 线程。未启用 VST3 时是空操作。
 pub fn shutdown_vst3_host() {
