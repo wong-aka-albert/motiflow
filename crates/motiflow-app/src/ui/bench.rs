@@ -3518,7 +3518,9 @@ mod tests {
             .into_iter()
             .map(|(text, _)| text)
             .collect();
-        for expected in ["导出音频", "范围", "采样率", "位深", "收尾余量"] {
+        // 结构抄 DAW 的单页顺序：源 → 范围（含尾音）→ 格式（含位深/采样率）。
+        for expected in ["导出音频", "源", "范围", "尾音", "格式", "位深", "采样率"]
+        {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "导出弹窗应画出「{expected}」，实际：{texts:?}"

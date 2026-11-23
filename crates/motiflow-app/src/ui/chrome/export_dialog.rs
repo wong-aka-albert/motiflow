@@ -37,7 +37,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     }
 
     let screen = ctx.content_rect();
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(430.0, 384.0));
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(430.0, 420.0));
     let mut close = false;
     let mut confirm = false;
 
@@ -108,40 +108,12 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             let chips_x = rect.left() + 96.0;
             let mut y = rect.top() + 66.0;
 
-            // 格式
+            // ① 导出什么：主输出，或每轨一个文件。
             text(
                 p,
                 pos2(label_x, y + 13.0),
                 Align2::LEFT_CENTER,
-                "格式",
-                f(10.5),
-                TEXT_DIM,
-                0.0,
-            );
-            let mut x = chips_x;
-            for format in crate::export_job::AudioFormat::ALL {
-                let chip = Rect::from_min_size(pos2(x, y), Vec2::new(66.0, 26.0));
-                if choice_chip(
-                    ui,
-                    p,
-                    chip,
-                    &format!("export_format_{}", format.extension()),
-                    format.label(),
-                    !next.stems && next.format == format,
-                    !next.stems,
-                ) {
-                    next.format = format;
-                }
-                x += 72.0;
-            }
-            y += 38.0;
-
-            // 分轨：混音 + 每轨一个文件（固定 WAV，避免「分轨再压缩」的歧义）
-            text(
-                p,
-                pos2(label_x, y + 13.0),
-                Align2::LEFT_CENTER,
-                "输出",
+                "源",
                 f(10.5),
                 TEXT_DIM,
                 0.0,
@@ -149,9 +121,9 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             if choice_chip(
                 ui,
                 p,
-                Rect::from_min_size(pos2(chips_x, y), Vec2::new(78.0, 26.0)),
-                "export_single",
-                "单文件",
+                Rect::from_min_size(pos2(chips_x, y), Vec2::new(86.0, 26.0)),
+                "export_master",
+                "主输出",
                 !next.stems,
                 true,
             ) {
@@ -160,9 +132,9 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             if choice_chip(
                 ui,
                 p,
-                Rect::from_min_size(pos2(chips_x + 84.0, y), Vec2::new(78.0, 26.0)),
+                Rect::from_min_size(pos2(chips_x + 92.0, y), Vec2::new(136.0, 26.0)),
                 "export_stems",
-                "分轨",
+                "分轨（每轨一个）",
                 next.stems,
                 true,
             ) {
@@ -171,7 +143,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             }
             y += 38.0;
 
-            // 范围
+            // ② 导多大一段。
             text(
                 p,
                 pos2(label_x, y + 13.0),
@@ -213,21 +185,118 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             {
                 next.range = ExportRange::Ticks { start, end };
             }
-            x += 90.0;
-            if !loop_available {
-                text(
+            // 没有循环区时「循环区」chip 自己就是禁用态，不再补一行小字。
+            y += 38.0;
+
+            // 尾音：跟着范围走，不塞到格式里。
+            text(
+                p,
+                pos2(label_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                "尾音",
+                f(10.5),
+                TEXT_DIM,
+                0.0,
+            );
+            let mut x = chips_x;
+            for tail in ExportDialog::TAILS {
+                let chip = Rect::from_min_size(pos2(x, y), Vec2::new(52.0, 26.0));
+                let label = if tail == 0.0 {
+                    "0 s".to_owned()
+                } else {
+                    format!("{tail} s")
+                };
+                if choice_chip(
+                    ui,
                     p,
-                    pos2(x + 4.0, y + 13.0),
-                    Align2::LEFT_CENTER,
-                    "工程没有循环区",
-                    f(9.0),
-                    TEXT_FAINT,
-                    0.0,
-                );
+                    chip,
+                    &format!("export_tail_{}", (tail * 10.0) as u32),
+                    &label,
+                    (next.tail_seconds - tail).abs() < 1e-6,
+                    true,
+                ) {
+                    next.tail_seconds = tail;
+                }
+                x += 58.0;
             }
             y += 38.0;
 
-            // 采样率
+            // ③ 什么格式。分轨固定 WAV，不把「分轨 + MP3」这种歧义摆出来。
+            text(
+                p,
+                pos2(label_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                "格式",
+                f(10.5),
+                TEXT_DIM,
+                0.0,
+            );
+            if next.stems {
+                text(
+                    p,
+                    pos2(chips_x, y + 13.0),
+                    Align2::LEFT_CENTER,
+                    "分轨固定 WAV · 24 bit（每轨一个文件）",
+                    f(9.5),
+                    TEXT_FAINT,
+                    0.0,
+                );
+            } else {
+                let mut x = chips_x;
+                for format in crate::export_job::AudioFormat::ALL {
+                    let chip = Rect::from_min_size(pos2(x, y), Vec2::new(66.0, 26.0));
+                    if choice_chip(
+                        ui,
+                        p,
+                        chip,
+                        &format!("export_format_{}", format.extension()),
+                        format.label(),
+                        next.format == format,
+                        true,
+                    ) {
+                        next.format = format;
+                    }
+                    x += 72.0;
+                }
+            }
+            y += 38.0;
+
+            // 位深只在 WAV 下有意义：别的格式直接不画这一行，不给「灰着的选项」。
+            if !next.stems && next.format == crate::export_job::AudioFormat::Wav {
+                text(
+                    p,
+                    pos2(label_x, y + 13.0),
+                    Align2::LEFT_CENTER,
+                    "位深",
+                    f(10.5),
+                    TEXT_DIM,
+                    0.0,
+                );
+                let mut x = chips_x;
+                for encoding in WavEncoding::ALL {
+                    let chip = Rect::from_min_size(pos2(x, y), Vec2::new(70.0, 26.0));
+                    let label = match encoding {
+                        WavEncoding::Pcm16 => "16 bit",
+                        WavEncoding::Pcm24 => "24 bit",
+                        WavEncoding::Float32 => "32f",
+                    };
+                    if choice_chip(
+                        ui,
+                        p,
+                        chip,
+                        &format!("export_bits_{}", encoding.bits()),
+                        label,
+                        next.encoding == encoding,
+                        true,
+                    ) {
+                        next.encoding = encoding;
+                    }
+                    x += 76.0;
+                }
+                y += 38.0;
+            }
+
+            // ④ 采样率。
             text(
                 p,
                 pos2(label_x, y + 13.0),
@@ -258,72 +327,6 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 }
                 x += 76.0;
             }
-            y += 38.0;
-
-            // 位深
-            text(
-                p,
-                pos2(label_x, y + 13.0),
-                Align2::LEFT_CENTER,
-                "位深",
-                f(10.5),
-                TEXT_DIM,
-                0.0,
-            );
-            let mut x = chips_x;
-            for encoding in WavEncoding::ALL {
-                let chip = Rect::from_min_size(pos2(x, y), Vec2::new(70.0, 26.0));
-                let label = match encoding {
-                    WavEncoding::Pcm16 => "16 bit",
-                    WavEncoding::Pcm24 => "24 bit",
-                    WavEncoding::Float32 => "32f",
-                };
-                if choice_chip(
-                    ui,
-                    p,
-                    chip,
-                    &format!("export_bits_{}", encoding.bits()),
-                    label,
-                    next.encoding == encoding,
-                    !next.stems && next.format == crate::export_job::AudioFormat::Wav,
-                ) {
-                    next.encoding = encoding;
-                }
-                x += 76.0;
-            }
-            y += 38.0;
-
-            // 尾音
-            text(
-                p,
-                pos2(label_x, y + 13.0),
-                Align2::LEFT_CENTER,
-                "收尾余量",
-                f(10.5),
-                TEXT_DIM,
-                0.0,
-            );
-            let mut x = chips_x;
-            for tail in ExportDialog::TAILS {
-                let chip = Rect::from_min_size(pos2(x, y), Vec2::new(52.0, 26.0));
-                let label = if tail == 0.0 {
-                    "0 s".to_owned()
-                } else {
-                    format!("{tail} s")
-                };
-                if choice_chip(
-                    ui,
-                    p,
-                    chip,
-                    &format!("export_tail_{}", (tail * 10.0) as u32),
-                    &label,
-                    (next.tail_seconds - tail).abs() < 1e-6,
-                    true,
-                ) {
-                    next.tail_seconds = tail;
-                }
-                x += 58.0;
-            }
             y += 40.0;
 
             // 摘要：预计长度/大小，或在参数不合法时说清原因。
@@ -331,7 +334,8 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             let summary = motiflow_audio::plan_export(&project, &options);
             let (summary_text, summary_color) = match &summary {
                 Ok(plan) => {
-                    let mut bytes = plan.frames * 2 * u64::from(next.encoding.bits() / 8) + 44;
+                    let bits = if next.stems { 24 } else { next.encoding.bits() };
+                    let mut bytes = plan.frames * 2 * u64::from(bits / 8) + 44;
                     let mut extra = String::new();
                     match next.format {
                         crate::export_job::AudioFormat::Mp3 => {
