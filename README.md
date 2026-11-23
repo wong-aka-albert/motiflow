@@ -145,7 +145,7 @@ cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
-cargo test --workspace                             # 632 个测试（628 通过 / 4 ignored：core 108 / audio 121 / app 389 / architecture 8 / record 0 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 637 个测试（633 通过 / 4 ignored：core 108 / audio 126 / app 389 / architecture 8 / record 0 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
