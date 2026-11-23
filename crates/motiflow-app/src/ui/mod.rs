@@ -925,7 +925,7 @@ pub struct App {
 }
 
 /// 「导出音频…」弹窗里选的选项。只存在 UI 里：不写工程、不占撤销。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExportDialog {
     pub range: ExportRange,
     pub sample_rate: u32,
@@ -934,6 +934,10 @@ pub struct ExportDialog {
     pub format: crate::export_job::AudioFormat,
     /// 分轨导出：混音 + 每轨一个文件（只支持 WAV）。
     pub stems: bool,
+    /// 输出文件名（不带扩展名）。为空时用工程名。
+    pub file_name: String,
+    /// 输出目录。`None` = 工程目录（没有再退回默认目录）。
+    pub folder: Option<PathBuf>,
     /// 收尾余量（秒）：给最后一段音符的释放尾巴留时间。
     pub tail_seconds: f32,
 }
@@ -951,6 +955,8 @@ impl ExportDialog {
             encoding: WavEncoding::Pcm24,
             format: crate::export_job::AudioFormat::Wav,
             stems: false,
+            file_name: String::new(),
+            folder: None,
             tail_seconds: 2.0,
         }
     }
@@ -972,6 +978,53 @@ impl ExportDialog {
         dialog.tail_seconds = tail;
         dialog
     }
+}
+
+/// 文件名里不能出现的字符统一换成 `_`。
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.').to_owned();
+    if trimmed.is_empty() {
+        "未命名工程".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// 目标已存在就加 `-001`、`-002`……（最多找到 999，之后照旧覆盖）。
+fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for index in 1..1000 {
+        let candidate = if extension.is_empty() {
+            path.with_file_name(format!("{stem}-{index:03}"))
+        } else {
+            path.with_file_name(format!("{stem}-{index:03}.{extension}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
 }
 
 /// 手势收尾时音频侧该做多大的动作。
@@ -4473,13 +4526,16 @@ impl App {
             return;
         }
         let sample_rate = self.default_export_sample_rate();
-        self.export_dialog = Some(ExportDialog::from_prefs(
+        let mut dialog = ExportDialog::from_prefs(
             sample_rate,
             self.settings.export_bits(),
             self.settings.export_format(),
             self.settings.export_stems(),
             self.settings.export_tail(),
-        ));
+        );
+        dialog.file_name = self.export_default_name();
+        dialog.folder = self.export_default_folder();
+        self.export_dialog = Some(dialog);
         self.menu_open = None;
         trace::trace("export: 打开导出弹窗");
     }
@@ -4541,31 +4597,54 @@ impl App {
         }
     }
 
-    /// 弹窗里点「选择位置并导出…」：系统另存为对话框（UI 线程阻塞执行）。
-    pub fn choose_export_path(&mut self) {
-        let Some(dialog) = self.export_dialog else {
-            return;
-        };
+    /// 默认文件名：工程名去掉不能进文件名的字符。
+    fn export_default_name(&self) -> String {
         let name = self.project_name();
-        let project_dir = self
-            .project_path
-            .as_ref()
-            .and_then(|path| path.parent())
-            .map(Path::to_path_buf);
-        if dialog.stems {
-            self.export_with_picker(dialog, || {
-                crate::dialogs::pick_stems_dir(&name, project_dir.as_deref())
-            });
-            return;
-        }
-        let extension = dialog.format.extension();
-        self.export_with_picker(dialog, || {
-            crate::dialogs::pick_export_path(&name, extension, project_dir.as_deref())
-        });
+        sanitize_file_name(if name.trim().is_empty() {
+            "未命名工程"
+        } else {
+            &name
+        })
     }
 
-    /// 把「选路径」拆出来：测试注入 `None`（取消）或临时路径，走真实的取消分支。
-    fn export_with_picker(&mut self, dialog: ExportDialog, pick: impl FnOnce() -> Option<PathBuf>) {
+    /// 默认输出目录：工程目录 → 默认工程目录。
+    fn export_default_folder(&self) -> Option<PathBuf> {
+        self.project_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| Some(crate::storage::default_dir()))
+    }
+
+    /// 对话框当前要写的目录。
+    pub fn export_folder(&self, dialog: &ExportDialog) -> PathBuf {
+        dialog
+            .folder
+            .clone()
+            .or_else(|| self.export_default_folder())
+            .unwrap_or_else(crate::storage::default_dir)
+    }
+
+    /// 面板上的「更改…」：只换目录，不启动导出。
+    pub fn choose_export_folder(&mut self) {
+        let Some(dialog) = self.export_dialog.clone() else {
+            return;
+        };
+        let start = self.export_folder(&dialog);
+        self.choose_export_folder_with(|| crate::dialogs::pick_export_dir(Some(&start)));
+    }
+
+    fn choose_export_folder_with(&mut self, pick: impl FnOnce() -> Option<PathBuf>) {
+        let Some(dir) = pick() else {
+            return;
+        };
+        if let Some(dialog) = self.export_dialog.as_mut() {
+            dialog.folder = Some(dir);
+        }
+    }
+
+    /// 面板上的「导出」：路径由面板里的文件名 + 目录算出来，直接开跑。
+    pub fn start_export_now(&mut self) {
         if self.file_action_blocked() {
             return;
         }
@@ -4573,12 +4652,26 @@ impl App {
             self.refuse("已经在导出了，等它结束或先取消".to_owned());
             return;
         }
-        let Some(path) = pick() else {
-            // 取消系统对话框：回到选项弹窗，不吞掉用户已经选的参数。
-            self.export_dialog = Some(dialog);
+        let Some(dialog) = self.export_dialog.clone() else {
             return;
         };
-        self.start_export(dialog, path);
+        let target = self.export_target(&dialog);
+        self.start_export(dialog, target);
+    }
+
+    /// 最终路径。单文件重名时自动加 `-001`（Reaper 的做法），不弹覆盖确认。
+    fn export_target(&self, dialog: &ExportDialog) -> PathBuf {
+        let folder = self.export_folder(dialog);
+        if dialog.stems {
+            return folder;
+        }
+        let name = if dialog.file_name.trim().is_empty() {
+            self.export_default_name()
+        } else {
+            sanitize_file_name(dialog.file_name.trim())
+        };
+        let path = folder.join(format!("{name}.{}", dialog.format.extension()));
+        unique_path(path)
     }
 
     fn start_export(&mut self, dialog: ExportDialog, path: PathBuf) {

@@ -3527,8 +3527,13 @@ mod tests {
             );
         }
         assert!(
-            texts.iter().any(|text| text.contains("选择位置并导出")),
-            "导出弹窗应有确认按钮：{texts:?}"
+            texts.iter().any(|text| text == "导出"),
+            "导出弹窗的按钮就该是「导出」，不该再弹另存为：{texts:?}"
+        );
+        // 文件名和目录都在面板里，和 Reaper/Cubase 一样。
+        assert!(
+            texts.iter().any(|text| text == "文件名" || text == "位置"),
+            "导出弹窗要有文件名/位置行：{texts:?}"
         );
 
         assert_eq!(bench.app.project().tracks.len(), tracks_before);
@@ -3557,18 +3562,24 @@ mod tests {
     #[test]
     fn export_runs_in_the_background_and_writes_a_wav() {
         let mut bench = Bench::new();
-        let path = std::env::temp_dir().join(format!(
-            "motiflow-ui-export-{}-{}.wav",
+        let dir = std::env::temp_dir();
+        let name = format!(
+            "motiflow-ui-export-{}-{}",
             std::process::id(),
             bench.app.project().length.0
-        ));
+        );
+        let path = dir.join(format!("{name}.wav"));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join(format!("{name}-001.wav")));
 
         bench.app.open_export_dialog();
-        let mut dialog = bench.app.export_dialog.expect("导出弹窗应打开");
+        let mut dialog = bench.app.export_dialog.clone().expect("导出弹窗应打开");
         // 收尾余量留给音频 crate 的测试；这里要精确的 19.2 秒。
         dialog.tail_seconds = 0.0;
-        bench.app.export_with_picker(dialog, || Some(path.clone()));
+        dialog.folder = Some(dir);
+        dialog.file_name = name;
+        bench.app.export_dialog = Some(dialog);
+        bench.app.start_export_now();
         assert!(bench.app.export_job.is_some(), "应该起了后台导出任务");
         assert!(bench.app.status_hint.contains("正在导出"));
         // 状态栏要画出进度行和取消按钮，不能只写进状态字符串。
@@ -3605,14 +3616,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// 取消系统另存为对话框：回到选项弹窗，不启动任务、不丢选项。
+    /// 面板里的「更改…」只换目录；取消选择不丢已有选项、不启动任务。
     #[test]
-    fn cancelling_the_save_dialog_returns_to_the_export_options() {
+    fn changing_the_folder_keeps_the_options_and_never_starts_a_job() {
         let mut bench = Bench::new();
         bench.app.open_export_dialog();
-        let dialog = bench.app.export_dialog.expect("导出弹窗应打开");
-        bench.app.export_with_picker(dialog, || None);
-        assert!(bench.app.export_job.is_none(), "取消选路径不应起任务");
-        assert_eq!(bench.app.export_dialog, Some(dialog), "选项要保留");
+        let before = bench.app.export_dialog.clone().expect("导出弹窗应打开");
+
+        bench.app.choose_export_folder_with(|| None);
+        assert_eq!(
+            bench.app.export_dialog.as_ref(),
+            Some(&before),
+            "取消选目录不该改选项"
+        );
+
+        let dir = std::env::temp_dir().join(format!("motiflow-folder-{}", std::process::id()));
+        bench.app.choose_export_folder_with(|| Some(dir.clone()));
+        assert_eq!(
+            bench
+                .app
+                .export_dialog
+                .as_ref()
+                .and_then(|d| d.folder.as_ref()),
+            Some(&dir),
+            "选完目录要写回弹窗"
+        );
+        assert!(bench.app.export_job.is_none(), "换目录不能起导出");
+    }
+
+    /// 重名不覆盖：自动加 `-001`。
+    #[test]
+    fn export_target_never_overwrites_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("motiflow-unique-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("mix.wav");
+        std::fs::write(&first, b"old").unwrap();
+        let unique = crate::ui::unique_path(first.clone());
+        assert_eq!(unique, dir.join("mix-001.wav"));
+
+        std::fs::write(&unique, b"old").unwrap();
+        assert_eq!(crate::ui::unique_path(first), dir.join("mix-002.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件名里的非法字符要替换掉，不能把导出写到一个打不开的路径。
+    #[test]
+    fn file_names_are_sanitized() {
+        assert_eq!(crate::ui::sanitize_file_name("a/b:c*?"), "a_b_c__");
+        assert_eq!(crate::ui::sanitize_file_name("  ..  "), "未命名工程");
     }
 }

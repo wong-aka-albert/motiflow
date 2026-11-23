@@ -11,7 +11,7 @@ use motiflow_core::time::Tick;
 
 /// 导出弹窗。模态：点外面不关闭，Esc 由 `handle_clip_shortcuts` 统一收口。
 pub fn export_audio(app: &mut App, ctx: &egui::Context) {
-    let Some(dialog) = app.export_dialog else {
+    let Some(dialog) = app.export_dialog.clone() else {
         return;
     };
     let project = app.project().clone();
@@ -30,14 +30,14 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             })
         },
     );
-    let mut next = dialog;
+    let mut next = dialog.clone();
     // 工程里没有循环区时不能停在「循环区」上（换工程/删循环之后会残留）。
     if !loop_available && next.range == ExportRange::Loop {
         next.range = ExportRange::Project;
     }
 
     let screen = ctx.content_rect();
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(430.0, 420.0));
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(440.0, 486.0));
     let mut close = false;
     let mut confirm = false;
 
@@ -327,6 +327,83 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 }
                 x += 76.0;
             }
+            y += 38.0;
+
+            // ④ 输出到哪：文件名和目录都写在面板里，按钮就是「导出」，不再弹另存为。
+            let ext = if next.stems {
+                ""
+            } else {
+                next.format.extension()
+            };
+            if !next.stems {
+                text(
+                    p,
+                    pos2(label_x, y + 13.0),
+                    Align2::LEFT_CENTER,
+                    "文件名",
+                    f(10.5),
+                    TEXT_DIM,
+                    0.0,
+                );
+                let name_rect = Rect::from_min_size(
+                    pos2(chips_x, y + 1.0),
+                    Vec2::new(rect.right() - 18.0 - chips_x - 46.0, 24.0),
+                );
+                ui.put(
+                    name_rect,
+                    egui::TextEdit::singleline(&mut next.file_name)
+                        .font(egui::TextStyle::Monospace)
+                        .margin(Vec2::new(6.0, 3.0)),
+                );
+                text(
+                    p,
+                    pos2(name_rect.right() + 6.0, y + 13.0),
+                    Align2::LEFT_CENTER,
+                    format!(".{ext}"),
+                    f(10.0),
+                    TEXT_FAINT,
+                    0.0,
+                );
+                y += 34.0;
+            }
+            text(
+                p,
+                pos2(label_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                "位置",
+                f(10.5),
+                TEXT_DIM,
+                0.0,
+            );
+            let folder = app.export_folder(&next);
+            let folder_text = folder.display().to_string();
+            let folder_short = if folder_text.chars().count() > 44 {
+                format!(
+                    "…{}",
+                    folder_text
+                        .chars()
+                        .skip(folder_text.chars().count() - 43)
+                        .collect::<String>()
+                )
+            } else {
+                folder_text
+            };
+            text(
+                p,
+                pos2(chips_x, y + 13.0),
+                Align2::LEFT_CENTER,
+                &folder_short,
+                f(9.5),
+                TEXT_FAINT,
+                0.0,
+            );
+            let change_rect = Rect::from_min_size(
+                pos2(rect.right() - 18.0 - 64.0, y + 1.0),
+                Vec2::new(64.0, 24.0),
+            );
+            if dialog_button(ui, p, change_rect, "export_change_folder", "更改…", false) {
+                app.choose_export_folder();
+            }
             y += 40.0;
 
             // 摘要：预计长度/大小，或在参数不合法时说清原因。
@@ -394,18 +471,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 close = true;
             }
             if summary.is_ok()
-                && dialog_button(
-                    ui,
-                    p,
-                    export_rect,
-                    "export_dialog_go",
-                    if next.stems {
-                        "选择目录并导出…"
-                    } else {
-                        "选择位置并导出…"
-                    },
-                    true,
-                )
+                && dialog_button(ui, p, export_rect, "export_dialog_go", "导出", true)
             {
                 confirm = true;
             }
@@ -418,7 +484,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     }
     if confirm {
         app.export_dialog = Some(next);
-        app.choose_export_path();
+        app.start_export_now();
     } else if next.range != dialog.range
         || next.sample_rate != dialog.sample_rate
         || next.encoding != dialog.encoding
