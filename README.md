@@ -95,6 +95,11 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
   再制、`Ctrl+Z` 撤销；检查器里可调片段增益和淡入/淡出。
 - **播放**：音频按秒钉在时间轴上，改 BPM 只改变它占的 tick 长度，不拉伸采样；
   循环、seek、离线渲染和主输出限幅都走同一条路径。
+- **导出混音**：文件 →「导出音频…」选范围（整首 / 循环区）、采样率（44.1/48/96 kHz）、
+  位深（16/24 bit、32 bit 浮点）和收尾余量，再选保存位置。导出在后台线程渲染，
+  状态栏显示进度和「取消」；先写 `<目标>.part`，成功后才替换目标文件，
+  取消/失败不会损坏已有文件。主输出增益与限幅沿用播放设置，所以导出就是听到的混音。
+  命令行同一套代码：`motiflow --render out.wav [工程.motiflow]`。
 
 已知边界（v1 刻意没做）：
 
@@ -103,7 +108,8 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 - 录音单段上限 10 分钟；桌面端和 `motiflow-record` 共用同一套采集
   (`capture::record`) 和同一个 PCM24 WAV 写盘函数；采集在内存完成、停止后统一写盘；
 - 音频片段增删/裁剪后走整引擎重建（会有一小段加载间隙），MIDI 音符编辑仍热更新；
-- 主程序暂不导出音频（离线渲染仍只给 CLI 排查用）。
+- 导出 v1 只有整首/循环区（没有框选片段导出）、没有分轨导出、不编码 MP3；
+  MIDI 文件导出仍未做，和定价策略一起再定。
 
 `motiflow-record` 这个独立验证工具仍然保留，用来单独测麦克风/内录链路：
 
@@ -123,7 +129,8 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo test --workspace                             # 591 个测试（587 通过 / 4 ignored：core 107 / audio 101 / app 369 / architecture 8 / record 0 / sfizz 1 / vst3 5）
+cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
+cargo test --workspace                             # 628 个测试（624 通过 / 4 ignored：core 108 / audio 117 / app 389 / architecture 8 / record 0 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -230,6 +237,8 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 - **M3 剩余**：无（采样率、MIDI 输入、浏览器搜索/拖拽分配、调性音阶高亮都已接）。
 - **M4** E5 已完成 4 轨压力、输出恢复、可靠清音、切轨饱和保护和大 SFZ 后台加载；
   用户已确认 MIDI 与已测操作无爆音/挂音。性能采集按验收决定延后，详见 `docs/E5_ACCEPTANCE.md`。
+- **导出**：v1 已完成（整首/循环区、PCM16/24/32f、后台进度与取消，见 `devlog.md` 2026-11-23）；
+  分轨导出、框选片段导出与 MIDI 文件导出仍未做。
 - **M5a/M5b/X4**：已完成（力度 / CC64 / CC1 / CC11 / 14-bit 弯音进工程、录音、调度和车道 UI；
   轨道音量/声像自动化进编排区车道、音频求值、存盘与撤销），见 `docs/EXPRESSION_PLAN.md`。
 - **基础功能补齐**：P0/A/B/C/P1/P2/P3/P4/P5 已完成（文档校准、跨帧引用 ID 化、`Session` + `ChangeSet`、

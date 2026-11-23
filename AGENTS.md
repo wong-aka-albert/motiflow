@@ -63,6 +63,11 @@
   `motiflow-record` 是验证工具（→ wav，不碰工程）。音频轨的数据模型、引擎混音、
   UI 波形和录音进轨设计稿见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)，
   按 S1–S3 落地。识别实验已移除，不再维护。`motiflow <工程.motiflow>` 命令行入口保留。
+- **音频导出已接（`feature/audio-export` 分支）**：文件 →「导出音频…」或
+  `motiflow --render out.wav [工程]`。渲染统一走 `motiflow-audio::export` 的
+  `OfflineSession`（和实时播放同一套建轨/混音/主总线），先写 `.part` 成功后才改名；
+  后台线程 + 进度 + 取消。**不要再另写一套离线渲染**，也不要直接
+  `File::create(目标)` 写导出文件。
 
 ## 1. 分层与硬约束
 
