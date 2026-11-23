@@ -61,6 +61,21 @@ IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pa
 状态栏会提示去导入。UI demo 默认只给 Pad 挂 warm_pad，Drums/Bass/Lead 的内容需要先装音色才会发声；
 headless 的四轨演示则全部有音源。轨道头的 `M`/`S` 已接实时引擎。
 
+**力度分层是音色自己的事**：引擎把 MIDI 力度原样交给 sfizz，不做任何缩放；
+`lovel/hivel` 由 SFZ 声明。项目自带的 `warm_pad` 是**单层** pad，只改音量；
+做「pp→ff 音色变化」请用多层音色。本机推荐的 **Headroom Piano（Yamaha C3，
+5 层力度，CC-BY 4.0，Bengt Nilsson / SFZ 转换 kinwie，约 150 MB）** 放在
+`vendor/pianos/headroom/`（不进 git，署名见该目录 `LICENSE`/`README.md`），
+用 文件 → 导入音源… 选 `Headroom Piano (NoFX).sfz` 即可；它比内置音源安静，
+在浏览器里调音源增益（本机实测 +19/+20 dB，存在 `instruments.json`，不写工程）。
+
+验收可复跑（会自己生成临时工程、调用产品导出、算完打印 PASS/FAIL）：
+
+```bash
+python tools/measure_velocity_layers.py                 # 默认测 Headroom 的 48/72/96/120
+python tools/measure_velocity_layers.py --sfz "path/to/piano.sfz" --velocities 40,70,100,127
+```
+
 VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3 都跑在
 `motiflow.exe --audio-host` 子进程里，主进程只做 UI/工程控制。Kontakt 崩溃只会终止
 音频宿主，主界面存活并自动重启；详细协议与已知限制见

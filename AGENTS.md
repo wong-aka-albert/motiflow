@@ -120,6 +120,9 @@
   默认示例音色不能用裸相对路径，必须从 cwd / exe 祖先 / workspace 根解析。
 - 不要直接读 `.nki`；Ivory 要转换/另做映射，sfizz 只认 SFZ。
 - SFZ 的键位范围用 `lokey`/`hikey`，不要写 `key=21-108`（sfizz 会静音）。
+- **力度分层是音色的属性**：引擎把 MIDI 力度原样交给 sfizz，不要加缩放/曲线。
+  多层音色用 SFZ 的 `lovel/hivel`（可配 `group_volume` 逐层校准）；验收跑
+  `python tools/measure_velocity_layers.py`（同音高多力度 → 导出 → 谐波对比，打印 PASS/FAIL）。
 - 大音色库（`vendor/pianos/`）不进 git；只保留下载说明/署名。
 
 ## 4. UI 规则
