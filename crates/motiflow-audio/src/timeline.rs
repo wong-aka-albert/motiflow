@@ -126,6 +126,11 @@ impl Transport {
         &self.tempo
     }
 
+    /// 速度表的拥有型克隆：块内换算（[`SegmentTime`]）要它，避免借住 `&mut self`。
+    pub(crate) fn tempo_map_arc(&self) -> Arc<TempoMap> {
+        Arc::clone(&self.tempo)
+    }
+
     /// 建 transport 时的采样率。音频线程换算块内 sample offset 要用。
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
@@ -270,6 +275,82 @@ impl Transport {
     }
 }
 
+/// 段内时间换算：块内 tick ↔ 采样偏移一律按速度表**积分**。
+///
+/// 不能再用「当前瞬时 tick/样本 × 帧数」：块里可能落着速度点，120→240 BPM
+/// 的一步变化在半个块（512 帧 ≈ 10.7 ms）里就能差出十几 tick，节拍器、实时
+/// 录音时间戳和事件偏移会各错各的。这里只有一份换算。
+///
+/// 持有 `Arc<TempoMap>` 而不是借用：`Renderer::handle_live(&mut self, ...)`
+/// 需要同时拿到时间换算和 `&mut self`。引用计数只加不减表、不分配；旧表由
+/// `Transport` 继续持有，不会在回调里被释放。
+#[derive(Clone)]
+pub(crate) struct SegmentTime {
+    start_tick: f64,
+    start_sec: f64,
+    frames: u32,
+    sample_rate: u32,
+    tempo: Arc<TempoMap>,
+}
+
+impl SegmentTime {
+    pub(crate) fn new(
+        start_tick: f64,
+        frames: u32,
+        sample_rate: u32,
+        tempo: Arc<TempoMap>,
+    ) -> Self {
+        let start_tick = if start_tick.is_finite() {
+            start_tick.max(0.0)
+        } else {
+            0.0
+        };
+        let start_sec = tempo.tick_to_sec_f(start_tick);
+        Self {
+            start_tick,
+            start_sec,
+            frames,
+            sample_rate: sample_rate.max(1),
+            tempo,
+        }
+    }
+
+    pub(crate) fn start_tick(&self) -> f64 {
+        self.start_tick
+    }
+
+    pub(crate) fn frames(&self) -> u32 {
+        self.frames
+    }
+
+    pub(crate) fn tempo(&self) -> &TempoMap {
+        &self.tempo
+    }
+
+    /// tick 落在段内第几帧（四舍五入到采样）。可能为负或超出段长——
+    /// 调用方按语义决定「夹到块首」还是「这一块不触发」。
+    pub(crate) fn frame_of(&self, at: f64) -> f64 {
+        (self.tempo.tick_to_sec_f(at) - self.start_sec) * f64::from(self.sample_rate)
+    }
+
+    /// tick 落在段内时返回帧号；段外返回 `None`。
+    pub(crate) fn offset_of(&self, at: f64) -> Option<u32> {
+        let frame = self.frame_of(at).round();
+        (frame >= 0.0 && frame < f64::from(self.frames)).then_some(frame as u32)
+    }
+
+    /// 第 `offset` 帧对应的 tick。`offset == frames` 就是段末（半开区间的右端）。
+    pub(crate) fn tick_at(&self, offset: u32) -> f64 {
+        let sec = self.start_sec + f64::from(offset) / f64::from(self.sample_rate);
+        self.tempo.sec_to_tick_f(sec)
+    }
+
+    /// 段末 tick（不含）。
+    pub(crate) fn end_tick(&self) -> f64 {
+        self.tick_at(self.frames)
+    }
+}
+
 fn target_index(target: ExpressionTarget) -> usize {
     match target {
         ExpressionTarget::Sustain => 0,
@@ -344,36 +425,33 @@ impl TrackTimeline {
     /// 回调的 `offset` 是段内 frame 偏移，保证 `< frames`。同一偏移上可能
     /// 连续回调多个事件（例如同 tick 的 note-off/note-on）。
     #[inline]
-    pub fn for_each_in_segment(
+    pub(crate) fn for_each_in_segment(
         &mut self,
-        start_tick: f64,
-        frames: u32,
-        ticks_per_sample: f64,
+        time: &SegmentTime,
         mut f: impl FnMut(&TimedEvent, u32),
     ) {
-        if frames == 0 {
+        if time.frames() == 0 {
             return;
         }
-        let end_tick = start_tick + frames as f64 * ticks_per_sample;
-        let last = frames.saturating_sub(1);
+        let end_tick = time.end_tick();
         while let Some(event) = self.events.get(self.cursor) {
             let at = event.at.0 as f64;
             if at >= end_tick - 1e-9 {
                 break;
             }
-            let offset = ((at - start_tick) / ticks_per_sample).round();
-            let offset = offset.clamp(0.0, last as f64) as u32;
+            // 段首之前的事件（游标没对齐时的兜底）夹到第 0 帧。
+            let offset = time.offset_of(at).unwrap_or(0);
             f(event, offset);
             self.cursor += 1;
         }
     }
 
     /// 跳过整段，不触发事件。离线轨用，保持游标与其它轨同步。
-    pub fn skip_segment(&mut self, start_tick: f64, frames: u32, ticks_per_sample: f64) {
-        if frames == 0 {
+    pub(crate) fn skip_segment(&mut self, time: &SegmentTime) {
+        if time.frames() == 0 {
             return;
         }
-        let end_tick = start_tick + frames as f64 * ticks_per_sample;
+        let end_tick = time.end_tick();
         self.cursor = self
             .events
             .partition_point(|event| (event.at.0 as f64) < end_tick - 1e-9);
@@ -384,6 +462,7 @@ impl TrackTimeline {
 mod tests {
     use super::*;
     use motiflow_core::schedule::{EventKind, TimedEvent};
+    use motiflow_core::time::Curve;
 
     fn segment(transport: &mut Transport, frames: u32) -> Segment {
         transport.next_segment(frames)
@@ -625,10 +704,14 @@ mod tests {
             },
         ];
         let mut timeline = TrackTimeline::new(events);
+        let tempo = || Arc::new(TempoMap::constant(120.0));
         let mut got = Vec::new();
-        timeline.for_each_in_segment(0.0, 480, 0.04, |event, off| {
-            got.push((event.kind, off));
-        });
+        timeline.for_each_in_segment(
+            &SegmentTime::new(0.0, 480, 48_000, tempo()),
+            |event, off| {
+                got.push((event.kind, off));
+            },
+        );
         // 960 tick / 0.04 = 24000 frame，不在这个 480 frame 段内
         assert_eq!(
             got,
@@ -641,10 +724,57 @@ mod tests {
             )]
         );
         timeline.reset(0.0);
-        timeline.for_each_in_segment(0.0, 48_000, 0.04, |event, off| {
-            got.push((event.kind, off));
-        });
+        timeline.for_each_in_segment(
+            &SegmentTime::new(0.0, 48_000, 48_000, tempo()),
+            |event, off| {
+                got.push((event.kind, off));
+            },
+        );
         assert!(got.contains(&(EventKind::NoteOff { key: 60 }, 24_000)));
+    }
+
+    /// 一段块内跨过 120→240 BPM 的一步变化。旧写法用瞬时速率线性外推，
+    /// 会把 tick 10 算成 250 帧；积分结果是 150 帧。
+    fn stepping_tempo() -> Arc<TempoMap> {
+        let mut map = TempoMap::constant(120.0);
+        assert!(map.set_points(&[
+            (Tick::ZERO, 120.0, Curve::Step),
+            (Tick(2), 240.0, Curve::Step),
+        ]));
+        Arc::new(map)
+    }
+
+    #[test]
+    fn segment_time_integrates_across_a_tempo_change_inside_the_block() {
+        let time = SegmentTime::new(0.0, 512, 48_000, stepping_tempo());
+        // 前 2 tick 按 120 BPM（1920 tick/s），之后按 240 BPM（3840 tick/s）：
+        // (2/1920 + 8/3840) s × 48000 = 150 帧。
+        assert!(
+            (time.frame_of(10.0) - 150.0).abs() < 1e-6,
+            "积分应得 150 帧，实际 {}",
+            time.frame_of(10.0)
+        );
+        assert!(
+            (time.frame_of(10.0) - 250.0).abs() > 90.0,
+            "线性外推（10 tick ÷ 0.04）会得到 250 帧，必须能区分出来"
+        );
+        assert!((time.tick_at(150) - 10.0).abs() < 1e-6);
+        assert!((time.end_tick() - time.tick_at(512)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn event_offsets_follow_the_tempo_map_inside_the_block() {
+        let mut timeline = TrackTimeline::new(vec![TimedEvent {
+            at: Tick(10),
+            kind: EventKind::NoteOn {
+                key: 60,
+                velocity: 100,
+            },
+        }]);
+        let time = SegmentTime::new(0.0, 512, 48_000, stepping_tempo());
+        let mut offsets = Vec::new();
+        timeline.for_each_in_segment(&time, |_, offset| offsets.push(offset));
+        assert_eq!(offsets, vec![150], "事件偏移要走积分，不是 250");
     }
 
     #[test]

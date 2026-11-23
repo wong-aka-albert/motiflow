@@ -26,7 +26,7 @@ use motiflow_core::performance::{
 };
 use motiflow_core::project::{Instrument, Project, TrackId, TrackKind};
 use motiflow_core::schedule::{EventKind, TimedEvent, flatten_track};
-use motiflow_core::time::{MeterMap, TempoMap, Tick, TimeSignature};
+use motiflow_core::time::{MeterMap, PPQ, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
 
 use crate::audition::{Auditions, HELD_SLOTS, HeldKeys, SLOTS as AUDITION_SLOTS};
@@ -36,7 +36,7 @@ use crate::live::{
 };
 use crate::metronome::Metronome;
 use crate::record::{RecordReceiver, RecordSender, RecordedEvent, RecordedKind};
-use crate::timeline::{Segment, TrackTimeline, Transport};
+use crate::timeline::{Segment, SegmentTime, TrackTimeline, Transport};
 use crate::wav::{self, DecodedAudio};
 
 /// sfizz 预分配块大小。cpal 回调再大也会被切成这个尺寸。
@@ -1401,38 +1401,34 @@ impl TrackNode {
     /// offset 归并成一条单调的流（同 offset 时普通命令在前，稳定不翻转）。
     #[cfg_attr(not(test), allow(dead_code))]
     fn render_segment(&mut self, segment: Segment, ticks_per_sample: f64) {
-        self.render_segment_at(segment, ticks_per_sample, None);
+        // 测试兼容入口：把瞬时速率反推成一张常量速度表（48 kHz 下与旧参数等价）。
+        let bpm = (ticks_per_sample * 60.0 / PPQ as f64 * 48_000.0).max(1.0);
+        let time = SegmentTime::new(
+            segment.start_tick,
+            segment.frames,
+            48_000,
+            Arc::new(TempoMap::constant(bpm)),
+        );
+        self.render_segment_at(segment, &time);
     }
 
-    /// 渲染一个段；音频轨需要调用方给出当前速度表（把 tick 起点换算成秒）。
-    fn render_segment_at(
-        &mut self,
-        segment: Segment,
-        ticks_per_sample: f64,
-        tempo: Option<&TempoMap>,
-    ) {
+    /// 渲染一个段。块内的 tick ↔ 帧换算全部走 [`SegmentTime`]（速度表积分）。
+    fn render_segment_at(&mut self, segment: Segment, time: &SegmentTime) {
         let frames = segment.frames as usize;
         if frames == 0 {
             return;
         }
         debug_assert!(frames <= MAX_BLOCK);
         if let Some(audio) = &mut self.audio {
-            if let Some(tempo) = tempo {
-                audio.render(
-                    segment.start_tick,
-                    frames,
-                    tempo,
-                    audio.sample_rate,
-                    &mut self.scratch_l[..frames],
-                    &mut self.scratch_r[..frames],
-                );
-            } else {
-                self.scratch_l[..frames].fill(0.0);
-                self.scratch_r[..frames].fill(0.0);
-            }
-            let end_tick = Tick(
-                (segment.start_tick + segment.frames as f64 * ticks_per_sample).round() as i64,
+            audio.render(
+                segment.start_tick,
+                frames,
+                time.tempo(),
+                audio.sample_rate,
+                &mut self.scratch_l[..frames],
+                &mut self.scratch_r[..frames],
             );
+            let end_tick = Tick(time.end_tick().round() as i64);
             self.ramp_to = Some(self.gains_at(end_tick));
             return;
         }
@@ -1464,7 +1460,7 @@ impl TrackNode {
         //    同一 offset 上普通命令在前（实时事件是本块开始之前就排好的）。
         if matches!(source, Source::Unloaded | Source::Offline) {
             // 没挂音源的轨道：事件照常消费（否则播放头/调度会错位），但不发声。
-            timeline.skip_segment(segment.start_tick, segment.frames, ticks_per_sample);
+            timeline.skip_segment(time);
         } else {
             // body 的 offset 已经按 `live_limit` 夹过，正常不会超出本段；
             // 万一换速度点让 `peek_segment_frames` 和真实段长对不上，这里再兜一层，
@@ -1472,21 +1468,16 @@ impl TrackNode {
             let last = segment.frames.saturating_sub(1);
             let body = &commands.body;
             let mut next = 0usize;
-            timeline.for_each_in_segment(
-                segment.start_tick,
-                segment.frames,
-                ticks_per_sample,
-                |event, offset| {
-                    while let Some(pending) = body
-                        .get(next)
-                        .filter(|pending| pending.offset.min(last) <= offset)
-                    {
-                        source.dispatch(pending.offset.min(last), pending.command);
-                        next += 1;
-                    }
-                    source.dispatch(offset, MidiCommand::from(event.kind));
-                },
-            );
+            timeline.for_each_in_segment(time, |event, offset| {
+                while let Some(pending) = body
+                    .get(next)
+                    .filter(|pending| pending.offset.min(last) <= offset)
+                {
+                    source.dispatch(pending.offset.min(last), pending.command);
+                    next += 1;
+                }
+                source.dispatch(offset, MidiCommand::from(event.kind));
+            });
             // offset 大于最后一个时间线事件（或本段没有时间线事件）：按顺序补发。
             for pending in &body[next..] {
                 source.dispatch(pending.offset.min(last), pending.command);
@@ -1526,8 +1517,7 @@ impl TrackNode {
             }
         }
 
-        let end_tick =
-            Tick((segment.start_tick + segment.frames as f64 * ticks_per_sample).round() as i64);
+        let end_tick = Tick(time.end_tick().round() as i64);
         self.ramp_to = Some(self.gains_at(end_tick));
     }
 
@@ -2114,10 +2104,11 @@ impl Renderer {
     /// [`TrackNode::render_segment`] 与时间线事件一起按 offset 单调下发。
     /// 直接发的话就违反了 sfizz 的 delay-order 要求（实时事件 offset 大、
     /// 随后时间线/补偿事件从 0 开始）。
-    fn handle_live(&mut self, limit: u32) {
+    fn handle_live(&mut self, time: &SegmentTime) {
         let Some(live) = &self.live else {
             return;
         };
+        let limit = time.frames();
         // 表满被踢掉的试听：记下来，等这一轮事件处理完再收尾。
         let mut evicted_list = [(TrackId(0), 0u8); AUDITION_SLOTS];
         let mut evicted = 0usize;
@@ -2125,8 +2116,6 @@ impl Renderer {
         let record_target = self.record_track();
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let sample_rate = self.transport.sample_rate();
-        let start_tick = self.transport.tick_f64();
-        let ticks_per_sample = self.transport.ticks_per_sample();
         while let Some(queued) = live.try_pop_timed() {
             let event = queued.event;
             // 块内位置：录音时间戳和发声位置用同一个 offset，两者不会打架。
@@ -2134,7 +2123,8 @@ impl Renderer {
                 .clock
                 .offset(queued.enqueued, limit, sample_rate)
                 .min(limit.saturating_sub(1));
-            let at = Tick((start_tick + f64::from(offset) * ticks_per_sample).round() as i64);
+            // 时间戳走速度表积分：块里若有速度点，线性外推会差出十几 tick。
+            let at = Tick(time.tick_at(offset).round() as i64);
             // MIDI 回调不知道 UI 当前选中轨；没有显式 track 时落到监听轨。
             // 录音目标也作为兜底，避免监听轨未设置时录不到键盘。
             let target = event.track.or(monitor).or(record_target);
@@ -2377,7 +2367,14 @@ impl Renderer {
         // 「必须排在已排队事件之后」的补偿命令（最终 CC/Bend、可靠 NoteOff、
         // 试听收尾）落在第一段最后一帧：既不会越过循环终点，又保证后写者胜。
         let tail = live_limit.saturating_sub(1);
-        self.handle_live(live_limit);
+        // 本块第一段的时间换算：实时事件的偏移上限就是这一段。
+        let live_time = SegmentTime::new(
+            self.transport.tick_f64(),
+            live_limit,
+            self.transport.sample_rate(),
+            self.transport.tempo_map_arc(),
+        );
+        self.handle_live(&live_time);
         self.handle_live_control_state(tail);
         self.handle_track_note_offs(tail);
         self.handle_silence();
@@ -2395,7 +2392,12 @@ impl Renderer {
             let tick_milli = self.shared.count_in_tick_milli.load(Ordering::Relaxed);
             let start_tick = tick_milli as f64 / 1000.0;
             let end_tick = self.shared.count_in_end_milli.load(Ordering::Relaxed) as f64 / 1000.0;
-            let tps = self.transport.ticks_per_sample();
+            let time = SegmentTime::new(
+                start_tick,
+                frames as u32,
+                self.transport.sample_rate(),
+                self.transport.tempo_map_arc(),
+            );
             let Self {
                 metronome,
                 mix_l,
@@ -2403,8 +2405,8 @@ impl Renderer {
                 shared,
                 ..
             } = self;
-            metronome.render(start_tick, frames, tps, true, mix_l, mix_r);
-            let next = start_tick + frames as f64 * tps;
+            metronome.render(&time, true, mix_l, mix_r);
+            let next = time.tick_at(frames as u32);
             shared
                 .count_in_tick_milli
                 .store((next * 1000.0).round().max(0.0) as u64, Ordering::Relaxed);
@@ -2434,15 +2436,18 @@ impl Renderer {
                         break;
                     }
                     let n = segment.frames as usize;
-                    let tps = transport.ticks_per_sample();
+                    let time = SegmentTime::new(
+                        segment.start_tick,
+                        segment.frames,
+                        transport.sample_rate(),
+                        transport.tempo_map_arc(),
+                    );
                     for track in tracks.iter_mut() {
-                        track.render_segment_at(segment, tps, Some(transport.tempo_map()));
+                        track.render_segment_at(segment, &time);
                         track.mix_into(&mut mix_l[done..done + n], &mut mix_r[done..done + n], n);
                     }
                     metronome.render(
-                        segment.start_tick,
-                        n,
-                        tps,
+                        &time,
                         metro_on,
                         &mut mix_l[done..done + n],
                         &mut mix_r[done..done + n],
@@ -6477,6 +6482,61 @@ mod tests {
     }
 
     /// 上游实时队列的丢弃计数必须能被 Engine/UI 取走并清零。
+    /// 实时事件的录音时间戳走速度表积分：块里跨过 120→240 BPM 时，
+    /// 线性外推（tick 966）会比真实位置（约 977）早 11 tick。
+    #[test]
+    fn live_event_timestamps_follow_the_tempo_map_inside_the_block() {
+        use motiflow_core::time::Curve;
+
+        let mut project = silent_project();
+        project.tracks[0].clips.clear();
+        let mut rig = probe_rig(&project, Vec::new(), true);
+        rig.shared
+            .monitor_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+        rig.shared
+            .record_track
+            .store(encode_track_id(Some(TrackId(1))), Ordering::Relaxed);
+
+        let mut map = TempoMap::constant(120.0);
+        assert!(map.set_points(&[
+            (Tick::ZERO, 120.0, Curve::Step),
+            (Tick(955), 240.0, Curve::Step),
+        ]));
+        let tempo = Arc::new(map);
+        rig.renderer.transport.set_tempo_map(Arc::clone(&tempo));
+
+        let block = Duration::from_secs_f64(MAX_BLOCK as f64 / 48_000.0);
+        let t0 = Instant::now();
+        // 第一块只为把时钟的 previous 立起来，然后回到 950 起播。
+        rig.renderer.render_chunk_at(MAX_BLOCK, t0);
+        rig.renderer.transport.seek_clamped(Tick(950));
+
+        // 事件放在块内第 400 帧。
+        let enqueued = t0 + Duration::from_secs_f64(400.0 / 48_000.0);
+        let sent = rig.live.as_ref().expect("实时通道").send_timed(
+            LiveEvent::note_on(Some(TrackId(1)), 60, 100),
+            Some(enqueued),
+        );
+        assert!(sent.queued, "实时事件没进队列");
+
+        rig.renderer.render_chunk_at(MAX_BLOCK, t0 + block);
+        let recorded: Vec<_> = rig.recorded.as_ref().expect("录音通道").drain().collect();
+        assert_eq!(recorded.len(), 1, "应只录到一条 Note On：{recorded:?}");
+
+        let expected = tempo.sec_to_tick_f(tempo.tick_to_sec_f(950.0) + 400.0 / 48_000.0);
+        let at = recorded[0].at.0 as f64;
+        assert!(
+            (at - expected).abs() <= 1.0,
+            "时间戳应接近积分结果 {expected:.2}，实际 {at}"
+        );
+        // 旧写法：950 + 400 × 0.04 = 966。
+        assert!(
+            (at - 966.0).abs() > 5.0,
+            "线性外推会得到 966，必须能区分出来（实际 {at}）"
+        );
+    }
+
     #[test]
     fn live_sender_exposes_take_dropped_semantics() {
         let (tx, _rx) = crate::live::channel();

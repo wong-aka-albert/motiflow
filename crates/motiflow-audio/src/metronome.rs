@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use motiflow_core::time::{MeterMap, Tick, TimeSignature};
 
+use crate::timeline::SegmentTime;
+
 const CLICK_SEC: f32 = 0.035;
 const ACCENT_FREQ: f32 = 1_500.0;
 const NORMAL_FREQ: f32 = 1_000.0;
@@ -116,29 +118,31 @@ impl Metronome {
         self.next_beat = self.limit_to_next_change(at + beat, at);
     }
 
-    /// 在 `[start_tick, start_tick + frames*tps)` 内生成 click，并叠加到立体声。
-    pub fn render(
+    /// 在一段内生成 click，并叠加到立体声。
+    ///
+    /// 拍点的位置按速度表**积分**换算成段内帧号（[`SegmentTime`]），不再拿
+    /// 瞬时 tick/样本乘帧数：块里若有速度点，线性外推会让拍点偏出几到十几 tick。
+    pub(crate) fn render(
         &mut self,
-        start_tick: f64,
-        frames: usize,
-        ticks_per_sample: f64,
+        time: &SegmentTime,
         enabled: bool,
         out_l: &mut [f32],
         out_r: &mut [f32],
     ) {
+        let frames = (time.frames() as usize).min(out_l.len()).min(out_r.len());
         if !enabled || frames == 0 {
             self.click_left = 0;
             return;
         }
-        if self.next_beat < start_tick - 1e-9 {
-            self.sync(start_tick);
+        if self.next_beat < time.start_tick() - 1e-9 {
+            self.sync(time.start_tick());
         }
-        let end_tick = start_tick + frames as f64 * ticks_per_sample;
+        let mut next_offset = self.next_offset(time);
         for i in 0..frames {
-            let tick = start_tick + i as f64 * ticks_per_sample;
-            while self.next_beat <= tick + 1e-9 && self.next_beat < end_tick - 1e-9 {
+            if next_offset == Some(i as u32) {
                 self.trigger(self.next_beat);
                 self.advance_beat();
+                next_offset = self.next_offset(time);
             }
             if self.click_left == 0 {
                 continue;
@@ -153,6 +157,26 @@ impl Metronome {
             self.env *= self.env_decay;
             self.click_left -= 1;
         }
+    }
+
+    /// 下一拍落在段内第几帧；这一块没有拍点就返回 `None`。
+    ///
+    /// 极限速度下拍点可能比一帧还密：最多补跳 8 拍，避免病态速度表把音频线程
+    /// 卡在这一个函数里。
+    fn next_offset(&mut self, time: &SegmentTime) -> Option<u32> {
+        for _ in 0..8 {
+            let frame = time.frame_of(self.next_beat);
+            if frame >= f64::from(time.frames()) {
+                return None;
+            }
+            if frame < 0.0 {
+                // 迟到的拍点（段首已经过了它）：跳过，不在块首补敲。
+                self.advance_beat();
+                continue;
+            }
+            return Some(frame.round() as u32);
+        }
+        None
     }
 
     fn trigger(&mut self, at_tick: f64) {
@@ -172,8 +196,17 @@ impl Metronome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motiflow_core::time::MeterMap;
+    use motiflow_core::time::{Curve, MeterMap, TempoMap};
     use std::sync::Arc;
+
+    /// 120 BPM 常量速度表：和旧测试里的 `ticks_per_sample = 0.04` 等价。
+    fn steady() -> Arc<TempoMap> {
+        Arc::new(TempoMap::constant(120.0))
+    }
+
+    fn span(start_tick: f64, frames: u32) -> SegmentTime {
+        SegmentTime::new(start_tick, frames, 48_000, steady())
+    }
 
     /// 音量是**线性乘**：0 = 完全静音，1 = 比 0.5 响一倍。设置面板就靠它。
     #[test]
@@ -183,7 +216,7 @@ mod tests {
             metronome.set_gain(gain);
             let mut left = vec![0.0f32; 4800];
             let mut right = vec![0.0f32; 4800];
-            metronome.render(0.0, 4800, 1.0, true, &mut left, &mut right);
+            metronome.render(&span(0.0, 4800), true, &mut left, &mut right);
             left.iter().fold(0.0f32, |acc, s| acc.max(s.abs()))
         };
         assert_eq!(peak(0.0), 0.0, "音量 0 就该完全没声");
@@ -202,7 +235,7 @@ mod tests {
         let mut left = vec![0.0f32; 512];
         let mut right = vec![0.0f32; 512];
         // 120 BPM：每拍 0.04 tick/sample，512 frame 还在第一拍内。
-        metronome.render(0.0, 512, 0.04, true, &mut left, &mut right);
+        metronome.render(&span(0.0, 512), true, &mut left, &mut right);
         assert!(left.iter().any(|sample| sample.abs() > 0.01));
         assert!(right.iter().any(|sample| sample.abs() > 0.01));
     }
@@ -213,7 +246,7 @@ mod tests {
         let mut right = vec![0.0f32; 64];
         // 4/4 的下一拍在 960；从 479 起渲染这一段不会有 click。
         let mut four = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
-        four.render(479.0, 64, 0.04, true, &mut left, &mut right);
+        four.render(&span(479.0, 64), true, &mut left, &mut right);
         assert!(left.iter().all(|sample| *sample == 0.0));
 
         // 换成 6/8：一拍 480 tick，同一段正好跨过拍点。
@@ -221,7 +254,7 @@ mod tests {
         right.fill(0.0);
         let mut six = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
         six.set_signature(TimeSignature::new(6, 8), Tick::ZERO);
-        six.render(479.0, 64, 0.04, true, &mut left, &mut right);
+        six.render(&span(479.0, 64), true, &mut left, &mut right);
         assert!(
             left.iter().any(|sample| sample.abs() > 0.01),
             "6/8 的 480 tick 拍点没有 click"
@@ -248,7 +281,7 @@ mod tests {
         let frames = 470_000;
         let mut left = vec![0.0; frames];
         let mut right = vec![0.0; frames];
-        metronome.render(0.0, frames, 0.04, true, &mut left, &mut right);
+        metronome.render(&span(0.0, frames as u32), true, &mut left, &mut right);
 
         for tick in [0, 3_840, 7_680, 11_520, 15_360, 18_240] {
             assert!(
@@ -278,12 +311,48 @@ mod tests {
         assert!(metronome.env > 0.3, "6/8 新小节不能用全局取模算重音");
     }
 
+    /// 块从 tick 950 起、955 处 120→240 BPM，下一个拍点是 960。
+    /// 积分：187.5 帧；旧写法按块首速率（0.04 tick/帧）线性外推是 250 帧。
+    #[test]
+    fn beat_inside_a_tempo_step_uses_integration_not_the_instant_rate() {
+        let mut map = TempoMap::constant(120.0);
+        assert!(map.set_points(&[
+            (Tick::ZERO, 120.0, Curve::Step),
+            (Tick(955), 240.0, Curve::Step),
+        ]));
+        let tempo = Arc::new(map);
+        let mut metronome = Metronome::with_map(
+            48_000,
+            Arc::new(MeterMap::constant(TimeSignature::new(4, 4))),
+            Tick(950),
+        );
+        metronome.set_gain(0.5);
+        let time = SegmentTime::new(950.0, 512, 48_000, Arc::clone(&tempo));
+        let mut left = vec![0.0f32; 512];
+        let mut right = vec![0.0f32; 512];
+        metronome.render(&time, true, &mut left, &mut right);
+
+        let expected = (tempo.tick_to_sec(Tick(960)) - tempo.tick_to_sec(Tick(950))) * 48_000.0;
+        let onset = left
+            .iter()
+            .position(|sample| sample.abs() > 1e-4)
+            .expect("960 拍点没有 click") as f64;
+        assert!(
+            (onset - expected).abs() <= 2.0,
+            "拍点应在 {expected:.1} 帧，实际 {onset}"
+        );
+        assert!(
+            (onset - 250.0).abs() > 30.0,
+            "线性外推会放在 250 帧，必须能区分出来（实际 {onset}）"
+        );
+    }
+
     #[test]
     fn disabled_metronome_is_silent() {
         let mut metronome = Metronome::new(48_000, TimeSignature::new(4, 4), Tick::ZERO);
         let mut left = vec![0.0f32; 512];
         let mut right = vec![0.0f32; 512];
-        metronome.render(0.0, 512, 0.04, false, &mut left, &mut right);
+        metronome.render(&span(0.0, 512), false, &mut left, &mut right);
         assert!(left.iter().all(|sample| *sample == 0.0));
         assert!(right.iter().all(|sample| *sample == 0.0));
     }
