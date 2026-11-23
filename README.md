@@ -110,11 +110,14 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
   再制、`Ctrl+Z` 撤销；检查器里可调片段增益和淡入/淡出。
 - **播放**：音频按秒钉在时间轴上，改 BPM 只改变它占的 tick 长度，不拉伸采样；
   循环、seek、离线渲染和主输出限幅都走同一条路径。
-- **导出混音**：文件 →「导出音频…」选范围（整首 / 循环区）、采样率（44.1/48/96 kHz）、
-  位深（16/24 bit、32 bit 浮点）和收尾余量，再选保存位置。导出在后台线程渲染，
-  状态栏显示进度和「取消」；先写 `<目标>.part`，成功后才替换目标文件，
+- **导出**：文件 →「导出音频…」可选
+  - 范围：整首 / 循环区 / **选中片段**；
+  - 格式：WAV（16/24/32f）/ FLAC / MP3（FLAC/MP3 走 ffmpeg，缺工具会明确报错）；
+  - 输出：单文件 / **分轨**（`00_Mix.wav` + 每轨 `NN_轨名.wav`，预主总线）；
+  - 采样率 44.1/48/96 kHz、收尾余量；这些选项会记住，下次打开还原。
+  导出在后台线程渲染，状态栏显示进度和「取消」；先写 `<目标>.part`，成功后才替换，
   取消/失败不会损坏已有文件。主输出增益与限幅沿用播放设置，所以导出就是听到的混音。
-  命令行同一套代码：`motiflow --render out.wav [工程.motiflow]`。
+  命令行同一套代码：`--render out.wav`、`--render-stems <dir>`、`--export-midi out.mid`。
 
 已知边界（v1 刻意没做）：
 
@@ -123,8 +126,9 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 - 录音单段上限 10 分钟；桌面端和 `motiflow-record` 共用同一套采集
   (`capture::record`) 和同一个 PCM24 WAV 写盘函数；采集在内存完成、停止后统一写盘；
 - 音频片段增删/裁剪后走整引擎重建（会有一小段加载间隙），MIDI 音符编辑仍热更新；
-- 导出 v1 只有整首/循环区（没有框选片段导出）、没有分轨导出、不编码 MP3；
-  MIDI 文件导出仍未做，和定价策略一起再定。
+- 分轨固定 WAV；分轨每轨重建一次离线会话（Kontakt 级音源会重复加载，属已知优化项）；
+- MIDI 导出写 type 1（速度/拍号/段落/和弦标记、CC/弯音），但注释层（1.3）还没做，
+  注释暂时不会出现在 markers 里。
 
 `motiflow-record` 这个独立验证工具仍然保留，用来单独测麦克风/内录链路：
 
@@ -145,7 +149,9 @@ cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
-cargo test --workspace                             # 637 个测试（633 通过 / 4 ignored：core 108 / audio 126 / app 389 / architecture 8 / record 0 / sfizz 1 / vst3 5）
+cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
+cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
+cargo test --workspace                             # 644 个测试（640 通过 / 4 ignored：core 112 / audio 126 / app 392 / architecture 8 / record 0 / sfizz 1 / vst3 5）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
@@ -252,8 +258,8 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 - **M3 剩余**：无（采样率、MIDI 输入、浏览器搜索/拖拽分配、调性音阶高亮都已接）。
 - **M4** E5 已完成 4 轨压力、输出恢复、可靠清音、切轨饱和保护和大 SFZ 后台加载；
   用户已确认 MIDI 与已测操作无爆音/挂音。性能采集按验收决定延后，详见 `docs/E5_ACCEPTANCE.md`。
-- **导出**：v1 已完成（整首/循环区、PCM16/24/32f、后台进度与取消，见 `devlog.md` 2026-11-23）；
-  分轨导出、框选片段导出与 MIDI 文件导出仍未做。
+- **导出**：已完成（整首/循环区/选中片段；PCM16/24/32f、FLAC、MP3；单文件与分轨；
+  MIDI type 1 含标记；后台进度与取消）。见 `devlog.md` 2026-11-23。
 - **M5a/M5b/X4**：已完成（力度 / CC64 / CC1 / CC11 / 14-bit 弯音进工程、录音、调度和车道 UI；
   轨道音量/声像自动化进编排区车道、音频求值、存盘与撤销），见 `docs/EXPRESSION_PLAN.md`。
 - **基础功能补齐**：P0/A/B/C/P1/P2/P3/P4/P5 已完成（文档校准、跨帧引用 ID 化、`Session` + `ChangeSet`、
