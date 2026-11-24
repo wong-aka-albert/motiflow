@@ -444,11 +444,20 @@ mod tests {
             "编辑目标应该是那块音频片段"
         );
         // 面板开着还不够：得看见占位那行字，不能是一块空白。
+        let texts = visible_texts(&shapes);
         assert!(
-            visible_texts(&shapes)
+            texts
                 .iter()
                 .any(|(text, _)| text.contains("卷帘里没有 MIDI 内容")),
             "音频片段该在卷帘里显示占位说明"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.contains("空白音频区域")),
+            "还没补录的空白音频区域，波形带上该有一句说明，而不是一块空面板"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text.contains("波形加载中")),
+            "空白音频区域没有源文件，不能去等一个永远不来的波形"
         );
 
         // 切回 MIDI 片段：卷帘还开着，卷帘内容也回来了。
@@ -478,6 +487,45 @@ mod tests {
                 .editor_clip()
                 .is_some_and(|clip| clip.audio.is_none()),
             "卷帘里又是 MIDI 内容了"
+        );
+    }
+
+    /// 卷帘占位里那块**大波形**：卷帘一大片地方，只放两行字太浪费，而「这是哪一段」
+    /// 正是波形最擅长的。测试里没有声卡（`App::for_test`），峰值缓存不存在，
+    /// 所以走的是「波形加载中…」那条分支——它同样能证明：占位确实拿着这块片段的
+    /// `AudioClip`（源文件 + 裁剪区间）去取波形了，不是空着一块面板。
+    #[test]
+    fn audio_placeholder_draws_the_waveform_of_the_clip() {
+        let dir = std::env::temp_dir().join(format!("motiflow-roll-wave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("take.wav");
+        let mut writer = motiflow_audio::Pcm24Writer::create(&wav, 1, 48_000).unwrap();
+        let sine: Vec<f32> = (0..9_600)
+            .map(|i| (i as f32 / 48_000.0 * 220.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        writer.write(&sine).unwrap();
+        writer.finish().unwrap();
+
+        let mut bench = Bench::new();
+        assert!(bench.app.import_audio_file(&wav), "导入一段真的 WAV");
+        let shapes = bench.frame_capture();
+        let texts = visible_texts(&shapes);
+
+        assert!(
+            bench
+                .app
+                .editor_clip()
+                .is_some_and(|clip| clip.audio.is_some()),
+            "导入之后编辑目标就是这块音频片段"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.contains("波形加载中")),
+            "占位该拿着这块片段的 AudioClip 去取波形（这一帧没有峰值缓存）"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text.contains("空白音频区域")),
+            "有素材的片段不能按空白区域画"
         );
     }
 

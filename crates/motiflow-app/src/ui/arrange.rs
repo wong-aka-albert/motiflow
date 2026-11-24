@@ -2709,12 +2709,22 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 
 /// 卷帘里的音频片段占位：面板照旧在，只是没有音符可编。
 ///
-/// 只画字，不接任何交互——这里没有音符、没有车道可点，手势留给编排区的音频片段。
-fn audio_placeholder(p: &eframe::egui::Painter, body: Rect) {
-    let center = body.center();
+/// 卷帘这么一大片地方只放两行字太浪费，所以中间铺一块**大波形**——它回答的正是
+/// 「这是哪一段」，和编排区里那小块缩略图是同一份峰值、同一套取列算法
+/// （就是下面那个 `paint_audio_waveform`），只是画得高。
+///
+/// 只画，不接任何交互——这里没有音符、没有车道可点，手势留给编排区的音频片段。
+fn audio_placeholder(
+    app: &App,
+    p: &eframe::egui::Painter,
+    body: Rect,
+    audio: Option<&core::AudioClip>,
+    color: Color32,
+) {
+    let center_x = body.center().x;
     text(
         p,
-        pos2(center.x, center.y - 12.0),
+        pos2(center_x, body.top() + 16.0),
         Align2::CENTER_CENTER,
         "音频片段 · 卷帘里没有 MIDI 内容",
         f(12.0),
@@ -2723,13 +2733,54 @@ fn audio_placeholder(p: &eframe::egui::Painter, body: Rect) {
     );
     text(
         p,
-        pos2(center.x, center.y + 12.0),
+        pos2(center_x, body.bottom() - 14.0),
         Align2::CENTER_CENTER,
         "在编排区拖两端裁剪 · Ctrl+E 拆分 · 选中 MIDI 片段继续编音符",
         f(10.0),
         TEXT_FAINT,
         0.0,
     );
+    // 波形带：左右留边，上下让出标题和提示。太窄太矮就只留字，
+    // 不把波形挤成一排毛刺（那比不画更难认）。
+    let band = Rect::from_min_max(
+        pos2(body.left() + 24.0, body.top() + 34.0),
+        pos2(body.right() - 24.0, body.bottom() - 30.0),
+    );
+    if band.width() < 40.0 || band.height() < 16.0 {
+        return;
+    }
+    p.rect_filled(band, CornerRadius::same(4), BG1);
+    p.rect_stroke(
+        band,
+        CornerRadius::same(4),
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let inner = band.shrink2(Vec2::new(8.0, 8.0));
+    match audio {
+        // 幅度按原始比例（`1.0`）：编排区那条「波形缩放」是给低矮缩略图看的，
+        // 这里高度够，再套缩放只会让人以为素材电平和别处不一样。
+        Some(audio) if !audio.is_empty() => paint_audio_waveform(app, p, inner, audio, color, 1.0),
+        _ => {
+            // 空白音频区域还没有素材：一条中线 + 一句说明，**不画假波形**。
+            p.line_segment(
+                [
+                    pos2(inner.left(), inner.center().y),
+                    pos2(inner.right(), inner.center().y),
+                ],
+                Stroke::new(0.5, alpha(color, 0.3)),
+            );
+            text(
+                p,
+                inner.center(),
+                Align2::CENTER_CENTER,
+                "空白音频区域 · 还没有声音",
+                f(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
+        }
+    }
 }
 
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
@@ -3021,7 +3072,11 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 选回 MIDI 片段时没有人再打开它——卷帘就永久消失了（实机 bug）。
     // 设计稿原本也是这个意思：「卷帘对音频片段只显示占位」。
     if clip_is_audio {
-        audio_placeholder(&p, body);
+        // 音频数据现取：上面那个元组每帧都要拆，没必要为了占位把 `AudioClip`
+        // （带一条 PathBuf）复制一份进去。
+        let app = &*app;
+        let audio = app.editor_clip().and_then(|clip| clip.audio.as_ref());
+        audio_placeholder(app, &p, body, audio, track_color);
         return;
     }
     let keys_w = 42.0;
