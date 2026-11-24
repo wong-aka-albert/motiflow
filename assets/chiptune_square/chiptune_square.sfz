@@ -1,0 +1,21 @@
+// Chiptune Square / Pulse 25% — 完美平稳切点无缝循环版
+// 将 loop 点置于高电平平稳中心，接缝处跳差为 0，彻底杜绝炸音。
+
+<control>
+default_path=Samples/
+
+<global>
+volume=0
+ampeg_attack=0.001
+ampeg_decay=0.0
+ampeg_sustain=100.0
+ampeg_release=0.06
+
+<region>
+sample=nes_pulse25_c4.wav
+pitch_keycenter=60
+lokey=21
+hikey=108
+loop_mode=loop_continuous
+loop_start=9623
+loop_end=33657
