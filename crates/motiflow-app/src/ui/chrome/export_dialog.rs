@@ -37,7 +37,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     }
 
     let screen = ctx.content_rect();
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(440.0, 552.0));
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(440.0, 460.0));
     let mut close = false;
     let mut confirm = false;
 
@@ -406,53 +406,6 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             }
             y += 34.0;
 
-            // 重名怎么办：默认安全（自动改名），覆盖必须显式点开。
-            if !next.stems {
-                text(
-                    p,
-                    pos2(label_x, y + 13.0),
-                    Align2::LEFT_CENTER,
-                    "重名",
-                    f(10.5),
-                    TEXT_DIM,
-                    0.0,
-                );
-                if choice_chip(
-                    ui,
-                    p,
-                    Rect::from_min_size(pos2(chips_x, y + 1.0), Vec2::new(88.0, 24.0)),
-                    "export_rename",
-                    "自动改名",
-                    !next.overwrite,
-                    true,
-                ) {
-                    next.overwrite = false;
-                }
-                if choice_chip(
-                    ui,
-                    p,
-                    Rect::from_min_size(pos2(chips_x + 94.0, y + 1.0), Vec2::new(72.0, 24.0)),
-                    "export_overwrite",
-                    "覆盖",
-                    next.overwrite,
-                    true,
-                ) {
-                    next.overwrite = true;
-                }
-                if next.overwrite {
-                    text(
-                        p,
-                        pos2(chips_x + 176.0, y + 13.0),
-                        Align2::LEFT_CENTER,
-                        "同名文件会被替换",
-                        f(9.0),
-                        REC,
-                        0.0,
-                    );
-                }
-                y += 34.0;
-            }
-
             // 摘要：预计长度/大小，或在参数不合法时说清原因。
             let options = export_options(app, &next);
             let summary = motiflow_audio::plan_export(&project, &options);
@@ -483,17 +436,19 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let exists = if next.stems {
+                        target.join("00_Mix.wav").exists()
+                    } else {
+                        target.exists()
+                    };
                     (
                         format!(
-                            "→ {target_name} · {:.1} 秒 · 约 {:.1} MB{extra}",
+                            "→ {target_name}{} · {:.1} 秒 · 约 {:.1} MB{extra}",
+                            if exists { "（已存在）" } else { "" },
                             plan.duration_sec,
                             bytes as f64 / (1024.0 * 1024.0)
                         ),
-                        if next.overwrite && target.exists() {
-                            REC
-                        } else {
-                            TEXT_FAINT
-                        },
+                        if exists { REC } else { TEXT_FAINT },
                     )
                 }
                 Err(err) => (format!("导出不了：{err}"), REC),
@@ -548,6 +503,123 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
         || (next.tail_seconds - dialog.tail_seconds).abs() > 1e-6
     {
         app.export_dialog = Some(next);
+    }
+}
+
+/// 点「导出」时目标已存在：一次性的覆盖确认（不是常驻选项）。
+pub fn export_overwrite_confirm(app: &mut App, ctx: &egui::Context) {
+    let Some(confirm) = app.export_confirm.clone() else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(420.0, 178.0));
+    let mut action = None;
+
+    egui::Area::new(egui::Id::new("export_confirm_area"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let _overlay = ui.interact(
+                screen,
+                egui::Id::new("export_confirm_overlay"),
+                Sense::click(),
+            );
+            let painter = ui.painter().clone();
+            let p = &painter;
+            p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(160));
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 6.0)),
+                CornerRadius::same(9),
+                rgba(0x000000, 0.65),
+                16.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(9), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(9),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                pos2(rect.left() + 18.0, rect.top() + 26.0),
+                Align2::LEFT_CENTER,
+                "文件已存在",
+                fbd(11.5),
+                TEXT,
+                0.0,
+            );
+            let target = if confirm.dialog.stems {
+                confirm.target.join("00_Mix.wav 等分轨文件")
+            } else {
+                confirm
+                    .target
+                    .file_name()
+                    .map(|name| confirm.target.with_file_name(name))
+                    .unwrap_or_else(|| confirm.target.clone())
+            };
+            text(
+                p,
+                pos2(rect.left() + 18.0, rect.top() + 52.0),
+                Align2::LEFT_CENTER,
+                format!("{} 已经存在，要替换它吗？", target.display()),
+                f(9.5),
+                TEXT_DIM,
+                0.0,
+            );
+            text(
+                p,
+                pos2(rect.left() + 18.0, rect.top() + 72.0),
+                Align2::LEFT_CENTER,
+                if confirm.dialog.stems {
+                    "覆盖会替换目录里的 00_Mix.wav 和同名分轨文件。"
+                } else {
+                    "覆盖会替换原文件；另存为会在名字后面加 -001。"
+                },
+                f(9.0),
+                TEXT_FAINT,
+                0.0,
+            );
+
+            let cancel_rect = Rect::from_min_size(
+                pos2(rect.right() - 18.0 - 70.0, rect.bottom() - 16.0 - 28.0),
+                Vec2::new(70.0, 28.0),
+            );
+            let overwrite_rect = Rect::from_min_size(
+                pos2(cancel_rect.left() - 8.0 - 92.0, cancel_rect.top()),
+                Vec2::new(92.0, 28.0),
+            );
+            let rename_rect = Rect::from_min_size(
+                pos2(overwrite_rect.left() - 8.0 - 92.0, cancel_rect.top()),
+                Vec2::new(92.0, 28.0),
+            );
+            if dialog_button(ui, p, cancel_rect, "export_confirm_cancel", "取消", false) {
+                action = Some(0);
+            }
+            if !confirm.dialog.stems
+                && dialog_button(
+                    ui,
+                    p,
+                    rename_rect,
+                    "export_confirm_rename",
+                    "另存为 -001",
+                    false,
+                )
+            {
+                action = Some(1);
+            }
+            if dialog_button(ui, p, overwrite_rect, "export_confirm_over", "覆盖", true) {
+                action = Some(2);
+            }
+        });
+
+    match action {
+        Some(0) => app.cancel_export_confirm(),
+        Some(1) => app.confirm_export_rename(),
+        Some(2) => app.confirm_export_overwrite(),
+        _ => {}
     }
 }
 

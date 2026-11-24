@@ -3535,12 +3535,6 @@ mod tests {
             texts.iter().any(|text| text == "文件名" || text == "位置"),
             "导出弹窗要有文件名/位置行：{texts:?}"
         );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == "重名" || text == "自动改名"),
-            "导出弹窗要有重名策略：{texts:?}"
-        );
 
         assert_eq!(bench.app.project().tracks.len(), tracks_before);
         let notes: usize = bench
@@ -3650,34 +3644,144 @@ mod tests {
         assert!(bench.app.export_job.is_none(), "换目录不能起导出");
     }
 
-    /// 重名不覆盖：自动加 `-001`。
+    /// 目标已存在：先弹覆盖确认，不直接开跑；取消回到面板。
     #[test]
-    fn export_target_never_overwrites_an_existing_file() {
-        let dir = std::env::temp_dir().join(format!("motiflow-unique-{}", std::process::id()));
+    fn export_target_asks_before_overwriting() {
+        let mut bench = Bench::new();
+        let dir = std::env::temp_dir().join(format!("motiflow-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("mix.wav");
-        std::fs::write(&first, b"old").unwrap();
-        let unique = crate::ui::unique_path(first.clone());
-        assert_eq!(unique, dir.join("mix-001.wav"));
+        let path = dir.join("mix.wav");
+        std::fs::write(&path, b"old").unwrap();
 
-        std::fs::write(&unique, b"old").unwrap();
-        assert_eq!(
-            crate::ui::unique_path(first.clone()),
-            dir.join("mix-002.wav")
-        );
-        std::fs::write(dir.join("mix-002.wav"), b"old").unwrap();
+        bench.app.open_export_dialog();
+        let mut dialog = bench.app.export_dialog.clone().expect("导出弹窗应打开");
+        dialog.tail_seconds = 0.0;
+        dialog.folder = Some(dir.clone());
+        dialog.file_name = "mix".to_owned();
+        bench.app.export_dialog = Some(dialog);
 
-        // 显式选了「覆盖」：原路径原样返回，导出会原子替换旧文件。
+        // 目标存在：先问，不启动任务。
+        bench.app.start_export_now();
+        assert!(bench.app.export_job.is_none(), "存在同名文件时不能直接开跑");
         assert_eq!(
-            crate::ui::resolve_target(first.clone(), true),
-            first,
-            "覆盖模式下不该改名"
+            bench.app.export_confirm.as_ref().map(|c| c.target.clone()),
+            Some(path.clone())
         );
+
+        // Esc 先关覆盖确认，回到面板；选项还在。
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(bench.app.export_confirm.is_none(), "Esc 应关掉覆盖确认");
+
+        // 取消按钮同样回到面板，选项还在。
+        bench.app.start_export_now();
+        bench.app.cancel_export_confirm();
+        assert!(bench.app.export_confirm.is_none());
         assert_eq!(
-            crate::ui::resolve_target(first.clone(), false),
-            dir.join("mix-003.wav"),
-            "默认模式下继续往后编号"
+            bench
+                .app
+                .export_dialog
+                .as_ref()
+                .map(|dialog| dialog.file_name.as_str()),
+            Some("mix"),
+            "取消后文件名应保留"
         );
+
+        // 覆盖：按原路径开跑，旧文件被原子替换。
+        bench.app.start_export_now();
+        bench.app.confirm_export_overwrite();
+        assert_eq!(
+            bench
+                .app
+                .export_job
+                .as_ref()
+                .map(|job| job.path().to_path_buf()),
+            Some(path.clone())
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bench.app.export_job.is_some() && Instant::now() < deadline {
+            bench.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bench.app.status_hint.contains("导出完成"));
+        assert!(std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > 44);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 分轨：目录里已有 `00_Mix.wav` 也要先问，且没有「另存为」这条路。
+    #[test]
+    fn stems_export_asks_before_overwriting_the_folder() {
+        let mut bench = Bench::new();
+        let dir = std::env::temp_dir().join(format!("motiflow-stems-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("00_Mix.wav"), b"old").unwrap();
+
+        bench.app.open_export_dialog();
+        let mut dialog = bench.app.export_dialog.clone().expect("导出弹窗应打开");
+        dialog.stems = true;
+        dialog.folder = Some(dir.clone());
+        bench.app.export_dialog = Some(dialog);
+        bench.app.start_export_now();
+        assert!(bench.app.export_job.is_none());
+        assert_eq!(
+            bench.app.export_confirm.as_ref().map(|c| c.target.clone()),
+            Some(dir.clone())
+        );
+
+        // 分轨没有「另存为」：rename 等于按原目录开跑。
+        bench.app.confirm_export_rename();
+        assert_eq!(
+            bench
+                .app
+                .export_job
+                .as_ref()
+                .map(|job| job.path().to_path_buf()),
+            Some(dir.clone())
+        );
+        bench.app.cancel_export();
+        // 等 worker 收尾，删掉临时目录。
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while bench.app.export_job.is_some() && Instant::now() < deadline {
+            bench.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 覆盖确认里选「另存为」：加 -001，原文件一个字节都不动。
+    #[test]
+    fn export_confirm_rename_writes_a_new_file() {
+        let mut bench = Bench::new();
+        let dir = std::env::temp_dir().join(format!("motiflow-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mix.wav");
+        std::fs::write(&path, b"old").unwrap();
+
+        bench.app.open_export_dialog();
+        let mut dialog = bench.app.export_dialog.clone().expect("导出弹窗应打开");
+        dialog.tail_seconds = 0.0;
+        dialog.folder = Some(dir.clone());
+        dialog.file_name = "mix".to_owned();
+        bench.app.export_dialog = Some(dialog);
+        bench.app.start_export_now();
+        bench.app.confirm_export_rename();
+        assert_eq!(
+            bench
+                .app
+                .export_job
+                .as_ref()
+                .map(|job| job.path().to_path_buf()),
+            Some(dir.join("mix-001.wav"))
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bench.app.export_job.is_some() && Instant::now() < deadline {
+            bench.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"old", "原文件不能被动");
+        assert!(dir.join("mix-001.wav").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

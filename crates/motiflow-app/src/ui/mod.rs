@@ -665,6 +665,8 @@ pub struct App {
     pub allow_close: bool,
     /// 「导出音频…」弹窗里的选项；`None` = 关着。只存 UI，不写工程、不占撤销。
     pub export_dialog: Option<ExportDialog>,
+    /// 点「导出」时目标已存在：先问一次覆盖/另存为。
+    pub export_confirm: Option<ExportConfirm>,
     /// 最近一次成功导出的文件（文件菜单里「打开导出文件夹」用）。
     pub last_export_path: Option<PathBuf>,
     /// 正在跑的导出任务。同一时间最多一个。
@@ -938,8 +940,6 @@ pub struct ExportDialog {
     pub file_name: String,
     /// 输出目录。`None` = 工程目录（没有再退回默认目录）。
     pub folder: Option<PathBuf>,
-    /// 重名时覆盖原文件；默认自动改名（不随设置记住，避免下次静默覆盖）。
-    pub overwrite: bool,
     /// 收尾余量（秒）：给最后一段音符的释放尾巴留时间。
     pub tail_seconds: f32,
 }
@@ -959,7 +959,6 @@ impl ExportDialog {
             stems: false,
             file_name: String::new(),
             folder: None,
-            overwrite: false,
             tail_seconds: 2.0,
         }
     }
@@ -1004,9 +1003,20 @@ fn sanitize_file_name(name: &str) -> String {
     }
 }
 
-/// 重名时：覆盖就往原路径写，否则自动加 `-001`、`-002`……
-fn resolve_target(path: PathBuf, overwrite: bool) -> PathBuf {
-    if overwrite { path } else { unique_path(path) }
+/// 导出目标是否已经存在。分轨看 `00_Mix.wav`——它就是「这个目录被导出过」的标志。
+fn target_exists(dialog: &ExportDialog, target: &Path) -> bool {
+    if dialog.stems {
+        target.join("00_Mix.wav").exists()
+    } else {
+        target.exists()
+    }
+}
+
+/// 点「导出」时目标已存在：这次导出想写哪、用户还没决定覆盖还是另存。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportConfirm {
+    pub dialog: ExportDialog,
+    pub target: PathBuf,
 }
 
 /// 目标已存在就加 `-001`、`-002`……（最多找到 999，之后照旧覆盖）。
@@ -1353,6 +1363,7 @@ impl App {
             save_then: None,
             allow_close: false,
             export_dialog: None,
+            export_confirm: None,
             last_export_path: None,
             export_job: None,
             close_now: false,
@@ -1694,7 +1705,14 @@ impl App {
             self.status_hint = "已取消拖动音源".to_owned();
             ctx.request_repaint();
         }
-        // 导出弹窗是模态的：只响应 Esc（关弹窗），其它快捷键一律不穿透。
+        // 导出是模态的：只响应 Esc，其它快捷键一律不穿透。
+        // 覆盖确认在最上层，Esc 先关它，回到导出面板。
+        if self.export_confirm.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.cancel_export_confirm();
+            }
+            return;
+        }
         if self.export_dialog.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.export_dialog = None;
@@ -4672,10 +4690,15 @@ impl App {
             return;
         };
         let target = self.export_target(&dialog);
+        if target_exists(&dialog, &target) {
+            // 不自动改名、也不默默覆盖：先问一次（和系统「另存为」同一个语义）。
+            self.export_confirm = Some(ExportConfirm { dialog, target });
+            return;
+        }
         self.start_export(dialog, target);
     }
 
-    /// 最终路径。默认重名自动加 `-001`（Reaper 的做法）；勾了「覆盖」就写原路径。
+    /// 面板填出来的最终路径：分轨是目录，单文件是 `目录/文件名.扩展名`。
     fn export_target(&self, dialog: &ExportDialog) -> PathBuf {
         let folder = self.export_folder(dialog);
         if dialog.stems {
@@ -4686,10 +4709,35 @@ impl App {
         } else {
             sanitize_file_name(dialog.file_name.trim())
         };
-        resolve_target(
-            folder.join(format!("{name}.{}", dialog.format.extension())),
-            dialog.overwrite,
-        )
+        folder.join(format!("{name}.{}", dialog.format.extension()))
+    }
+
+    /// 覆盖确认里选「覆盖」：原路径直接开跑（导出仍是原子替换）。
+    pub fn confirm_export_overwrite(&mut self) {
+        let Some(confirm) = self.export_confirm.take() else {
+            return;
+        };
+        self.start_export(confirm.dialog, confirm.target);
+    }
+
+    /// 覆盖确认里选「另存为」：单文件加 `-001`；分轨没有「换名」这个概念。
+    pub fn confirm_export_rename(&mut self) {
+        let Some(confirm) = self.export_confirm.take() else {
+            return;
+        };
+        let target = if confirm.dialog.stems {
+            confirm.target
+        } else {
+            unique_path(confirm.target)
+        };
+        self.start_export(confirm.dialog, target);
+    }
+
+    /// 覆盖确认里选「取消」：回到导出面板，选项原样保留。
+    pub fn cancel_export_confirm(&mut self) {
+        if let Some(confirm) = self.export_confirm.take() {
+            self.export_dialog = Some(confirm.dialog);
+        }
     }
 
     fn start_export(&mut self, dialog: ExportDialog, path: PathBuf) {
@@ -8477,6 +8525,7 @@ impl App {
             });
 
         chrome::export_audio(self, &ctx);
+        chrome::export_overwrite_confirm(self, &ctx);
         chrome::confirm_unsaved(self, &ctx);
         chrome::inline_editor(self, &ctx);
         chrome::value_editor(self, &ctx);
