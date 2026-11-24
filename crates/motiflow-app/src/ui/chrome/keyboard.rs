@@ -6,6 +6,7 @@ use eframe::egui::{
 
 use crate::ui::App;
 use crate::ui::icons::{self, Icon};
+use crate::ui::menu;
 use crate::ui::theme::*;
 use crate::ui::widgets;
 
@@ -213,20 +214,7 @@ fn midi_popup(app: &mut App, ui: &mut Ui) {
             let rect = Rect::from_min_size(pos, Vec2::new(width, height));
             ui.set_clip_rect(rect.expand(2.0));
             let pp = ui.painter().clone();
-            glow(
-                &pp,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            pp.rect_filled(rect, CornerRadius::same(7), BG1);
-            pp.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
+            menu::paint_panel(&pp, rect);
             text(
                 &pp,
                 pos2(rect.left() + 12.0, rect.top() + 14.0),

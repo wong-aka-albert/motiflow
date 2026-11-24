@@ -11,6 +11,7 @@ use motiflow_core::time::Tick;
 use crate::ui::App;
 use crate::ui::data;
 use crate::ui::icons::{self, Icon};
+use crate::ui::menu;
 use crate::ui::theme::*;
 
 /// 浏览器行里「VST3」标签的宽度（px）：名字的可用宽度要让出这一块。
@@ -793,33 +794,22 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     #[cfg(test)]
     crate::ui::probe::record_color_swatch(color, swatch);
     let mut pick_color = None;
-    egui::Popup::menu(&swatch_resp).show(|ui| {
-        // 自己排：默认的 ui.label + horizontal 会把标题撑成正文大小、色块挤在一起。
-        const COLS: usize = 4;
-        const CELL: f32 = 20.0;
-        const GAP: f32 = 6.0;
-        const PAD: f32 = 4.0;
-        const TITLE_H: f32 = 14.0;
-        let rows = data::TRACK_COLORS.len().div_ceil(COLS);
-        let width = PAD * 2.0 + COLS as f32 * CELL + (COLS - 1) as f32 * GAP;
-        let height = PAD * 2.0 + TITLE_H + 7.0 + rows as f32 * CELL + (rows - 1) as f32 * GAP;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    // 自己排：色块网格按 4 列铺，标题用弹层统一的分组标题。
+    const COLS: usize = 4;
+    const CELL: f32 = 20.0;
+    const GAP: f32 = 6.0;
+    let rows = data::TRACK_COLORS.len().div_ceil(COLS);
+    let grid_w = COLS as f32 * CELL + (COLS - 1) as f32 * GAP;
+    let grid_h = rows as f32 * CELL + (rows - 1) as f32 * GAP;
+    menu::dropdown(&swatch_resp, grid_w + menu::PAD * 2.0, |ui| {
+        menu::heading(ui, "轨道颜色");
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::hover());
         let mp = ui.painter().clone();
-        text(
-            &mp,
-            pos2(rect.left() + PAD + 1.0, rect.top() + PAD + TITLE_H * 0.5),
-            Align2::LEFT_CENTER,
-            "轨道颜色",
-            fsb(9.0),
-            TEXT_FAINT,
-            0.8,
-        );
-        let grid_top = rect.top() + PAD + TITLE_H + 7.0;
         for (index, candidate) in data::TRACK_COLORS.iter().enumerate() {
             let cell = Rect::from_min_size(
                 pos2(
-                    rect.left() + PAD + (index % COLS) as f32 * (CELL + GAP),
-                    grid_top + (index / COLS) as f32 * (CELL + GAP),
+                    rect.left() + (index % COLS) as f32 * (CELL + GAP),
+                    rect.top() + (index / COLS) as f32 * (CELL + GAP),
                 ),
                 Vec2::splat(CELL),
             );
@@ -1210,20 +1200,19 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let mut from_vst3 = false;
     let mut reveal: Option<PathBuf> = None;
     let mut open_editor = false;
-    egui::Popup::menu(&pick).show(|ui| {
-        ui.set_min_width(150.0);
+    menu::dropdown(&pick, 232.0, |ui| {
         // 插件轨道把“打开界面”放在音色菜单最上面：用户点音色名本来就想调音色，
         // 却被整张音源列表挡住；下面那行独立的“插件界面”按钮在小屏上还容易被
         // 菜单盖住。这里放一份直接入口，不要求和列表抢位置。
         if track_is_vst3 {
-            if ui.button("打开插件界面").clicked() {
+            if menu::item(ui, "打开插件界面", "", true).clicked() {
                 open_editor = true;
                 ui.close();
             }
-            ui.separator();
+            menu::separator(ui);
         }
         if app.instruments.entries.is_empty() {
-            ui.weak("还没有导入音源");
+            menu::heading(ui, "还没有导入音源");
         }
         // 长列表给个滚动区：菜单不能长到出屏幕。
         egui::ScrollArea::vertical()
@@ -1233,39 +1222,35 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
                     let is_current = current_path.as_deref() == Some(entry.path.as_path());
                     // VST3 后面挂个小标签：两种音源在列表里同名时，用户得能分清点的是哪个。
                     // 不拼字符串——库上千条时每帧一次 format 是白花的分配。
-                    let picked = ui
-                        .horizontal(|ui| {
-                            let label = ui.selectable_label(is_current, entry.name.as_str());
-                            if entry.is_vst3() {
-                                ui.weak("VST3");
-                            }
-                            label
-                        })
-                        .inner;
+                    let picked = if entry.is_vst3() {
+                        menu::check_tag(ui, entry.name.as_str(), "VST3", is_current)
+                    } else {
+                        menu::check(ui, entry.name.as_str(), is_current)
+                    };
                     if picked.clicked() {
                         pick_path = Some(entry.path.clone());
                         ui.close();
                     }
                 }
             });
-        ui.separator();
-        if ui.button("从文件导入…").clicked() {
+        menu::separator(ui);
+        if menu::item(ui, "从文件导入…", "", true).clicked() {
             from_file = true;
             ui.close();
         }
-        if ui.button("导入 VST3 插件…").clicked() {
+        if menu::item(ui, "导入 VST3 插件…", "", true).clicked() {
             from_vst3 = true;
             ui.close();
         }
         // 「打开目录」：在资源管理器里选中当前音源。找采样、换音色、
         // 看文件到底在哪，都比在浏览器里自己翻目录快。
         if let Some(path) = &current_path
-            && ui.button("在资源管理器中显示").clicked()
+            && menu::item(ui, "在资源管理器中显示", "", true).clicked()
         {
             reveal = Some(path.clone());
             ui.close();
         }
-        if loaded && ui.button("卸载音源").clicked() {
+        if loaded && menu::item(ui, "卸载音源", "", true).clicked() {
             unload = true;
             ui.close();
         }
@@ -1485,13 +1470,9 @@ fn inspector_combo_row<T: Copy + PartialEq>(
     );
 
     let mut picked = None;
-    egui::Popup::menu(&response).show(|ui| {
-        ui.set_min_width(rect.width());
+    menu::dropdown(&response, rect.width().max(menu::WIDTH), |ui| {
         for (candidate, option_label) in options {
-            if ui
-                .selectable_label(selected == *candidate, *option_label)
-                .clicked()
-            {
+            if menu::check(ui, option_label, selected == *candidate).clicked() {
                 picked = Some(*candidate);
                 ui.close();
             }

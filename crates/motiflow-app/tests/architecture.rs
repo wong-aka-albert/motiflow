@@ -261,3 +261,45 @@ fn ui_never_writes_the_tempo_map_directly() {
         "速度表只能经 edit::project + session.apply/write_project 改：{hits:#?}"
     );
 }
+
+/// 弹层（顶栏菜单、右键菜单、下拉框）只能有一套画法：`src/ui/menu.rs`。
+///
+/// 之前顶栏菜单是手画的，右键菜单和下拉框直接塞 egui 的 `Popup` / `ComboBox`，
+/// 同一个程序里长了两种弹层。新加菜单请用 `menu::item` / `menu::check` /
+/// `menu::separator`，面板和位置分别交给 `menu::frame()` / `menu::dropdown()` /
+/// `menu::context()`；不要在调用点自己搭一层默认皮肤。
+#[test]
+fn popups_are_drawn_in_one_place() {
+    const ALLOWED: &str = "src/ui/menu.rs";
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if file.ends_with(ALLOWED) {
+            continue;
+        }
+        for (n, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for pattern in [
+                "egui::Popup::",
+                "Popup::menu(",
+                "Popup::context_menu(",
+                "ComboBox::",
+                "selectable_label(",
+                "ui.button(",
+                "ui.separator(",
+                "ui.weak(",
+            ] {
+                if line.contains(pattern) {
+                    hits.push(format!("{file}:{}: {}", n + 1, pattern));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "弹层是 ui::menu 的唯一一套画法，别在调用点另搭：\n{}",
+        hits.join("\n")
+    );
+}

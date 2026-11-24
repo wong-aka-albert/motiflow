@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use crate::ui::icons::{self, Icon};
+use crate::ui::menu;
 use crate::ui::theme::*;
 use crate::ui::{App, PendingAction};
 
@@ -221,8 +222,9 @@ impl MenuItem {
 
 /// 自绘菜单弹层：返回被点中的行号。
 ///
-/// 「编辑 / 视图 / 播放」三个菜单共用它，顺便把「点外面或 Esc 收起」这条
+/// 「文件 / 编辑 / 视图 / 轨道 / 播放」五个菜单共用它，顺便把「点外面或 Esc 收起」这条
 /// 只写一遍——之前每个菜单都复制一份，漏一处菜单就会关不掉。
+/// 面板与行都来自 [`crate::ui::menu`]，和右键菜单、下拉框是同一套长相。
 fn menu_popup(
     app: &mut App,
     ctx: &egui::Context,
@@ -231,111 +233,29 @@ fn menu_popup(
     width: f32,
     items: &[MenuItem],
 ) -> Option<usize> {
-    const ROW_H: f32 = 26.0;
-    const PAD: f32 = 5.0;
-    const SEP_H: f32 = 7.0;
-
-    let height = PAD * 2.0
-        + items.len() as f32 * ROW_H
-        + items.iter().filter(|item| item.sep).count() as f32 * SEP_H;
-    let rect = Rect::from_min_size(
-        pos2(anchor.left(), anchor.bottom() + 3.0),
-        Vec2::new(width, height),
-    );
     let mut clicked = None;
-    egui::Area::new(egui::Id::new(id))
+    let area = egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + 3.0))
         .show(ctx, |ui| {
-            ui.set_clip_rect(rect.expand(8.0));
-            let p = ui.painter();
-            glow(
-                p,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(7), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
-            let mut y = rect.top() + PAD;
-            for (i, item) in items.iter().enumerate() {
-                if item.sep {
-                    let sep_y = y + SEP_H * 0.5;
-                    p.line_segment(
-                        [
-                            pos2(rect.left() + 8.0, sep_y),
-                            pos2(rect.right() - 8.0, sep_y),
-                        ],
-                        Stroke::new(1.0, BORDER),
-                    );
-                    y += SEP_H;
-                }
-                let row = Rect::from_min_size(
-                    pos2(rect.left() + PAD, y),
-                    Vec2::new(rect.width() - PAD * 2.0, ROW_H),
-                );
-                let resp = ui.interact(row, egui::Id::new((id, "row", i)), Sense::click());
-                let hot = item.enabled && resp.hovered();
-                if hot {
-                    p.rect_filled(row, CornerRadius::same(4), HOVER);
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let text_x = if item.checked.is_some() {
-                    let dot = pos2(row.left() + 10.0, row.center().y);
-                    if item.checked == Some(true) {
-                        p.circle_filled(dot, 2.5, ACCENT);
-                    } else {
-                        p.circle_stroke(dot, 2.5, Stroke::new(1.0, BORDER_HI));
+            menu::frame().show(ui, |ui| {
+                menu::begin(ui, width);
+                for (i, item) in items.iter().enumerate() {
+                    if item.sep {
+                        menu::separator(ui);
                     }
-                    row.left() + 20.0
-                } else {
-                    row.left() + 10.0
-                };
-                let color = if !item.enabled {
-                    TEXT_FAINT
-                } else if hot {
-                    TEXT
-                } else {
-                    TEXT_DIM
-                };
-                text(
-                    p,
-                    pos2(text_x, row.center().y),
-                    Align2::LEFT_CENTER,
-                    item.label,
-                    f(11.5),
-                    color,
-                    0.0,
-                );
-                if !item.shortcut.is_empty() {
-                    text(
-                        p,
-                        pos2(row.right() - 10.0, row.center().y),
-                        Align2::RIGHT_CENTER,
-                        item.shortcut,
-                        f(9.0),
-                        TEXT_FAINT,
-                        0.0,
-                    );
+                    let resp = match item.checked {
+                        Some(on) => menu::check(ui, item.label, on),
+                        None => menu::item(ui, item.label, item.shortcut, item.enabled),
+                    };
+                    if item.enabled && resp.clicked() {
+                        clicked = Some(i);
+                    }
                 }
-                if hot && resp.clicked() {
-                    clicked = Some(i);
-                }
-                y += ROW_H;
-            }
+            });
         });
 
-    let clicked_outside = ctx.input(|i| i.pointer.any_click())
-        && ctx
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
-    if clicked_outside || clicked.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if menu::clicked_outside(ctx, area.response.rect, anchor) || clicked.is_some() {
         app.menu_open = None;
     }
     clicked
@@ -523,152 +443,40 @@ fn file_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     ];
     let recents: Vec<PathBuf> = app.recent.iter().take(5).cloned().collect();
 
-    let row_h = 26.0;
-    let recent_h = 24.0;
-    let header_h = 20.0;
     let width = 306.0;
-    let pad = 5.0;
-    let height = pad * 2.0
-        + commands.len() as f32 * row_h
-        + if recents.is_empty() {
-            0.0
-        } else {
-            10.0 + header_h + recents.len() as f32 * recent_h
-        };
-    let rect = Rect::from_min_size(
-        pos2(anchor.left(), anchor.bottom() + 3.0),
-        Vec2::new(width, height),
-    );
     let mut action = None;
-    egui::Area::new(egui::Id::new("file_menu_area"))
+    let area = egui::Area::new(egui::Id::new("file_menu_area"))
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + 3.0))
         .show(ctx, |ui| {
-            ui.set_clip_rect(rect.expand(8.0));
-            let p = ui.painter();
-            glow(
-                p,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(7), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
-            let mut y = rect.top() + pad;
-            for (i, (label, shortcut, item)) in commands.iter().enumerate() {
-                let row = Rect::from_min_size(
-                    pos2(rect.left() + pad, y),
-                    Vec2::new(rect.width() - pad * 2.0, row_h),
-                );
-                let resp = ui.interact(row, egui::Id::new(("file_menu_item", i)), Sense::click());
-                if resp.hovered() {
-                    p.rect_filled(row, CornerRadius::same(4), HOVER);
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                text(
-                    p,
-                    pos2(row.left() + 10.0, row.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    f(11.5),
-                    if resp.hovered() { TEXT } else { TEXT_DIM },
-                    0.0,
-                );
-                text(
-                    p,
-                    pos2(row.right() - 10.0, row.center().y),
-                    Align2::RIGHT_CENTER,
-                    shortcut,
-                    f(9.0),
-                    TEXT_FAINT,
-                    0.0,
-                );
-                if resp.clicked() {
-                    action = Some(item.clone());
-                }
-                y += row_h;
-            }
-
-            if !recents.is_empty() {
-                let sep_y = y + 4.0;
-                p.line_segment(
-                    [
-                        pos2(rect.left() + 8.0, sep_y),
-                        pos2(rect.right() - 8.0, sep_y),
-                    ],
-                    Stroke::new(1.0, BORDER),
-                );
-                y += 10.0;
-                text(
-                    p,
-                    pos2(rect.left() + pad + 10.0, y + header_h / 2.0),
-                    Align2::LEFT_CENTER,
-                    "最近打开",
-                    fbd(8.5),
-                    TEXT_FAINT,
-                    0.7,
-                );
-                y += header_h;
-                for (i, path) in recents.iter().enumerate() {
-                    let row = Rect::from_min_size(
-                        pos2(rect.left() + pad, y),
-                        Vec2::new(rect.width() - pad * 2.0, recent_h),
-                    );
-                    let resp =
-                        ui.interact(row, egui::Id::new(("file_menu_recent", i)), Sense::click());
-                    if resp.hovered() {
-                        p.rect_filled(row, CornerRadius::same(4), HOVER);
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            menu::frame().show(ui, |ui| {
+                menu::begin(ui, width);
+                for (label, shortcut, item) in commands.iter() {
+                    if menu::item(ui, label, shortcut, true).clicked() {
+                        action = Some(item.clone());
                     }
-                    let name = path
-                        .file_stem()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    let dir = path
-                        .parent()
-                        .map(|dir| dir.display().to_string())
-                        .unwrap_or_default();
-                    let name_color = if resp.hovered() { TEXT } else { TEXT_DIM };
-                    let name_w = text_size(p, &name, f(11.0), 0.0).x.min(150.0);
-                    text_elided(
-                        p,
-                        pos2(row.left() + 10.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        name,
-                        f(11.0),
-                        name_color,
-                        0.0,
-                        150.0,
-                    );
-                    text_elided(
-                        p,
-                        pos2(row.left() + 16.0 + name_w, row.center().y),
-                        Align2::LEFT_CENTER,
-                        dir,
-                        f(8.5),
-                        TEXT_FAINT,
-                        0.0,
-                        row.width() - name_w - 26.0,
-                    );
-                    if resp.clicked() {
-                        action = Some(Action::Recent(path.clone()));
-                    }
-                    y += recent_h;
                 }
-            }
+                if !recents.is_empty() {
+                    menu::separator(ui);
+                    menu::heading(ui, "最近打开");
+                    for path in &recents {
+                        let name = path
+                            .file_stem()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let dir = path
+                            .parent()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_default();
+                        if menu::detail(ui, &name, &dir, true).clicked() {
+                            action = Some(Action::Recent(path.clone()));
+                        }
+                    }
+                }
+            });
         });
 
-    let clicked_outside = ctx.input(|i| i.pointer.any_click())
-        && ctx
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
-    if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if menu::clicked_outside(ctx, area.response.rect, anchor) {
         app.menu_open = None;
     }
     if let Some(action) = action {
@@ -697,110 +505,31 @@ fn track_menu(app: &mut App, ctx: &egui::Context, anchor: Rect) {
     let loaded = selected
         .and_then(|index| app.project().tracks.get(index))
         .is_some_and(|track| track.instrument.is_loaded());
-    let items: [(&str, &str, bool); 6] = [
-        ("添加 MIDI 轨", "", true),
-        ("添加音频轨", "", true),
-        ("导入音频…", "", true),
-        ("重命名轨道", "F2", selected.is_some()),
-        ("删除轨道", "", selected.is_some()),
-        ("卸载音源", "", loaded),
+    let items = [
+        MenuItem::row("添加 MIDI 轨", ""),
+        MenuItem::row("添加音频轨", ""),
+        MenuItem::row("导入音频…", ""),
+        MenuItem::row("重命名轨道", "F2").enabled_if(selected.is_some()),
+        MenuItem::row("删除轨道", "").enabled_if(selected.is_some()),
+        MenuItem::row("卸载音源", "").enabled_if(loaded),
     ];
-    let row_h = 26.0;
-    let width = 218.0;
-    let pad = 5.0;
-    let height = pad * 2.0 + items.len() as f32 * row_h;
-    let rect = Rect::from_min_size(
-        pos2(anchor.left(), anchor.bottom() + 3.0),
-        Vec2::new(width, height),
-    );
-    let mut action = None;
-    egui::Area::new(egui::Id::new("track_menu_area"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            ui.set_clip_rect(rect.expand(8.0));
-            let p = ui.painter();
-            glow(
-                p,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(7), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
-            for (i, (label, shortcut, enabled)) in items.iter().enumerate() {
-                let row = Rect::from_min_size(
-                    pos2(rect.left() + pad, rect.top() + pad + i as f32 * row_h),
-                    Vec2::new(rect.width() - pad * 2.0, row_h),
-                );
-                let resp = ui.interact(row, egui::Id::new(("track_menu_item", i)), Sense::click());
-                let hot = *enabled && resp.hovered();
-                if hot {
-                    p.rect_filled(row, CornerRadius::same(4), HOVER);
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                text(
-                    p,
-                    pos2(row.left() + 10.0, row.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    f(11.5),
-                    if !enabled {
-                        TEXT_FAINT
-                    } else if hot {
-                        TEXT
-                    } else {
-                        TEXT_DIM
-                    },
-                    0.0,
-                );
-                if !shortcut.is_empty() {
-                    text(
-                        p,
-                        pos2(row.right() - 10.0, row.center().y),
-                        Align2::RIGHT_CENTER,
-                        shortcut,
-                        f(9.0),
-                        TEXT_FAINT,
-                        0.0,
-                    );
-                }
-                if hot && resp.clicked() {
-                    action = Some(i);
-                }
+    let Some(index) = menu_popup(app, ctx, anchor, "track_menu_area", menu::WIDTH, &items) else {
+        return;
+    };
+    match index {
+        0 => app.add_track(),
+        1 => app.add_audio_track(),
+        2 => app.import_audio_dialog(),
+        3 => {
+            if let Some(track) = selected {
+                app.begin_track_rename(track);
             }
-        });
-
-    let clicked_outside = ctx.input(|i| i.pointer.any_click())
-        && ctx
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos));
-    if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.menu_open = None;
-    }
-    if let Some(index) = action {
-        app.menu_open = None;
-        match index {
-            0 => app.add_track(),
-            1 => app.add_audio_track(),
-            2 => app.import_audio_dialog(),
-            3 => {
-                if let Some(track) = selected {
-                    app.begin_track_rename(track);
-                }
-            }
-            4 => {
-                if let Some(track) = selected {
-                    app.delete_track(track);
-                }
-            }
-            _ => app.unload_instrument(),
         }
+        4 => {
+            if let Some(track) = selected {
+                app.delete_track(track);
+            }
+        }
+        _ => app.unload_instrument(),
     }
 }

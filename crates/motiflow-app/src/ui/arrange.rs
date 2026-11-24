@@ -15,6 +15,7 @@ use super::TempoDrag;
 use super::automation;
 use super::data;
 use super::icons;
+use super::menu;
 use super::theme::*;
 use super::widgets;
 use crate::edit;
@@ -534,7 +535,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             .floor() as i64;
         app.tempo_menu_bar = Some(bar_index);
     }
-    egui::Popup::context_menu(&ruler_resp).show(|ui| {
+    menu::context(&ruler_resp, menu::WIDTH, |ui| {
         let Some(bar_index) = app.tempo_menu_bar else {
             return;
         };
@@ -544,13 +545,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         let Some(tick) = app.project().meter.bar_start(bar_index) else {
             return;
         };
-        ui.label(format!("第 {} 小节", bar_index + 1));
-        if ui.button("在此设置速度…").clicked() {
+        menu::heading(ui, &format!("第 {} 小节", bar_index + 1));
+        if menu::item(ui, "在此设置速度…", "", true).clicked() {
             open_tempo = Some(tick);
             ui.close();
         }
         let exists = app.project().tempo.points().any(|(at, _)| at == tick);
-        if tick != Tick::ZERO && exists && ui.button("删除速度点").clicked() {
+        if tick != Tick::ZERO && exists && menu::item(ui, "删除速度点", "", true).clicked() {
             delete_tempo = Some(tick);
             ui.close();
         }
@@ -560,18 +561,19 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 Curve::Step => ("从这里渐慢/渐快到下一点", Curve::Ramp),
                 Curve::Ramp => ("改回突变（阶梯）", Curve::Step),
             };
-            if ui.button(label).clicked() {
+            if menu::item(ui, label, "", true).clicked() {
                 set_curve = Some((tick, next));
                 ui.close();
             }
         }
-        ui.separator();
-        if ui.button("在此设置拍号…").clicked() {
+        menu::separator(ui);
+        if menu::item(ui, "在此设置拍号…", "", true).clicked() {
             open_meter = Some(tick);
             ui.close();
         }
         let meter_exists = app.project().meter.points().any(|(at, _)| at == tick);
-        if tick != Tick::ZERO && meter_exists && ui.button("删除拍号点").clicked() {
+        if tick != Tick::ZERO && meter_exists && menu::item(ui, "删除拍号点", "", true).clicked()
+        {
             delete_meter = Some(tick);
             ui.close();
         }
@@ -917,12 +919,15 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     ));
                 }
             }
-            egui::Popup::context_menu(&resp).show(|ui| {
-                ui.label(format!(
-                    "第 {} 小节 · {bpm:.1} BPM",
-                    app.project().meter.position(*tick).bar + 1
-                ));
-                if ui.button("输入 BPM…").clicked() {
+            menu::context(&resp, menu::WIDTH, |ui| {
+                menu::heading(
+                    ui,
+                    &format!(
+                        "第 {} 小节 · {bpm:.1} BPM",
+                        app.project().meter.position(*tick).bar + 1
+                    ),
+                );
+                if menu::item(ui, "输入 BPM…", "", true).clicked() {
                     lane_edit = Some((
                         *tick,
                         Rect::from_min_size(pos2(x - 30.0, y - 26.0), Vec2::new(64.0, 22.0)),
@@ -930,18 +935,23 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
                 let curve = app.project().tempo.curve_at(*tick).unwrap_or(Curve::Step);
-                ui.separator();
-                if ui
-                    .button(match curve {
+                menu::separator(ui);
+                if menu::item(
+                    ui,
+                    match curve {
                         Curve::Ramp => "改成阶梯（突跳）",
                         Curve::Step => "改成渐变（rit./accel.）",
-                    })
-                    .clicked()
+                    },
+                    "",
+                    true,
+                )
+                .clicked()
                 {
                     lane_action = Some(TempoLaneAction::ToggleCurve { tick: *tick });
                     ui.close();
                 }
-                if *tick != Tick::ZERO && ui.button("删除这个速度点").clicked() {
+                if *tick != Tick::ZERO && menu::item(ui, "删除这个速度点", "", true).clicked()
+                {
                     lane_action = Some(TempoLaneAction::Delete { tick: *tick });
                     ui.close();
                 }
@@ -1230,10 +1240,10 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                         .floor()
                         .max(0.0) as i64
                 });
-            resp.context_menu(|ui| {
-                let rename = ui.button("重命名段落");
-                let add = ui.button("在此新建段落");
-                let delete = ui.button("删除段落");
+            menu::context(&resp, menu::WIDTH, |ui| {
+                let rename = menu::item(ui, "重命名段落", "", true);
+                let add = menu::item(ui, "在此新建段落", "", true);
+                let delete = menu::item(ui, "删除段落", "", true);
                 if rename.clicked() {
                     super::trace::trace(format!("section[{i}]: menu → 重命名"));
                     rename_section = Some(i);
@@ -1396,9 +1406,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.commit_gesture();
                 ui.ctx().request_repaint();
             }
-            resp.context_menu(|ui| {
-                let edit = ui.button("编辑和弦");
-                let delete = ui.button("删除和弦");
+            menu::context(&resp, menu::WIDTH, |ui| {
+                let edit = menu::item(ui, "编辑和弦", "", true);
+                let delete = menu::item(ui, "删除和弦", "", true);
                 if edit.clicked() {
                     edit_chord = Some(i);
                     ui.close();
@@ -1660,17 +1670,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             }
             if !recording_clip {
                 let selected_count = app.selected_clip_refs().len();
-                resp.context_menu(|ui| {
-                    if ui.button("拆分片段（Ctrl+E）").clicked() {
+                menu::context(&resp, menu::WIDTH, |ui| {
+                    if menu::item(ui, "拆分片段", "Ctrl+E", true).clicked() {
                         split_clip = true;
                         ui.close();
                     }
                     let delete_label = if selected_count > 1 {
-                        format!("删除选中的 {selected_count} 个片段（Delete）")
+                        format!("删除选中的 {selected_count} 个片段")
                     } else {
-                        "删除片段（Delete）".to_owned()
+                        "删除片段".to_owned()
                     };
-                    if ui.button(delete_label).clicked() {
+                    if menu::item(ui, &delete_label, "Delete", true).clicked() {
                         if selected_count > 1 {
                             delete_selection = true;
                         } else {
@@ -1967,37 +1977,41 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             app.set_selected_track(ti);
             ui.ctx().request_repaint();
         }
-        resp.context_menu(|ui| {
-            if ui.button("重命名轨道").clicked() {
+        menu::context(&resp, menu::WIDTH, |ui| {
+            if menu::item(ui, "重命名轨道", "F2", true).clicked() {
                 rename_track = Some(ti);
                 ui.close();
             }
+            // 音频轨的输入源：两个选项直接平铺成勾选行。
+            // 之前这里是 egui 的 ComboBox，在菜单里长出一块表单控件。
             if app.project().tracks[ti].is_audio() {
                 let input = app.project().tracks[ti].input;
+                menu::separator(ui);
+                menu::heading(ui, "录音输入");
                 let mut selected = input;
-                egui::ComboBox::from_id_salt(("track_audio_input", tid))
-                    .selected_text(if input == core::AudioInputSource::Mic {
-                        "输入：麦克风"
-                    } else {
-                        "输入：系统内录"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut selected,
-                            core::AudioInputSource::Mic,
-                            "麦克风（系统默认输入）",
-                        );
-                        ui.selectable_value(
-                            &mut selected,
-                            core::AudioInputSource::Loopback,
-                            "系统内录（WASAPI loopback）",
-                        );
-                    });
+                let mic = menu::check(
+                    ui,
+                    "麦克风（系统默认输入）",
+                    input == core::AudioInputSource::Mic,
+                );
+                if mic.clicked() {
+                    selected = core::AudioInputSource::Mic;
+                }
+                let loopback = menu::check(
+                    ui,
+                    "系统内录（WASAPI loopback）",
+                    input == core::AudioInputSource::Loopback,
+                );
+                if loopback.clicked() {
+                    selected = core::AudioInputSource::Loopback;
+                }
                 if selected != input {
                     audio_input = Some((ti, selected));
+                    ui.close();
                 }
+                menu::separator(ui);
             }
-            if ui.button("删除轨道").clicked() {
+            if menu::item(ui, "删除轨道", "", true).clicked() {
                 delete_track = Some(ti);
                 ui.close();
             }
@@ -3718,8 +3732,8 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 )
             };
         }
-        resp.context_menu(|ui| {
-            if ui.button("删除音符（Delete）").clicked() {
+        menu::context(&resp, menu::WIDTH, |ui| {
+            if menu::item(ui, "删除音符", "Delete", true).clicked() {
                 delete_selected = true;
             }
         });

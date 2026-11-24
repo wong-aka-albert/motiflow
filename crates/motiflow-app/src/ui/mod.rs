@@ -111,6 +111,7 @@ mod chrome;
 pub(crate) mod data;
 mod icons;
 mod lanes;
+mod menu;
 #[cfg(test)]
 pub(crate) mod probe;
 mod theme;

@@ -8,6 +8,7 @@ use motiflow_core::project::{KEY_ROOTS, Key};
 use motiflow_core::time::{Tick, TimeSignature};
 
 use crate::ui::App;
+use crate::ui::menu;
 use crate::ui::theme::*;
 
 /// 顶栏数值（BPM / 工程长度）的内联编辑器。
@@ -396,20 +397,7 @@ pub fn key_menu(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_clip_rect(rect.expand(10.0));
             let p = ui.painter();
-            glow(
-                p,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(7), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
+            menu::paint_panel(p, rect);
             text(
                 p,
                 pos2(rect.left() + PAD, rect.top() + PAD + 8.0),
@@ -559,20 +547,7 @@ pub fn time_signature_menu(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_clip_rect(rect.expand(10.0));
             let p = ui.painter().clone();
-            glow(
-                &p,
-                rect.translate(Vec2::new(0.0, 4.0)),
-                CornerRadius::same(8),
-                rgba(0x000000, 0.55),
-                12.0,
-            );
-            p.rect_filled(rect, CornerRadius::same(7), BG1);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, BORDER_HI),
-                egui::StrokeKind::Inside,
-            );
+            menu::paint_panel(&p, rect);
             text(
                 &p,
                 pos2(rect.left() + PAD, rect.top() + PAD + 8.0),

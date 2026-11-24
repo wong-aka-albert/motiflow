@@ -132,7 +132,11 @@
 
 - 现阶段是自绘 UI：继续用 `Painter` + `theme` token，不要混入 egui 默认皮肤。
 - 文本输入用 egui `TextEdit` 叠层（IME/剪贴板/选中），外框仍自绘。
-- 菜单、弹层、确认框用自绘 `Area`，不要用原生菜单。
+- **弹层只有一套画法**：`crates/motiflow-app/src/ui/menu.rs`。面板（`frame` /
+  `paint_panel`）、行（`item` / `check` / `check_tag` / `detail` / `heading` /
+  `separator`）、开合（`dropdown` / `context`）都从那里取；不要在调用点自己搭
+  `egui::Popup` / `ComboBox` / `selectable_label`，也不要手写第二份面板 + 行。
+  `tests/architecture.rs::popups_are_drawn_in_one_place` 会拦住第二套。
 - **文件选择用系统原生对话框**（`crate::dialogs`，底层 `rfd`）：打开/另存为/导入音源
   都走 Windows 的 `IFileOpenDialog`。最近位置、网络盘、搜索、类型过滤、无障碍是系统
   替我们做的，自绘一套追不上。不要再自绘文件浏览器。

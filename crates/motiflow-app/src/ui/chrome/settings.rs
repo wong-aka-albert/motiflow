@@ -11,6 +11,7 @@ use eframe::egui::{self, Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, 
 use std::path::Path;
 
 use crate::storage;
+use crate::ui::menu;
 use crate::ui::theme::*;
 use crate::ui::widgets;
 use crate::ui::{App, AudioOperation, data};
@@ -551,30 +552,77 @@ pub fn settings_window(app: &mut App, ui: &mut Ui, anchor: Rect) {
                 0.0,
             );
             let combo_rect = Rect::from_min_max(pos2(left + 42.0, input_row.top()), input_row.max);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(combo_rect), |ui| {
-                let mut selected = input_current.clone();
-                egui::ComboBox::from_id_salt("settings_record_input")
-                    .selected_text(if app.in_devices.is_empty() {
-                        "没有枚举到输入设备"
-                    } else {
-                        input_label
-                    })
-                    .width(combo_rect.width())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, None, "系统默认");
-                        for device in &app.in_devices {
-                            ui.selectable_value(
-                                &mut selected,
-                                Some(device.name.clone()),
-                                &device.name,
-                            );
-                        }
-                    });
-                if selected != input_current {
-                    app.settings.set_input_device(selected);
-                    app.save_settings();
+            // 自绘字段 + 统一弹层：egui 的 ComboBox 会在这里长出一块表单控件，
+            // 和面板里其它自绘行不是一个长相。
+            let combo_resp = ui.interact(
+                combo_rect,
+                ui.scope_id().with("settings_record_input"),
+                Sense::click(),
+            );
+            let field_hot = combo_resp.hovered();
+            if field_hot {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.rect_filled(combo_rect, CornerRadius::same(5), BG2);
+            p.rect_stroke(
+                combo_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, if field_hot { BORDER_HI } else { BORDER }),
+                egui::StrokeKind::Inside,
+            );
+            let caret = pos2(combo_rect.right() - 11.0, combo_rect.center().y);
+            let caret_color = if field_hot { TEXT } else { TEXT_DIM };
+            p.line_segment(
+                [
+                    pos2(caret.x - 3.0, caret.y - 1.5),
+                    pos2(caret.x, caret.y + 1.5),
+                ],
+                Stroke::new(1.2, caret_color),
+            );
+            p.line_segment(
+                [
+                    pos2(caret.x, caret.y + 1.5),
+                    pos2(caret.x + 3.0, caret.y - 1.5),
+                ],
+                Stroke::new(1.2, caret_color),
+            );
+            text_elided(
+                &p,
+                pos2(combo_rect.left() + 8.0, combo_rect.center().y),
+                Align2::LEFT_CENTER,
+                if app.in_devices.is_empty() {
+                    "没有枚举到输入设备"
+                } else {
+                    input_label
+                },
+                f(10.5),
+                if app.in_devices.is_empty() {
+                    TEXT_FAINT
+                } else {
+                    TEXT
+                },
+                0.0,
+                (combo_rect.width() - 26.0).max(0.0),
+            );
+            let mut selected: Option<Option<String>> = None;
+            menu::dropdown(&combo_resp, 268.0, |ui| {
+                menu::heading(ui, "录音输入");
+                if menu::check(ui, "系统默认", input_current.is_none()).clicked() {
+                    selected = Some(None);
+                    ui.close();
+                }
+                for device in &app.in_devices {
+                    let on = input_current.as_deref() == Some(device.name.as_str());
+                    if menu::check(ui, &device.name, on).clicked() {
+                        selected = Some(Some(device.name.clone()));
+                        ui.close();
+                    }
                 }
             });
+            if let Some(selected) = selected {
+                app.settings.set_input_device(selected);
+                app.save_settings();
+            }
             y += ROW_H;
 
             // ---- 预备拍
