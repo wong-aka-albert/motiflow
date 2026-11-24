@@ -3616,6 +3616,49 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// 从导出面板走完整流程导 MP3：不需要任何外部编码器。
+    #[test]
+    fn export_panel_writes_an_mp3_without_external_tools() {
+        let mut bench = Bench::new();
+        let dir = std::env::temp_dir().join(format!("motiflow-ui-mp3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        bench.app.open_export_dialog();
+        let mut dialog = bench.app.export_dialog.clone().expect("导出弹窗应打开");
+        dialog.tail_seconds = 0.0;
+        dialog.format = crate::export_job::AudioFormat::Mp3;
+        dialog.folder = Some(dir.clone());
+        dialog.file_name = "mix".to_owned();
+        bench.app.export_dialog = Some(dialog);
+
+        bench.app.start_export_now();
+        assert!(bench.app.export_job.is_some(), "应该起了后台导出");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bench.app.export_job.is_some() && Instant::now() < deadline {
+            bench.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bench.app.export_job.is_none(), "导出应在超时前结束");
+        assert!(
+            bench.app.status_hint.contains("导出完成") && bench.app.status_hint.contains("MP3"),
+            "状态栏应报告 MP3 导出：{}",
+            bench.app.status_hint
+        );
+        let path = dir.join("mix.mp3");
+        let bytes = std::fs::read(&path).expect("MP3 应该存在");
+        assert!(bytes.len() > 10_000, "MP3 太小：{}", bytes.len());
+        // 320 kbps × 19.2 秒 ≈ 768 KB；给编码器留点余量。
+        let expected = 19.2 * 320_000.0 / 8.0;
+        let diff = (bytes.len() as f64 - expected).abs();
+        assert!(
+            diff < expected * 0.1,
+            "MP3 大小偏离 320k CBR：{} vs {expected:.0}",
+            bytes.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 面板里的「更改…」只换目录；取消选择不丢已有选项、不启动任务。
     #[test]
     fn changing_the_folder_keeps_the_options_and_never_starts_a_job() {
