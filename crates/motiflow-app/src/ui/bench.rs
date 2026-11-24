@@ -481,6 +481,33 @@ mod tests {
         );
     }
 
+    /// 删掉选中轨的最后一块片段：卷帘会自动退到别的轨，编排区的选中高亮必须
+    /// 跟过去——不然「卷帘在编 B、高亮还在 A」两个当前互相打架。
+    #[test]
+    fn deleting_the_last_clip_moves_the_selection_with_the_roll() {
+        let mut bench = Bench::new();
+        let pad = pad_clip(&bench);
+        let rect = bench.clip_rect(pad);
+        bench.click_with(rect.center(), Modifiers::default());
+        assert_eq!(
+            bench.app.selected_track_index(),
+            Some(2),
+            "先选中 Pad 的那一块"
+        );
+
+        bench.key(egui::Key::Delete, Modifiers::default());
+        assert!(bench.project().clip(pad).is_none(), "片段该删掉");
+
+        let (track, _) = bench.app.editor_index();
+        assert_eq!(track, 0, "Pad 没片了，卷帘退到工程第一块（Drums）");
+        assert_eq!(
+            bench.app.selected_track_index(),
+            Some(track),
+            "选中轨跟着卷帘的落点走"
+        );
+        assert!(bench.app.editor_open, "卷帘不该因为删片段被关掉");
+    }
+
     #[test]
     fn magnet_button_does_not_masquerade_as_the_grid_selector() {
         let mut bench = Bench::new();

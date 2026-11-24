@@ -115,6 +115,21 @@ impl EditorRefs {
         });
 
         self.editor_clip = same_track.or(selected_track_first).or(project_first);
+
+        // 卷帘换了轨，选中态要跟着过去，两个「当前」不能打架。
+        //
+        // 只在**选中轨已经没片可编**时才搬：选中轨还有片段的话，第二步就已经
+        // 落在它上面，根本走不到这里；而第 1 步（同轨相邻）保留的是用户自己
+        // 选中的那条编辑目标所在的轨，不该顺手把选中态抢走。
+        if let Some(at) = self.editor_clip
+            && Some(at.track) != self.selected_track
+            && self
+                .selected_track
+                .and_then(|id| project.track(id))
+                .is_none_or(|track| track.clips.is_empty())
+        {
+            self.selected_track = Some(at.track);
+        }
     }
 }
 
@@ -262,6 +277,74 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- 选中轨
+
+    /// 删掉选中轨最后一块片段：卷帘退到别的轨，**选中态要跟过去**，
+    /// 不然编排区高亮 A、卷帘在编 B，两个「当前」互相打架。
+    #[test]
+    fn deleting_the_last_clip_of_the_selected_track_moves_the_selection() {
+        let mut project = project_with(&[(TrackId(1), &[ClipId(10)]), (TrackId(2), &[ClipId(20)])]);
+        let mut refs = EditorRefs {
+            selected_track: Some(TrackId(1)),
+            editor_clip: Some(ClipRef {
+                track: TrackId(1),
+                clip: ClipId(10),
+            }),
+            ..Default::default()
+        };
+        refs.refresh(&project);
+
+        project.tracks[0].clips.clear();
+        refs.repair(&project);
+
+        assert_eq!(
+            refs.editor_clip,
+            Some(ClipRef {
+                track: TrackId(2),
+                clip: ClipId(20)
+            }),
+            "选中轨没片可编，卷帘退到工程第一块"
+        );
+        assert_eq!(
+            refs.selected_track,
+            Some(TrackId(2)),
+            "选中态跟着卷帘落到的那条轨"
+        );
+    }
+
+    /// 反过来：编辑目标是用户自己选的别的轨，同轨邻居顶上时不能顺手抢走选中态。
+    #[test]
+    fn repairing_onto_an_adjacent_clip_keeps_an_explicit_selection() {
+        let mut project = project_with(&[
+            (TrackId(1), &[ClipId(10), ClipId(11)]),
+            (TrackId(2), &[ClipId(20)]),
+        ]);
+        let mut refs = EditorRefs {
+            selected_track: Some(TrackId(2)),
+            editor_clip: Some(ClipRef {
+                track: TrackId(1),
+                clip: ClipId(10),
+            }),
+            ..Default::default()
+        };
+        refs.refresh(&project);
+
+        project.tracks[0].clips.remove(0);
+        refs.repair(&project);
+
+        assert_eq!(
+            refs.editor_clip,
+            Some(ClipRef {
+                track: TrackId(1),
+                clip: ClipId(11)
+            }),
+            "同一轨的下一块顶上来"
+        );
+        assert_eq!(
+            refs.selected_track,
+            Some(TrackId(2)),
+            "选中轨还有片可编，选中态不动"
+        );
+    }
 
     #[test]
     fn deleting_the_selected_track_selects_the_next_one() {
