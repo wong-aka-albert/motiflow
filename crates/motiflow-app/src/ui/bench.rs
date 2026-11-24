@@ -3535,6 +3535,12 @@ mod tests {
             texts.iter().any(|text| text == "文件名" || text == "位置"),
             "导出弹窗要有文件名/位置行：{texts:?}"
         );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "重名" || text == "自动改名"),
+            "导出弹窗要有重名策略：{texts:?}"
+        );
 
         assert_eq!(bench.app.project().tracks.len(), tracks_before);
         let notes: usize = bench
@@ -3655,7 +3661,23 @@ mod tests {
         assert_eq!(unique, dir.join("mix-001.wav"));
 
         std::fs::write(&unique, b"old").unwrap();
-        assert_eq!(crate::ui::unique_path(first), dir.join("mix-002.wav"));
+        assert_eq!(
+            crate::ui::unique_path(first.clone()),
+            dir.join("mix-002.wav")
+        );
+        std::fs::write(dir.join("mix-002.wav"), b"old").unwrap();
+
+        // 显式选了「覆盖」：原路径原样返回，导出会原子替换旧文件。
+        assert_eq!(
+            crate::ui::resolve_target(first.clone(), true),
+            first,
+            "覆盖模式下不该改名"
+        );
+        assert_eq!(
+            crate::ui::resolve_target(first.clone(), false),
+            dir.join("mix-003.wav"),
+            "默认模式下继续往后编号"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

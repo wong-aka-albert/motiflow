@@ -9,19 +9,49 @@
 //!   和 `TempoMap::points_with_curve` 的语义一致；
 //! - 力度、CC、14-bit 弯音原样写出；不做 MPE、不做音符量化。
 
-use crate::project::{Project, Track};
+use crate::project::{Project, Track, TrackKind};
 use crate::schedule::{EventKind, flatten_track};
 use crate::time::{Curve, PPQ, Tick};
 
 /// 一小节的 tick 数只取决于拍号，这里用 1/4 拍做速度离散化的步长。
 const TEMPO_STEP_TICKS: i64 = PPQ / 4;
 
-/// 把工程写成 .mid 文件的字节。
+/// MIDI 导出里被丢掉的东西。音频是采样，SMF 表示不了，只能跳过并说清楚。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiReport {
+    /// 写进文件的 MIDI 轨数（不含 conductor 轨）。
+    pub tracks: usize,
+    /// 被跳过的音频轨数。
+    pub audio_tracks: usize,
+    /// 被跳过的音频片段数。
+    pub audio_clips: usize,
+}
+
+/// 把工程写成 .mid 文件的字节（详见 [`smf`]）。
 pub fn smf_bytes(project: &Project) -> Vec<u8> {
+    smf(project).0
+}
+
+/// 把工程写成 .mid 文件的字节，并报告哪些内容没能进去。
+///
+/// **音频轨整条跳过**：波形片段在 MIDI 里没有对应表示，写一条空轨只会让人以为
+/// 导出漏了事件。调用方拿 [`MidiReport`] 在状态栏/终端里说明。
+pub fn smf(project: &Project) -> (Vec<u8>, MidiReport) {
+    let mut report = MidiReport::default();
     let mut tracks = Vec::with_capacity(project.tracks.len() + 1);
     tracks.push(conductor_track(project));
-    for (index, track) in project.tracks.iter().enumerate() {
-        tracks.push(music_track(project, track, index));
+    for track in &project.tracks {
+        if track.kind == TrackKind::Audio {
+            report.audio_tracks += 1;
+            report.audio_clips += track
+                .clips
+                .iter()
+                .filter(|clip| clip.audio.is_some())
+                .count();
+            continue;
+        }
+        report.tracks += 1;
+        tracks.push(music_track(project, track, report.tracks - 1));
     }
 
     let mut out = Vec::new();
@@ -35,7 +65,7 @@ pub fn smf_bytes(project: &Project) -> Vec<u8> {
         out.extend_from_slice(&(track.len() as u32).to_be_bytes());
         out.extend_from_slice(&track);
     }
-    out
+    (out, report)
 }
 
 fn conductor_track(project: &Project) -> Vec<u8> {
@@ -401,6 +431,46 @@ mod tests {
             .position(|(tick, event)| *tick == 960 && matches!(event, Parsed::NoteOn(60, 90)))
             .expect("note on");
         assert!(off < on, "同一 tick 必须先 off 后 on");
+    }
+
+    #[test]
+    fn audio_tracks_are_skipped_and_reported() {
+        let mut project = project();
+        let mut audio = Track::new_audio(TrackId(2), "Vocal");
+        let clip = Clip::new_audio(
+            ClipId(2),
+            "take-1",
+            Tick::ZERO,
+            Tick(3840),
+            crate::project::AudioClip::empty(),
+        );
+        audio.clips.push(clip);
+        project.tracks.push(audio);
+
+        let (bytes, report) = smf(&project);
+        assert_eq!(report.tracks, 1, "只有那条 MIDI 轨进文件");
+        assert_eq!(report.audio_tracks, 1);
+        assert_eq!(report.audio_clips, 1);
+
+        let parsed = parse(&bytes);
+        assert_eq!(
+            parsed.tracks.len(),
+            2,
+            "conductor + 1 条 MIDI 轨，没有空音频轨"
+        );
+        assert!(
+            !parsed.tracks[1]
+                .iter()
+                .any(|(_, event)| matches!(event, Parsed::Name(name) if name == "Vocal")),
+            "音频轨的轨名不该出现在 MIDI 里"
+        );
+        // 空轨会让别的 DAW 以为「导出漏了内容」，所以宁可少一条轨。
+        assert!(
+            parsed.tracks[1]
+                .iter()
+                .any(|(_, event)| matches!(event, Parsed::NoteOn(..))),
+            "MIDI 轨照常写音符"
+        );
     }
 
     #[test]

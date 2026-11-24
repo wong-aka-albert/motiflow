@@ -938,6 +938,8 @@ pub struct ExportDialog {
     pub file_name: String,
     /// 输出目录。`None` = 工程目录（没有再退回默认目录）。
     pub folder: Option<PathBuf>,
+    /// 重名时覆盖原文件；默认自动改名（不随设置记住，避免下次静默覆盖）。
+    pub overwrite: bool,
     /// 收尾余量（秒）：给最后一段音符的释放尾巴留时间。
     pub tail_seconds: f32,
 }
@@ -957,6 +959,7 @@ impl ExportDialog {
             stems: false,
             file_name: String::new(),
             folder: None,
+            overwrite: false,
             tail_seconds: 2.0,
         }
     }
@@ -999,6 +1002,11 @@ fn sanitize_file_name(name: &str) -> String {
     } else {
         trimmed
     }
+}
+
+/// 重名时：覆盖就往原路径写，否则自动加 `-001`、`-002`……
+fn resolve_target(path: PathBuf, overwrite: bool) -> PathBuf {
+    if overwrite { path } else { unique_path(path) }
 }
 
 /// 目标已存在就加 `-001`、`-002`……（最多找到 999，之后照旧覆盖）。
@@ -4582,14 +4590,22 @@ impl App {
             self.status_hint = "已取消导出 MIDI".to_owned();
             return;
         };
-        let bytes = motiflow_core::midi::smf_bytes(self.project());
+        let (bytes, report) = motiflow_core::midi::smf(self.project());
         match std::fs::write(&path, &bytes) {
             Ok(()) => {
                 self.status_hint = format!(
-                    "已导出 MIDI：{}（{} 条轨 / {:.1} KB）",
+                    "已导出 MIDI：{}（{} 条轨 / {:.1} KB）{}",
                     path.display(),
-                    self.project().tracks.len(),
-                    bytes.len() as f64 / 1024.0
+                    report.tracks,
+                    bytes.len() as f64 / 1024.0,
+                    if report.audio_tracks > 0 {
+                        format!(
+                            " · {} 条音频轨（{} 个波形片段）没有写进 MIDI",
+                            report.audio_tracks, report.audio_clips
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
                 trace::trace("export: MIDI 完成");
             }
@@ -4659,7 +4675,7 @@ impl App {
         self.start_export(dialog, target);
     }
 
-    /// 最终路径。单文件重名时自动加 `-001`（Reaper 的做法），不弹覆盖确认。
+    /// 最终路径。默认重名自动加 `-001`（Reaper 的做法）；勾了「覆盖」就写原路径。
     fn export_target(&self, dialog: &ExportDialog) -> PathBuf {
         let folder = self.export_folder(dialog);
         if dialog.stems {
@@ -4670,8 +4686,10 @@ impl App {
         } else {
             sanitize_file_name(dialog.file_name.trim())
         };
-        let path = folder.join(format!("{name}.{}", dialog.format.extension()));
-        unique_path(path)
+        resolve_target(
+            folder.join(format!("{name}.{}", dialog.format.extension())),
+            dialog.overwrite,
+        )
     }
 
     fn start_export(&mut self, dialog: ExportDialog, path: PathBuf) {

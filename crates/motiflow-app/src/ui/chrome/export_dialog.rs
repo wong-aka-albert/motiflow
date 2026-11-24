@@ -37,7 +37,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
     }
 
     let screen = ctx.content_rect();
-    let rect = Rect::from_center_size(screen.center(), Vec2::new(440.0, 486.0));
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(440.0, 552.0));
     let mut close = false;
     let mut confirm = false;
 
@@ -404,7 +404,54 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
             if dialog_button(ui, p, change_rect, "export_change_folder", "更改…", false) {
                 app.choose_export_folder();
             }
-            y += 40.0;
+            y += 34.0;
+
+            // 重名怎么办：默认安全（自动改名），覆盖必须显式点开。
+            if !next.stems {
+                text(
+                    p,
+                    pos2(label_x, y + 13.0),
+                    Align2::LEFT_CENTER,
+                    "重名",
+                    f(10.5),
+                    TEXT_DIM,
+                    0.0,
+                );
+                if choice_chip(
+                    ui,
+                    p,
+                    Rect::from_min_size(pos2(chips_x, y + 1.0), Vec2::new(88.0, 24.0)),
+                    "export_rename",
+                    "自动改名",
+                    !next.overwrite,
+                    true,
+                ) {
+                    next.overwrite = false;
+                }
+                if choice_chip(
+                    ui,
+                    p,
+                    Rect::from_min_size(pos2(chips_x + 94.0, y + 1.0), Vec2::new(72.0, 24.0)),
+                    "export_overwrite",
+                    "覆盖",
+                    next.overwrite,
+                    true,
+                ) {
+                    next.overwrite = true;
+                }
+                if next.overwrite {
+                    text(
+                        p,
+                        pos2(chips_x + 176.0, y + 13.0),
+                        Align2::LEFT_CENTER,
+                        "同名文件会被替换",
+                        f(9.0),
+                        REC,
+                        0.0,
+                    );
+                }
+                y += 34.0;
+            }
 
             // 摘要：预计长度/大小，或在参数不合法时说清原因。
             let options = export_options(app, &next);
@@ -431,14 +478,22 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                         bytes *= project.tracks.len() as u64 + 1;
                         extra = format!(" · 共 {} 个文件", project.tracks.len() + 1);
                     }
+                    let target = app.export_target(&next);
+                    let target_name = target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     (
                         format!(
-                            "预计 {:.1} 秒 · {} 帧 · 约 {:.1} MB{extra}",
+                            "→ {target_name} · {:.1} 秒 · 约 {:.1} MB{extra}",
                             plan.duration_sec,
-                            plan.frames,
                             bytes as f64 / (1024.0 * 1024.0)
                         ),
-                        TEXT_FAINT,
+                        if next.overwrite && target.exists() {
+                            REC
+                        } else {
+                            TEXT_FAINT
+                        },
                     )
                 }
                 Err(err) => (format!("导出不了：{err}"), REC),

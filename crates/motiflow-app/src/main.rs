@@ -552,14 +552,22 @@ fn run_export_midi(cli: Cli) {
         return;
     };
     let (project, _) = cli_project(&cli);
-    let bytes = motiflow_core::midi::smf_bytes(&project);
+    let (bytes, report) = motiflow_core::midi::smf(&project);
     match std::fs::write(&path, &bytes) {
-        Ok(()) => println!(
-            "完成: {} 条轨 / {:.1} KB / {}",
-            project.tracks.len(),
-            bytes.len() as f64 / 1024.0,
-            path.display()
-        ),
+        Ok(()) => {
+            println!(
+                "完成: {} 条 MIDI 轨 / {:.1} KB / {}",
+                report.tracks,
+                bytes.len() as f64 / 1024.0,
+                path.display()
+            );
+            if report.audio_tracks > 0 {
+                println!(
+                    "跳过: {} 条音频轨（{} 个波形片段）——MIDI 表示不了采样",
+                    report.audio_tracks, report.audio_clips
+                );
+            }
+        }
         Err(err) => {
             eprintln!("写 MIDI 失败: {}（{err}）", path.display());
             std::process::exit(1);
