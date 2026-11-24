@@ -18,6 +18,7 @@ thread_local! {
     static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static EDITOR_GRID: RefCell<Option<Rect>> = const { RefCell::new(None) };
+    static EDITOR_AXES: RefCell<Option<(Rect, Rect)>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_HITS: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_LIST: RefCell<Option<Rect>> = const { RefCell::new(None) };
@@ -43,6 +44,7 @@ pub fn clear() {
     TRACKS.with(|tracks| tracks.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
     EDITOR_GRID.with(|slot| *slot.borrow_mut() = None);
+    EDITOR_AXES.with(|slot| *slot.borrow_mut() = None);
     BROWSER.with(|rows| rows.borrow_mut().clear());
     BROWSER_HITS.with(|rows| rows.borrow_mut().clear());
     BROWSER_LIST.with(|slot| *slot.borrow_mut() = None);
@@ -115,6 +117,15 @@ pub fn record_editor_grid(rect: Rect) {
 
 pub fn editor_grid() -> Option<Rect> {
     EDITOR_GRID.with(|slot| *slot.borrow())
+}
+
+/// 卷帘的两条轴：顶部时间轴、左侧键列（滚轮缩放/滚动按它们分区）。
+pub fn record_editor_axes(timeline: Rect, keys: Rect) {
+    EDITOR_AXES.with(|slot| *slot.borrow_mut() = Some((timeline, keys)));
+}
+
+pub fn editor_axes() -> Option<(Rect, Rect)> {
+    EDITOR_AXES.with(|slot| *slot.borrow())
 }
 
 pub fn note_rect(index: usize) -> Option<Rect> {

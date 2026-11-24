@@ -181,9 +181,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let max_scroll_y = (track_content_h - track_area.height()).max(0.0);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
-    // 滚轮分两块：
-    // - **标尺（时间轴）上**：横向缩放，锚在指针下；
-    // - 别的地方：只上下滚轨道（和 Shift+滚轮同一件事），**不缩放**。
+    // 滚轮分两块，缩放一律要按住 Ctrl（或触控板捏合）：
+    // - **标尺（时间轴）上**：Ctrl = 横向缩放（锚在指针下）；不按 Ctrl = 横向滚动；
+    // - 别的地方：只上下滚轨道（和 Shift+滚轮同一件事），Ctrl 也不缩放。
     //   在轨道池/段落行/和弦行上滚轮就换缩放，是实机反馈里最碍手的一条。
     //
     // 两处都要按 egui 的实际分流来读，否则就是「按了没反应」：
@@ -195,19 +195,40 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if let Some(hover) = hover_pos
         && rect.contains(hover)
     {
-        let (wheel, shift, pinch) =
-            ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
+        let (wheel, shift, pinch, ctrl) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta,
+                i.modifiers.shift,
+                i.zoom_delta(),
+                i.modifiers.command,
+            )
+        });
         let scroll = wheel_scroll(wheel, shift);
+        let zooms = ctrl || (pinch - 1.0).abs() > 1e-4;
         // 标尺永远贴在面板顶部（高度 RULER_H），这里直接用几何算，不依赖后面才建的 `ruler`。
         let over_ruler = hover.x >= lane_left
             && hover.x <= lane_right
             && hover.y >= rect.top()
             && hover.y <= rect.top() + RULER_H;
-        if over_ruler && !shift {
-            let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
-            if log_zoom.abs() > 1e-4 {
-                zoom_time_axis(app, hover.x, lane_left, log_zoom);
-                ui.ctx().request_repaint();
+        if over_ruler {
+            if zooms {
+                let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
+                if log_zoom.abs() > 1e-4 {
+                    zoom_time_axis(app, hover.x, lane_left, log_zoom);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                // 时间轴 = 横轴：普通滚轮横向滚动。竖着转的滚轮也当横向用。
+                let delta = wheel.x + wheel.y;
+                if delta.abs() > 0.01 {
+                    let content_w = (bars as f32 + 4.0) * app.bar_w;
+                    let max_scroll = (content_w - lane.width()).max(0.0);
+                    let next = (app.scroll_x - delta).clamp(0.0, max_scroll);
+                    if (next - app.scroll_x).abs() > 0.01 {
+                        app.scroll_x = next;
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
         } else {
             let next = (app.scroll_y - scroll).clamp(0.0, max_scroll_y);
@@ -347,13 +368,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             );
             if let Some((track_id, at)) = target
                 && let Some(index) = app.project().track_index(track_id)
+                && app.add_empty_clip(index, at)
             {
-                if app.add_empty_clip(index, at) {
-                    // 新片段就是编辑目标：把第一次单击留下的「显式清空」标记撤掉，
-                    // 让 `selected_clip_refs()` 的回退重新指向它——不然刚建完 Delete 删不动。
-                    app.clip_selection_cleared = false;
-                    ui.ctx().request_repaint();
-                }
+                // 新片段就是编辑目标：把第一次单击留下的「显式清空」标记撤掉，
+                // 让 `selected_clip_refs()` 的回退重新指向它——不然刚建完 Delete 删不动。
+                app.clip_selection_cleared = false;
+                ui.ctx().request_repaint();
             }
         } else {
             // 单击空白 = 取消选中。播放头不在这里动。
@@ -3136,6 +3156,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     // 测试台要「点卷帘空白」：坐标不抄第二份，画网格的这一帧顺手记下来。
     #[cfg(test)]
     crate::ui::probe::record_editor_grid(grid);
+    // 滚轮按「时间轴 / 键列 / 网格」三分区：测试也要这两条轴的矩形。
+    #[cfg(test)]
+    crate::ui::probe::record_editor_axes(timeline, keys);
 
     let sem_h = app.editor_zoom_y;
     let rows = (grid.height() / sem_h).ceil() as i32;
@@ -3156,36 +3179,59 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let bottom_pitch = center - rows / 2;
     let max_scroll_x = (clip_units * app.editor_zoom_x - grid.width()).max(0.0);
     app.editor_scroll_x = app.editor_scroll_x.clamp(0.0, max_scroll_x);
-    // 滚轮按位置分三块：
-    // - 顶部时间轴上：横向缩放（锚在指针下）；
-    // - 左侧键列上：**纵向缩放**（锚在指针那一行音高上）；
-    // - 网格上：上下翻音域（不缩放）。
-    // Shift+滚轮在哪儿都是「翻音域」。
-    // Ctrl+滚轮 / 捏合走 `zoom_delta()`、Shift 会把量挪到 `.x` —— 见 `arrangement` 里的注释。
+    // 滚轮按位置分三块，缩放一律要按住 Ctrl（或触控板捏合）：
+    // - 顶部时间轴上：Ctrl = 横向缩放（锚在指针下）；不按 Ctrl = **横向滚动**；
+    // - 左侧键列上：Ctrl = 纵向缩放（锚在指针那一行音高）；不按 Ctrl = 翻音域；
+    // - 网格上：不按 Ctrl = 翻音域（同键列），Ctrl 不缩放。
+    // Shift+滚轮在哪儿都是翻音域。
+    // Ctrl+滚轮 / 捏合的量不进 `smooth_scroll_delta`、而是在 `zoom_delta()` 里
+    // —— 见 `arrangement` 里的注释。
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let over_editor = hover_pos.is_some_and(|pos| body.contains(pos));
     if over_editor && let Some(hover) = hover_pos {
-        let (wheel, shift, pinch) =
-            ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift, i.zoom_delta()));
+        let (wheel, shift, pinch, ctrl) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta,
+                i.modifiers.shift,
+                i.zoom_delta(),
+                i.modifiers.command,
+            )
+        });
         let scroll = wheel_scroll(wheel, shift);
+        let zooms = ctrl || (pinch - 1.0).abs() > 1e-4;
         let log_zoom = scroll * ZOOM_PER_POINT + pinch.max(0.01).ln();
-        if !shift && timeline_grid.contains(hover) {
-            if log_zoom.abs() > 1e-4 {
-                zoom_editor_x(app, hover.x, grid.left(), log_zoom);
-                ui.ctx().request_repaint();
-            }
-        } else if !shift && keys.contains(hover) {
-            if log_zoom.abs() > 1e-4 {
-                zoom_editor_y(app, hover.y, grid, auto_center, log_zoom);
-                ui.ctx().request_repaint();
+        if timeline_grid.contains(hover) {
+            if zooms {
+                if log_zoom.abs() > 1e-4 {
+                    zoom_editor_x(app, hover.x, grid.left(), log_zoom);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                // 时间轴 = 横轴：普通滚轮横向滚动。竖着转的滚轮也当横向用。
+                let delta = wheel.x + wheel.y;
+                if delta.abs() > 0.01 {
+                    let next = (app.editor_scroll_x - delta).clamp(0.0, max_scroll_x);
+                    if (next - app.editor_scroll_x).abs() > 0.01 {
+                        app.editor_scroll_x = next;
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
         } else {
-            // 纵向 = 音域，方向和拖键列一致：滚轮往上 = 看更高的音。
-            let next =
-                (app.editor_pitch_offset + scroll / sem_h.max(1.0)).clamp(min_offset, max_offset);
-            if (next - app.editor_pitch_offset).abs() > 0.01 {
-                app.editor_pitch_offset = next;
-                ui.ctx().request_repaint();
+            let zoom_vertical = keys.contains(hover) && zooms;
+            if zoom_vertical {
+                if log_zoom.abs() > 1e-4 {
+                    zoom_editor_y(app, hover.y, grid, auto_center, log_zoom);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                // 纵向 = 音域，方向和拖键列一致：滚轮往上 = 看更高的音。
+                let next = (app.editor_pitch_offset + scroll / sem_h.max(1.0))
+                    .clamp(min_offset, max_offset);
+                if (next - app.editor_pitch_offset).abs() > 0.01 {
+                    app.editor_pitch_offset = next;
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }

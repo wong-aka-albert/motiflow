@@ -108,6 +108,21 @@ impl Bench {
         self.frame(vec![egui::Event::PointerMoved(pos)]);
     }
 
+    /// 发一次滚轮事件；`modifiers` 同时进事件和本帧输入状态
+    /// （egui 的 `zoom_delta` 只认事件里带的 Ctrl/Command）。
+    pub(crate) fn wheel(&mut self, delta: egui::Vec2, modifiers: egui::Modifiers) {
+        self.frame_with(
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers,
+            }],
+            modifiers,
+        );
+    }
+
     /// 在某处按下：先把光标挪过去（真鼠标就是这样），下一帧再按下。
     pub(crate) fn press(&mut self, pos: egui::Pos2) {
         self.move_to(pos);
@@ -323,6 +338,11 @@ impl Bench {
     /// 卷帘主网格这一帧画在哪（点空白 / 起框都用它，别再抄一遍布局）。
     pub(crate) fn editor_grid(&self) -> egui::Rect {
         probe::editor_grid().expect("卷帘网格这一帧没画出来")
+    }
+
+    /// 卷帘的两条轴：顶部时间轴、左侧键列。
+    pub(crate) fn editor_axes(&self) -> (egui::Rect, egui::Rect) {
+        probe::editor_axes().expect("卷帘的两条轴这一帧没画出来")
     }
 
     /// 当前编辑片段里所有音符的起点（tick）。
@@ -3025,28 +3045,121 @@ mod tests {
         assert!(bench.app.loop_drag.is_none());
     }
 
+    /// 滚轮：不加 Ctrl 只沿所在轴滚动，Ctrl+滚轮才缩放。
     #[test]
-    fn wheel_zoom_and_middle_drag_scroll_the_real_arrangement() {
+    fn wheel_scrolls_the_axis_and_ctrl_wheel_zooms() {
         let mut bench = Bench::new();
         let ruler = bench.ruler_rect();
-        let old_width = bench.app.bar_w;
         let pointer = egui::pos2(ruler.left() + ruler.width() * 0.6, ruler.center().y);
         bench.move_to(pointer);
-        bench.frame(vec![egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, 160.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: Modifiers::default(),
-        }]);
-        assert!(bench.app.bar_w > old_width, "标尺滚轮应该放大时间轴");
 
+        // 先给横向滚动留出空间。
+        bench.app.scroll_x = 120.0;
+        bench.frame(Vec::new());
+        let old_width = bench.app.bar_w;
+        let old_scroll = bench.app.scroll_x;
+        assert!(old_scroll > 0.0);
+
+        bench.wheel(vec2(0.0, 160.0), Modifiers::default());
+        assert_eq!(bench.app.bar_w, old_width, "普通滚轮不再缩放时间轴");
+        assert!(
+            bench.app.scroll_x < old_scroll,
+            "标尺上往上滚 = 往时间轴开头滚：{old_scroll} → {}",
+            bench.app.scroll_x
+        );
+
+        let before_zoom = bench.app.bar_w;
+        bench.wheel(
+            vec2(0.0, 160.0),
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            bench.app.bar_w > before_zoom,
+            "Ctrl+滚轮才放大时间轴：{before_zoom} → {}",
+            bench.app.bar_w
+        );
+
+        // 中键拖动仍然平移。
         let from = egui::pos2(ruler.left() + 500.0, ruler.bottom() + 20.0);
         let before = bench.app.scroll_x;
         bench.press_button(from, egui::PointerButton::Middle);
         bench.drag_to(from - vec2(160.0, 0.0));
         bench.release_button(from - vec2(160.0, 0.0), egui::PointerButton::Middle);
         assert!(bench.app.scroll_x > before, "中键左拖应该向右滚动内容");
+    }
+
+    /// 卷帘的两条轴：时间轴上普通滚轮横向滚动、Ctrl 横向缩放；
+    /// 键列上普通滚轮翻音域、Ctrl 纵向缩放。
+    #[test]
+    fn editor_wheel_scrolls_the_axis_and_ctrl_wheel_zooms() {
+        let mut bench = Bench::new();
+        // 放大到内容比视口宽，横向滚动才有意义。
+        bench.app.editor_zoom_x = 100.0;
+        bench.app.editor_scroll_x = 120.0;
+        bench.frame(Vec::new());
+        let (timeline, keys) = bench.editor_axes();
+        let on_timeline = egui::pos2(timeline.center().x, timeline.center().y);
+        let on_keys = egui::pos2(keys.center().x, keys.center().y);
+
+        bench.move_to(on_timeline);
+        let old_zoom = bench.app.editor_zoom_x;
+        let old_scroll = bench.app.editor_scroll_x;
+        assert!(old_scroll > 0.0);
+        bench.wheel(vec2(0.0, 160.0), Modifiers::default());
+        assert_eq!(bench.app.editor_zoom_x, old_zoom, "普通滚轮不缩放时间轴");
+        assert!(
+            bench.app.editor_scroll_x < old_scroll,
+            "时间轴上往上滚 = 往片段开头滚：{old_scroll} → {}",
+            bench.app.editor_scroll_x
+        );
+
+        let before_zoom = bench.app.editor_zoom_x;
+        // 让上一把普通滚轮的平滑量走完，再测 Ctrl+滚轮，别把两笔混在一起。
+        for _ in 0..8 {
+            bench.frame(Vec::new());
+        }
+        bench.wheel(
+            vec2(0.0, 160.0),
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            bench.app.editor_zoom_x > before_zoom,
+            "Ctrl+滚轮放大时间轴：{before_zoom} → {}",
+            bench.app.editor_zoom_x
+        );
+
+        bench.move_to(on_keys);
+        let old_pitch = bench.app.editor_pitch_offset;
+        let old_zoom_y = bench.app.editor_zoom_y;
+        bench.wheel(vec2(0.0, -120.0), Modifiers::default());
+        assert_ne!(
+            bench.app.editor_pitch_offset, old_pitch,
+            "键列上普通滚轮应该翻音域"
+        );
+        assert_eq!(bench.app.editor_zoom_y, old_zoom_y, "普通滚轮不缩放音高轴");
+
+        let before_zoom_y = bench.app.editor_zoom_y;
+        bench.wheel(
+            vec2(0.0, 160.0),
+            Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            (bench.app.editor_zoom_y - before_zoom_y).abs() > 0.01,
+            "Ctrl+滚轮缩放音高轴：{before_zoom_y} → {}",
+            bench.app.editor_zoom_y
+        );
     }
 
     /// 演示工程里所有片段引用。
