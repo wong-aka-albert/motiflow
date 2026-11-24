@@ -3,10 +3,20 @@
 //! 默认开图形界面；加 `--headless` 则只跑音频链路并在控制台打印播放头，
 //! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
 
+// 双击 exe 时系统不再先给它开一个黑窗：发布构建用 **windows** 子系统。
+// 命令行模式的那点输出由 `console::attach_parent` 把父进程的控制台接回来。
+// 调试构建（以及 `cargo test` 的测试二进制）保持控制台子系统，
+// `cargo run` / `cargo test` 的输出和 panic 照旧。
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod audio_client;
 mod audio_controller;
 mod audio_host;
 mod audio_loader;
+mod console;
 mod demo;
 mod dialogs;
 mod edit;
@@ -29,6 +39,9 @@ use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::time::Tick;
 
 fn main() {
+    // 发布构建是 windows 子系统（双击不弹黑框），从终端启动时先把父进程的
+    // 控制台接回来，否则后面所有 println!/eprintln! 都会掉进虚空。
+    console::attach_parent();
     // 独立音频宿主：同一个可执行文件的子进程模式。必须在日志/UI 初始化前处理，
     // stdout 只用于向主进程报告控制端口。
     if std::env::args().any(|arg| arg == "--audio-host") {
@@ -327,6 +340,14 @@ fn run_gui(project: Option<PathBuf>) {
     if let Err(e) = result {
         eprintln!("GUI 启动失败: {e}");
         eprintln!("可以改用 `cargo run -p motiflow-app -- --headless` 只跑音频链路");
+        // 发布构建没有控制台（见文件头的 `windows_subsystem`），双击启动时
+        // stderr 无人可读。至少弹一句，别让「双击了没反应」无从查起。
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Motiflow 启动失败")
+            .set_description(format!("{e}\n\n命令行模式：motiflow --headless"))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
         std::process::exit(1);
     }
 }
