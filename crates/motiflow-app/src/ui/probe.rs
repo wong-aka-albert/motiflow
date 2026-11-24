@@ -17,6 +17,7 @@ thread_local! {
     static CLIPS: RefCell<Vec<(ClipRef, Rect)>> = const { RefCell::new(Vec::new()) };
     static TRACKS: RefCell<Vec<(TrackId, Rect)>> = const { RefCell::new(Vec::new()) };
     static NOTES: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static EDITOR_GRID: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_HITS: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_LIST: RefCell<Option<Rect>> = const { RefCell::new(None) };
@@ -41,6 +42,7 @@ pub fn clear() {
     CLIPS.with(|clips| clips.borrow_mut().clear());
     TRACKS.with(|tracks| tracks.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
+    EDITOR_GRID.with(|slot| *slot.borrow_mut() = None);
     BROWSER.with(|rows| rows.borrow_mut().clear());
     BROWSER_HITS.with(|rows| rows.borrow_mut().clear());
     BROWSER_LIST.with(|slot| *slot.borrow_mut() = None);
@@ -104,6 +106,15 @@ pub fn track_header(id: TrackId) -> Option<Rect> {
 /// 卷帘里第 `index` 只音符这一帧画在哪。
 pub fn record_note(index: usize, rect: Rect) {
     NOTES.with(|notes| notes.borrow_mut().push((index, rect)));
+}
+
+/// 卷帘主网格这一帧画在哪（测试点空白/框选用）。
+pub fn record_editor_grid(rect: Rect) {
+    EDITOR_GRID.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn editor_grid() -> Option<Rect> {
+    EDITOR_GRID.with(|slot| *slot.borrow())
 }
 
 pub fn note_rect(index: usize) -> Option<Rect> {

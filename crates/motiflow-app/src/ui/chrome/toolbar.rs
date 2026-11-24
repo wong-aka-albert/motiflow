@@ -179,7 +179,8 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
     );
     x += 11.0;
 
-    // 添加片段是编辑工具，和吸附/网格同组；不能混进前面的走带控制。
+    // 创建模式是编辑工具，和吸附/网格同组；不能混进前面的走带控制。
+    // 一个开关管两个编辑区：编排区加空白片段、卷帘里画音符，别另设第二套工具。
     if btn(
         ui,
         &mut x,
@@ -188,15 +189,12 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         app.clip_insert_mode,
         TEXT_DIM,
     )
-    .on_hover_text("添加片段：在 MIDI 或音频轨空白处单击创建；Esc 或再点此按钮退出")
+    .on_hover_text(
+        "创建模式：编排区空白单击加空白片段，卷帘里空白单击/拖动画音符；Esc 或再点此按钮退出",
+    )
     .clicked()
     {
-        app.clip_insert_mode = !app.clip_insert_mode;
-        app.status_hint = if app.clip_insert_mode {
-            "添加片段：在 MIDI 或音频轨空白处单击创建 · Esc 退出".to_owned()
-        } else {
-            "已退出添加片段模式".to_owned()
-        };
+        app.toggle_create_mode();
         ui.ctx().request_repaint();
     }
     let magnet = btn(

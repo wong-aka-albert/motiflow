@@ -788,7 +788,10 @@ pub struct App {
     pub clip_selection_cleared: bool,
     /// 标尺右键菜单打开的那一小节（0 起）。只在菜单打开期间有意义。
     pub tempo_menu_bar: Option<i64>,
-    /// 独立的 MIDI/音频片段添加模式。创建与定位/选择分流，不占双击或右键。
+    /// 创建模式：编排区空白单击加片段，卷帘里空白单击/拖动画音符。
+    ///
+    /// 一个开关管两个编辑区，和指针模式（选择/框选）互斥；创建与定位/选择分流，
+    /// 不占双击或右键。视图状态，不进工程、不占撤销。
     pub clip_insert_mode: bool,
     /// 上一帧搜索框有没有焦点。
     ///
@@ -893,6 +896,15 @@ pub struct App {
     /// 卷帘里选中的音符（片段内下标，升序）。多选是常态：画鼓、改和弦力度、
     /// 整段挪动都要一次动一批，所以从一开始就用集合而不是 `Option<usize>`。
     pub selected_notes: BTreeSet<usize>,
+    /// 上一次在卷帘空白处的单击（屏幕坐标 + 时刻），双击建音符用它。
+    ///
+    /// egui 自己的双击窗口 0.3 s 比 Windows 默认还快，慢一点的双击会被拆成
+    /// 两次单击（段落/和弦改名踩过同样的坑，见 `marker_click`）。所以这里
+    /// 自己记一份，窗口用 [`MARKER_DOUBLE_CLICK_WINDOW`]。
+    pub note_click: Option<(egui::Pos2, f64)>,
+    /// 上一次在编排区空白轨道上的单击（屏幕坐标 + 时刻）：双击建空白片段。
+    /// 和 `note_click` 同一套窗口/容差，理由也一样。
+    pub lane_click: Option<(egui::Pos2, f64)>,
     pub note_drag: Option<NoteDrag>,
     pub note_draw: Option<NoteDraw>,
     pub note_marquee: Option<NoteMarquee>,
@@ -1089,6 +1101,12 @@ static LAST_TRACED_VOICES: std::sync::atomic::AtomicU32 =
 /// （500 ms 上下）还快；细一点的双击会被拆成两次单击，用户看到的就是
 /// 「双击改名没反应，右键改名好使」。这里放宽到 0.6 s。
 pub const MARKER_DOUBLE_CLICK_WINDOW: f64 = 0.6;
+
+/// 卷帘「双击建音符」的两下允许偏多少像素（屏幕坐标）。
+///
+/// Windows 默认的双击判定框是 4px 见方；手在触摸板上第二下抖一点很常见，
+/// 给到 6px。超过这个距离就是两次独立的单击（第一下取消选中），不能建音符。
+pub const NOTE_DOUBLE_CLICK_SLOP: f32 = 6.0;
 
 impl Meters {
     /// 读一次音频线程的峰值并推进显示值。返回 true = 还在动，需要继续排帧。
@@ -1459,6 +1477,8 @@ impl App {
             settings_persist: boot.disk,
             registry_persist: boot.disk,
             selected_notes: BTreeSet::new(),
+            note_click: None,
+            lane_click: None,
             note_drag: None,
             note_draw: None,
             note_marquee: None,
@@ -1776,7 +1796,8 @@ impl App {
         }
         if self.clip_insert_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.clip_insert_mode = false;
-            self.status_hint = "已退出添加片段模式".to_owned();
+            self.note_click = None;
+            self.status_hint = "已退出创建模式".to_owned();
             ctx.request_repaint();
             return;
         }
@@ -1876,6 +1897,8 @@ impl App {
             self.track_drag = None;
             self.browser_drag = None;
             self.clear_note_selection();
+            self.note_click = None;
+            self.lane_click = None;
         }
         if play {
             self.toggle_play();
@@ -1989,6 +2012,24 @@ impl App {
 
     pub fn clear_note_selection(&mut self) {
         self.selected_notes.clear();
+    }
+
+    /// 创建模式开关（工具栏「+」）。
+    ///
+    /// **一个开关管两个编辑区**：编排区空白单击加空白片段，卷帘里空白单击/拖动
+    /// 画音符。关掉就是指针模式：两边的空白拖动都归框选，卷帘双击空白建音符。
+    /// 视图状态：不占撤销、不改工程。
+    pub fn toggle_create_mode(&mut self) {
+        self.clip_insert_mode = !self.clip_insert_mode;
+        // 刚点过空白就切模式时，别让上一次单击把光标下的第一下变成双击。
+        self.note_click = None;
+        self.lane_click = None;
+        self.status_hint = if self.clip_insert_mode {
+            "创建模式：编排区空白单击加片段，卷帘里空白单击/拖动画音符 · Esc 或再点「+」退出"
+                .to_owned()
+        } else {
+            "指针模式：拖空白框选，卷帘双击空白建音符".to_owned()
+        };
     }
 
     /// 单选一只：清掉其它，只留它。
@@ -3027,10 +3068,14 @@ impl App {
             };
             start
         } else {
-            Tick::ZERO
+            // 没有引擎时也要和引擎同语义：停止 = 回到循环起点。
+            self.project().loop_bounds().0
         };
         self.panic_live_notes();
         self.playing = false;
+        // 停止也是一次明确的走带意图：下次重建引擎必须从这里续上，不能回到 0。
+        self.audio_resume.playing = false;
+        self.audio_resume.position = stopped_at;
         self.playhead = data::tick_to_bars(self.project(), stopped_at);
     }
 
@@ -3040,10 +3085,11 @@ impl App {
         }
         let bars = bars.max(0.0);
         let ticks = data::bars_to_ticks(self.project(), bars);
+        // **无论有没有引擎都记下来**：音频初始化失败/重建期间，UI 的播放头是唯一事实；
+        // 少记这一笔，下一次重建（画个音符就会触发）会把游标按 0 安回去。
+        self.audio_resume.position = ticks;
         if let Some(audio) = &self.audio {
             audio.engine.seek(ticks);
-        } else if self.audio_is_loading() {
-            self.audio_resume.position = ticks;
         }
         self.playhead = bars;
     }
@@ -3052,12 +3098,11 @@ impl App {
         if self.recording {
             self.stop_recording();
         }
+        self.audio_resume.playing = false;
+        self.audio_resume.position = self.project().length;
         if let Some(audio) = &self.audio {
             audio.engine.pause();
             audio.engine.seek_unwrapped(audio.snapshot().length);
-        } else if self.audio_is_loading() {
-            self.audio_resume.playing = false;
-            self.audio_resume.position = self.project().length;
         }
         self.playing = false;
         self.playhead = data::tick_to_bars(self.project(), self.project().length);
@@ -5487,6 +5532,7 @@ impl App {
         let keep_engine = replace.is_some() && self.audio.is_some();
 
         let mut old = self.audio.take();
+        let had_engine = old.is_some();
         if let Some(audio) = &mut old
             && !keep_engine
         {
@@ -5505,7 +5551,14 @@ impl App {
             self.live = None;
             self.midi.set_sender(None);
             self.playing = false;
-            self.playhead = data::tick_to_bars(self.project(), self.audio_resume.position);
+            if had_engine {
+                self.playhead = data::tick_to_bars(self.project(), self.audio_resume.position);
+            } else {
+                // 本来就没有引擎（初始化失败/正在重试）：UI 的播放头才是事实。
+                // 这里绝不能拿 `audio_resume`（可能是 0）把它按回去——实机症状就是
+                // 「没在播放，画个音符播放头跳到开头」。
+                self.audio_resume.position = data::bars_to_ticks(self.project(), self.playhead);
+            }
         }
         let plain_rebuild = matches!(&job.operation, AudioOperation::Rebuild);
         let had_error = self.audio_error.is_some();
@@ -9402,6 +9455,32 @@ mod tests {
         app.toggle_play();
         assert!(app.audio_resume.playing, "用户明确按播放后，完成时才应恢复");
         assert!(app.status_hint.contains("加载完成后播放"));
+    }
+
+    /// 没有引擎（初始化失败/关闭音频）时定位，也必须记进 resume：
+    /// 下一次重建——画个音符、加个片段都会触发——不能把播放头按回 0。
+    /// 实机 bug：没在播放，双击画一个音符，播放头跳到时间轴开头。
+    #[test]
+    fn seek_without_an_engine_is_remembered_for_the_next_rebuild() {
+        let mut app = App::for_test(egui::Context::default());
+        assert!(app.audio.is_none(), "测试台不接声卡");
+        assert!(!app.audio_is_loading(), "这里测的是「没有在加载」的那条路");
+
+        app.seek_bars(3.0);
+        assert_eq!(app.playhead, 3.0);
+        assert_eq!(
+            app.audio_resume.position,
+            data::bars_to_ticks(app.project(), 3.0),
+            "没有引擎时也要记下定位意图"
+        );
+
+        app.stop();
+        assert!(!app.audio_resume.playing);
+        assert_eq!(
+            app.audio_resume.position,
+            app.project().loop_bounds().0,
+            "停止也要落进 resume，下次重建才有正确的起点"
+        );
     }
 
     #[test]

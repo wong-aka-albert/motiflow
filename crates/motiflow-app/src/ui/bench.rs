@@ -320,6 +320,11 @@ impl Bench {
         probe::note_rect(index).unwrap_or_else(|| panic!("第 {index} 只音符这一帧没画出来"))
     }
 
+    /// 卷帘主网格这一帧画在哪（点空白 / 起框都用它，别再抄一遍布局）。
+    pub(crate) fn editor_grid(&self) -> egui::Rect {
+        probe::editor_grid().expect("卷帘网格这一帧没画出来")
+    }
+
     /// 当前编辑片段里所有音符的起点（tick）。
     pub(crate) fn note_starts(&self) -> Vec<i64> {
         let (track, clip) = self.app.editor_index();
@@ -487,6 +492,152 @@ mod tests {
                 .editor_clip()
                 .is_some_and(|clip| clip.audio.is_none()),
             "卷帘里又是 MIDI 内容了"
+        );
+    }
+
+    /// 卷帘网格里一个没有音符的点：点空白、起框都用它。
+    fn empty_grid_point(bench: &Bench) -> egui::Pos2 {
+        let grid = bench.editor_grid().shrink(8.0);
+        let count = bench.app.editor_clip().map_or(0, |clip| clip.notes.len());
+        let notes: Vec<egui::Rect> = (0..count).filter_map(super::probe::note_rect).collect();
+        for yi in 0..24 {
+            let y = grid.top() + grid.height() * (yi as f32 + 0.5) / 24.0;
+            for xi in 0..60 {
+                let x = grid.left() + grid.width() * (xi as f32 + 0.5) / 60.0;
+                let pos = egui::pos2(x, y);
+                if !notes.iter().any(|rect| rect.contains(pos)) {
+                    return pos;
+                }
+            }
+        }
+        panic!("卷帘网格里找不到空白点");
+    }
+
+    /// 默认是「指针」：点空白只取消选中，不改工程。这是这次改动的核心——
+    /// 单击是最高频的手势，不能带着「画一个音符」的副作用。
+    #[test]
+    fn pointer_click_on_empty_grid_cancels_selection_without_drawing() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let note = bench.note_rect(0);
+        bench.click_with(note.center(), Modifiers::default());
+        assert_eq!(bench.app.selected_notes.len(), 1, "先选中一只音符");
+
+        let before = bench.app.editor_clip().unwrap().notes.len();
+        let empty = empty_grid_point(&bench);
+        bench.click_with(empty, Modifiers::default());
+
+        assert_eq!(
+            bench.app.editor_clip().unwrap().notes.len(),
+            before,
+            "指针模式下单击空白不能加音符"
+        );
+        assert!(bench.app.selected_notes.is_empty(), "单击空白应该取消选中");
+    }
+
+    /// 双击空白：建一个当前吸附档长度的音符，自动选中，而且只占一层撤销。
+    #[test]
+    fn double_click_on_empty_grid_adds_one_note() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let empty = empty_grid_point(&bench);
+        let before = bench.app.editor_clip().unwrap().notes.len();
+
+        bench.click_with(empty, Modifiers::default());
+        bench.click_with(empty, Modifiers::default());
+
+        assert_eq!(
+            bench.app.editor_clip().unwrap().notes.len(),
+            before + 1,
+            "双击空白建一个音符"
+        );
+        assert_eq!(bench.app.selected_notes.len(), 1, "新建的音符自动选中");
+
+        bench.app.undo();
+        assert_eq!(
+            bench.app.editor_clip().unwrap().notes.len(),
+            before,
+            "一次双击只占一层撤销"
+        );
+    }
+
+    /// 创建模式是**和编排区加片段同一个开关**（工具栏「+」）：打开后空白单击落音符。
+    #[test]
+    fn create_mode_click_draws_a_note() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let add = bench.toolbar_rect("add_clip").center();
+        bench.click_with(add, Modifiers::default());
+        assert!(bench.app.clip_insert_mode, "「+」打开创建模式");
+        assert!(
+            bench.app.status_hint.contains("创建模式"),
+            "开关要说清楚两个编辑区都在创建模式里：{}",
+            bench.app.status_hint
+        );
+
+        let empty = empty_grid_point(&bench);
+        let before = bench.app.editor_clip().unwrap().notes.len();
+        bench.click_with(empty, Modifiers::default());
+        assert_eq!(
+            bench.app.editor_clip().unwrap().notes.len(),
+            before + 1,
+            "创建模式下单击空白落一个音符"
+        );
+
+        // Esc 退出创建模式，和编排区加片段同一套语法。
+        bench.key(egui::Key::Escape, Modifiers::default());
+        assert!(!bench.app.clip_insert_mode);
+    }
+
+    /// 创建模式按住拖：音符从按下位置起笔，长度跟着指针走（FL 那套手感保留）。
+    #[test]
+    fn create_mode_drag_sets_the_new_note_length() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let add = bench.toolbar_rect("add_clip").center();
+        bench.click_with(add, Modifiers::default());
+        assert!(bench.app.clip_insert_mode);
+        let empty = empty_grid_point(&bench);
+        let before = bench.app.editor_clip().unwrap().notes.len();
+        let far = empty + vec2(bench.app.editor_zoom_x * 2.0, 0.0);
+
+        bench.press(empty);
+        bench.drag_to(empty + vec2(10.0, 0.0));
+        bench.drag_to(far);
+        bench.release(far);
+
+        let clip = bench.app.editor_clip().unwrap();
+        assert_eq!(clip.notes.len(), before + 1, "拖动画出一个音符");
+        let index = *bench.app.selected_notes.iter().next().expect("新音符选中");
+        assert!(
+            clip.notes[index].length >= Tick(480),
+            "拖过两拍，长度应该跟着指针：{:?}",
+            clip.notes[index].length
+        );
+    }
+
+    /// 指针模式拖空白 = 框选：选出音符，但不改工程。
+    #[test]
+    fn plain_drag_on_empty_grid_marquees_without_drawing() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        let empty = empty_grid_point(&bench);
+        let target = bench.note_rect(0).center();
+        let before = bench.app.editor_clip().unwrap().notes.len();
+
+        bench.press(empty);
+        bench.drag_to(empty + vec2(12.0, 0.0));
+        bench.drag_to(target);
+        bench.release(target);
+
+        assert_eq!(
+            bench.app.editor_clip().unwrap().notes.len(),
+            before,
+            "框选不能顺带画一个音符"
+        );
+        assert!(
+            !bench.app.selected_notes.is_empty(),
+            "拖过音符应该把它框进来"
         );
     }
 
@@ -3688,8 +3839,10 @@ mod tests {
         assert!(bench.app.status_hint.contains("已添加空白 MIDI 片段"));
     }
 
+    /// 双击空白轨道 = 加一个空白片段（音频轨也一样，和「+」同一个落点规则）。
+    /// 单击只取消选中；右键什么都不建；两者都不动播放头。
     #[test]
-    fn ordinary_audio_lane_gestures_no_longer_create_clips() {
+    fn double_click_on_an_empty_lane_adds_a_clip() {
         let mut bench = Bench::new();
         bench.app.add_audio_track();
         bench.frame(Vec::new());
@@ -3697,16 +3850,115 @@ mod tests {
         let head = bench.app.track_heads[index];
         let point = egui::pos2(head.right() + 260.0, head.center().y);
 
+        // 定位放一处：双击建片段不能把播放头拉走。
+        bench.app.seek_bars(2.0);
+        bench.frame(Vec::new());
+
         bench.click_with(point, Modifiers::default());
+        assert!(
+            bench.app.project().tracks[index].clips.is_empty(),
+            "单击空白只取消选中，不建片段"
+        );
+
         bench.click_with(point, Modifiers::default());
+        let track = &bench.app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1, "双击空白音频轨加一个空白音频片段");
+        assert!(track.clips[0].is_audio());
+        assert!(track.clips[0].notes.is_empty());
+        assert_eq!(
+            bench.app.selected_clip_refs().len(),
+            1,
+            "新建的片段就是选中项（Delete 要能直接删它）"
+        );
+        assert!(
+            (bench.app.playhead - 2.0).abs() < 1e-4,
+            "建片段不能动播放头：{}",
+            bench.app.playhead
+        );
+
+        // 右键空白不建片段：创建只有双击和「+」两个入口。
+        let before = bench.app.project().tracks[index].clips.len();
         bench.press_button(point, egui::PointerButton::Secondary);
         bench.release_button(point, egui::PointerButton::Secondary);
+        assert_eq!(bench.app.project().tracks[index].clips.len(), before);
+    }
 
+    /// 双击空白 MIDI 轨：按吸附网格落一个空白 MIDI 片段。
+    #[test]
+    fn double_click_on_an_empty_midi_lane_adds_a_clip_at_the_grid() {
+        let mut bench = Bench::new();
+        bench.app.add_track();
+        bench.frame(Vec::new());
+        let index = bench.app.project().tracks.len() - 1;
+        let head = bench.app.track_heads[index];
+        let point = egui::pos2(head.right() + 220.0, head.center().y);
+        let desired = crate::ui::data::bars_to_ticks(
+            bench.project(),
+            (point.x - head.right() + bench.app.scroll_x) / bench.app.bar_w,
+        );
+        let expected = crate::ui::data::snap_tick(desired, bench.app.edit_snap_grid());
+
+        bench.click_with(point, Modifiers::default());
         assert!(bench.app.project().tracks[index].clips.is_empty());
+        bench.click_with(point, Modifiers::default());
+
+        let track = &bench.app.project().tracks[index];
+        assert_eq!(track.clips.len(), 1, "双击空白 MIDI 轨加一个空白片段");
+        assert!(!track.clips[0].is_audio());
+        assert!(track.clips[0].notes.is_empty());
+        assert_eq!(track.clips[0].start, expected, "落点按吸附网格");
+    }
+
+    /// 双击片段 = 打开卷帘，**不能**顺带在空白处加片段。
+    #[test]
+    fn double_clicking_a_clip_opens_the_editor_without_adding_a_clip() {
+        let mut bench = Bench::new();
+        bench.app.seek_bars(2.0);
+        bench.frame(Vec::new());
+        let at = pad_clip(&bench);
+        let rect = bench.clip_rect(at);
+        let clips_before: usize = bench
+            .app
+            .project()
+            .tracks
+            .iter()
+            .map(|track| track.clips.len())
+            .sum();
+
+        bench.click_with(rect.center(), Modifiers::default());
+        bench.click_with(rect.center(), Modifiers::default());
+
+        let clips_after: usize = bench
+            .app
+            .project()
+            .tracks
+            .iter()
+            .map(|track| track.clips.len())
+            .sum();
+        assert_eq!(clips_after, clips_before, "双击片段不能顺带加片段");
+        assert_eq!(
+            bench.app.editor_index(),
+            bench.project().clip_index(at).expect("片段还在"),
+            "双击应该把卷帘切到这块片段"
+        );
         assert!(
-            !texts_in_frame(&bench.frame_capture())
-                .iter()
-                .any(|(text, _)| text == "在此添加空白音频片段")
+            (bench.app.playhead - 2.0).abs() < 1e-4,
+            "双击片段也不能动播放头"
+        );
+    }
+
+    /// 点片段只选中，不定位播放头（定位只归标尺和卷帘时间轴）。
+    #[test]
+    fn clicking_a_clip_does_not_move_the_playhead() {
+        let mut bench = Bench::new();
+        bench.app.seek_bars(2.0);
+        bench.frame(Vec::new());
+        let rect = bench.clip_rect(pad_clip(&bench));
+        bench.click_with(rect.center(), Modifiers::default());
+        assert!(
+            (bench.app.playhead - 2.0).abs() < 1e-4,
+            "点片段不能拉播放头：{}",
+            bench.app.playhead
         );
     }
 

@@ -248,11 +248,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let project_length = app.project().length;
     let project_end_x =
         lane_left + data::tick_to_bars(app.project(), project_length) * bar - app.scroll_x;
-    // 轨道空白处：单击定位；Shift+拖动 = 框选片段（和卷帘同一套手势）。
+    // 轨道空白处：单击取消选中；双击加一个空白片段（和「+」同一条路）。
+    // **单击不再定位播放头**：定位只归标尺和卷帘时间轴。Shift+拖动 = 框选片段。
     // 平移两个方向都归中键。
     let lane_hit = Rect::from_min_max(pos2(lane_left, track_top), pos2(lane_right, track_bottom));
     // 和 Ardour 的 MouseDraw 一样，把创建放在独立模式里：主键按下就直接创建，
-    // 不与定位、框选、双击或右键共享手势，也不需要等松开再猜点击次数。
+    // 不与框选、双击或右键共享手势。
     if app.clip_insert_mode
         && let Some(pos) = hover_pos.filter(|pos| lane_hit.contains(*pos))
     {
@@ -325,10 +326,53 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if !app.clip_insert_mode
         && lane_resp.clicked()
         && let Some(pointer) = lane_resp.interact_pointer_pos()
+        && lane_hit.contains(pointer)
     {
-        let seek = ((pointer.x - lane_left + app.scroll_x) / bar).clamp(0.0, bars as f32);
-        app.seek_bars(seek);
-        ui.ctx().request_repaint();
+        let now = ui.input(|i| i.time);
+        let double = app.lane_click.is_some_and(|(prev, at)| {
+            now - at <= super::MARKER_DOUBLE_CLICK_WINDOW
+                && prev.distance(pointer) <= super::NOTE_DOUBLE_CLICK_SLOP
+        });
+        if double {
+            // 双击空白 = 加一个空白片段。落点和「+」模式完全同一条计算：
+            // 吸附网格、落在指针所在的轨、压到已有片段就拒绝。
+            app.lane_click = None;
+            let target = empty_clip_lane_point(
+                app,
+                pointer,
+                track_top - app.scroll_y,
+                lane_left,
+                bar,
+                bars as f32,
+            );
+            if let Some((track_id, at)) = target
+                && let Some(index) = app.project().track_index(track_id)
+            {
+                if app.add_empty_clip(index, at) {
+                    // 新片段就是编辑目标：把第一次单击留下的「显式清空」标记撤掉，
+                    // 让 `selected_clip_refs()` 的回退重新指向它——不然刚建完 Delete 删不动。
+                    app.clip_selection_cleared = false;
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            // 单击空白 = 取消选中。播放头不在这里动。
+            app.lane_click = Some((pointer, now));
+            let had_selection = !app.clip_selection.is_empty()
+                || !app.selected_notes.is_empty()
+                || app.lane_selected_in_editor();
+            app.clip_selection.clear();
+            // 显式清空：别让 `selected_clip_refs()` 回退成「当前编辑片段」。
+            app.clip_selection_cleared = true;
+            app.clear_note_selection();
+            app.clear_lane_selection();
+            app.note_draw = None;
+            app.note_drag = None;
+            if had_selection {
+                app.status_hint = "已取消选中".to_owned();
+            }
+            ui.ctx().request_repaint();
+        }
     }
     let scroll = app.scroll_x;
     let lane_p = p.with_clip_rect(lane);
@@ -1224,28 +1268,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             CornerRadius::ZERO,
             rgba(0x4fc3d9, 0.04),
         );
-        // 和弦行空白：单击定位、双击新建、右键也有入口。
-        //
-        // 必须先注册这一层、再注册各和弦块 —— egui 里后注册的在上层，
-        // 这样点在和弦上时和弦块优先，不会顺手又插一个。
+        // 和弦行空白：这一层只负责吃掉空白处的点击（和弦块后注册、在上层）。
+        // **不定位播放头**：定位只归标尺和卷帘时间轴。
         let chord_lane = Rect::from_min_max(
             pos2(lane_left, chord_row.top()),
             pos2(lane_right, chord_row.bottom()),
         );
-        let chord_bg = ui.interact(chord_lane, ui.scope_id().with("chord-row"), Sense::click());
-        if chord_bg.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        }
-        if chord_bg.clicked()
-            && let Some(ptr) = chord_bg.interact_pointer_pos()
-        {
-            let scroll_x = app.scroll_x;
-            let bar_index = ((ptr.x - lane_left + scroll_x) / bar.max(1.0))
-                .floor()
-                .max(0.0) as i64;
-            app.seek_bars(bar_index as f32);
-            ui.ctx().request_repaint();
-        }
+        let _chord_bg = ui.interact(chord_lane, ui.scope_id().with("chord-row"), Sense::click());
 
         let chord_rects: Vec<Rect> = app
             .project()
@@ -1297,10 +1326,6 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
-            }
-            if resp.clicked() {
-                app.seek_bars(*chord_bar as f32);
-                ui.ctx().request_repaint();
             }
             if resp.double_clicked() {
                 super::trace::trace(format!("chord[{i}]: double_clicked（egui）"));
@@ -1540,6 +1565,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 });
             }
             if !recording_clip && resp.clicked() {
+                // 点中片段就把「空白处上一次单击」作废：不然点片段再点空白会被当成双击。
+                app.lane_click = None;
                 let (command, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                 app.set_selected_track(ti);
                 if command {
@@ -1575,6 +1602,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if !recording_clip && resp.double_clicked() {
+                app.lane_click = None;
                 app.set_selected_track(ti);
                 if clip.audio.is_none() {
                     if app.editor_index() != (ti, ci) {
@@ -3105,6 +3133,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     if grid.width() <= 0.0 || grid.height() <= 0.0 {
         return;
     }
+    // 测试台要「点卷帘空白」：坐标不抄第二份，画网格的这一帧顺手记下来。
+    #[cfg(test)]
+    crate::ui::probe::record_editor_grid(grid);
 
     let sem_h = app.editor_zoom_y;
     let rows = (grid.height() / sem_h).ceil() as i32;
@@ -3494,9 +3525,26 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         app.note_marquee = None;
     }
 
-    // 框选必须带修饰键：空白处单击/拖动仍然是画笔（README 里就是这么写的），
-    // Shift 让出「框」这个手势，不用为了框选去切工具模式。
+    // 创建模式（工具栏「+」，和编排区加片段同一个开关）决定空白处的主手势：
+    // 指针模式拖空白 = 框选（Shift 加选）、双击建音符；创建模式单击/拖动画音符，
+    // 框选退回 Shift+拖（Ctrl+Shift 加选）。两种模式都留着对方的路。
     let (shift_held, cmd_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+    let create_mode = app.clip_insert_mode;
+    let now = ui.input(|i| i.time);
+    // 双击判定自己记：egui 的 0.3 s 比 Windows 默认双击速度还快，慢一点会被
+    // 拆成两次单击（段落/和弦改名踩过同样的坑，见 `marker_click`）。
+    let is_double_click = |app: &App, pos: egui::Pos2| {
+        app.note_click.is_some_and(|(prev, at)| {
+            now - at <= super::MARKER_DOUBLE_CLICK_WINDOW
+                && prev.distance(pos) <= super::NOTE_DOUBLE_CLICK_SLOP
+        })
+    };
+    let press_pos = ui.input(|i| i.pointer.press_origin());
+    let press_in_grid = press_pos.filter(|pos| grid.contains(*pos));
+    // 第二下按住在空白处拖 = 画长度。它不能被当成框选的起手。
+    let double_drag = !create_mode
+        && grid_resp.drag_started_by(egui::PointerButton::Primary)
+        && press_in_grid.is_some_and(|pos| is_double_click(app, pos));
 
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut delete_selected = false;
@@ -3592,11 +3640,14 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         // 左键/右键都先选中；右键再弹出菜单，删除走菜单或 Delete。
         // Ctrl+左键 = 切换加选；已经选中的音符再点一下**不会**把整组打散，
         // 否则框选完想整体拖动，一按就只剩一只了。
+        // 点中音符就把「空白处上一次单击」作废：不然点音符再点空白会被当成双击。
         if resp.secondary_clicked() {
+            app.note_click = None;
             if !app.note_is_selected(index) {
                 app.select_note(index);
             }
         } else if resp.clicked() {
+            app.note_click = None;
             if ui.input(|i| i.modifiers.command) {
                 app.toggle_note_selection(index);
             } else if !app.note_is_selected(index) {
@@ -3627,6 +3678,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             }
         });
         if resp.drag_started_by(egui::PointerButton::Primary) {
+            app.note_click = None;
             let Some(ptr) = resp.interact_pointer_pos() else {
                 continue;
             };
@@ -3704,24 +3756,25 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         app.commit_gesture();
     }
 
-    // ---- 框选：Shift+空白拖动起框，松手时按矩形选中音符 ----
+    // ---- 框选：指针模式拖空白；创建模式 Shift+拖空白。松手时按矩形选中音符 ----
+    let marquee_gesture = !create_mode || shift_held;
     if grid_resp.drag_started_by(egui::PointerButton::Primary)
-        && shift_held
+        && marquee_gesture
+        && !double_drag
         && let Some(ptr) = grid_resp.interact_pointer_pos()
     {
-        let anchor = ui
-            .input(|i| i.pointer.press_origin())
-            .filter(|pos| grid.contains(*pos))
-            .unwrap_or(ptr);
+        let anchor = press_in_grid.unwrap_or(ptr);
         if !note_hit(anchor) {
             app.note_marquee = Some(super::NoteMarquee {
                 track: editor_ti,
                 clip: editor_ci,
                 start: anchor,
                 current: ptr,
-                // Ctrl+Shift+拖 = 在原有选中上并集。
-                additive: cmd_held,
+                // 指针模式：Shift 加选；创建模式：Ctrl+Shift 加选（Shift 让给框选手势）。
+                additive: if create_mode { cmd_held } else { shift_held },
             });
+            // 框完马上点一下不算双击：上一次单击的记录必须作废。
+            app.note_click = None;
         }
     }
     if let Some(marquee) = &mut app.note_marquee {
@@ -3761,8 +3814,9 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
 
-    // 主网格：空白处单击/拖动画音符。平移只在顶部时间轴和左侧键列上。
-    if grid_resp.hovered()
+    // 主网格：创建模式下空白处单击/拖动画音符。平移只在顶部时间轴和左侧键列上。
+    if create_mode
+        && grid_resp.hovered()
         && let Some(ptr) = pointer
         && grid.contains(ptr)
         && !note_hit(ptr)
@@ -3776,18 +3830,28 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         app.commit_gesture();
     }
 
-    if !shift_held
-        && (grid_resp.drag_started_by(egui::PointerButton::Primary) || grid_resp.clicked())
+    // 双击空白落一个档位长度的音符；创建模式单击/拖动画音符。
+    let double_click = !create_mode
+        && grid_resp.clicked()
+        && grid_resp
+            .interact_pointer_pos()
+            .is_some_and(|pos| is_double_click(app, pos));
+    let draw_gesture = if create_mode {
+        !shift_held
+            && (grid_resp.drag_started_by(egui::PointerButton::Primary) || grid_resp.clicked())
+    } else {
+        double_click || double_drag
+    };
+    if draw_gesture
         && let Some(ptr) = grid_resp.interact_pointer_pos()
         && grid.contains(ptr)
     {
         // 拖动超过阈值才触发 drag_started；音符应从真正按下的位置起笔，
         // 而不是从阈值触发时的当前位置起笔。
-        let anchor = ui
-            .input(|i| i.pointer.press_origin())
-            .filter(|pos| grid.contains(*pos))
-            .unwrap_or(ptr);
+        let anchor = press_in_grid.unwrap_or(ptr);
         if !note_hit(anchor) {
+            // 双击已经兑现：下一次单击重新计时（不然第三下又画一个）。
+            app.note_click = None;
             // 落点先换算到**工程绝对时间**再吸附：网格线是对着工程小节画的，
             // 片段起点偏了半个格子时，按相对拍吸附会落到线的旁边。
             let raw_abs = editor_absolute_tick_at(
@@ -3823,7 +3887,14 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 .flatten();
             if let Some(index) = created {
                 app.select_note(index);
-                app.status_hint = format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch));
+                app.status_hint = if create_mode {
+                    format!("画音符：{} · 第 {beat:.2} 拍", note_name(pitch))
+                } else {
+                    format!(
+                        "新建音符：{} · 第 {beat:.2} 拍 · 拖右边缘改长",
+                        note_name(pitch)
+                    )
+                };
                 // 画完一个音也响一下：不然画上去的是不是想要的那个音全靠猜。
                 let track_id = app.editor_track().map(|track| track.id);
                 if let Some(track_id) = track_id {
@@ -3840,6 +3911,29 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
                 // 单击（不是拖动）落一个当前档位长度的音符，由帧末兜底提交这次手势；
                 // 重建也在收尾时排队，这里只管把音符画出来。
                 ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    // 指针模式：点空白 = 取消选中（零代价）。位置和时间记下来，下一次同位置的
+    // 单击才算双击建音符；Shift 是「加选」，点空白不该清掉已有选区。
+    if !create_mode
+        && grid_resp.clicked()
+        && let Some(ptr) = grid_resp.interact_pointer_pos()
+        && grid.contains(ptr)
+        && !note_hit(ptr)
+        && !double_click
+    {
+        if shift_held {
+            app.note_click = None;
+        } else {
+            let had_selection = !app.selected_notes.is_empty() || app.lane_selected_in_editor();
+            app.clear_note_selection();
+            // 音符和车道选区互斥；点空白是「清空选择」的通用出口，两样一起清。
+            app.clear_lane_selection();
+            app.note_click = Some((ptr, now));
+            if had_selection {
+                app.status_hint = "已取消选中音符".to_owned();
             }
         }
     }
