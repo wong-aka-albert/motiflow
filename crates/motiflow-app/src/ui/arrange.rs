@@ -1554,9 +1554,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                     app.set_editor_clip(ti, ci);
                 }
-                if clip.audio.is_some() {
-                    app.editor_open = false;
-                }
+                // 音频片段只让卷帘显示占位，**不关卷帘**：`editor_open` 是用户意图，
+                // 在这里写 false，选回 MIDI 片段时再也回不来（实机 bug）。
                 app.clear_note_selection();
                 app.note_draw = None;
                 let count = app.selected_clip_refs().len();
@@ -2708,6 +2707,31 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
 // 钢琴卷帘
 // ---------------------------------------------------------------------------
 
+/// 卷帘里的音频片段占位：面板照旧在，只是没有音符可编。
+///
+/// 只画字，不接任何交互——这里没有音符、没有车道可点，手势留给编排区的音频片段。
+fn audio_placeholder(p: &eframe::egui::Painter, body: Rect) {
+    let center = body.center();
+    text(
+        p,
+        pos2(center.x, center.y - 12.0),
+        Align2::CENTER_CENTER,
+        "音频片段 · 卷帘里没有 MIDI 内容",
+        f(12.0),
+        TEXT_DIM,
+        0.0,
+    );
+    text(
+        p,
+        pos2(center.x, center.y + 12.0),
+        Align2::CENTER_CENTER,
+        "在编排区拖两端裁剪 · Ctrl+E 拆分 · 选中 MIDI 片段继续编音符",
+        f(10.0),
+        TEXT_FAINT,
+        0.0,
+    );
+}
+
 pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let (editor_ti, editor_ci) = app.editor_index();
@@ -2756,6 +2780,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
         clip_ticks,
         clip_id,
         notes,
+        clip_is_audio,
     ) = {
         let Some(track) = app.editor_track() else {
             return;
@@ -2772,6 +2797,7 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
             clip.length,
             clip.id.0,
             clip.notes.clone(),
+            clip.audio.is_some(),
         )
     };
     let note_count = notes.len();
@@ -2859,12 +2885,20 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
     } else {
         format!("{start_bars:.2}-{end_bars:.2}")
     };
-    let meta = format!(
-        "{} · 第 {bar_span} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
-        track_name,
-        data::ticks_to_beats(clip_ticks),
-        note_count
-    );
+    let meta = if clip_is_audio {
+        // 音频片段没有音符：报「0 个音符」只会让人以为素材丢了，改报时长。
+        let tempo = &app.project().tempo;
+        let seconds =
+            tempo.tick_to_sec(clip_start_ticks + clip_ticks) - tempo.tick_to_sec(clip_start_ticks);
+        format!("{track_name} · 第 {bar_span} 小节 · {seconds:.2} 秒 · 音频")
+    } else {
+        format!(
+            "{} · 第 {bar_span} 小节 · {:.0} 拍 · {} 个音符{silent_hint}",
+            track_name,
+            data::ticks_to_beats(clip_ticks),
+            note_count
+        )
+    };
     text_elided(
         &p,
         pos2(meta_x, head.center().y),
@@ -2982,6 +3016,14 @@ pub fn piano_roll(app: &mut App, ui: &mut Ui) {
 
     let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.right_bottom());
     p.rect_filled(body, CornerRadius::ZERO, BG2);
+    // 音频片段的编辑目标就是它自己，卷帘里却没有 MIDI 可编。**不能因此把面板收起来**：
+    // `editor_open` 是用户意图（X 按钮 / 视图菜单），音频这边把它写成 false，
+    // 选回 MIDI 片段时没有人再打开它——卷帘就永久消失了（实机 bug）。
+    // 设计稿原本也是这个意思：「卷帘对音频片段只显示占位」。
+    if clip_is_audio {
+        audio_placeholder(&p, body);
+        return;
+    }
     let keys_w = 42.0;
     // 卷帘自己的时间轴固定在顶部；下面的键列和网格同步横向滚动。
     let timeline = Rect::from_min_max(body.min, pos2(body.right(), body.top() + EDITOR_TIMELINE_H));

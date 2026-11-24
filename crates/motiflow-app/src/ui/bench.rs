@@ -402,6 +402,85 @@ mod tests {
         );
     }
 
+    /// 实机 bug：点中音频片段会把卷帘整个关掉（`editor_open = false`），
+    /// 之后再点 MIDI 片段没有人把它打开，卷帘就永久消失了。
+    /// 卷帘开不开是**用户意图**；音频片段只让卷帘显示占位。
+    #[test]
+    fn audio_clip_does_not_close_the_piano_roll() {
+        let mut bench = Bench::new();
+        bench.frame(Vec::new());
+        assert!(bench.app.editor_open, "默认开着卷帘");
+
+        // 造一条音频轨 + 一小节空白音频片段，再把它挪到最上面保证在可视区里。
+        bench.app.add_audio_track();
+        let audio_track = bench.app.project().tracks.len() - 1;
+        assert!(bench.app.add_empty_clip(audio_track, Tick(3840)));
+        assert!(bench.app.move_track(audio_track, 0), "音频轨挪到第一行");
+        bench.frame(Vec::new());
+        assert!(
+            bench.app.editor_open,
+            "新建空白音频片段也不该关卷帘（它只是占位）"
+        );
+
+        let audio = {
+            let track = &bench.project().tracks[0];
+            assert!(track.is_audio());
+            ClipRef {
+                track: track.id,
+                clip: track.clips[0].id,
+            }
+        };
+        let rect = bench.clip_rect(audio);
+        bench.click_with(rect.center(), Modifiers::default());
+        // 卷帘在编排区之前画：点完这一帧再抓一帧，占位那条路径才算真的走过。
+        let shapes = bench.frame_capture();
+
+        assert!(bench.app.editor_open, "点音频片段之后卷帘还得开着");
+        assert!(
+            bench
+                .app
+                .editor_clip()
+                .is_some_and(|clip| clip.audio.is_some()),
+            "编辑目标应该是那块音频片段"
+        );
+        // 面板开着还不够：得看见占位那行字，不能是一块空白。
+        assert!(
+            visible_texts(&shapes)
+                .iter()
+                .any(|(text, _)| text.contains("卷帘里没有 MIDI 内容")),
+            "音频片段该在卷帘里显示占位说明"
+        );
+
+        // 切回 MIDI 片段：卷帘还开着，卷帘内容也回来了。
+        let midi = bench
+            .project()
+            .tracks
+            .iter()
+            .find(|track| !track.is_audio() && !track.clips.is_empty())
+            .map(|track| ClipRef {
+                track: track.id,
+                clip: track.clips[0].id,
+            })
+            .expect("demo 里有 MIDI 片段");
+        let rect = bench.clip_rect(midi);
+        bench.click_with(rect.center(), Modifiers::default());
+        bench.frame(Vec::new());
+
+        assert!(bench.app.editor_open, "切回 MIDI 片段时卷帘不能是关的");
+        assert_eq!(
+            bench.app.editor_index(),
+            bench.project().clip_index(midi).expect("片段还在"),
+            "编辑目标要回到 MIDI 片段"
+        );
+        assert!(
+            bench
+                .app
+                .editor_clip()
+                .is_some_and(|clip| clip.audio.is_none()),
+            "卷帘里又是 MIDI 内容了"
+        );
+    }
+
     #[test]
     fn magnet_button_does_not_masquerade_as_the_grid_selector() {
         let mut bench = Bench::new();

@@ -703,6 +703,9 @@ pub struct App {
     pub sidebar_w: f32,
     pub inspector_w: f32,
 
+    /// 卷帘面板开不开。**这是用户意图**（X 按钮 / 视图 → 钢琴卷帘），不是
+    /// 「当前片段能不能编」的派生值：音频片段只让卷帘显示占位，绝不在这里写 false
+    /// （写了就再也打不开——实机 bug「卷帘在音频轨自动消失」）。
     pub editor_open: bool,
     pub editor_h: f32,
     pub editor_zoom_x: f32,
@@ -5389,7 +5392,20 @@ impl App {
         self.record_drops = RecordDrops::default();
         self.playhead = 0.0;
         // 换了工程：所有引用都从新工程重新起算，别让它们指向上一个工程的 ID。
-        self.refs = EditorRefs::with_editor_clip(self.project().clip_ref(0, 0));
+        // 编辑目标优先落在一条 **MIDI** 片段上：音频片段只给占位，开工程就看见
+        // 「卷帘里没有 MIDI 内容」等于什么都没给。没有 MIDI 片段才退回第一块。
+        let first_midi = self.project().tracks.iter().find_map(|track| {
+            track
+                .clips
+                .iter()
+                .find(|clip| clip.audio.is_none())
+                .map(|clip| core::ClipRef {
+                    track: track.id,
+                    clip: clip.id,
+                })
+        });
+        self.refs =
+            EditorRefs::with_editor_clip(first_midi.or_else(|| self.project().clip_ref(0, 0)));
         self.refs.selected_track = self.project().tracks.first().map(|track| track.id);
         self.refs.refresh(self.session.project());
         self.editor_open = self
@@ -6657,7 +6673,8 @@ impl App {
         {
             self.set_editor_clip(index, ci);
         }
-        self.editor_open = false;
+        // 新片段就是新的编辑目标，卷帘跟着它走（音频片段显示占位）。
+        // 这里**不能**写 `editor_open = false`：卷帘开不开是用户意图。
         self.after_edit(&commit.changes);
         self.status_hint = if is_audio {
             "已添加空白音频片段"
@@ -6847,7 +6864,7 @@ impl App {
         if let Some((ti, ci)) = placed {
             self.set_editor_clip(ti, ci);
         }
-        self.editor_open = false;
+        // 导入的音频片段成为编辑目标，卷帘原地变成占位；不关卷帘（见 `editor_open`）。
         self.after_edit(&commit.changes);
         self.status_hint = format!(
             "已导入「{stem}」到{t} · {:.2} 秒（Ctrl+Z 可撤销）",
