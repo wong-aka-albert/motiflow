@@ -658,7 +658,7 @@ impl Settings {
         let export_format = fields
             .get("export_format")
             .and_then(|value| value.as_str())
-            .filter(|value| ["wav", "flac", "mp3"].contains(value))
+            .filter(|value| ["wav", "mp3"].contains(value))
             .map(str::to_owned)
             .unwrap_or_else(|| defaults.export_format.clone());
         let export_tail = fields
@@ -1257,7 +1257,7 @@ mod tests {
             record_offset_ms: -40,
             export_sample_rate: 96_000,
             export_bits: 16,
-            export_format: "flac".to_owned(),
+            export_format: "mp3".to_owned(),
             export_tail: 0.5,
             export_stems: true,
         };

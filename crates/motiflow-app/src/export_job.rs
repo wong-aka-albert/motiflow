@@ -15,22 +15,20 @@ use std::time::{Duration, Instant};
 use motiflow_audio::{ExportError, ExportOptions, ExportSummary, InstrumentGains};
 use motiflow_core::project::Project;
 
-/// 导出格式：WAV 直接写；FLAC/MP3 先渲染临时 WAV，再交给 ffmpeg 编码。
+/// 导出格式：WAV 直接写；MP3 先渲染临时 WAV，再走程序内的 LAME 编码。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioFormat {
     #[default]
     Wav,
-    Flac,
     Mp3,
 }
 
 impl AudioFormat {
-    pub const ALL: [Self; 3] = [Self::Wav, Self::Flac, Self::Mp3];
+    pub const ALL: [Self; 2] = [Self::Wav, Self::Mp3];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Wav => "WAV",
-            Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
         }
     }
@@ -38,13 +36,12 @@ impl AudioFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Wav => "wav",
-            Self::Flac => "flac",
             Self::Mp3 => "mp3",
         }
     }
 
-    /// FLAC/MP3 需要 ffmpeg；WAV 不需要。
-    pub fn needs_ffmpeg(self) -> bool {
+    /// WAV 直接写；MP3 走程序内的 LAME。
+    pub fn is_compressed(self) -> bool {
         !matches!(self, Self::Wav)
     }
 }
@@ -75,7 +72,7 @@ struct ProgressState {
     peak_bits: AtomicU32,
     /// worker 已经开始（`false` 表示还在建轨/加载音源）。
     rendering: AtomicBool,
-    /// 已经渲染完、在等 ffmpeg 编码（只有 FLAC/MP3 会进这个阶段）。
+    /// 已经渲染完、在等 MP3 编码。
     encoding: AtomicBool,
 }
 
@@ -179,7 +176,7 @@ impl ExportJob {
                         Err(ExportError::Cancelled) => ExportOutcome::Cancelled,
                         Err(err) => ExportOutcome::Failed(err.to_string()),
                     },
-                    _ => {
+                    AudioFormat::Mp3 => {
                         worker_progress.encoding.store(false, Ordering::Relaxed);
                         let result = render_then_encode(
                             &project,
@@ -330,7 +327,7 @@ enum EncodeError {
     Failed(String),
 }
 
-/// 先渲染 24 位 WAV 到同目录的临时文件，再交给 ffmpeg 编码，成功后替换目标。
+/// 先渲染 24 位 WAV 到同目录的临时文件，再编码成 MP3，成功后替换目标。
 #[allow(clippy::too_many_arguments)]
 fn render_then_encode(
     project: &Project,
@@ -386,7 +383,10 @@ fn render_then_encode(
 
     progress.encoding.store(true, Ordering::Relaxed);
     let part = part_path(path);
-    let encoded = encode_with_ffmpeg(&temp, &part, format);
+    let encoded = match format {
+        AudioFormat::Mp3 => motiflow_audio::mp3::encode_wav_to_mp3(&temp, &part),
+        AudioFormat::Wav => Err("WAV 不需要再编码".to_owned()),
+    };
     let _ = std::fs::remove_file(&temp);
     if let Err(err) = encoded {
         let _ = std::fs::remove_file(&part);
@@ -423,39 +423,6 @@ fn part_path(path: &Path) -> PathBuf {
     match path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         Some(dir) => dir.join(name),
         None => PathBuf::from(name),
-    }
-}
-
-/// 调 ffmpeg 编码。输出名是 `.part`，所以必须显式 `-f` 指定容器。
-fn encode_with_ffmpeg(input: &Path, output: &Path, format: AudioFormat) -> Result<(), String> {
-    let mut command = std::process::Command::new("ffmpeg");
-    command
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-y")
-        .arg("-i")
-        .arg(input);
-    match format {
-        AudioFormat::Mp3 => {
-            command.args(["-f", "mp3", "-c:a", "libmp3lame", "-b:a", "320k"]);
-        }
-        AudioFormat::Flac => {
-            command.args(["-f", "flac", "-c:a", "flac", "-compression_level", "5"]);
-        }
-        AudioFormat::Wav => return Err("WAV 不需要 ffmpeg".to_owned()),
-    }
-    command.arg(output);
-    match command.output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(format!("ffmpeg 编码失败：{}", stderr.trim()))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err("找不到 ffmpeg；安装 ffmpeg 并加入 PATH 后才能导出 MP3/FLAC".to_owned())
-        }
-        Err(err) => Err(format!("启动 ffmpeg 失败：{err}")),
     }
 }
 
@@ -564,55 +531,41 @@ mod tests {
         assert!(!path.with_file_name(part).exists(), "取消要删掉 .part");
     }
 
-    fn ffmpeg_available() -> bool {
-        std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
+    #[test]
+    fn compressed_export_writes_an_mp3() {
+        let path = temp("done.mp3");
+        let _ = std::fs::remove_file(&path);
+        let job = ExportJob::start(
+            project(2),
+            None,
+            InstrumentGains::new(),
+            path.clone(),
+            ExportOptions::default(),
+            AudioFormat::Mp3,
+            || {},
+        )
+        .expect("启动导出");
+        let outcome = wait(&job, Duration::from_secs(60));
+        let ExportOutcome::Done(done) = outcome else {
+            panic!("MP3 导出没有完成：{outcome:?}");
+        };
+        assert_eq!(done.format, AudioFormat::Mp3);
+        assert_eq!(done.summary.path, path);
+        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        assert!(size > 0, "MP3 文件是空的");
+        let _ = std::fs::remove_file(&path);
     }
 
+    /// 编码失败时不能留下 `.part`。
     #[test]
-    fn compressed_export_writes_the_requested_container() {
-        if !ffmpeg_available() {
-            return; // 没装 ffmpeg 的机器上跳过；缺工具的报错单独由 encode_with_ffmpeg 覆盖
-        }
-        for format in [AudioFormat::Mp3, AudioFormat::Flac] {
-            let path = temp(&format!("done.{}", format.extension()));
-            let _ = std::fs::remove_file(&path);
-            let job = ExportJob::start(
-                project(2),
-                None,
-                InstrumentGains::new(),
-                path.clone(),
-                ExportOptions::default(),
-                format,
-                || {},
-            )
-            .expect("启动导出");
-            let outcome = wait(&job, Duration::from_secs(60));
-            let ExportOutcome::Done(done) = outcome else {
-                panic!("{} 导出没有完成：{outcome:?}", format.label());
-            };
-            assert_eq!(done.format, format);
-            assert_eq!(done.summary.path, path);
-            let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            assert!(size > 0, "{} 文件是空的", format.label());
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-
-    #[test]
-    fn compressed_export_survives_a_missing_ffmpeg_binary() {
-        // 用一个不存在的输入/输出目录模拟「编码失败」，确认临时文件会被清掉。
-        let dir = temp("ffmpeg-fail");
+    fn a_broken_render_leaves_no_part_file() {
+        let dir = temp("encode-fail");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("in.wav");
         std::fs::write(&input, b"not really a wav").unwrap();
         let output = dir.join("out.part");
-        let err = encode_with_ffmpeg(&input, &output, AudioFormat::Mp3).unwrap_err();
-        assert!(!err.is_empty());
+        assert!(motiflow_audio::mp3::encode_wav_to_mp3(&input, &output).is_err());
         assert!(!output.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,38 +11,27 @@
 mod arrange;
 mod automation;
 
-/// 能导入的音频扩展名。非 WAV 走 ffmpeg 转成 PCM24 WAV 后再进工程。
+/// 能导入的音频扩展名。全部由程序内的 symphonia 解码，不调用任何外部工具。
+/// Opus/WMA 这类 symphonia 不支持的格式不在列表里。
 fn is_supported_audio_extension(ext: &str) -> bool {
     matches!(
         ext,
-        "wav" | "mp3" | "flac" | "m4a" | "aac" | "aif" | "aiff" | "ogg" | "opus" | "wma"
+        "wav" | "mp3" | "flac" | "m4a" | "aac" | "aif" | "aiff" | "ogg" | "caf"
     )
 }
 
-/// 用 ffmpeg 把任意常见音频转成工程内部统一的 PCM24 WAV。
+/// 把任意常见音频转成工程内部统一的 PCM24 WAV。
 ///
-/// 不链接解码库：ffmpeg 在用户机器上很常见，转码失败会把 stderr 原样带回来；
-/// 找不到 ffmpeg 时给出可执行的提示，而不是「导入失败」四个字。
+/// 全部在程序内解码（symphonia），不依赖任何外部工具。认不出的容器/编码直接报错，
+/// 不做静默降级。
 fn convert_audio_to_wav(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i"])
-        .arg(source)
-        .args(["-vn", "-c:a", "pcm_s24le"])
-        .arg(target)
-        .output();
-    match output {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!(
-                "ffmpeg 返回失败：{}",
-                stderr.trim().lines().last().unwrap_or("未知错误")
-            ))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err("找不到 ffmpeg；安装 ffmpeg 并加入 PATH 后才能导入 MP3/FLAC 等格式".to_owned())
-        }
-        Err(err) => Err(format!("启动 ffmpeg 失败：{err}")),
+    use motiflow_audio::decode::{DecodeError, decode_to_pcm24_wav};
+    match decode_to_pcm24_wav(source, target) {
+        Ok(()) => Ok(()),
+        Err(DecodeError::Unsupported(reason)) => Err(format!(
+            "这种格式目前不支持：{reason}（支持 WAV / MP3 / FLAC / M4A / AAC / AIFF / OGG / CAF）"
+        )),
+        Err(DecodeError::Failed(reason)) => Err(reason),
     }
 }
 
@@ -932,7 +921,7 @@ pub struct ExportDialog {
     pub range: ExportRange,
     pub sample_rate: u32,
     pub encoding: WavEncoding,
-    /// 输出格式：WAV 直接写；FLAC/MP3 走 ffmpeg。
+    /// 输出格式：WAV 直接写；MP3 走程序内的 LAME。
     pub format: crate::export_job::AudioFormat,
     /// 分轨导出：混音 + 每轨一个文件（只支持 WAV）。
     pub stems: bool,
@@ -972,7 +961,6 @@ impl ExportDialog {
             _ => WavEncoding::Pcm24,
         };
         dialog.format = match format {
-            "flac" => crate::export_job::AudioFormat::Flac,
             "mp3" => crate::export_job::AudioFormat::Mp3,
             _ => crate::export_job::AudioFormat::Wav,
         };
@@ -6708,7 +6696,7 @@ impl App {
             .to_ascii_lowercase();
         if !is_supported_audio_extension(&extension) {
             self.status_hint = format!(
-                "不支持的音频格式 .{extension}：支持 WAV / MP3 / FLAC / M4A / OGG 等（需 ffmpeg）"
+                "不支持的音频格式 .{extension}：支持 WAV / MP3 / FLAC / M4A / AAC / AIFF / OGG / CAF"
             );
             return false;
         }
@@ -9414,14 +9402,7 @@ mod audio_import_tests {
     }
 
     #[test]
-    fn mp3_conversion_uses_ffmpeg_and_writes_a_readable_wav() {
-        let ffmpeg = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output();
-        if ffmpeg.is_err() {
-            eprintln!("跳过：本机没有 ffmpeg");
-            return;
-        }
+    fn mp3_import_decodes_with_the_builtin_decoder() {
         let dir = std::env::temp_dir().join(format!("motiflow-mp3-import-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -9429,21 +9410,18 @@ mod audio_import_tests {
         let mp3 = dir.join("source.mp3");
         let out = dir.join("converted.wav");
         let mut writer = motiflow_audio::Pcm24Writer::create(&wav, 1, 48_000).unwrap();
-        writer.write(&vec![0.1; 4800]).unwrap();
+        writer.write(&vec![0.1; 4_800]).unwrap();
         writer.finish().unwrap();
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-i"])
-            .arg(&wav)
-            .arg(&mp3)
-            .status()
-            .unwrap();
-        assert!(status.success(), "生成测试 mp3 失败");
+        // 用程序内的 MP3 编码器造样本：导入测试不依赖外部工具。
+        motiflow_audio::mp3::encode_wav_to_mp3(&wav, &mp3).unwrap();
+
         convert_audio_to_wav(&mp3, &out).unwrap();
         let info = motiflow_audio::wav::probe(&out).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(info.sample_rate, 48_000);
         assert!(info.frames > 0);
     }
+
     #[test]
     fn record_offset_trims_late_audio_and_pads_early_audio() {
         let mut samples: Vec<f32> = (0..1_000).map(|i| i as f32).collect();

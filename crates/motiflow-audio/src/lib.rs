@@ -5,12 +5,14 @@
 
 pub mod audition;
 pub mod capture;
+pub mod decode;
 pub mod engine;
 pub mod export;
 pub mod ipc;
 mod limiter;
 pub mod live;
 pub mod metronome;
+pub mod mp3;
 pub mod record;
 pub mod timeline;
 pub mod wav;

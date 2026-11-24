@@ -97,7 +97,7 @@ pub fn pick_audio() -> Option<PathBuf> {
         .add_filter(
             "音频文件",
             &[
-                "wav", "mp3", "flac", "m4a", "aac", "aif", "aiff", "ogg", "opus", "wma",
+                "wav", "mp3", "flac", "m4a", "aac", "aif", "aiff", "ogg", "caf",
             ],
         )
         .pick_file()

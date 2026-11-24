@@ -83,8 +83,8 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 app.project_name(),
                 if next.stems {
                     "分轨 WAV".to_owned()
-                } else if next.format.needs_ffmpeg() {
-                    format!("{}（ffmpeg 编码）", next.format.label())
+                } else if next.format.is_compressed() {
+                    format!("{}（LAME 编码）", next.format.label())
                 } else {
                     "立体声 WAV".to_owned()
                 },
@@ -416,14 +416,9 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                     let mut extra = String::new();
                     match next.format {
                         crate::export_job::AudioFormat::Mp3 => {
-                            // 320 kbps 定码率
-                            bytes = plan.frames * 2 * 40_000 / 480;
+                            // 320 kbps CBR：每秒 40 KB
+                            bytes = plan.frames * 320_000 / (8 * 48_000);
                             extra = " · MP3 320k".to_owned();
-                        }
-                        crate::export_job::AudioFormat::Flac => {
-                            // 无损大概估：24 位的 55%
-                            bytes = bytes * 55 / 100;
-                            extra = " · FLAC 无损".to_owned();
                         }
                         crate::export_job::AudioFormat::Wav => {}
                     }
