@@ -4436,6 +4436,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 侧栏宽度拖得动：抓住分隔条往右 40px，宽度就该 +40。
+    #[test]
+    fn dragging_the_sidebar_divider_resizes_the_sidebar() {
+        let mut bench = Bench::new();
+        // 展开动画 0.18s 走完才有分隔条。
+        for _ in 0..20 {
+            bench.frame(Vec::new());
+        }
+        let divider = probe::sidebar_divider().expect("侧栏分隔条这一帧没画出来");
+        assert!(
+            (divider.width() - 8.0).abs() < 0.01,
+            "分隔条的命中区是边界左右各 4px：{divider:?}"
+        );
+        let before = bench.app.sidebar_w;
+        let grab = divider.center();
+        bench.drag(grab, grab + vec2(40.0, 0.0), 8);
+        let after = bench.app.sidebar_w;
+        assert!(
+            (after - (before + 40.0)).abs() < 2.0,
+            "往右拖 40px，宽度该从 {before} 变成 {}，实际 {after}",
+            before + 40.0
+        );
+    }
+
+    /// 分隔条的命中区跨在边界上：瞄准那条 1px 边框也能抓到，
+    /// 拖到底要停在 140 / 380，不能越界。
+    #[test]
+    fn the_sidebar_divider_grabs_on_the_border_and_clamps() {
+        let mut bench = Bench::new();
+        for _ in 0..20 {
+            bench.frame(Vec::new());
+        }
+        let divider = probe::sidebar_divider().expect("侧栏分隔条这一帧没画出来");
+        // 侧栏右边界那条 1px 边框就在命中区中间偏左一点。
+        let border = egui::pos2(divider.left() + 3.5, divider.center().y);
+        bench.drag(border, egui::pos2(border.x - 260.0, border.y), 10);
+        assert!(
+            (bench.app.sidebar_w - 140.0).abs() < 0.01,
+            "往左拖到底该停在 140，实际 {}",
+            bench.app.sidebar_w
+        );
+
+        let divider = probe::sidebar_divider().expect("侧栏分隔条这一帧没画出来");
+        let grab = divider.center();
+        bench.drag(grab, egui::pos2(grab.x + 600.0, grab.y), 10);
+        assert!(
+            (bench.app.sidebar_w - 380.0).abs() < 0.01,
+            "往右拖到底该停在 380，实际 {}",
+            bench.app.sidebar_w
+        );
+    }
+
+    /// 右侧检查器的分隔条同理，只是方向相反（往右拖是变窄）。
+    #[test]
+    fn dragging_the_inspector_divider_resizes_the_inspector() {
+        let mut bench = Bench::new();
+        for _ in 0..20 {
+            bench.frame(Vec::new());
+        }
+        let divider = probe::inspector_divider().expect("检查器分隔条这一帧没画出来");
+        let before = bench.app.inspector_w;
+        let grab = divider.center();
+        bench.drag(grab, grab - vec2(30.0, 0.0), 8);
+        assert!(
+            (bench.app.inspector_w - (before + 30.0)).abs() < 2.0,
+            "往左拖 30px，检查器该从 {before} 变成 {}，实际 {}",
+            before + 30.0,
+            bench.app.inspector_w
+        );
+    }
+
     /// 文件名里的非法字符要替换掉，不能把导出写到一个打不开的路径。
     #[test]
     fn file_names_are_sanitized() {

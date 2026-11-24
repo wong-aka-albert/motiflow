@@ -120,6 +120,46 @@ pub fn plain_field(
     resp
 }
 
+/// 面板之间的拖动分隔条（侧栏 / 检查器）。
+///
+/// 命中区就是整条矩形，返回这一帧指针的**水平位移**（没在拖就是 `None`）。
+/// 用相对位移而不是「指针 x − 面板左边界」：分隔条自己会被拖动改变位置，
+/// 绝对值写法在抓住的一瞬间会跳一下（分隔条中心与边界差半个条宽）。
+///
+/// `line_x` 是那条 1px 边框画在哪儿：侧栏在左、检查器在右，两边各有一条
+/// 面板自绘的边框。不悬停时**不画线**——边框已经在那儿，再画一条就成了双线。
+pub fn divider(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    line_x: f32,
+) -> Option<f32> {
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
+    let p = ui.painter();
+    let hot = resp.hovered() || resp.dragged();
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        p.line_segment(
+            [pos2(line_x, rect.top()), pos2(line_x, rect.bottom())],
+            Stroke::new(2.0, ACCENT),
+        );
+    }
+    resp.dragged().then(|| {
+        // 拖动刚成立那一帧要把「按下 → 越过阈值」这段位移补上，
+        // 否则分隔条会落后指针 6px 左右（egui 的拖动阈值）。
+        ui.input(|i| {
+            if resp.drag_started() {
+                match (i.pointer.interact_pos(), i.pointer.press_origin()) {
+                    (Some(now), Some(press)) => now.x - press.x,
+                    _ => 0.0,
+                }
+            } else {
+                i.pointer.delta().x
+            }
+        })
+    })
+}
+
 /// 滑杆这一帧的手势状态。
 ///
 /// 不能只看 `Response`：egui 在**任何**按键的 `Released` 上都会清掉 `dragged`、

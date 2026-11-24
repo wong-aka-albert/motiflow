@@ -36,6 +36,8 @@ thread_local! {
     static AUTO_BUTTONS: RefCell<Vec<(u64, u8, Rect)>> = const { RefCell::new(Vec::new()) };
     static AUTO_BODIES: RefCell<Vec<(u64, u8, Rect)>> = const { RefCell::new(Vec::new()) };
     static AUTO_POINTS: RefCell<Vec<(u64, u8, usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static SIDEBAR_DIVIDER: RefCell<Option<Rect>> = const { RefCell::new(None) };
+    static INSPECTOR_DIVIDER: RefCell<Option<Rect>> = const { RefCell::new(None) };
 }
 
 /// 每帧开头清一次（测试自己调，App 不用知道）。
@@ -52,6 +54,8 @@ pub fn clear() {
     FADERS.with(|faders| faders.borrow_mut().clear());
     SETTINGS.with(|rows| rows.borrow_mut().clear());
     TOOLBAR.with(|rows| rows.borrow_mut().clear());
+    SIDEBAR_DIVIDER.with(|slot| *slot.borrow_mut() = None);
+    INSPECTOR_DIVIDER.with(|slot| *slot.borrow_mut() = None);
     RULER.with(|rect| *rect.borrow_mut() = None);
     LOOP_BRACE.with(|rect| *rect.borrow_mut() = None);
     COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
@@ -370,4 +374,21 @@ pub fn color_swatch(color: u32) -> Option<Rect> {
 /// 这一帧所有颜色色块（当前色 + 调色板候选），按颜色值查重前保留原始记录。
 pub fn color_swatches() -> Vec<(u32, Rect)> {
     COLOR_SWATCHES.with(|rows| rows.borrow().clone())
+}
+
+/// 侧栏/检查器的拖动分隔条这一帧的真实命中矩形。
+pub fn record_sidebar_divider(rect: Rect) {
+    SIDEBAR_DIVIDER.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn sidebar_divider() -> Option<Rect> {
+    SIDEBAR_DIVIDER.with(|slot| *slot.borrow())
+}
+
+pub fn record_inspector_divider(rect: Rect) {
+    INSPECTOR_DIVIDER.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn inspector_divider() -> Option<Rect> {
+    INSPECTOR_DIVIDER.with(|slot| *slot.borrow())
 }

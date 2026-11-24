@@ -136,7 +136,7 @@ use crate::storage;
 use automation::AutomationDrag;
 use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
-use eframe::egui::{self, Frame, Sense, Stroke, Ui};
+use eframe::egui::{self, Frame, Ui};
 use motiflow_audio::{
     Capture, CaptureProgress, DecodedAudio, Engine, EngineOptions, ExportOptions, ExportRange,
     InputDeviceInfo, LiveDropStats, LiveSender, OutputDeviceInfo, RecordedEvent, RecordedKind,
@@ -8492,11 +8492,13 @@ impl App {
         // 1. 顶部：菜单栏、工具栏
         egui::Panel::top("menubar")
             .exact_size(theme::MENUBAR_H)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| paint_panel(ui, |ui| chrome::menubar(self, ui)));
         egui::Panel::top("toolbar")
             .exact_size(theme::TOOLBAR_H)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| paint_panel(ui, |ui| chrome::toolbar(self, ui)));
@@ -8504,11 +8506,13 @@ impl App {
         // 2. 底部：状态栏、MIDI 键盘（顺序不能反：先加的在外侧）
         egui::Panel::bottom("statusbar")
             .exact_size(theme::STATUS_H)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| paint_panel(ui, |ui| chrome::statusbar(self, ui)));
         egui::Panel::bottom("keyboard")
             .exact_size(theme::KEYBOARD_H)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| paint_panel(ui, |ui| chrome::keyboard(self, ui)));
@@ -8516,6 +8520,7 @@ impl App {
         // 3. 左侧活动栏 + 浏览器
         egui::Panel::left("activitybar")
             .exact_size(theme::ACTIVITY_W)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| {
@@ -8523,52 +8528,15 @@ impl App {
             });
         let st = ctx.animate_bool_with_time(egui::Id::new("sidebar_anim"), self.sidebar_open, 0.18);
         let sw = self.sidebar_w.clamp(140.0, 380.0) * st;
+        let mut sidebar_rect = None;
         if sw > 0.5 {
-            egui::Panel::left("sidebar")
+            let panel = egui::Panel::left("sidebar")
                 .exact_size(sw)
+                .resizable(false)
                 .show_separator_line(false)
                 .frame(Frame::NONE)
                 .show(ui, |ui| paint_panel(ui, |ui| chrome::sidebar(self, ui)));
-        }
-        if self.sidebar_open && st > 0.99 {
-            egui::Panel::left("sidebar_resize")
-                .exact_size(4.0)
-                .show_separator_line(false)
-                .frame(Frame::NONE)
-                .show(ui, |ui| {
-                    let rect = ui.max_rect();
-                    let resp = ui.interact(
-                        rect,
-                        egui::Id::new("sidebar_resize_handle"),
-                        Sense::click_and_drag(),
-                    );
-                    if resp.hovered() || resp.dragged() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    let x = rect.center().x;
-                    ui.painter().line_segment(
-                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                        Stroke::new(
-                            if resp.hovered() || resp.dragged() {
-                                2.0
-                            } else {
-                                1.0
-                            },
-                            if resp.hovered() || resp.dragged() {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ),
-                    );
-                    if resp.dragged()
-                        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
-                    {
-                        let left =
-                            ctx.input(|input| input.content_rect().left()) + theme::ACTIVITY_W;
-                        self.sidebar_w = (ptr.x - left).clamp(140.0, 380.0);
-                    }
-                });
+            sidebar_rect = Some(panel.response.rect);
         }
 
         // 4. 右侧检查器
@@ -8576,56 +8544,20 @@ impl App {
             ctx.animate_bool_with_time(egui::Id::new("inspector_anim"), self.inspector_open, 0.18);
         let iw = theme::INSPECTOR_RAIL_W
             + (self.inspector_w.clamp(180.0, 380.0) - theme::INSPECTOR_RAIL_W) * it;
-        egui::Panel::right("inspector")
+        let inspector_rect = egui::Panel::right("inspector")
             .exact_size(iw)
+            .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
-            .show(ui, |ui| paint_panel(ui, |ui| chrome::inspector(self, ui)));
-        if self.inspector_open && it > 0.99 {
-            egui::Panel::right("inspector_resize")
-                .exact_size(4.0)
-                .show_separator_line(false)
-                .frame(Frame::NONE)
-                .show(ui, |ui| {
-                    let rect = ui.max_rect();
-                    let resp = ui.interact(
-                        rect,
-                        egui::Id::new("inspector_resize_handle"),
-                        Sense::click_and_drag(),
-                    );
-                    if resp.hovered() || resp.dragged() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    let x = rect.center().x;
-                    ui.painter().line_segment(
-                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                        Stroke::new(
-                            if resp.hovered() || resp.dragged() {
-                                2.0
-                            } else {
-                                1.0
-                            },
-                            if resp.hovered() || resp.dragged() {
-                                theme::ACCENT
-                            } else {
-                                theme::BORDER
-                            },
-                        ),
-                    );
-                    if resp.dragged()
-                        && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
-                    {
-                        self.inspector_w = (ctx.input(|input| input.content_rect().right())
-                            - ptr.x)
-                            .clamp(180.0, 380.0);
-                    }
-                });
-        }
+            .show(ui, |ui| paint_panel(ui, |ui| chrome::inspector(self, ui)))
+            .response
+            .rect;
 
         // 5. 中间：钢琴卷帘在编排区下方、键盘上方，宽度只覆盖中栏
         if self.editor_open {
             egui::Panel::bottom("clip_editor")
                 .exact_size(self.editor_h)
+                .resizable(false)
                 .show_separator_line(false)
                 .frame(Frame::NONE)
                 .show(ui, |ui| paint_panel(ui, |ui| arrange::piano_roll(self, ui)));
@@ -8636,6 +8568,44 @@ impl App {
             .show(ui, |ui| {
                 paint_panel(ui, |ui| arrange::arrangement(self, ui))
             });
+
+        // 6. 侧栏 / 检查器的拖动分隔条。
+        //
+        // 必须是**最后**注册的控件：命中区左右各跨 4px，正好压在两侧面板的边上，
+        // egui 的命中测试按注册顺序取最上面那个，早注册就被下面那些控件抢走。
+        // 也不能做成一条独立的 `Panel`：`Panel` 自带一条会吃掉指针的 resize 边，
+        // 而且条宽会把真正的边界挤开，用户瞄着那条 1px 边框反而抓不到。
+        let divider = |ui: &mut egui::Ui, id: &str, edge_x: f32, rect: egui::Rect| {
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(edge_x - 4.0, rect.top()),
+                egui::pos2(edge_x + 4.0, rect.bottom()),
+            );
+            #[cfg(test)]
+            match id {
+                "sidebar_resize_handle" => crate::ui::probe::record_sidebar_divider(rect),
+                _ => crate::ui::probe::record_inspector_divider(rect),
+            }
+            widgets::divider(ui, rect, id, edge_x - 0.5)
+        };
+        if let Some(rect) = sidebar_rect
+            && self.sidebar_open
+            && st > 0.99
+            && let Some(dx) = divider(ui, "sidebar_resize_handle", rect.right(), rect)
+        {
+            self.sidebar_w = (self.sidebar_w + dx).clamp(140.0, 380.0);
+        }
+        if self.inspector_open
+            && it > 0.99
+            && let Some(dx) = divider(
+                ui,
+                "inspector_resize_handle",
+                inspector_rect.left(),
+                inspector_rect,
+            )
+        {
+            // 检查器在右边：往右拖是变窄，所以位移取反。
+            self.inspector_w = (self.inspector_w - dx).clamp(180.0, 380.0);
+        }
 
         chrome::export_audio(self, &ctx);
         chrome::export_overwrite_confirm(self, &ctx);
