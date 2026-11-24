@@ -554,6 +554,68 @@ mod tests {
             "选中轨跟着卷帘的落点走"
         );
         assert!(bench.app.editor_open, "卷帘不该因为删片段被关掉");
+
+        // 光有状态不够：编排区得真的给这块片段画白色选中圈——用户看的是这个，
+        // 灰掉/空着的片段 + 只有轨头亮着，看起来就是「什么都没选中」。
+        let shapes = bench.frame_capture();
+        let fallback = bench.app.refs.editor_clip.expect("卷帘退到了一块片段上");
+        assert!(
+            bench.app.clip_is_selected(fallback),
+            "卷帘退到的那块就是当前的选中片段"
+        );
+        let ring_around = bench.clip_rect(fallback);
+        assert!(
+            selection_rings(&shapes)
+                .iter()
+                .any(|ring| ring.contains(ring_around.center())),
+            "编排区该给这块片段画白色选中圈"
+        );
+
+        // 撤销：片段回来了，卷帘也回到它身上——白描边必须跟着回来。留「退过去那块」
+        // 亮着的话，正在编的这块又是暗的，等于把同一个毛病换个方向再犯一次。
+        bench.key(egui::Key::Z, Modifiers::COMMAND);
+        assert!(bench.project().clip(pad).is_some(), "撤销把片段拿回来");
+        assert_eq!(bench.app.refs.editor_clip, Some(pad), "卷帘回到被删的那块");
+        assert!(
+            bench.app.clip_is_selected(pad),
+            "撤销之后白描边要回到正在编的这块"
+        );
+        let shapes = bench.frame_capture();
+        let back = bench.clip_rect(pad);
+        assert!(
+            selection_rings(&shapes)
+                .iter()
+                .any(|ring| ring.contains(back.center())),
+            "撤销之后编排区该给这块重新画上白色选中圈"
+        );
+    }
+
+    /// 删掉**整条轨**：卷帘退到别的轨，白描边得跟到新的编辑目标上。
+    /// 选中集合还指着一条已经不存在的轨里的片段时，整片编排区一块高亮都没有。
+    #[test]
+    fn deleting_the_edited_track_moves_the_selection_ring() {
+        let mut bench = Bench::new();
+        let pad = pad_clip(&bench);
+        let rect = bench.clip_rect(pad);
+        bench.click_with(rect.center(), Modifiers::default());
+        let track = bench.app.selected_track_index().expect("选中了 Pad 的轨");
+
+        assert!(bench.app.delete_track(track));
+        let fallback = bench.app.refs.editor_clip.expect("工程里还有别的片段");
+
+        assert!(bench.project().clip(fallback).is_some());
+        assert!(
+            bench.app.clip_is_selected(fallback),
+            "卷帘退到的那块就是当前的选中片段"
+        );
+        let shapes = bench.frame_capture();
+        let ring_around = bench.clip_rect(fallback);
+        assert!(
+            selection_rings(&shapes)
+                .iter()
+                .any(|ring| ring.contains(ring_around.center())),
+            "编排区该给这块片段画白色选中圈"
+        );
     }
 
     #[test]
@@ -1843,6 +1905,33 @@ mod tests {
                     text.galley.text().to_owned(),
                     egui::Rect::from_min_size(text.pos, text.galley.size()),
                 )),
+                egui::Shape::Vec(inner) => {
+                    for shape in inner {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 这一帧画出来的白色选中圈：编排区给选中片段描的就是 `1.5px` 白边
+    /// （`arrange.rs`「选中态：白描边」那一段）。
+    ///
+    /// 只看状态不够——「选中态跟着卷帘走」这个 bug 的状态是对的，屏幕上却没有圈。
+    fn selection_rings(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == egui::Color32::WHITE && rect.stroke.width >= 1.4 =>
+                {
+                    out.push(rect.rect);
+                }
                 egui::Shape::Vec(inner) => {
                     for shape in inner {
                         visit(shape, out);

@@ -2550,6 +2550,9 @@ impl App {
             return false;
         }
         self.repair_refs();
+        // 右键删掉当前这一块：选中集合里那条引用已经作废，得换成卷帘退到的那块，
+        // 否则编排区没有任何一块是「选中」的（只剩轨头亮着）。
+        self.sync_clip_selection_to_editor();
         self.clip_drag = None;
         self.after_edit(&commit.changes);
         self.status_hint = "已删除片段（Ctrl+Z 可撤销）".to_owned();
@@ -4287,6 +4290,9 @@ impl App {
         // 撤销/重做换进来的引用可能是旧快照里的：解析不到就按统一规则回退，
         // 保证选中轨和编辑目标都不悬空。
         self.repair_refs();
+        // 撤销之后卷帘常会回到「撤销前那块」（比如撤销一次删除），选中集合却还停在
+        // 退过去的那块上——白描边与正在编的片段对不上。这里把集合对齐到编辑目标。
+        self.sync_clip_selection_to_editor();
         self.prune_automation_open();
         self.after_edit(changes);
     }
@@ -6981,6 +6987,9 @@ impl App {
         // 引用都还在工程里解析：选中轨落到同位置的下一条，编辑目标同轨相邻/第一块，
         // 录音目标指不到就清空——不再有「删一条轨、手工搬三处下标」这一步。
         self.repair_refs();
+        // 删掉的轨连同「当前片段」一起没了：白描边要跟到新的编辑目标上，
+        // 否则选中集合指着一块已经不存在的片段，编排区一片死寂。
+        self.sync_clip_selection_to_editor();
         self.editor_open = self
             .project()
             .tracks
@@ -7688,13 +7697,58 @@ impl App {
             return 0;
         }
         let removed = commit.changes.clips.len();
-        self.clip_selection.clear();
-        self.clip_selection_cleared = true;
         self.clip_drag = None;
         self.repair_refs();
+        // 删完卷帘会退到一块还活着的片段上（`repair_refs`）。那**就是**新的当前片段，
+        // 选中集合要跟着它，不然编排区一块白描边都没有，只剩轨头亮着——看着像
+        // 「什么都没选中」，而卷帘里明明在编一块（实机反馈）。
+        self.sync_clip_selection_to_editor();
         self.after_edit(&commit.changes);
         self.status_hint = format!("已删除 {removed} 个片段（Ctrl+Z 可撤销）");
         removed
+    }
+
+    /// 程序性换了编辑目标之后（删片段 / 撤销 / 重做）：让选中集合里**有**
+    /// 「卷帘正在编的那块」。
+    ///
+    /// 不做这件事的两种实机症状：删完片段卷帘退到另一块，编排区却一块白描边都
+    /// 没有，只剩轨头亮着；撤销回来卷帘回到被删的那块，白描边还留在退过去的那块
+    /// 上。两种都让人以为「选中的不是正在编的」。
+    ///
+    /// 做法：先扔掉已经不存在的引用（多选里删掉一块时，剩下那些是用户真的选着的，
+    /// 不能连带清掉），再看集合里有没有编辑目标——有就不动（多选是用户的意图），
+    /// 没有就把集合收成它一个，等于走一次 `set_editor_clip`。
+    ///
+    /// 只在**程序性**换目标时调，别塞进每帧的 `repair_refs()`：那样会把 Ctrl+点击
+    /// 出来的显式空选区又填回去（`clip_selection_cleared` 存在的意义就是它）。
+    fn sync_clip_selection_to_editor(&mut self) {
+        let dead: Vec<core::ClipRef> = self
+            .clip_selection
+            .iter()
+            .copied()
+            .filter(|at| self.project().clip(*at).is_none())
+            .collect();
+        for at in dead {
+            self.clip_selection.remove(&at);
+        }
+        match self
+            .refs
+            .editor_clip
+            .filter(|at| self.project().clip(*at).is_some())
+        {
+            Some(at) if self.clip_selection.contains(&at) => {}
+            Some(at) => {
+                self.clip_selection.clear();
+                self.clip_selection.insert(at);
+                self.clip_selection_cleared = false;
+            }
+            // 全删光了 / 撤销到空工程：保持「显式空选区」，别让下一次 Delete
+            // 回头去删主片段。
+            None => {
+                self.clip_selection.clear();
+                self.clip_selection_cleared = true;
+            }
+        }
     }
 
     /// 修一次跨帧引用：删片段 / 删轨 / 撤销之后调用，每帧开头也顺手修一次。
