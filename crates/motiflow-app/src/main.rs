@@ -319,6 +319,14 @@ fn run_gui(project: Option<PathBuf>) {
             .with_decorations(false)
             .with_transparent(false)
             .with_title("Motiflow"),
+        // 跨屏拖动会改窗口尺寸（DPI 变化），而 eframe 默认的 wgpu 表面配置是
+        // `SurfaceConfig::HIGH_THROUGHPUT`（`desired_maximum_frame_latency = 2`）：
+        // 队列里多留一帧，尺寸/缩放切换的那几帧更容易看到「旧内容被拉扁一下」。
+        // 改成 LOW_LATENCY（Fifo + latency 1）让切换帧更紧跟窗口尺寸。
+        wgpu_options: eframe::WgpuConfiguration {
+            surface: eframe::SurfaceConfig::LOW_LATENCY,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

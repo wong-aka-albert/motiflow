@@ -290,3 +290,4 @@
 | UI/MIDI 实时事件走音频回调 | 只允许无锁队列；不要用 UI 帧轮询推进演奏时间 |
 | 自绘面板里叠的 TextEdit 抢不到焦点 | 打开时无条件 `request_focus`（不能只判断「没人有焦点」），否则输入落到全局快捷键，按 Delete 会删片段 |
 | 同一帧先 `ui.painter()` 再 `ui.put(TextEdit)` | painter 是借用；先 `painter().clone()` |
+| 跨屏拖动窗口「放大 + 闪烁」（混合 DPI） | winit 0.30.13 在 `WM_DPICHANGED` 里把窗口推回旧屏，反复触发 DPI 变化。用 `vendor/winit`（打了上游 PR #4694）经 `[patch.crates-io]` 顶替；上游发 0.30.x 修复后删 patch + `cargo update -p winit` |

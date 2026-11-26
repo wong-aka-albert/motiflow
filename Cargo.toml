@@ -29,3 +29,16 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Windows 混合 DPI 拖拽修复。
+#
+# winit 0.30.13 在 `WM_DPICHANGED` 里把「窗口当前所在的屏」当成「新 DPI 的屏」，
+# 于是把窗口一路推回旧屏 → 再触发一次 DPI 变化 → 窗口按旧 DPI 变大，拖动时反复发生，
+# 表现为跨屏拖动时的「放大 + 闪烁」。这里用的是打上上游 PR
+# rust-windowing/winit#4694（拖拽中直接采用 lParam 的建议矩形）的本地副本，
+# 只改了 `src/platform_impl/windows/event_loop.rs` 一处。
+#
+# 上游发布带该修复的 0.30.x 之后：删掉这段 + `rm -rf vendor/winit`，
+# 再 `cargo update -p winit` 即可回退到 crates.io 版本。
+[patch.crates-io]
+winit = { path = "vendor/winit" }
