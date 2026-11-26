@@ -50,14 +50,74 @@ impl AudioController {
         project: &Project,
         options: &EngineOptions,
         gains: &InstrumentGains,
-        state_key: &str,
+        state_dirs: &motiflow_audio::ipc::StateDirs,
+        state_preference: motiflow_audio::ipc::StatePreference,
+        state_txn: Option<&str>,
+        carried_states: &[crate::project_bundle::StateBlob],
     ) -> Result<Self, EngineError> {
+        // 安全模式绝不能因为 bundle 里带了 state 就偷偷恢复；这会绕过
+        // 「跳过可疑插件状态」的启动路径。
+        let handoff = if state_preference == motiflow_audio::ipc::StatePreference::Skip {
+            None
+        } else {
+            crate::project_bundle::write_handoff(carried_states)
+                .map_err(EngineError::UnsupportedConfig)?
+        };
+        let (state_dirs, state_preference) = match &handoff {
+            Some(handoff) => (&handoff.dirs, motiflow_audio::ipc::StatePreference::Latest),
+            // bundle 没有 state 时绝不能再回退去读旧 `.motiflow-data`。
+            None => (state_dirs, motiflow_audio::ipc::StatePreference::Skip),
+        };
+        let engine = RemoteEngine::open(
+            project,
+            options,
+            gains,
+            state_dirs,
+            state_preference,
+            state_txn,
+        )?;
+        drop(handoff);
         Ok(Self {
-            engine: RemoteEngine::open(project, options, gains, state_key)?,
+            engine,
             peaks: load_peaks(project, options.project_dir.as_deref()),
             project_dir: options.project_dir.clone(),
             snapshot: project.clone(),
         })
+    }
+
+    /// 只换采样率：宿主原地改插件/流，不重新加载工程和波形峰值。
+    pub fn reconfigure_sample_rate(
+        &mut self,
+        project: &Project,
+        options: &EngineOptions,
+        gains: &InstrumentGains,
+    ) -> Result<(), EngineError> {
+        self.engine
+            .reconfigure_sample_rate(project, options, gains)?;
+        self.snapshot = project.clone();
+        self.project_dir = options.project_dir.clone();
+        Ok(())
+    }
+
+    /// 结构热同步：轨道增删/重排、工程长度、音源变化都不重建音频流和未受影响
+    /// 的插件实例。调用方必须在后台 worker 上执行（可能加载新插件）。
+    pub fn sync_project(
+        &mut self,
+        project: &Project,
+        gains: &InstrumentGains,
+        project_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        // 快照没变就不必让音频线程交接/静音一次。录音收尾、保存后重建等
+        // 路径都可能带着同一份工程过来。
+        if &self.snapshot == project && self.project_dir.as_deref() == project_dir {
+            return Ok(());
+        }
+        self.engine
+            .sync_project(project, gains, project_dir.map(Path::to_path_buf))?;
+        self.snapshot = project.clone();
+        self.project_dir = project_dir.map(Path::to_path_buf);
+        self.peaks = load_peaks(project, project_dir);
+        Ok(())
     }
 
     /// 引擎里现在装着的工程。只读。

@@ -228,7 +228,7 @@ VST3 UI 线程。主/子进程通过 `127.0.0.1` 的 JSON 行协议交换控制�
 - 连续 3 次在 60 秒内崩溃会停止自动重启并提示手动检查插件，避免崩溃循环。
 - `cargo test --workspace` 通过，`cargo fmt --all -- --check` 通过。
 
-`vst3-state/` sidecar：
+`vst3-state/` sidecar（**历史记录，已被 2026-11-24 的实现取代，见本节末尾**）：
 
 - 在 `CloseEditors`（每次编辑重建前）、正常关闭和每 15 秒周期保存；
 - 文件位于配置目录 `vst3-state/<state_key + track_id + plugin_path hash>.state`，
@@ -238,10 +238,21 @@ VST3 UI 线程。主/子进程通过 `127.0.0.1` 的 JSON 行协议交换控制�
 
 仍未完成：
 
-- **时间线热更新**：编辑音符/片段、轨道增删、工程长度和撤销/重做仍会触发整引擎重建；换音源已走单轨热替换。state sidecar 会在重建前尝试保存，但 Kontakt 重载本身有明显停顿，且重载后若插件不提供 state 就无法恢复音色。
 - 插件崩溃后的音频中断不可避免；当前策略是停止播放、重启宿主、保留播放位置但不自动续播。
 
 > **2026-11-18 状态更正**：音符/片段/表情编辑和录音收尾**已经**走时间线热更新（见 1.6 前段），不会再重载 Kontakt。仍会触发整重建的路径是撤销/重做、轨道增删/重排、工程长度变化和换源（换源已走单轨热替换）。这些剩余项、state 保存/恢复的错误和存储生命周期一起拆到专项方案 [`VST3_STATE_HOTSWAP_PLAN.md`](VST3_STATE_HOTSWAP_PLAN.md)，本节保留为历史记录。
+>
+> **2026-11-24 状态更正（已实施）**：撤销/重做、轨道增删/重排、工程长度变化改走
+> `Command::SyncProject`，音频流和未受影响的插件实例不再销毁；换源在实例进音频图前
+> 恢复 state。state 存储改为 `<工程>.motiflow-data/vst3/{committed,autosave}`，
+> 周期保存不再覆盖已保存状态，恢复严格按 VST3 三步顺序。Kontakt 的 `getState`
+> 实机矩阵仍需在有声卡的机器上补证据。详见
+> [`VST3_STATE_HOTSWAP_PLAN.md`](VST3_STATE_HOTSWAP_PLAN.md) §0.1。
+>
+> **2026-11-25 状态更正（已实施）**：state 已从 `.motiflow-data/` sidecar 改成
+> 单文件 `.motiflow` zip 内的 `vst3/<track_uid>.state`；committed/autosave、
+> staged manifest 和 txn 两阶段提交不再是产品路径。实机验证保存 → 关工程 →
+> 重开后 Kontakt 音色恢复并正常发声。
 
 ## 2. 产品范围
 
@@ -652,27 +663,27 @@ Vst3StateRef {
 - Kontakt state 可能远大于普通 JSON 工程。
 - VST3 state 本来就是二进制流，base64/JSON 字节数组只增加体积和拷贝。
 
-采用：
+采用单文件 zip 容器，state 作为独立 entry，不内联进工程元数据：
 
 ```text
-song.motiflow
-song.motiflow-data/
-  vst3/
-    <instance_id>-<revision>.bin
+song.motiflow (zip)
+  bundle.version
+  project.bin              # bincode 工程元数据
+  midi/<clip>.bin          # 音符/CC/弯音
+  vst3/<track_uid>.state   # 插件 state 信封
 ```
 
-每个 blob 包含宿主 envelope、class ID、component state 长度/字节和可选 controller state。恢复时重置流位置，按 component state → controller component state/controller state 的规定顺序恢复；对允许返回 `kResultFalse` 的 `setComponentState` 按 SDK 规则处理。
+每个 state blob 包含宿主 envelope、class ID、component state 长度/字节和可选 controller state。恢复时重置流位置，按 component state → controller component state/controller state 的规定顺序恢复；对允许返回 `kResultFalse` 的 `setComponentState` 按 SDK 规则处理。
 
-**sidecar 只保存插件状态，不包含 Kontakt 外部采样库，也不解决库授权和安装路径。** 分享工程必须同时携带 `.motiflow-data`，目标机器还需安装相应插件和音色库。
+**state 在 zip 内独立存放，不进入 `Project` 的 clone/比较和 undo 预算，也不再有 `.motiflow-data/` sidecar。** 分享工程只需一个 `.motiflow`，但目标机器仍需安装相应插件和采样库。
 
 ### 11.3 保存事务
 
-- 插件运行状态由独立 `PluginStateStore` 管理，字节不进入 `Project` 的 clone/比较和 undo 预算。
-- 插件 GUI 编辑只增加插件状态 revision 和 app dirty，不触发 `AudioSync::Rebuild`。
-- 保存时固定一个工程 revision + 插件状态 revision，在 VST3 UI/控制线程抓取最新 state，worker 写临时 blob，最后原子替换 manifest。
-- 保存期间继续发生的编辑使工程保持 dirty；只有完整保存的 revision 才能调用保存点清理。
-- Save As 复制引用的 blob，不复制采样内容。
-- 结构重建/设备重建/卸轨前先捕获当前 state，避免重载后回到旧预设。
+- 保存时在 VST3 UI/控制线程抓最新 state，和 `project.bin`/MIDI chunk 一起写临时
+  zip；`sync_all` 后原子 rename 替换目标，半份文件不会覆盖旧工程。
+- 保存期间继续发生的编辑使工程保持 dirty；保存点只对抓取时的快照生效。
+- Save As 写一个新的单文件，不复制采样内容。
+- 结构重建/设备重建/卸轨前先捕获当前 state 到内存 handoff，避免重载后回到旧预设。
 - 首版插件内部 knob/preset 编辑**不进 Motiflow undo/redo**；音源分配和轨道编辑仍按现有规则撤销。
 
 ### 11.4 缺失与失败

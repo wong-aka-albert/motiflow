@@ -274,7 +274,9 @@ fn activate_default_buses(component: &ComPtr<IComponent>) {
     }
 }
 
-fn find_instrument_class(factory: &ComPtr<IPluginFactory>) -> Result<PClassInfo, Vst3Error> {
+fn find_instrument_class(
+    factory: &ComPtr<IPluginFactory>,
+) -> Result<(PClassInfo, String), Vst3Error> {
     let count = unsafe { factory.countClasses() };
     let mut fallback = None;
     for index in 0..count {
@@ -285,15 +287,19 @@ fn find_instrument_class(factory: &ComPtr<IPluginFactory>) -> Result<PClassInfo,
         if !is_audio_module(&info) {
             continue;
         }
-        let mut info2: vst3::Steinberg::PClassInfo2 = unsafe { std::mem::zeroed() };
+        let mut version = String::new();
         if let Some(factory2) = factory.cast::<vst3::Steinberg::IPluginFactory2>() {
+            let mut info2: vst3::Steinberg::PClassInfo2 = unsafe { std::mem::zeroed() };
             let result = unsafe { factory2.getClassInfo2(index, &mut info2) };
-            if result == kResultOk && c_text(&info2.subCategories).contains("Instrument") {
-                return Ok(info);
+            if result == kResultOk {
+                version = c_text(&info2.version);
+                if c_text(&info2.subCategories).contains("Instrument") {
+                    return Ok((info, version));
+                }
             }
         }
         if fallback.is_none() {
-            fallback = Some(info);
+            fallback = Some((info, version));
         }
     }
     fallback.ok_or_else(|| err("VST3 工厂没有 Audio Module Class"))
@@ -373,8 +379,14 @@ pub struct Vst3Instrument {
     frames: usize,
     latency: u32,
     active_notes: [bool; 128],
+    /// `all_sound_off()` 要求在本块下发、但调用时事件表还没开始/会被
+    /// `begin_block` 清空的 Note Off。直接 push 进 `event_list` 会被下一段
+    /// 的 `clear()` 吃掉，实机表现就是「停止/换图后旧音还挂着」。
+    pending_all_notes: [bool; 128],
     position_samples: i64,
     name: String,
+    /// class ID / 版本 / 路径 hash：state 信封用它判断「这份状态是不是我的」。
+    identity: crate::state::StateIdentity,
     // Arc 同时被编辑器持有；只有最后一个引用释放才 ExitDll。
     _module: Arc<PluginModule>,
 }
@@ -415,9 +427,14 @@ impl Vst3Instrument {
             }
         }
 
-        let class = find_instrument_class(&factory)?;
+        let (class, class_version) = find_instrument_class(&factory)?;
         let class_name = c_text(&class.name);
-        trace(format!("class {class_name}"));
+        let class_id: [u8; 16] = std::array::from_fn(|index| class.cid[index] as u8);
+        let identity = crate::state::StateIdentity::new(&module_path, class_id, class_version);
+        trace(format!(
+            "class {class_name} v{} cid={class_id:?}",
+            identity.plugin_version
+        ));
         let component_ptr = create_instance(&factory, &class.cid, IComponent::IID)?;
         trace("component created");
         let component = unsafe { ComPtr::<IComponent>::from_raw(component_ptr as *mut IComponent) }
@@ -654,8 +671,10 @@ impl Vst3Instrument {
             frames: 0,
             latency,
             active_notes: [false; 128],
+            pending_all_notes: [false; 128],
             position_samples: 0,
             name: c_text(&class.name),
+            identity,
             _module: module,
         })
     }
@@ -668,6 +687,67 @@ impl Vst3Instrument {
         self.latency
     }
 
+    /// 原位改采样率：停处理 → 重新 `setupProcessing` → 重新激活。
+    ///
+    /// 不销毁 component/controller，所以插件窗口、用户刚调的音色和 state
+    /// 都保留。调用方必须先把 Renderer 从音频回调里交接出来。
+    pub fn set_sample_rate(&mut self, sample_rate: u32) -> Result<(), Vst3Error> {
+        if sample_rate == 0 {
+            return Err(err("采样率不能为 0"));
+        }
+        let old_rate = self.sample_rate;
+        if (sample_rate as f64 - old_rate).abs() < 0.5 {
+            return Ok(());
+        }
+        unsafe {
+            self.audio.setProcessing(0);
+            self.component.setActive(0);
+        }
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kRealtime,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+            maxSamplesPerBlock: self.max_block as i32,
+            sampleRate: sample_rate as f64,
+        };
+        let setup_result = unsafe { self.audio.setupProcessing(&mut setup) };
+        if setup_result != kResultOk {
+            return Err(err(format!(
+                "切换采样率到 {sample_rate} Hz 失败: setupProcessing={setup_result}"
+            )));
+        }
+        let active = unsafe { self.component.setActive(1) };
+        if active != kResultOk {
+            return Err(err(format!(
+                "切换采样率到 {sample_rate} Hz 失败: setActive={active}"
+            )));
+        }
+        unsafe {
+            self.audio.setProcessing(1);
+        }
+        // 采样时刻按比例换算，保持插件看到的绝对时间连续。
+        self.position_samples = (self.position_samples as f64 * sample_rate as f64 / old_rate)
+            .round()
+            .max(0.0) as i64;
+        self.sample_rate = sample_rate as f64;
+        self.process_context.sampleRate = self.sample_rate;
+        unsafe {
+            self.event_list.clear();
+            self.parameter_changes.clear();
+        }
+        self.active_notes.fill(false);
+        self.pending_all_notes.fill(false);
+        self.latency = {
+            let latency = unsafe { self.audio.getLatencySamples() };
+            if latency == u32::MAX { 0 } else { latency }
+        };
+        Ok(())
+    }
+
+    /// 插件身份：class ID、版本、模块路径 hash。
+    pub fn state_identity(&self) -> &crate::state::StateIdentity {
+        &self.identity
+    }
+
     /// 原生编辑器仍引用本实例的 controller/host；不会新建第二个 Kontakt。
     /// 真正的 view 在 VST3 UI 线程创建；返回的只是可跨线程持有的句柄。
     pub fn editor(&self) -> Result<Vst3Editor, Vst3Error> {
@@ -675,26 +755,45 @@ impl Vst3Instrument {
     }
 
     pub(crate) fn editor_parts(&self) -> EditorParts {
-        (
-            self.name.clone(),
-            self.component.clone(),
-            self.controller.clone(),
-            self._host.clone(),
-            self._module.clone(),
-        )
+        EditorParts {
+            name: self.name.clone(),
+            component: self.component.clone(),
+            controller: self.controller.clone(),
+            host: self._host.clone(),
+            module: self._module.clone(),
+            identity: self.identity.clone(),
+        }
     }
 
     pub fn begin_block(&mut self, frames: usize) {
-        self.set_block_frames(frames);
+        self.frames = frames.min(self.max_block);
         unsafe {
             self.event_list.clear();
             self.parameter_changes.clear();
         }
+        self.drain_pending_all_notes();
     }
 
     /// 只更新本块帧数，不丢弃已 staging 的事件（停止态试听/尾音用）。
     pub fn set_block_frames(&mut self, frames: usize) {
         self.frames = frames.min(self.max_block);
+        // `render_tail` 不经过 `begin_block`，panic 的 Note Off 必须在这里补上。
+        self.drain_pending_all_notes();
+    }
+
+    /// 把 `all_sound_off()` 记下的 Note Off 排到当前事件表最前面。
+    ///
+    /// 必须在 `event_list.clear()` 之后、本块新事件之前调用：先清掉旧音，
+    /// 再让新按下的音正常起音。
+    fn drain_pending_all_notes(&mut self) {
+        for key in 0..128u8 {
+            if self.pending_all_notes[key as usize] {
+                self.pending_all_notes[key as usize] = false;
+                unsafe {
+                    self.event_list.push(note_off_event(0, key));
+                }
+            }
+        }
     }
 
     pub fn note_on(&mut self, offset: u32, key: u8, velocity: u8) {
@@ -753,9 +852,8 @@ impl Vst3Instrument {
         for key in 0..128u8 {
             if self.active_notes[key as usize] {
                 self.active_notes[key as usize] = false;
-                unsafe {
-                    self.event_list.push(note_off_event(0, key));
-                }
+                // 不能直接 push：下一段的 `begin_block` 会 clear 掉。
+                self.pending_all_notes[key as usize] = true;
             }
         }
     }
@@ -765,6 +863,8 @@ impl Vst3Instrument {
         if frames == 0 {
             return Ok(());
         }
+        // 兜底：任何没经过 begin_block/set_block_frames 的调用路径也要清音。
+        self.drain_pending_all_notes();
         for bus in &mut self.bus_samples {
             for channel in bus {
                 channel[..frames].fill(0.0);

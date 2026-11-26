@@ -30,6 +30,7 @@ use motiflow_core::time::{MeterMap, PPQ, TempoMap, Tick, TimeSignature};
 use motiflow_sfizz::{SfizzLibrary, SfizzSynth};
 
 use crate::audition::{Auditions, HELD_SLOTS, HeldKeys, SLOTS as AUDITION_SLOTS};
+use crate::ipc::StateDirs;
 use crate::limiter::Limiter;
 use crate::live::{
     LiveControlState, LiveDropStats, LiveEvent, LiveEventKind, LiveReceiver, LiveSender,
@@ -589,6 +590,86 @@ impl Shared {
             .collect();
     }
 
+    /// 结构热同步时按新轨道表重建共享面。
+    ///
+    /// 回调此刻不在跑（Renderer 已被交接出来），所以这里可以放心建新的
+    /// `Vec<Atomic*>`。所有标量状态从旧 `Shared` 原样搬过来；每轨状态按
+    /// `TrackId` 对齐，绝不能按槽位复制——删掉中间一轨后，槽位会整体错开。
+    fn rebuild_for_tracks(
+        old: &Shared,
+        old_ids: &[TrackId],
+        project: &Project,
+        gains: &InstrumentGains,
+    ) -> Shared {
+        let tracks = &project.tracks;
+        let mut shared = Shared {
+            live_control: Arc::new(LiveControlState::new(tracks.len())),
+            ..Shared::default()
+        };
+        shared.configure_tracks(tracks, gains);
+
+        macro_rules! copy_atomic {
+            ($($field:ident),* $(,)?) => {
+                $(shared.$field.store(old.$field.load(Ordering::Relaxed), Ordering::Relaxed);)*
+            };
+        }
+        copy_atomic!(
+            playing,
+            pos_milli,
+            seek_milli,
+            seek_pending,
+            seek_wrap,
+            level_micros,
+            master_peak_l,
+            master_peak_r,
+            voices,
+            held_notes,
+            metronome,
+            metro_gain,
+            loop_enabled,
+            loop_pending,
+            loop_start_milli,
+            loop_end_milli,
+            loop_range_pending,
+            monitor_track,
+            record_track,
+            record_mute,
+            count_in_active,
+            count_in_start_milli,
+            count_in_tick_milli,
+            count_in_end_milli,
+            count_in_done,
+            silence_pending,
+            master_gain,
+            limiter_on,
+            limiter_gr_db,
+            source_applied,
+            tempo_map_gen,
+            meter_map_gen,
+        );
+        // 速度/拍号表本身是 Arc：沿用同一份，回调不会因为换代重新分配。
+        if let Ok(slot) = old.tempo_map.lock()
+            && let Some(map) = slot.as_ref()
+        {
+            shared.tempo_map = Mutex::new(Some(Arc::clone(map)));
+        }
+        if let Ok(slot) = old.meter_map.lock()
+            && let Some(map) = slot.as_ref()
+        {
+            shared.meter_map = Mutex::new(Some(Arc::clone(map)));
+        }
+        // 每轨最终 CC/弯音：按 TrackId 搬，顺序变了也不会错配。
+        for (index, track) in tracks.iter().enumerate() {
+            if let Some(old_index) = old_ids.iter().position(|id| *id == track.id) {
+                shared
+                    .live_control
+                    .copy_track_state(&old.live_control, old_index, index);
+            }
+        }
+        shared.live_control.copy_monitor_state(&old.live_control);
+        shared
+    }
+
     /// 运行时改一轨的音量/声像/音源校准增益。只写原子量，下一音频块生效。
     ///
     /// `volume` / `pan` 是手动基准（自动化没有点时用它），`gain` 是音源的线性
@@ -798,6 +879,20 @@ struct TrackNode {
     audible: bool,
     /// 自上次 publish 以来本轨的 post-fader 峰值。
     peak: f32,
+}
+
+/// 结构热同步的预加载产物。
+///
+/// 慢操作（加载 VST3/SFZ、解码音频片段、展开时间线）全部在交接 Renderer
+/// **之前**完成；交接期间只做节点组装，最长也就是几十毫秒。
+struct PreparedTrack {
+    id: TrackId,
+    timeline: TrackTimeline,
+    source: Option<Source>,
+    status: SourceStatus,
+    editor: Option<BuiltEditor>,
+    audio: Option<AudioTrackNode>,
+    audible: bool,
 }
 
 /// 测试用探针音源记录下的事件。
@@ -1013,6 +1108,26 @@ fn release_source(source: Source) {
         return;
     }
     drop(source);
+}
+
+/// 释放保留池里被淘汰的实例：先关 view，再把 component/controller 交回
+/// VST3 UI 线程销毁。
+fn release_retired(item: RetiredVst3) {
+    if let Some(editor) = item.editor {
+        close_built_editor(editor);
+    }
+    release_source(item.source);
+}
+
+/// 关闭一个预加载但最终没用上的编辑器句柄。没有 vst3 feature 时它是空类型。
+fn close_built_editor(editor: BuiltEditor) {
+    #[cfg(feature = "vst3")]
+    {
+        let mut editor = editor;
+        editor.close();
+    }
+    #[cfg(not(feature = "vst3"))]
+    let _ = editor;
 }
 
 impl Drop for TrackNode {
@@ -1324,6 +1439,14 @@ impl TrackNode {
         // 必须按当前位置重新 chase 一次，否则 Clip 里的踏板/弯音永久失效。
         // chase 排在安全值之后（段首队列按插入顺序下发），所以最终值是时间线的值。
         self.chase_pending = true;
+    }
+
+    /// 把音源从节点里拿走（结构热同步按 TrackId 复用实例）。
+    ///
+    /// 走 `mem::replace` 而不是 Drop：实例的所有权要转到新节点，旧节点随后在
+    /// 控制线程释放，绝不能把插件跟着旧图一起销毁。
+    fn take_source(&mut self) -> Source {
+        std::mem::replace(&mut self.source, Source::Unloaded)
     }
 
     /// 换掉本轨音源。旧音源先留在节点里，不能在这里 drop。
@@ -1690,6 +1813,105 @@ impl BlockClock {
     }
 }
 
+/// 控制线程与音频回调之间的 Renderer 交接槽。
+///
+/// 结构编辑（加/删/重排轨道、改工程长度）不能把插件实例连同引擎一起销毁，
+/// 也不能在音频回调里做 `Vec` 扩容/插件销毁。做法是：回调在块首把 Renderer
+/// 放进 `slot`，控制线程拿走、改图、放回，回调下一块取回。
+///
+/// 交接期间回调输出静音；控制线程只做「按 TrackId 移动已有节点」和「换表」，
+/// 重活（加载新插件、解码新音频）全部在请求交接**之前**做完。
+struct RendererHandoff {
+    slot: Mutex<Option<Renderer>>,
+    /// 控制线程请求交还 Renderer。
+    request: AtomicBool,
+}
+
+impl RendererHandoff {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            request: AtomicBool::new(false),
+        }
+    }
+
+    /// 请求回调交还 Renderer；超时就撤销请求，旧图继续播。
+    fn grab(&self, timeout: Duration) -> Result<Renderer, String> {
+        self.request.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        loop {
+            // 直接看槽位：它可能是回调刚交还的旧图，也可能是上一次 restore
+            // 放进去、回调还没取走的新图。两种都能拿来继续改，不必区分。
+            if let Ok(mut slot) = self.slot.lock()
+                && let Some(renderer) = slot.take()
+            {
+                return Ok(renderer);
+            }
+            if Instant::now() >= deadline {
+                self.request.store(false, Ordering::Release);
+                // 超时但回调已经淡出并把 Renderer 放进槽位：它会自己取回去，
+                // 不需要控制线程再插手（`service_handoff` 负责恢复）。
+                return Err("音频线程没有及时交还渲染器（插件可能阻塞了回调）".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// 把改好的 Renderer 放回槽位；回调下一块取走。`request` 必须先清掉，
+    /// 否则回调会刚取回又立刻交还。
+    fn restore(&self, renderer: Renderer) {
+        self.request.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = Some(renderer);
+        }
+    }
+}
+
+/// 回调块首：取回控制线程交还的新图，或者响应交还请求开始淡出。
+fn service_handoff(
+    handoff: &RendererHandoff,
+    renderer: &mut Option<Renderer>,
+    phase: &mut CallbackPhase,
+    fade_in: &mut bool,
+) {
+    let Ok(mut slot) = handoff.slot.try_lock() else {
+        return;
+    };
+    if renderer.is_none()
+        && let Some(next) = slot.take()
+    {
+        *renderer = Some(next);
+        *phase = CallbackPhase::Running;
+        *fade_in = true;
+    }
+    if renderer.is_some()
+        && *phase == CallbackPhase::Running
+        && handoff.request.load(Ordering::Acquire)
+    {
+        *phase = CallbackPhase::FadingOut;
+    }
+}
+
+/// 淡出完成后把 Renderer 放进交接槽；槽被控制线程占着就下个回调再试。
+fn release_faded_renderer(handoff: &RendererHandoff, renderer: &mut Option<Renderer>) {
+    if let Ok(mut slot) = handoff.slot.try_lock()
+        && slot.is_none()
+        && let Some(old) = renderer.take()
+    {
+        *slot = Some(old);
+    }
+}
+
+/// 音频回调在交接过程中的输出阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackPhase {
+    Running,
+    /// 本回调做淡出，然后把 Renderer 放进交接槽。
+    FadingOut,
+    /// 已经淡出、正在等控制线程拿走旧图：输出静音。
+    Silent,
+}
+
 /// 音频回调的全部状态。只在音频线程里被触碰。
 struct Renderer {
     transport: Transport,
@@ -1724,6 +1946,9 @@ struct Renderer {
     /// 拍号表使用同样的非阻塞交接与延迟回收。
     meter_gen: u64,
     meter_retired: Option<Arc<MeterMap>>,
+    /// 结构热同步后要求下一块对所有轨做一次 reset + panic：
+    /// 旧实例里可能还留着 Note On/踏板，不能带进新图。
+    resync: bool,
 }
 
 impl Renderer {
@@ -1905,6 +2130,25 @@ impl Renderer {
         }
         let at = self.transport.tick_f64();
         let _ = track.replace_timeline(pending.timeline, at);
+    }
+
+    /// 换上一张已经由控制线程组装好的图。
+    ///
+    /// 只做指针/整数替换：轨道节点、`Shared`、时间线长度和循环区间都已在
+    /// 交接前准备好。真正的 reset + panic 放在下一块开头（`resync`），
+    /// 避免在控制线程里调用插件。
+    fn apply_graph(
+        &mut self,
+        tracks: Vec<TrackNode>,
+        shared: Arc<Shared>,
+        length: Tick,
+        loop_range: Option<(Tick, Tick)>,
+    ) {
+        self.tracks = tracks;
+        self.shared = shared;
+        self.transport.set_project_end(length);
+        self.transport.set_loop_range(loop_range);
+        self.resync = true;
     }
 
     /// 把 UI 线程写入的 mute/solo/增益原子量同步到轨道节点。
@@ -2355,6 +2599,16 @@ impl Renderer {
             "上一块带 offset 的命令必须已经下发干净"
         );
         self.handle_control();
+        // 结构热同步落地后的第一块：旧图里的 Note On/踏板不能带进新实例。
+        // 放在控制之后，seek/循环已经折到正确位置。
+        if self.resync {
+            self.resync = false;
+            let at = self.transport.tick_f64();
+            for track in &mut self.tracks {
+                track.reset(at);
+                track.panic();
+            }
+        }
         self.apply_track_state();
         // 暂停/停止 → 播放：先补控制状态，再处理本块事件。
         self.handle_resume();
@@ -2573,7 +2827,11 @@ impl Renderer {
 }
 
 pub struct Engine {
-    _stream: cpal::Stream,
+    /// 采样率热切换时要先停旧流、再装新流，所以用 `Option` 持有。
+    _stream: Option<cpal::Stream>,
+    device: cpal::Device,
+    /// 建引擎时、以及最近一次热切换后的设备/流配置。
+    options: EngineOptions,
     stream_errors: Arc<StreamErrorState>,
     shared: Arc<Shared>,
     live: LiveSender,
@@ -2583,11 +2841,36 @@ pub struct Engine {
     device_name: String,
     statuses: Vec<TrackStatus>,
     length: Tick,
+    /// 引擎当前实际装载的轨道（顺序 + 音源）。结构热同步用它判断哪些实例
+    /// 可以原样复用；`statuses` 只给人看，不能拿来当身份。
+    loaded: Vec<(TrackId, Instrument)>,
+    /// 相对音频路径的解析基准。
+    project_dir: Option<std::path::PathBuf>,
     /// 控制线程持有的原生编辑器；Drop 里先于流/component 关闭。
     vst3_editors: Vst3Editors,
     /// 单轨热替换的递增代号，只由控制线程写。
     next_source_generation: u64,
+    /// 当前图里每条轨的稳定 uid；保留池按它做键，不能用会被复用的 TrackId。
+    track_uids: HashMap<TrackId, u64>,
+    /// 删轨/换源时先不销毁的 VST3 实例。撤销回来时按 `(uid, plugin_path)`
+    /// 直接复用，不依赖插件能否导出 state。上限见 `MAX_RETAINED_VST3`。
+    retired_vst3: Vec<RetiredVst3>,
+    /// 结构热同步时把 Renderer 从音频回调手里接过来。
+    handoff: Arc<RendererHandoff>,
 }
+
+/// 被摘出音频图、等待 undo 的 VST3 实例。
+struct RetiredVst3 {
+    uid: u64,
+    plugin_path: std::path::PathBuf,
+    source: Source,
+    editor: Option<BuiltEditor>,
+    status: SourceStatus,
+    retired_at: Instant,
+}
+
+/// 保留池上限。Kontakt 实例很重；超过上限按最旧的释放，退回 state 恢复。
+const MAX_RETAINED_VST3: usize = 4;
 
 /// 离线渲染会话：和实时引擎共用建轨、调度、混音与主总线，但不打开声卡。
 ///
@@ -2615,6 +2898,7 @@ impl OfflineSession {
         transport_end: Tick,
         master_gain: f32,
         limiter: bool,
+        state_dirs: Option<&StateDirs>,
     ) -> Result<Self, EngineError> {
         if project.length <= Tick::ZERO {
             return Err(EngineError::EmptyProject);
@@ -2625,8 +2909,29 @@ impl OfflineSession {
             ));
         }
         let transport_end = transport_end.max(Tick(start.0.max(0) + 1));
+        #[cfg(feature = "vst3")]
+        let mut vst3_editors = Vst3Editors::default();
+        #[cfg(feature = "vst3")]
+        let (tracks, statuses) = build_tracks_impl(
+            project,
+            sample_rate,
+            MAX_BLOCK,
+            gains,
+            project_dir,
+            start,
+            Some(&mut vst3_editors),
+        );
+        #[cfg(not(feature = "vst3"))]
         let (tracks, statuses) =
             build_tracks_with_dir(project, sample_rate, MAX_BLOCK, gains, project_dir, start);
+        // 离线路径没有音频回调，也没有 Renderer 交接；建好实例后、开始 process
+        // 之前直接 setState 是安全的。导出/CLI 的 VST3 轨因此不会退回默认音色。
+        #[cfg(feature = "vst3")]
+        if let Some(dirs) = state_dirs {
+            restore_offline_vst3_states(project, dirs, &vst3_editors);
+        }
+        #[cfg(feature = "vst3")]
+        drop(vst3_editors);
         let mut shared = Shared::default();
         shared.playing.store(true, Ordering::Relaxed);
         let master_gain = if master_gain.is_finite() {
@@ -2669,6 +2974,7 @@ impl OfflineSession {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -2799,6 +3105,7 @@ impl Engine {
             project.length,
             DEFAULT_MASTER_GAIN,
             false,
+            None,
         )?;
 
         let mut left = vec![0.0f32; frames];
@@ -2937,74 +3244,22 @@ impl Engine {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
 
         let stream_errors = Arc::new(StreamErrorState::default());
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => Self::build_stream::<f32>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::F64 => Self::build_stream::<f64>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::I8 => Self::build_stream::<i8>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::I16 => Self::build_stream::<i16>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::I32 => Self::build_stream::<i32>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::U8 => Self::build_stream::<u8>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::U16 => Self::build_stream::<u16>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            cpal::SampleFormat::U32 => Self::build_stream::<u32>(
-                &device,
-                config,
-                renderer,
-                channels as usize,
-                Arc::clone(&stream_errors),
-            ),
-            other => return Err(EngineError::UnsupportedSampleFormat(other)),
-        }
-        .map_err(|source| EngineError::Audio {
-            context: "创建输出流",
-            source,
-        })?;
+        let handoff = Arc::new(RendererHandoff::new());
+        let stream = Self::build_stream_with_format(
+            sample_format,
+            &device,
+            config,
+            renderer,
+            channels as usize,
+            Arc::clone(&stream_errors),
+            Arc::clone(&handoff),
+        )?;
 
         stream.play().map_err(|source| EngineError::Audio {
             context: "启动输出流",
@@ -3012,7 +3267,8 @@ impl Engine {
         })?;
 
         Ok(Self {
-            _stream: stream,
+            _stream: Some(stream),
+            device,
             stream_errors,
             shared,
             live: live_tx,
@@ -3022,21 +3278,111 @@ impl Engine {
             device_name,
             statuses,
             length: project.length,
+            loaded: project
+                .tracks
+                .iter()
+                .map(|track| (track.id, track.instrument.clone()))
+                .collect(),
+            project_dir: options.project_dir.clone(),
             vst3_editors,
             next_source_generation: 1,
+            track_uids: project
+                .tracks
+                .iter()
+                .map(|track| (track.id, track.uid))
+                .collect(),
+            retired_vst3: Vec::new(),
+            handoff,
+            options,
+        })
+    }
+
+    fn build_stream_with_format(
+        sample_format: cpal::SampleFormat,
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        renderer: Renderer,
+        channels: usize,
+        stream_errors: Arc<StreamErrorState>,
+        handoff: Arc<RendererHandoff>,
+    ) -> Result<cpal::Stream, EngineError> {
+        let result = match sample_format {
+            cpal::SampleFormat::F32 => Self::build_stream::<f32>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            cpal::SampleFormat::F64 => Self::build_stream::<f64>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            cpal::SampleFormat::I8 => {
+                Self::build_stream::<i8>(device, config, renderer, channels, stream_errors, handoff)
+            }
+            cpal::SampleFormat::I16 => Self::build_stream::<i16>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            cpal::SampleFormat::I32 => Self::build_stream::<i32>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            cpal::SampleFormat::U8 => {
+                Self::build_stream::<u8>(device, config, renderer, channels, stream_errors, handoff)
+            }
+            cpal::SampleFormat::U16 => Self::build_stream::<u16>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            cpal::SampleFormat::U32 => Self::build_stream::<u32>(
+                device,
+                config,
+                renderer,
+                channels,
+                stream_errors,
+                handoff,
+            ),
+            other => return Err(EngineError::UnsupportedSampleFormat(other)),
+        };
+        result.map_err(|source| EngineError::Audio {
+            context: "创建输出流",
+            source,
         })
     }
 
     fn build_stream<T>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
-        mut renderer: Renderer,
+        renderer: Renderer,
         channels: usize,
         stream_errors: Arc<StreamErrorState>,
+        handoff: Arc<RendererHandoff>,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: Sample + SizedSample + FromSample<f32>,
     {
+        let mut renderer = Some(renderer);
+        let mut phase = CallbackPhase::Running;
+        let mut fade_in = false;
         device.build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -3044,14 +3390,47 @@ impl Engine {
                     return;
                 }
                 let frames = data.len() / channels;
+
+                // --- 与控制线程交接 Renderer（只在块边界，不分配、不 drop 插件）---
+                service_handoff(&handoff, &mut renderer, &mut phase, &mut fade_in);
+
+                if phase == CallbackPhase::Silent {
+                    for sample in data.iter_mut() {
+                        *sample = T::from_sample(0.0);
+                    }
+                    release_faded_renderer(&handoff, &mut renderer);
+                    return;
+                }
+
+                let Some(current) = renderer.as_mut() else {
+                    for sample in data.iter_mut() {
+                        *sample = T::from_sample(0.0);
+                    }
+                    return;
+                };
+
+                // 1 个回调长度的淡出/淡入：交接本来就会静音几毫秒，不加斜坡
+                // 那一下是「啪」的直流跳变。斜坡只作用于输出，不回写混音。
+                let fade = match phase {
+                    CallbackPhase::FadingOut => Some(false),
+                    _ if fade_in => Some(true),
+                    _ => None,
+                };
+                let total_frames = frames.max(1) as f32;
                 let mut done = 0usize;
                 while done < frames {
                     let n = (frames - done).min(MAX_BLOCK);
-                    renderer.render_chunk(n);
+                    current.render_chunk(n);
                     for i in 0..n {
-                        let left = renderer.mix_l[i].clamp(-1.0, 1.0);
-                        let right = renderer.mix_r[i].clamp(-1.0, 1.0);
-                        let base = (done + i) * channels;
+                        let frame = done + i;
+                        let gain = match fade {
+                            Some(true) => (frame as f32 + 1.0) / total_frames,
+                            Some(false) => 1.0 - (frame as f32 + 1.0) / total_frames,
+                            None => 1.0,
+                        };
+                        let left = (current.mix_l[i] * gain).clamp(-1.0, 1.0);
+                        let right = (current.mix_r[i] * gain).clamp(-1.0, 1.0);
+                        let base = frame * channels;
                         if channels == 1 {
                             // 单声道设备：L/R 取平均，避免只留左声道。
                             data[base] = T::from_sample((left + right) * 0.5);
@@ -3063,6 +3442,15 @@ impl Engine {
                         }
                     }
                     done += n;
+                }
+                fade_in = false;
+
+                if phase == CallbackPhase::FadingOut {
+                    phase = CallbackPhase::Silent;
+                }
+                if phase == CallbackPhase::Silent {
+                    // 本回调已经淡出，接下来只输出静音并等控制线程拿走旧图。
+                    release_faded_renderer(&handoff, &mut renderer);
                 }
             },
             move |error| stream_errors.report(error.to_string()),
@@ -3200,6 +3588,7 @@ impl Engine {
         name: &str,
         instrument: &Instrument,
         gain: f32,
+        state: Option<&[u8]>,
     ) -> Result<TrackStatus, String> {
         self.collect_retired_sources();
         {
@@ -3231,6 +3620,17 @@ impl Engine {
             MAX_BLOCK,
             sfizz_library.as_ref(),
         );
+
+        // 新实例还没进音频图，先恢复它自己的状态。等它开始 process 之后再
+        // setState 就是跨线程抢插件内部状态，Kontakt 这类插件会直接崩。
+        #[cfg(feature = "vst3")]
+        if let (Some(editor), Some(bytes)) = (new_editor.as_ref(), state)
+            && let Err(error) = editor.set_state(bytes)
+        {
+            eprintln!("[audio-host] 换源后恢复状态失败：{error}");
+        }
+        #[cfg(not(feature = "vst3"))]
+        let _ = state;
 
         let generation = self.next_source_generation;
         self.next_source_generation = self.next_source_generation.wrapping_add(1);
@@ -3344,7 +3744,342 @@ impl Engine {
         }
         // 到这里新实例已经接管，旧实例可以安全释放了。
         self.collect_retired_sources();
+        if let Some(slot) = self.loaded.iter_mut().find(|(track, _)| *track == id) {
+            slot.1 = instrument.clone();
+        } else {
+            self.loaded.push((id, instrument.clone()));
+        }
         Ok(status)
+    }
+
+    /// 结构热同步：轨道增删/重排、工程长度、音源变化一次对账。
+    ///
+    /// 与 `Command::Load` 的区别是**引擎、音频流和未受影响的插件实例都不动**。
+    /// 新音源在交接前加载；交接期间只按 `TrackId` 移动已有节点、重建 `Shared`。
+    ///
+    /// 返回新图的状态表。失败时旧图继续播，预加载的实例会被释放。
+    pub fn sync_project(
+        &mut self,
+        project: &Project,
+        gains: &InstrumentGains,
+        project_dir: Option<&Path>,
+        state_dirs: Option<&StateDirs>,
+    ) -> Result<Vec<TrackStatus>, String> {
+        if project.length <= Tick::ZERO {
+            return Err("工程长度必须大于 0".to_owned());
+        }
+        let start = Tick::ZERO;
+        let any_solo = project.any_solo();
+
+        // 1. 预加载。慢、不能进交接窗口。
+        let sfizz_library = if project.tracks.iter().any(|track| {
+            matches!(track.instrument, Instrument::Sfizz { .. })
+                && self
+                    .loaded
+                    .iter()
+                    .find(|(id, _)| *id == track.id)
+                    .is_none_or(|(_, instrument)| instrument != &track.instrument)
+        }) {
+            match SfizzLibrary::load_default() {
+                Ok(library) => Some(library),
+                Err(error) => {
+                    eprintln!("[sfizz] {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut prepared = Vec::with_capacity(project.tracks.len());
+        let mut changed_sources = Vec::new();
+        let mut new_source_ids = std::collections::HashSet::new();
+        let mut audio_cache: HashMap<std::path::PathBuf, Arc<DecodedAudio>> = HashMap::new();
+        for track in &project.tracks {
+            let audible = track.is_audible(any_solo);
+            if track.kind == TrackKind::Audio {
+                let (audio, loaded, missing) = build_audio_track(
+                    project,
+                    track,
+                    self.sample_rate,
+                    project_dir,
+                    &mut audio_cache,
+                );
+                prepared.push(PreparedTrack {
+                    id: track.id,
+                    timeline: TrackTimeline::new(Vec::new()),
+                    source: None,
+                    status: SourceStatus::Audio {
+                        clips: loaded,
+                        missing,
+                    },
+                    editor: None,
+                    audio,
+                    audible,
+                });
+                continue;
+            }
+            let timeline = TrackTimeline::new(flatten_track(track, project.length));
+            // 撤销删轨/换源时优先复用保留池里的实例：它自带音色，不依赖
+            // 插件是否导出 state，也不需要重新加载。
+            if let Some((source, editor, status)) =
+                self.take_retired_vst3(track.uid, &track.instrument)
+            {
+                new_source_ids.insert(track.id);
+                prepared.push(PreparedTrack {
+                    id: track.id,
+                    timeline,
+                    source: Some(source),
+                    status,
+                    editor,
+                    audio: None,
+                    audible,
+                });
+                continue;
+            }
+            let reusable = self
+                .loaded
+                .iter()
+                .find(|(id, _)| *id == track.id)
+                .is_some_and(|(_, instrument)| *instrument == track.instrument);
+            if reusable {
+                let status = self
+                    .statuses
+                    .iter()
+                    .find(|status| status.id == track.id)
+                    .map(|status| status.source.clone())
+                    .unwrap_or(SourceStatus::Unloaded);
+                prepared.push(PreparedTrack {
+                    id: track.id,
+                    timeline,
+                    source: None,
+                    status,
+                    editor: None,
+                    audio: None,
+                    audible,
+                });
+            } else {
+                changed_sources.push(track.id);
+                new_source_ids.insert(track.id);
+                let (source, status, editor) = build_source(
+                    &track.instrument,
+                    self.sample_rate,
+                    MAX_BLOCK,
+                    sfizz_library.as_ref(),
+                );
+                prepared.push(PreparedTrack {
+                    id: track.id,
+                    timeline,
+                    source: Some(source),
+                    status,
+                    editor,
+                    audio: None,
+                    audible,
+                });
+            }
+        }
+
+        // 1.5 先把要退休的 VST3 窗口关掉。hide 要等 VST3 UI 线程，放在交接
+        // 之后会让音频静音等它；放在 grab 之前，插件卡住也只是同步晚开始，
+        // 声音还在播。
+        #[cfg(feature = "vst3")]
+        {
+            let mut retiring: Vec<TrackId> = new_source_ids.iter().copied().collect();
+            for (id, _) in &self.loaded {
+                if project.track(*id).is_none() {
+                    retiring.push(*id);
+                }
+            }
+            for id in retiring {
+                if let Some(editor) = self.vst3_editors.get_mut(&id) {
+                    editor.hide();
+                }
+            }
+        }
+
+        // 2. 交接。失败要把已经加载好的插件实例释放掉，不能泄漏。
+        let mut renderer = match self.handoff.grab(Duration::from_secs(2)) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                for track in prepared {
+                    if let Some(source) = track.source {
+                        release_source(source);
+                    }
+                    if let Some(editor) = track.editor {
+                        close_built_editor(editor);
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        let old_ids: Vec<TrackId> = renderer.tracks.iter().map(|track| track.id).collect();
+        let mut old_nodes: HashMap<TrackId, TrackNode> = renderer
+            .tracks
+            .drain(..)
+            .map(|track| (track.id, track))
+            .collect();
+
+        // 3. 组装新图。这里只移动指针/节点，不加载。
+        let mut nodes = Vec::with_capacity(prepared.len());
+        let mut statuses = Vec::with_capacity(prepared.len());
+        for track in &project.tracks {
+            let Some(patch) = prepared.iter_mut().find(|patch| patch.id == track.id) else {
+                continue;
+            };
+            let source = match patch.source.take() {
+                Some(source) => source,
+                None => match old_nodes.get_mut(&patch.id) {
+                    Some(node) => node.take_source(),
+                    None => Source::Offline,
+                },
+            };
+            let timeline = std::mem::replace(&mut patch.timeline, TrackTimeline::new(Vec::new()));
+            let mut node = TrackNode::new(
+                track.id,
+                timeline,
+                source,
+                track.volume,
+                gains.for_track(track),
+                track.pan,
+                track.automation.clone(),
+                patch.audible,
+                start,
+            );
+            if patch.audio.is_some() {
+                node.set_audio(patch.audio.take(), start);
+            }
+            nodes.push(node);
+            statuses.push(TrackStatus {
+                id: track.id,
+                name: track.name.clone(),
+                instrument: if track.kind == TrackKind::Audio {
+                    "Audio".to_owned()
+                } else {
+                    instrument_label(&track.instrument)
+                },
+                audible: patch.audible,
+                source: std::mem::replace(&mut patch.status, SourceStatus::Unloaded),
+            });
+        }
+        // 4. 旧节点：删轨/换源时把 VST3 实例移进保留池，等 undo 回来复用；
+        //    其它音源照旧交给控制线程释放。不能在这里直接 drop：Kontakt 的
+        //    component/controller 必须在创建它的 VST3 UI 线程销毁。
+        for (id, mut node) in old_nodes.drain() {
+            let source = node.take_source();
+            let removed = project.track(id).is_none();
+            let replaced = new_source_ids.contains(&id);
+            #[cfg(feature = "vst3")]
+            if (removed || replaced) && matches!(source, Source::Vst3(_)) {
+                let uid = self.track_uids.get(&id).copied().unwrap_or(0);
+                // 用旧图里的音源路径，不是工程里的新音源：换源时两者可能不同。
+                let plugin_path = self
+                    .loaded
+                    .iter()
+                    .find(|(track, _)| *track == id)
+                    .and_then(|(_, instrument)| match instrument {
+                        Instrument::Vst3 { plugin_path } => Some(plugin_path.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let status = self
+                    .statuses
+                    .iter()
+                    .find(|status| status.id == id)
+                    .map(|status| status.source.clone())
+                    .unwrap_or(SourceStatus::Unloaded);
+                let editor = self.vst3_editors.remove(&id);
+                self.retire_vst3(uid, plugin_path, source, editor, status);
+                continue;
+            }
+            // 复用轨的 source 已经在组装时移进新节点，这里是 Unloaded；
+            // 它的编辑器必须保留，不能无条件关掉。
+            if (removed || replaced)
+                && let Some(mut editor) = self.vst3_editors.remove(&id)
+            {
+                editor.close();
+            }
+            release_source(source);
+        }
+
+        // 5. 编辑器跟着轨道走：新实例装上句柄，复用轨保持原窗口。
+        #[cfg(feature = "vst3")]
+        {
+            for patch in &mut prepared {
+                if let Some(editor) = patch.editor.take()
+                    && let Some(mut old) = self.vst3_editors.insert(patch.id, editor)
+                {
+                    old.close();
+                }
+            }
+        }
+        #[cfg(not(feature = "vst3"))]
+        for patch in &mut prepared {
+            let _ = patch.editor.take();
+        }
+        // 预加载但最终没进图的音源（工程在交接窗口里又被改了）也要释放。
+        for patch in prepared {
+            if let Some(source) = patch.source {
+                release_source(source);
+            }
+        }
+
+        // 5. 新实例的状态必须在交回音频线程之前恢复：此刻 Renderer 在控制
+        //    线程手里，插件没有 process()，setState 不会和音频线程抢状态。
+        if let Some(dirs) = state_dirs {
+            for track in &project.tracks {
+                if !changed_sources.contains(&track.id)
+                    || !matches!(track.instrument, Instrument::Vst3 { .. })
+                {
+                    continue;
+                }
+                if let Some(bytes) = read_track_state(dirs, track)
+                    && let Err(error) = self.restore_vst3_state(track.id, &bytes)
+                {
+                    eprintln!(
+                        "[audio-host] 结构同步后恢复 {} 状态失败：{error}",
+                        track.name
+                    );
+                }
+            }
+        }
+
+        // 6. 换图 + 换 Shared；回调下一块取回并做 reset/panic。
+        let shared = Arc::new(Shared::rebuild_for_tracks(
+            &self.shared,
+            &old_ids,
+            project,
+            gains,
+        ));
+        renderer.apply_graph(
+            nodes,
+            Arc::clone(&shared),
+            project.length,
+            project.loop_range,
+        );
+        // 先换控制线程侧的 shared/live/statuses，最后才把 Renderer 交回回调：
+        // 反过来会有一小段「回调已经用新图，控制线程的 LiveSender 还指着旧
+        // LiveControlState」的窗口，那期间送进来的 CC/弯音会被写进旧状态。
+        self.shared = shared;
+        self.live = self.live.with_routing(
+            Some(Arc::clone(&self.shared.live_control)),
+            project.tracks.iter().map(|track| track.id).collect(),
+        );
+        self.statuses = statuses.clone();
+        self.length = project.length;
+        self.loaded = project
+            .tracks
+            .iter()
+            .map(|track| (track.id, track.instrument.clone()))
+            .collect();
+        self.track_uids = project
+            .tracks
+            .iter()
+            .map(|track| (track.id, track.uid))
+            .collect();
+        self.project_dir = project_dir.map(Path::to_path_buf);
+        self.handoff.restore(renderer);
+        Ok(statuses)
     }
 
     /// 只换一条轨的时间线，不重建引擎、不碰音源。
@@ -3395,6 +4130,56 @@ impl Engine {
         }
     }
 
+    /// 从保留池捞回同一条轨（uid）的同一个插件实例。
+    fn take_retired_vst3(
+        &mut self,
+        uid: u64,
+        instrument: &Instrument,
+    ) -> Option<(Source, Option<BuiltEditor>, SourceStatus)> {
+        #[cfg(feature = "vst3")]
+        {
+            let Instrument::Vst3 { plugin_path } = instrument else {
+                return None;
+            };
+            let index = self
+                .retired_vst3
+                .iter()
+                .position(|item| item.uid == uid && item.plugin_path == *plugin_path)?;
+            let item = self.retired_vst3.remove(index);
+            Some((item.source, item.editor, item.status))
+        }
+        #[cfg(not(feature = "vst3"))]
+        {
+            let _ = (uid, instrument);
+            None
+        }
+    }
+
+    /// 把摘出图的 VST3 实例放进保留池；超过上限按最旧的释放。
+    #[cfg(feature = "vst3")]
+    fn retire_vst3(
+        &mut self,
+        uid: u64,
+        plugin_path: std::path::PathBuf,
+        source: Source,
+        editor: Option<BuiltEditor>,
+        status: SourceStatus,
+    ) {
+        self.retired_vst3.push(RetiredVst3 {
+            uid,
+            plugin_path,
+            source,
+            editor,
+            status,
+            retired_at: Instant::now(),
+        });
+        self.retired_vst3.sort_by_key(|item| item.retired_at);
+        while self.retired_vst3.len() > MAX_RETAINED_VST3 {
+            let old = self.retired_vst3.remove(0);
+            release_retired(old);
+        }
+    }
+
     /// 读取某轨 VST3 的完整状态；必须在 VST3 UI 线程可用时调用。
     pub fn save_vst3_state(&mut self, track: TrackId) -> Option<Result<Vec<u8>, String>> {
         #[cfg(feature = "vst3")]
@@ -3425,6 +4210,36 @@ impl Engine {
             let _ = (track, bytes);
             Err("当前构建没有 VST3 支持".to_owned())
         }
+    }
+
+    /// 批量恢复 state，同时保证回调不在 `process()` 里。
+    ///
+    /// 打开工程后立刻恢复时用：先交接 Renderer（回调静音），再逐轨 `setState`，
+    /// 最后交回。没有状态文件就不要走这条路径（白等一次交接）。
+    pub fn restore_vst3_states_batch(
+        &mut self,
+        items: &[(TrackId, Vec<u8>)],
+    ) -> Vec<Result<(), String>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let renderer = match self.handoff.grab(Duration::from_secs(2)) {
+            Ok(renderer) => Some(renderer),
+            Err(error) => {
+                // 回调没响应时仍尝试恢复：宁可冒一次和插件抢状态的风险，
+                // 也不能让用户打开工程后完全没有音色。
+                eprintln!("[audio-host] 恢复状态前交接失败，退回直接写入：{error}");
+                None
+            }
+        };
+        let results = items
+            .iter()
+            .map(|(track, bytes)| self.restore_vst3_state(*track, bytes))
+            .collect();
+        if let Some(renderer) = renderer {
+            self.handoff.restore(renderer);
+        }
+        results
     }
 
     fn request_stop(shared: &Shared) {
@@ -3756,6 +4571,11 @@ impl Engine {
         &self.device_name
     }
 
+    /// 音频片段相对路径的解析基准（打开工程时的目录）。
+    pub fn project_dir(&self) -> Option<&Path> {
+        self.project_dir.as_deref()
+    }
+
     /// 取走一条尚未处理的运行时流错误。错误回调只发布消息，不在这里隐式重启。
     pub fn take_stream_error(&self) -> Option<String> {
         self.stream_errors.take()
@@ -3769,11 +4589,152 @@ impl Engine {
     pub fn track_statuses(&self) -> &[TrackStatus] {
         &self.statuses
     }
+
+    /// 已知必须在采样率变化后重启的插件。目前只有 Kontakt 8 会直接弹窗。
+    fn vst3_requiring_sample_rate_restart(&self) -> Option<String> {
+        self.statuses.iter().find_map(|status| {
+            let SourceStatus::Vst3 { name, .. } = &status.source else {
+                return None;
+            };
+            name.to_ascii_lowercase()
+                .contains("kontakt")
+                .then(|| name.clone())
+        })
+    }
+
+    /// 只改采样率、其余设备配置不变时，可以保留现有 VST3/SFZ 实例。
+    pub fn can_reconfigure_sample_rate(&self, options: &EngineOptions) -> bool {
+        options
+            .sample_rate
+            .is_some_and(|rate| rate != self.sample_rate)
+            && options.device_index == self.options.device_index
+            && options.buffer_size == self.options.buffer_size
+    }
+
+    /// 原位换采样率：停旧流 → 改音源/音频轨/传输 → 装新流。
+    ///
+    /// 失败后这个 Engine 可能已经没有输出流，调用方必须丢弃它并整引擎重建。
+    /// 成功时插件实例、编辑器、音色都保留，不经过 state 保存/恢复。
+    pub fn reconfigure_sample_rate(
+        &mut self,
+        project: &Project,
+        options: &EngineOptions,
+    ) -> Result<(), EngineError> {
+        if !self.can_reconfigure_sample_rate(options) {
+            return Err(EngineError::UnsupportedConfig(
+                "只有采样率变化时才能原位切换".to_owned(),
+            ));
+        }
+        if project.length <= Tick::ZERO {
+            return Err(EngineError::EmptyProject);
+        }
+        // Kontakt 8 自己弹窗要求采样率变化后关闭并重启；不要调用
+        // setupProcessing 去惹它，直接让宿主整引擎重建。
+        if let Some(name) = self.vst3_requiring_sample_rate_restart() {
+            return Err(EngineError::UnsupportedConfig(format!(
+                "{name} 要求换采样率后重启插件，已改用整引擎重建"
+            )));
+        }
+        let (config, sample_format) = choose_config(&self.device, options)?;
+        let sample_rate = config.sample_rate;
+        let channels = config.channels;
+
+        // 先把 Renderer 从回调手里收回来；此后的重配都不在实时线程。
+        let mut renderer = self.handoff.grab(Duration::from_secs(2)).map_err(|error| {
+            EngineError::UnsupportedConfig(format!("换采样率前交接音频线程失败：{error}"))
+        })?;
+        // 回调已经没有 Renderer 了，旧流可以停。
+        self._stream.take();
+
+        reconfigure_renderer(
+            &mut renderer,
+            project,
+            sample_rate,
+            self.project_dir.as_deref(),
+        )?;
+
+        // `grab` 为了拿到 Renderer 会把 request 置位；新流的回调看到 request
+        // 就会立刻淡出再把图交回来，表现为持续“滋啦”声。新流直接持有
+        // Renderer，必须在这里撤销交接请求。
+        self.handoff.request.store(false, Ordering::Release);
+
+        let stream = Self::build_stream_with_format(
+            sample_format,
+            &self.device,
+            config,
+            renderer,
+            channels as usize,
+            Arc::clone(&self.stream_errors),
+            Arc::clone(&self.handoff),
+        )?;
+        stream.play().map_err(|source| EngineError::Audio {
+            context: "启动输出流",
+            source,
+        })?;
+
+        self._stream = Some(stream);
+        self.options = options.clone();
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        Ok(())
+    }
+}
+
+/// 在 Renderer 已交接、旧流已停的情况下重配所有与采样率有关的状态。
+///
+/// 不重建 `TrackTimeline`（事件是 tick，与采样率无关），只重建音频轨的
+/// 采样片段和依赖采样率的传输/节拍器/限幅器。
+fn reconfigure_renderer(
+    renderer: &mut Renderer,
+    project: &Project,
+    sample_rate: u32,
+    project_dir: Option<&Path>,
+) -> Result<(), EngineError> {
+    let (loop_start, _) = project.loop_bounds();
+    renderer.transport.set_sample_rate(sample_rate);
+    renderer.metronome =
+        Metronome::with_map(sample_rate, Arc::new(project.meter.clone()), loop_start);
+    renderer.limiter = Limiter::new(sample_rate);
+    renderer.limiter_gr_db = 0.0;
+    renderer.clock = BlockClock::default();
+    let tick = renderer.transport.tick();
+    let mut audio_cache: HashMap<std::path::PathBuf, Arc<DecodedAudio>> = HashMap::new();
+    for node in &mut renderer.tracks {
+        match &mut node.source {
+            Source::Sfizz(synth) => {
+                synth.all_sound_off();
+                synth.set_sample_rate(sample_rate);
+            }
+            #[cfg(feature = "vst3")]
+            Source::Vst3(instrument) => {
+                instrument.set_sample_rate(sample_rate).map_err(|error| {
+                    EngineError::UnsupportedConfig(format!(
+                        "插件不支持 {sample_rate} Hz 原位切换：{error}"
+                    ))
+                })?;
+            }
+            Source::Unloaded | Source::Offline => {}
+            #[cfg(test)]
+            Source::Probe(_) => {}
+        }
+        if let Some(track) = project.track(node.id)
+            && track.kind == TrackKind::Audio
+        {
+            let (audio, _, _) =
+                build_audio_track(project, track, sample_rate, project_dir, &mut audio_cache);
+            node.set_audio(audio, tick);
+        }
+    }
+    renderer.resync = true;
+    Ok(())
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.close_vst3_editors();
+        for item in self.retired_vst3.drain(..) {
+            release_retired(item);
+        }
         if let Ok(mut slot) = self.shared.pending_source.lock()
             && let Some(pending) = slot.take()
         {
@@ -3844,6 +4805,7 @@ fn build_tracks(
 }
 
 /// 带工程目录的建轨：音频片段的相对路径按 `project_dir` 解析。
+#[cfg_attr(feature = "vst3", allow(dead_code))]
 fn build_tracks_with_dir(
     project: &Project,
     sample_rate: u32,
@@ -3925,6 +4887,87 @@ fn build_source(
             None,
         ),
     }
+}
+
+/// 读一条轨的最近状态：autosave 优先，committed 兜底。
+///
+/// 会话内的换源/撤销要恢复的是「刚才那一下」的状态，autosave 比显式保存的
+/// committed 新；打开工程才应该 committed 优先（见 `audio_host`）。
+///
+/// 调用方必须在把新实例交给音频线程**之前**用它恢复：`process()` 一旦开始跑，
+/// 再从另一个线程 `setState` 就是在和插件自己抢状态。
+/// 离线渲染没有音频回调，直接在同一个线程把 state 写回实例。
+#[cfg(feature = "vst3")]
+fn restore_offline_vst3_states(project: &Project, dirs: &StateDirs, editors: &Vst3Editors) {
+    for track in &project.tracks {
+        let Instrument::Vst3 { plugin_path } = &track.instrument else {
+            continue;
+        };
+        let mut bytes = None;
+        // 导出要跟用户当前听到的一致：同一会话里 autosave 比上次显式保存新。
+        for dir in [&dirs.autosave, &dirs.committed] {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let mut store = crate::state_store::StateStore::open(dir);
+            match store.read(track.uid, plugin_path) {
+                Ok(Some(found)) => {
+                    bytes = Some(found);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("[offline] 读取 {} 状态失败：{error}", track.name);
+                    store.quarantine(track.uid, track.id.0, plugin_path);
+                }
+            }
+            if let Ok(Some(found)) = store.migrate_legacy(track.uid, track.id.0, plugin_path) {
+                bytes = Some(found);
+                break;
+            }
+        }
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let Some(editor) = editors.get(&track.id) else {
+            continue;
+        };
+        match editor.set_state(&bytes) {
+            Ok(()) => eprintln!(
+                "[offline] restored VST3 state {} ({} bytes)",
+                track.name,
+                bytes.len()
+            ),
+            Err(error) => eprintln!("[offline] 恢复 {} 状态失败: {error}", track.name),
+        }
+    }
+}
+
+fn read_track_state(dirs: &StateDirs, track: &motiflow_core::project::Track) -> Option<Vec<u8>> {
+    let Instrument::Vst3 { plugin_path } = &track.instrument else {
+        return None;
+    };
+    for dir in [&dirs.autosave, &dirs.committed] {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let mut store = crate::state_store::StateStore::open(dir);
+        match store.read(track.uid, plugin_path) {
+            Ok(Some(bytes)) => return Some(bytes),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("[engine] 读取插件状态失败（{}）：{error}", dir.display());
+                // 坏文件不能喂给插件；隔离掉，继续试另一份目录。
+                let mut store = crate::state_store::StateStore::open(dir);
+                store.quarantine(track.uid, track.id.0, plugin_path);
+            }
+        }
+        // 旧命名格式（manifest 出现之前）的兜底。
+        if let Ok(Some(bytes)) = store.migrate_legacy(track.uid, track.id.0, plugin_path) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 #[cfg_attr(not(feature = "vst3"), allow(dead_code))]
@@ -4576,6 +5619,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -4644,6 +5688,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -4704,6 +5749,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5296,6 +6342,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5389,6 +6436,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5467,6 +6515,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5530,6 +6579,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5707,6 +6757,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5764,6 +6815,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -5922,6 +6974,7 @@ mod tests {
             tempo_retired: None,
             meter_gen: 0,
             meter_retired: None,
+            resync: false,
             clock: BlockClock::default(),
             was_playing: false,
         };
@@ -7078,5 +8131,405 @@ mod tests {
                 "音频轨第 {frame} 帧失真：actual={actual}, expected={expected}"
             );
         }
+    }
+
+    fn test_renderer(tracks: Vec<TrackNode>, shared: Arc<Shared>, project: &Project) -> Renderer {
+        Renderer {
+            transport: Transport::new(
+                Tick::ZERO,
+                project.loop_range,
+                project.length,
+                120.0,
+                48_000,
+            ),
+            tracks,
+            shared,
+            live: None,
+            recorded: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
+            metronome: Metronome::with_map(48_000, Arc::new(project.meter.clone()), Tick::ZERO),
+            limiter: Limiter::new(48_000),
+            limiter_gr_db: 0.0,
+            frames_since_publish: 0,
+            level_acc: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            auditions: Auditions::default(),
+            held: HeldKeys::default(),
+            tempo_gen: 0,
+            tempo_retired: None,
+            meter_gen: 0,
+            meter_retired: None,
+            resync: false,
+            clock: BlockClock::default(),
+            was_playing: false,
+        }
+    }
+
+    #[test]
+    fn shared_rebuild_moves_per_track_state_by_id_not_by_slot() {
+        use motiflow_core::project::Track;
+
+        let gains = InstrumentGains::new();
+        let mut project = silent_project();
+        let mut second = Track::new(TrackId(2), "Pad", Instrument::Unloaded);
+        second.volume = 0.5;
+        project.tracks.push(second);
+        let mut old = Shared {
+            live_control: Arc::new(LiveControlState::new(project.tracks.len())),
+            ..Shared::default()
+        };
+        old.configure_tracks(&project.tracks, &gains);
+        old.master_gain.store(0.75f32.to_bits(), Ordering::Relaxed);
+        let (sender, _receiver) = crate::live::channel_with_control(
+            Some(Arc::clone(&old.live_control)),
+            vec![TrackId(1), TrackId(2)],
+        );
+        sender.send(LiveEvent::control_change(Some(TrackId(2)), 64, 100));
+        sender.send(LiveEvent::pitch_bend(Some(TrackId(2)), 4000));
+
+        // 顺序反过来：TrackId(2) 从槽位 1 变成槽位 0。
+        project.tracks.reverse();
+        let new = Shared::rebuild_for_tracks(&old, &[TrackId(1), TrackId(2)], &project, &gains);
+
+        assert_eq!(new.live_control.cc_value(0, 64), 100);
+        assert_eq!(new.live_control.take_bend(0), Some(4000));
+        assert_eq!(new.live_control.cc_value(1, 64), 0, "轨道状态串槽了");
+        assert_eq!(
+            f32::from_bits(new.track_volume[0].load(Ordering::Relaxed)),
+            0.5
+        );
+        assert_eq!(
+            f32::from_bits(new.master_gain.load(Ordering::Relaxed)),
+            0.75
+        );
+    }
+
+    /// 实机回归（默认 ignored）：真开声卡，用 TestSynth 验证结构热同步后
+    /// 同一个 VST3 实例还活着。跑法：
+    /// `cargo test -p motiflow-audio --lib sync_project_keeps -- --ignored --nocapture`
+    #[cfg(feature = "vst3")]
+    #[test]
+    #[ignore = "需要真实输出设备；默认测试不抢声卡"]
+    fn sync_project_keeps_the_vst3_instance_alive() {
+        use motiflow_core::project::Track;
+
+        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/vst3-host-src/target/debug/vst3_host_testplug.dll");
+        if !dll.is_file() {
+            eprintln!("跳过：找不到 {}", dll.display());
+            return;
+        }
+        let mut project = silent_project();
+        project.tracks[0].instrument = Instrument::Vst3 {
+            plugin_path: dll.clone(),
+        };
+        let options = EngineOptions {
+            device_index: None,
+            sample_rate: None,
+            buffer_size: None,
+            project_dir: None,
+        };
+        let gains = InstrumentGains::new();
+        let mut engine = match Engine::new(&project, options.clone(), &gains) {
+            Ok(engine) => engine,
+            Err(error) => {
+                eprintln!("跳过：打不开输出设备：{error}");
+                return;
+            }
+        };
+        assert!(
+            engine
+                .save_vst3_state(TrackId(1))
+                .is_some_and(|result| result.is_ok()),
+            "TestSynth 应能导出 state"
+        );
+
+        let mut next = project.clone();
+        next.tracks
+            .insert(0, Track::new(TrackId(9), "New", Instrument::Unloaded));
+        let statuses = engine
+            .sync_project(&next, &gains, None, None)
+            .expect("结构热同步不能失败");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[1].id, TrackId(1));
+        assert!(matches!(statuses[1].source, SourceStatus::Vst3 { .. }));
+        assert!(
+            engine
+                .save_vst3_state(TrackId(1))
+                .is_some_and(|result| result.is_ok()),
+            "热同步后同一个实例的编辑器/状态入口必须仍然可用"
+        );
+    }
+
+    /// 实机回归（默认 ignored）：换采样率后 VST3 实例还在，状态入口仍可用。
+    #[cfg(feature = "vst3")]
+    #[test]
+    #[ignore = "需要真实输出设备；默认测试不抢声卡"]
+    fn reconfigure_sample_rate_keeps_the_vst3_instance_alive() {
+        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/vst3-host-src/target/debug/vst3_host_testplug.dll");
+        if !dll.is_file() {
+            eprintln!("跳过：找不到 {}", dll.display());
+            return;
+        }
+        let mut project = silent_project();
+        project.tracks[0].instrument = Instrument::Vst3 {
+            plugin_path: dll.clone(),
+        };
+        let options = EngineOptions {
+            device_index: None,
+            sample_rate: None,
+            buffer_size: None,
+            project_dir: None,
+        };
+        let gains = InstrumentGains::new();
+        let mut engine = match Engine::new(&project, options.clone(), &gains) {
+            Ok(engine) => engine,
+            Err(error) => {
+                eprintln!("跳过：打不开输出设备：{error}");
+                return;
+            }
+        };
+        let old_rate = engine.sample_rate();
+        let target = if old_rate == 48_000 { 44_100 } else { 48_000 };
+        let before = engine.save_vst3_state(TrackId(1));
+        assert!(before.is_some_and(|result| result.is_ok()));
+        engine.play();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let position_before = engine.position();
+
+        let next = EngineOptions {
+            sample_rate: Some(target),
+            ..options
+        };
+        if let Err(error) = engine.reconfigure_sample_rate(&project, &next) {
+            eprintln!("跳过：设备不支持 {target} Hz：{error}");
+            return;
+        }
+        assert_eq!(engine.sample_rate(), target);
+        assert!(
+            !engine.handoff.request.load(Ordering::Acquire),
+            "新流的回调不能收到 grab 遗留的交接请求，否则会反复淡出/取回"
+        );
+        assert!(
+            engine
+                .save_vst3_state(TrackId(1))
+                .is_some_and(|result| result.is_ok()),
+            "换采样率后同一个实例的状态入口必须仍然可用"
+        );
+        // 新流必须真的在跑，而不是“装上了但回调不触发”。
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        assert!(
+            engine.position() > position_before,
+            "换采样率后播放头没有前进：{:?} -> {:?}",
+            position_before,
+            engine.position()
+        );
+    }
+
+    /// 实机回归（默认 ignored）：Kontakt 8 getState → 新实例 setState → 再 getState。
+    ///
+    /// 这条测试盯的是 `MemoryStream` 的 VST3 SDK 语义：null 输出指针、越界 seek
+    /// 一旦被严格拒绝，Kontakt 会“返回成功但写 0 字节”。
+    #[cfg(feature = "vst3")]
+    #[test]
+    #[ignore = "需要真实输出设备 + 本机 Kontakt 8"]
+    fn kontakt_state_round_trip() {
+        let dll = std::path::PathBuf::from(r"%KONTAKT_VST3%\Kontakt 8\x64\Kontakt 8.vst3plugin");
+        if !dll.is_file() {
+            eprintln!("跳过：找不到 {}", dll.display());
+            return;
+        }
+        let mut project = silent_project();
+        project.tracks[0].instrument = Instrument::Vst3 {
+            plugin_path: dll.clone(),
+        };
+        let options = EngineOptions {
+            device_index: None,
+            sample_rate: None,
+            buffer_size: None,
+            project_dir: None,
+        };
+        let mut engine = match Engine::new(&project, options.clone(), &InstrumentGains::new()) {
+            Ok(engine) => engine,
+            Err(error) => {
+                eprintln!("跳过：打不开输出设备：{error}");
+                return;
+            }
+        };
+        // 编辑器打开时 Kontakt 的内部状态才完整；真实用户也是打开界面调音色。
+        let opened = engine.open_vst3_editor(TrackId(1), "Kontakt");
+        assert!(opened.is_ok(), "打开 Kontakt 编辑器失败: {opened:?}");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let bytes = match engine.save_vst3_state(TrackId(1)) {
+            None => panic!("没有编辑器/状态入口"),
+            Some(Err(error)) => panic!("getState 失败: {error}"),
+            Some(Ok(bytes)) => bytes,
+        };
+        eprintln!("Kontakt state = {} bytes", bytes.len());
+        assert!(!bytes.is_empty(), "Kontakt getState 返回 0 字节");
+        drop(engine);
+
+        // 跨进程 round-trip：新实例 setState 后还能再导出非空状态。
+        let mut again = match Engine::new(&project, options, &InstrumentGains::new()) {
+            Ok(engine) => engine,
+            Err(error) => panic!("第二次打开输出设备失败: {error}"),
+        };
+        again
+            .restore_vst3_state(TrackId(1), &bytes)
+            .expect("Kontakt setState 失败");
+        let after = again
+            .save_vst3_state(TrackId(1))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        eprintln!("Kontakt state after restore = {} bytes", after.len());
+        assert!(!after.is_empty(), "恢复后 Kontakt 导不出状态");
+        drop(again);
+        motiflow_vst3::shutdown_host();
+    }
+
+    /// 实机回归（默认 ignored）：删轨后实例进保留池，undo 回来复用同一实例，
+    /// 不依赖插件能否导出/恢复 state。
+    #[cfg(feature = "vst3")]
+    #[test]
+    #[ignore = "需要真实输出设备；默认测试不抢声卡"]
+    fn sync_project_retains_deleted_vst3_for_undo() {
+        let dll = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/vst3-host-src/target/debug/vst3_host_testplug.dll");
+        if !dll.is_file() {
+            eprintln!("跳过：找不到 {}", dll.display());
+            return;
+        }
+        let mut project = silent_project();
+        project.tracks[0].instrument = Instrument::Vst3 {
+            plugin_path: dll.clone(),
+        };
+        project.tracks[0].uid = 1;
+        let options = EngineOptions {
+            device_index: None,
+            sample_rate: None,
+            buffer_size: None,
+            project_dir: None,
+        };
+        let gains = InstrumentGains::new();
+        let mut engine = match Engine::new(&project, options, &gains) {
+            Ok(engine) => engine,
+            Err(error) => {
+                eprintln!("跳过：打不开输出设备：{error}");
+                return;
+            }
+        };
+
+        let mut without = project.clone();
+        without.tracks.clear();
+        engine
+            .sync_project(&without, &gains, None, None)
+            .expect("删轨热同步");
+        assert_eq!(
+            engine.retired_vst3.len(),
+            1,
+            "删掉的 VST3 应进保留池，而不是立即销毁"
+        );
+
+        engine
+            .sync_project(&project, &gains, None, None)
+            .expect("undo 热同步");
+        assert!(engine.retired_vst3.is_empty(), "undo 应把实例捞回");
+        assert!(
+            engine
+                .save_vst3_state(TrackId(1))
+                .is_some_and(|result| result.is_ok()),
+            "捞回的实例仍应能导出 state"
+        );
+    }
+
+    #[test]
+    fn renderer_handoff_round_trips_and_times_out_safely() {
+        let gains = InstrumentGains::new();
+        let project = silent_project();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &gains, Tick::ZERO);
+        let shared = Arc::new(Shared::default());
+        let handoff = RendererHandoff::new();
+
+        // 控制线程交还一张新图，回调块首应该取回并淡入。
+        handoff.restore(test_renderer(tracks, shared, &project));
+        let mut renderer = None;
+        let mut phase = CallbackPhase::Running;
+        let mut fade_in = false;
+        service_handoff(&handoff, &mut renderer, &mut phase, &mut fade_in);
+        assert!(renderer.is_some());
+        assert!(fade_in, "取回新图后必须淡入");
+
+        // 控制线程请求交接：回调进入淡出，淡出后把旧图放进槽位。
+        handoff.request.store(true, Ordering::Release);
+        service_handoff(&handoff, &mut renderer, &mut phase, &mut fade_in);
+        assert_eq!(phase, CallbackPhase::FadingOut);
+        phase = CallbackPhase::Silent;
+        release_faded_renderer(&handoff, &mut renderer);
+        assert!(renderer.is_none());
+        let grabbed = handoff
+            .grab(Duration::from_millis(100))
+            .expect("控制线程应拿到交还的 Renderer");
+
+        // 改完图交回：回调下一次块首取回并淡入。
+        handoff.restore(grabbed);
+        service_handoff(&handoff, &mut renderer, &mut phase, &mut fade_in);
+        assert!(renderer.is_some());
+        assert_eq!(phase, CallbackPhase::Running);
+
+        // 回调没响应时必须超时并撤销请求，不能把 Renderer 永久留在控制线程。
+        let handoff = Arc::new(RendererHandoff::new());
+        let grabber = Arc::clone(&handoff);
+        let timed_out =
+            std::thread::spawn(move || grabber.grab(Duration::from_millis(20)).is_err())
+                .join()
+                .expect("交接线程不能 panic");
+        assert!(timed_out);
+        assert!(!handoff.request.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn apply_graph_keeps_the_reused_source_and_panics_it_on_resume() {
+        use motiflow_core::project::Track;
+
+        let gains = InstrumentGains::new();
+        let project = silent_project();
+        let (tracks, _) = build_tracks(&project, 48_000, MAX_BLOCK, &gains, Tick::ZERO);
+        let mut shared = Shared::default();
+        shared.configure_tracks(&project.tracks, &gains);
+        let mut renderer = test_renderer(tracks, Arc::new(shared), &project);
+        renderer.tracks[0].source = Source::Probe(vec![SourceEvent::NoteOn {
+            offset: 0,
+            key: 60,
+            velocity: 100,
+        }]);
+
+        // 新图前面插了一轨，原轨变成槽位 1；按 TrackId 把 Source 移过去。
+        let mut next = project.clone();
+        next.tracks
+            .insert(0, Track::new(TrackId(9), "New", Instrument::Unloaded));
+        let (mut next_tracks, _) = build_tracks(&next, 48_000, MAX_BLOCK, &gains, Tick::ZERO);
+        next_tracks[1].source = renderer.tracks[0].take_source();
+        let shared = Arc::new(Shared::rebuild_for_tracks(
+            &renderer.shared,
+            &[TrackId(1)],
+            &next,
+            &gains,
+        ));
+
+        renderer.apply_graph(next_tracks, Arc::clone(&shared), next.length, None);
+        renderer.render_chunk(64);
+
+        let Source::Probe(events) = &renderer.tracks[1].source else {
+            panic!("复用轨的音源被换掉了");
+        };
+        assert!(
+            events.contains(&SourceEvent::AllSoundOff),
+            "热同步后必须 panic 复用实例，避免旧 Note On 挂在插件里：{events:?}"
+        );
+        assert!(!renderer.resync, "resync 只应作用一块");
+        assert!(std::sync::Arc::ptr_eq(&renderer.shared, &shared));
     }
 }

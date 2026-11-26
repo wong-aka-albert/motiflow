@@ -87,7 +87,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(project: Project) -> Self {
+    pub fn new(mut project: Project) -> Self {
+        project.ensure_ids();
         Self {
             project,
             undo: Vec::new(),
@@ -288,7 +289,17 @@ impl Session {
             return None;
         }
         let revision = self.undo.pop()?;
+        // uid 游标必须单调：撤销一次「加轨」后如果再新建轨，不能把刚撤销
+        // 那条的 uid 再发出去——保留池/state manifest 会把它当成同一条轨。
+        let next_uid = self.project.next_track_uid;
+        let project_id = self.project.project_id.clone();
         let previous = std::mem::replace(&mut self.project, revision.project);
+        self.project.next_track_uid = self.project.next_track_uid.max(next_uid);
+        // 保存前的撤销快照没有 project_id；撤销后仍留在同一个工程文件里，
+        // 不能把 id 清掉让下一次保存变成“另一个工程”。
+        if self.project.project_id.is_empty() {
+            self.project.project_id = project_id;
+        }
         let previous_refs = std::mem::replace(refs, revision.refs);
         // 计费跟着栈走：弹出的这份不再占内存，放回 redo 的那份要按自己的重量算。
         self.undo_bytes = self.undo_bytes.saturating_sub(revision.bytes);
@@ -309,7 +320,13 @@ impl Session {
             return None;
         }
         let revision = self.redo.pop()?;
+        let next_uid = self.project.next_track_uid;
+        let project_id = self.project.project_id.clone();
         let previous = std::mem::replace(&mut self.project, revision.project);
+        self.project.next_track_uid = self.project.next_track_uid.max(next_uid);
+        if self.project.project_id.is_empty() {
+            self.project.project_id = project_id;
+        }
         let previous_refs = std::mem::replace(refs, revision.refs);
         let bytes = previous.undo_weight();
         self.undo.push(Revision {
@@ -343,10 +360,11 @@ impl Session {
     ///
     /// 返回是否真的换了工程。
     #[must_use]
-    pub fn reset(&mut self, project: Project) -> bool {
+    pub fn reset(&mut self, mut project: Project) -> bool {
         if self.open.is_some() {
             return false;
         }
+        project.ensure_ids();
         self.project = project;
         self.undo.clear();
         self.redo.clear();
@@ -849,6 +867,48 @@ mod tests {
                 .unwrap();
             session.commit(txn);
         }
+    }
+
+    /// 撤销「加轨」不能把 uid 游标倒回去；否则下一条新轨会复用刚撤销那条的
+    /// uid，保留池/state manifest 会把两者当成同一条。
+    #[test]
+    fn undo_does_not_rewind_the_track_uid_cursor() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        refs.refresh(session.project());
+        assert_eq!(session.project().next_track_uid, 2);
+
+        let txn = begin(&mut session, &refs);
+        let uid = session
+            .write(txn, |p| {
+                let mut track = Track::new(TrackId(2), "New", Instrument::Unloaded);
+                track.uid = p.take_track_uid();
+                p.tracks.push(track.clone());
+                track.uid
+            })
+            .unwrap();
+        session.commit(txn);
+        assert_eq!(uid, 2);
+        assert_eq!(session.project().next_track_uid, 3);
+
+        assert!(session.undo(&mut refs).is_some());
+        assert_eq!(
+            session.project().next_track_uid,
+            3,
+            "撤销后游标必须保持单调"
+        );
+
+        let txn = begin(&mut session, &refs);
+        let next_uid = session
+            .write(txn, |p| {
+                let mut track = Track::new(TrackId(2), "New 2", Instrument::Unloaded);
+                track.uid = p.take_track_uid();
+                p.tracks.push(track.clone());
+                track.uid
+            })
+            .unwrap();
+        session.commit(txn);
+        assert_eq!(next_uid, 3, "不能复用刚撤销那条轨的 uid");
     }
 
     /// 删轨 → 撤销：选中轨要回到被恢复的那条，而不是停在顶上来的邻居。

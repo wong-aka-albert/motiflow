@@ -126,6 +126,19 @@ impl SfizzSynth {
         })
     }
 
+    /// 原位改采样率：保留已加载的 SFZ 和区域，不重新读盘。
+    ///
+    /// 调用方必须先让这个实例停止发声（`all_sound_off`），并且不能在音频
+    /// 回调里调用。
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
+        }
+        unsafe {
+            (self.api.set_sample_rate)(self.synth, sample_rate as f32);
+        }
+    }
+
     /// 触发一个音符；`delay_frames` 是当前块内的采样偏移。
     pub fn note_on(&mut self, delay_frames: u32, key: u8, velocity: u8) {
         unsafe {

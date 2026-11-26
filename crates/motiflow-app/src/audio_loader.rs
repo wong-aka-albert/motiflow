@@ -7,6 +7,7 @@
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 
+use motiflow_audio::ipc::{StateDirs, StatePreference};
 use motiflow_audio::{EngineError, EngineOptions, InstrumentGains};
 use motiflow_core::project::{Instrument, Project, TrackId};
 
@@ -24,11 +25,24 @@ pub struct BuildRequest {
     pub project: Project,
     pub options: EngineOptions,
     pub gains: InstrumentGains,
-    pub state_key: String,
+    /// 旧 sidecar/导出兼容目录；bundle 自带 state 时走 `carried_states` 临时 handoff。
+    pub state_dirs: StateDirs,
+    /// `Skip` 是安全模式：不要交接/恢复 bundle 里的插件 state。
+    pub state_preference: StatePreference,
+    /// 旧 sidecar 恢复用的 txn；bundle 临时 handoff 不依赖它。
+    pub state_txn: Option<String>,
     /// 必须先于新流销毁，避免设备占用和双倍 SFZ 内存峰值。
     pub old: Option<AudioController>,
     /// 只换一轨音源：音频宿主里其它 VST3 实例和窗口都保留。
     pub replace: Option<InstrumentReplace>,
+    /// 结构热同步：复用同一个音频宿主/流/插件实例，只对账轨道图。
+    /// 失败时 worker 自动退回整引擎重建，UI 不需要再判断。
+    pub sync: bool,
+    /// 只换采样率：复用同一个宿主/插件实例，成功时 `hot_swap = true`。
+    /// 失败时 worker 自动退回整引擎重建。
+    pub reconfigure_sample_rate: bool,
+    /// 打开工程时从 bundle 取出的插件 state；跨进程重建也用它。
+    pub carried_states: Vec<crate::project_bundle::StateBlob>,
 }
 
 pub struct BuildResult {
@@ -75,11 +89,48 @@ impl AudioLoader {
                                 project,
                                 options,
                                 gains,
-                                state_key,
+                                state_dirs,
+                                state_preference,
+                                state_txn,
                                 old,
                                 replace,
+                                sync,
+                                reconfigure_sample_rate,
+                                mut carried_states,
                             } = *request;
                             let mut old = old;
+                            let had_replace = replace.is_some();
+                            let mut reconfigure_notice = None;
+                            if reconfigure_sample_rate && let Some(mut audio) = old.take() {
+                                match audio.reconfigure_sample_rate(&project, &options, &gains) {
+                                    Ok(()) => {
+                                        if result_tx
+                                            .send(BuildResult {
+                                                generation,
+                                                result: Ok(audio),
+                                                notice: None,
+                                                hot_swap: true,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        repaint();
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        // 宿主已经丢掉 Engine；退回整引擎重建，
+                                        // 新进程按 autosave 恢复音色。
+                                        old = Some(audio);
+                                        reconfigure_notice = Some(format!(
+                                            "采样率需要重启插件，已整引擎重建：{error}"
+                                        ));
+                                        eprintln!(
+                                            "[audio-loader] 原位换采样率失败，整引擎重建：{error}"
+                                        );
+                                    }
+                                }
+                            }
                             if let Some(replace) = replace
                                 && let Some(mut audio) = old.take()
                             {
@@ -108,16 +159,63 @@ impl AudioLoader {
                                 repaint();
                                 continue;
                             }
+                            let mut sync_notice = None;
+                            if sync && let Some(mut audio) = old.take() {
+                                match audio.sync_project(
+                                    &project,
+                                    &gains,
+                                    options.project_dir.as_deref(),
+                                ) {
+                                    Ok(()) => {
+                                        if result_tx
+                                            .send(BuildResult {
+                                                generation,
+                                                result: Ok(audio),
+                                                notice: None,
+                                                hot_swap: true,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        repaint();
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        // 旧引擎仍然完整：退回整引擎重建，用户至少能继续工作。
+                                        sync_notice =
+                                            Some(format!("结构热同步失败，已整引擎重建：{error}"));
+                                        old = Some(audio);
+                                    }
+                                }
+                            }
+                            // 换设备/采样率/重建：旧实例还没销毁，先把 state 抓进内存。
+                            if !had_replace
+                                && let Some(audio) = &old
+                                && let Ok(states) = crate::project_bundle::capture_states(
+                                    &audio.engine,
+                                    audio.snapshot(),
+                                )
+                            {
+                                carried_states = states;
+                            }
                             // sfizz/cpal 的 drop 也可能等待，同样不许落在 UI 线程。
                             drop(old);
-                            let result =
-                                AudioController::open(&project, &options, &gains, &state_key);
+                            let result = AudioController::open(
+                                &project,
+                                &options,
+                                &gains,
+                                &state_dirs,
+                                state_preference,
+                                state_txn.as_deref(),
+                                &carried_states,
+                            );
                             // UI 已关闭时 SendError 会在这里持有结果，随后在 worker 上销毁。
                             if result_tx
                                 .send(BuildResult {
                                     generation,
                                     result,
-                                    notice: None,
+                                    notice: sync_notice.or(reconfigure_notice),
                                     hot_swap: false,
                                 })
                                 .is_err()

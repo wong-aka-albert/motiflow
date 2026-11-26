@@ -242,7 +242,7 @@ enum Instrument {
 - [x] UI 轨道 M/S 接实时 mute/solo；
 - [x] UI 启动时把轻量工程转成 core 工程（Pad 轨用 `assets/pads/warm_pad/` SFZ）；
 - [x] UI 工程直接用 core 模型，去掉 `to_core_project` adapter；
-- [x] `.motiflow` JSON 存盘/读取 + 文件菜单 + Ctrl+N/O/S 快捷键；
+- [x] `.motiflow` 单文件存盘/读取（zip：bincode 工程 + MIDI chunk + VST3 state）+ 文件菜单 + Ctrl+N/O/S 快捷键；旧 JSON 只读兼容；
 - [x] 默认 SFZ 路径跨 cwd 解析；文件缺失时 Pad 降级内置音色。
 
 剩余：
@@ -253,9 +253,9 @@ enum Instrument {
 - [x] 实时节拍器读取完整 `MeterMap`（拍距/重音、播放中换表、seek 与循环回跳均有回归测试）。
 
 **P6 / E4 验收（2026-11-13）**：多拍号点 + 速度点 + 循环工程通过真实 App 入口完成存盘重开、
-删点与 undo/redo；真实窗口检查编排区/卷帘、跨点播放和循环回跳。旧 `.arranger` 另存为或
-Ctrl+S 都迁移到同名 `.motiflow`，旧文件不被改写；首段编辑/删点不重吸后续点或循环端点的
-短小节行为也有回归与说明。全工作区 424 项（423 通过 / 1 ignored）。
+删点与 undo/redo；真实窗口检查编排区/卷帘、跨点播放和循环回跳。旧 `.arranger` / 旧 JSON
+工程可直接打开，保存时转成同名 `.motiflow` 单文件，旧文件不被改写；首段编辑/删点不重吸
+后续点或循环端点的短小节行为也有回归与说明。全工作区 424 项（423 通过 / 1 ignored）。
 
 **出口**：`cargo run -p motiflow-app -- --headless` 播放工程；停止/定位/循环不挂音；4 轨不爆音。
 

@@ -14,6 +14,7 @@ pub mod live;
 pub mod metronome;
 pub mod mp3;
 pub mod record;
+pub mod state_store;
 pub mod timeline;
 pub mod wav;
 
@@ -29,6 +30,8 @@ pub use export::{
 pub use live::{
     LiveDropStats, LiveEvent, LiveEventKind, LiveSendOutcome, LiveSender, QueuedLiveEvent,
 };
+#[cfg(feature = "vst3")]
+pub use motiflow_vst3::take_plugin_edited;
 pub use record::{RecordedEvent, RecordedKind};
 pub use timeline::{Segment, TrackTimeline, Transport};
 pub use wav::{AudioPeaks, DecodedAudio, Pcm24Writer, WavEncoding, WavWriter, resample};

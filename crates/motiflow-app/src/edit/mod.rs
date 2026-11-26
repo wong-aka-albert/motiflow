@@ -240,6 +240,8 @@ pub enum EditError {
         cut: motiflow_core::time::Tick,
     },
     DuplicateTrackId(TrackId),
+    /// 轨道 uid 撞了：插件 state / 保留池按 uid 索引，撞了指错人。
+    DuplicateTrackUid(u64),
     /// 速度不是有限数（NaN / inf）。
     InvalidTempo,
     /// 拍号非法（分子 0、分母不是 2 的幂……见 `TimeSignature::is_valid`）。
@@ -299,6 +301,7 @@ impl fmt::Display for EditError {
                 write!(f, "拆分点不在片段内部：先把播放头放进片段里")
             }
             Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
+            Self::DuplicateTrackUid(uid) => write!(f, "轨道 uid 已被占用（{uid}）"),
             Self::InvalidTempo => write!(f, "速度必须是有限数"),
             Self::InvalidTimeSignature => write!(f, "拍号不合法"),
             Self::MeterChangeOffBarLine => write!(f, "拍号变化点必须放在小节线上"),

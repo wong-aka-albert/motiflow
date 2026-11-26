@@ -43,7 +43,7 @@ impl ExportRange {
 }
 
 /// 一次导出的全部参数。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub sample_rate: u32,
     pub encoding: WavEncoding,
@@ -54,6 +54,9 @@ pub struct ExportOptions {
     pub master_gain: f32,
     /// 主总线限幅，和播放时的开关一致。
     pub limiter: bool,
+    /// VST3 状态目录。离线导出不是实时引擎，插件实例是新加载的；不恢复
+    /// state 会直接拿默认音色渲染。`None` 表示不恢复（CLI 没有工程路径时）。
+    pub state_dirs: Option<crate::ipc::StateDirs>,
 }
 
 impl Default for ExportOptions {
@@ -65,6 +68,7 @@ impl Default for ExportOptions {
             tail_seconds: 0.0,
             master_gain: crate::engine::DEFAULT_MASTER_GAIN,
             limiter: false,
+            state_dirs: None,
         }
     }
 }
@@ -282,6 +286,7 @@ fn render_to_part(
         plan.transport_end,
         options.master_gain,
         options.limiter,
+        options.state_dirs.as_ref(),
     )?;
 
     let mut writer = WavWriter::create(part, 2, options.sample_rate, options.encoding)
@@ -395,7 +400,7 @@ pub fn export_stems(
         project_dir,
         gains,
         &dir.join("00_Mix.wav"),
-        options,
+        options.clone(),
         |progress| {
             // 进度是跨文件的累计值：UI 只看到一条进度条，不跳来跳去。
             on_progress(ExportProgress {
@@ -432,7 +437,7 @@ pub fn export_stems(
                 // 主增益和限幅只属于整轨混音，分轨是预主总线信号。
                 master_gain: 1.0,
                 limiter: false,
-                ..options
+                ..options.clone()
             },
             |progress| {
                 on_progress(ExportProgress {
@@ -686,7 +691,7 @@ mod tests {
             None,
             &InstrumentGains::new(),
             &dir.join("a.wav"),
-            opts,
+            opts.clone(),
             |_| true,
         )
         .unwrap();

@@ -234,6 +234,95 @@ pub fn confirm_unsaved(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// 关窗前的插件状态警告：Empty/Error/Quarantine 的轨逐条列出。
+pub fn confirm_plugin_state(app: &mut App, ctx: &egui::Context) {
+    if !app.plugin_state_close_prompt {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let rect = Rect::from_center_size(screen.center(), Vec2::new(500.0, 210.0));
+    let mut choice: Option<u8> = None;
+
+    egui::Area::new(egui::Id::new("confirm_plugin_state_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let _overlay = ui.interact(
+                screen,
+                egui::Id::new("confirm_plugin_state_overlay"),
+                Sense::click(),
+            );
+            let painter = ui.painter().clone();
+            let p = &painter;
+            p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
+            glow(
+                p,
+                rect.translate(Vec2::new(0.0, 6.0)),
+                CornerRadius::same(9),
+                rgba(0x000000, 0.65),
+                16.0,
+            );
+            p.rect_filled(rect, CornerRadius::same(9), BG1);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(9),
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                pos2(rect.left() + 18.0, rect.top() + 23.0),
+                Align2::LEFT_CENTER,
+                "有插件轨的状态无法保存或恢复",
+                fbd(11.5),
+                TEXT,
+                0.0,
+            );
+            let mut message = String::new();
+            for issue in app.plugin_state_issues.iter().take(6) {
+                message.push_str("· ");
+                message.push_str(issue);
+                message.push('\n');
+            }
+            if app.plugin_state_issues.len() > 6 {
+                message.push_str(&format!("…另有 {} 轨\n", app.plugin_state_issues.len() - 6));
+            }
+            message.push_str("\n重开工程后这些轨可能需要重新选择音色。仍要退出吗？");
+            wrapped(
+                p,
+                Rect::from_min_max(
+                    pos2(rect.left() + 18.0, rect.top() + 42.0),
+                    pos2(rect.right() - 18.0, rect.bottom() - 48.0),
+                ),
+                &message,
+                f(11.0),
+                TEXT_DIM,
+                18.0,
+            );
+            let quit_rect = Rect::from_min_size(
+                pos2(rect.right() - 18.0 - 104.0, rect.bottom() - 16.0 - 28.0),
+                Vec2::new(104.0, 28.0),
+            );
+            let cancel_rect = Rect::from_min_size(
+                pos2(quit_rect.left() - 8.0 - 70.0, quit_rect.top()),
+                Vec2::new(70.0, 28.0),
+            );
+            if dialog_button(ui, p, cancel_rect, "plugin_state_cancel", "取消", false) {
+                choice = Some(1);
+            }
+            if dialog_button(ui, p, quit_rect, "plugin_state_quit", "仍然退出", true) {
+                choice = Some(0);
+            }
+        });
+
+    match choice {
+        Some(0) => app.confirm_plugin_state_close(),
+        Some(1) => app.cancel_plugin_state_close(),
+        _ => {}
+    }
+}
+
 /// 就地文本编辑：输入框盖在原位置，Enter/点外面提交，Esc 取消。
 ///
 /// 段落名、和弦符号、轨道名共用这一份。焦点要**主动抢**：

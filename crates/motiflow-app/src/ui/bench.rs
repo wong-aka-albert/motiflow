@@ -2396,6 +2396,28 @@ mod tests {
         }
     }
 
+    /// VST3 轨的检查器要有「插件状态」一行；SFZ 轨不需要。
+    #[test]
+    fn vst3_inspector_shows_the_plugin_state_row() {
+        let mut bench = Bench::new();
+        bench.app.set_selected_track(1);
+        bench
+            .app
+            .load_patch(std::path::Path::new("C:/Plugins/Kontakt 8.vst3"));
+        bench.frame(Vec::new());
+        let row = bench.inspector_row("plugin_state");
+        assert!(row.width() > 0.0);
+
+        bench
+            .app
+            .load_patch(std::path::Path::new("C:/sfz/warm_pad.sfz"));
+        bench.frame(Vec::new());
+        assert!(
+            crate::ui::probe::inspector_row("plugin_state").is_none(),
+            "SFZ 轨不应出现插件状态行"
+        );
+    }
+
     /// SFZ 轨没有插件界面：同样点一下，状态栏得说明「这不是 VST3」。
     #[test]
     fn the_plugin_editor_says_sfz_tracks_have_no_editor() {
@@ -2730,56 +2752,38 @@ mod tests {
     }
 
     #[test]
-    fn saving_an_opened_legacy_project_migrates_to_a_motiflow_file() {
-        let dir =
-            std::env::temp_dir().join(format!("motiflow-open-save-legacy-{}", std::process::id()));
+    fn saving_an_opened_project_roundtrips_through_bundle() {
+        let dir = std::env::temp_dir().join(format!("motiflow-open-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let legacy = dir.join("song.arranger");
-        let converted = dir.join("song.motiflow");
+        let path = dir.join("song.motiflow");
         let recent = dir.join("recent.json");
         let mut bench = Bench::new();
-        let value = serde_json::json!({
-            "format": crate::storage::LEGACY_FORMAT,
-            "version": crate::storage::VERSION,
-            "project": bench.project(),
-        });
-        std::fs::write(&legacy, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-        let legacy_before = std::fs::read_to_string(&legacy).unwrap();
+        crate::project_bundle::save(&path, bench.project(), &[]).unwrap();
 
-        assert!(bench.app.open_project_with_recent(&legacy, &recent));
+        assert!(bench.app.open_project_with_recent(&path, &recent));
         assert_eq!(
             bench.app.project_path,
-            Some(crate::storage::absolute(&legacy))
+            Some(crate::storage::absolute(&path))
         );
         bench.app.set_tempo(123.0);
         assert!(bench.app.is_dirty());
-
-        // 与 Ctrl+S 一样，把当前旧路径交给保存实现。
-        assert!(bench.app.save_project_to_with_recent(&legacy, &recent));
-        assert_eq!(
-            bench.app.project_path,
-            Some(crate::storage::absolute(&converted))
-        );
+        assert!(bench.app.save_project_to_with_recent(&path, &recent));
         assert!(!bench.app.is_dirty());
         assert_eq!(
-            std::fs::read_to_string(&legacy).unwrap(),
-            legacy_before,
-            "Ctrl+S 不能把旧 .arranger 原地升级成新格式"
+            crate::project_bundle::load(&path)
+                .unwrap()
+                .project
+                .tempo
+                .bpm_at(Tick::ZERO),
+            123.0
         );
-        let converted_value: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&converted).expect("新 .motiflow 已落盘"),
-        )
-        .unwrap();
-        assert_eq!(converted_value["format"], crate::storage::FORMAT);
-        assert_eq!(crate::storage::load(&converted).unwrap(), *bench.project());
         let recent_list = crate::storage::load_recent_from(&recent);
         assert_eq!(
             recent_list.first(),
-            Some(&crate::storage::absolute(&converted)),
-            "迁移后的新文件应排在最近列表最前"
+            Some(&crate::storage::absolute(&path)),
+            "保存后的工程应排在最近列表最前"
         );
-        assert!(recent_list.contains(&crate::storage::absolute(&legacy)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2792,7 +2796,7 @@ mod tests {
         let path = dir.join("valid.motiflow");
         let recent = dir.join("recent.json");
         let mut bench = Bench::new();
-        crate::storage::save(bench.project(), &path).unwrap();
+        crate::project_bundle::save(&path, bench.project(), &[]).unwrap();
 
         // 直接开着手势调用真实入口：先取消旧手势，再允许 Session reset。
         bench.app.begin_gesture(crate::ui::GestureKind::Realtime);
@@ -2828,7 +2832,7 @@ mod tests {
         clip.id = crate::ui::data::next_clip_id(&overlapping);
         overlapping.tracks[0].clips.push(clip);
         let overlap_path = dir.join("overlap.motiflow");
-        crate::storage::save(&overlapping, &overlap_path).unwrap();
+        crate::project_bundle::save(&overlap_path, &overlapping, &[]).unwrap();
         assert!(bench.app.open_project_with_recent(&overlap_path, &recent));
         assert!(
             bench.app.status_hint.contains("有 1 处片段重叠"),
@@ -2966,7 +2970,7 @@ mod tests {
         project.tracks[0].instrument = motiflow_core::project::Instrument::Sfizz {
             sfz_path: missing.clone(),
         };
-        crate::storage::save(&project, &path).unwrap();
+        crate::project_bundle::save(&path, &project, &[]).unwrap();
 
         assert!(bench.app.open_project_with_recent(&path, &recent));
         assert!(
@@ -2977,7 +2981,7 @@ mod tests {
         );
         bench.app.set_tempo(117.0);
         assert!(bench.app.save_project_to_with_recent(&path, &recent));
-        let reopened = crate::storage::load(&path).unwrap();
+        let reopened = crate::project_bundle::load(&path).unwrap().project;
         assert_eq!(reopened.tempo.bpm_at(Tick::ZERO), 117.0);
         assert_eq!(
             reopened.tracks[0].instrument,

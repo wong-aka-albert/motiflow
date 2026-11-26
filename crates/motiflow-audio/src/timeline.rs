@@ -86,6 +86,17 @@ impl Transport {
         self.ticks_per_sample = bpm / 60.0 * PPQ as f64 / self.sample_rate as f64;
     }
 
+    /// 原位改采样率：播放头 tick 不动，只改每样本前进的 tick 数。
+    ///
+    /// 只能在 Renderer 已经交接给控制线程之后调用。
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
+        }
+        self.sample_rate = sample_rate;
+        self.refresh_tempo();
+    }
+
     /// 换一张速度表，**返回被换下来的旧表**。
     ///
     /// 调用方（音频线程）必须接住返回值交给控制线程释放：`TempoMap` 里有 `Vec`，
@@ -201,6 +212,18 @@ impl Transport {
                 self.loop_start = 0.0;
                 self.loop_end = self.project_end;
             }
+        }
+    }
+
+    /// 结构热同步时换工程终点（改小节数）。播放头不重置：还在范围内的就继续，
+    /// 越界的才夹到新终点。
+    pub fn set_project_end(&mut self, end: Tick) {
+        self.project_end = end.0.max(1) as f64;
+        if !self.has_loop {
+            self.loop_end = self.project_end;
+        }
+        if self.tick > self.project_end {
+            self.tick = self.project_end;
         }
     }
 

@@ -100,6 +100,48 @@
 - UI 的所有引擎重建都走单个 `AudioLoader`：在途最多一份、pending 只保留最新快照；
   旧引擎先 stop/全局清音再交 worker 销毁。加载期走带修改 `ResumeIntent`，关窗作废旧任务；
   过期结果不得安装或触发旧设置回退。不要在 UI 线程直接 `AudioController::open`。
+- **结构编辑不得发 `Command::Load`**：加/删/重排轨、改工程长度、撤销/重做走
+  `Command::SyncProject`（`RendererHandoff` 交接 + 按 `TrackId` 复用 `Source`）。
+  `Command::Load` 只用于打开/新建工程、设备/采样率/缓冲变化、宿主重启。
+  新插件实例必须在交接窗口（回调不跑 `process()`）里恢复 state，再交回调取回。
+- **VST3 state 只能在实例进音频图之前 `setState`**：打开工程走
+  `Engine::restore_vst3_states_batch`，换源走 `replace_track_instrument` 的 `state` 参数；
+  不要在实例已经 `process()` 时从控制线程调 `setState`。
+- **state 键是 `Track.uid`，不是 `TrackId`**：`TrackId` 删最大号轨后会复用；
+  删除/换源时按 `(track_uid, plugin_path)` 管理保留池。
+- **VST3 state 只存在工程 `.motiflow` 里**：zip 里的 `vst3/<track_uid>.state`
+  是唯一持久化位置；不要再写/读 `<工程>.motiflow-data` sidecar、两阶段
+  manifest 或 autosave 目录。`StateStore` 只用于换设备/采样率/整引擎重建前的
+  临时内存交接（`project_bundle::capture_states` / `write_handoff`）。
+- **打开/保存只走 `project_bundle`**：`save` 原子写 zip（bincode `project.bin` +
+  `midi/<clip>.bin` + state）；`load_any` 只把旧 JSON 当只读兼容，下次保存转新格式。
+  不要在 UI 里再写 JSON 工程，也不要让 state 落在工程目录旁边。
+- **检查器每轨状态用 `TrackStateReport.track_uid`**：不要用 `TrackId` 当键，
+  删除最大号轨后它会复用。
+- **`MemoryStream` 必须按 VST3 SDK 语义实现**：`read`/`write` 的
+  `numBytesRead`/`numBytesWritten` 可以为 null；`seek` 的 result 可以为 null，
+  且允许 seek 到当前长度之后（写时再扩容）。严格拒绝会让 Kontakt 的
+  `getState` 返回成功但写 0 字节——这正是“保存工程后 Kontakt 没音色”的根因。
+- **采样率热切换要清交接请求**：`Engine::reconfigure_sample_rate` 从
+  `RendererHandoff::grab` 拿到 Renderer 后，装新流前必须把 `request` 清掉，
+  否则新流每块淡出/取回，实机是持续“滋啦”声。
+- **不要在活 Kontakt 上 `setupProcessing`**：Kontakt 会弹 “Please close and
+  restart Kontakt after a sample rate change!”。检测到 Kontakt 时走整引擎重建：
+  先用 `capture_states` 把当前音色抓成内存 handoff，关窗后新实例 setState 并自动
+  重开编辑器；播放头会短暂停顿，但音色必须恢复。
+- **删轨/换源先 `hide` 进保留池**：VST3 实例最多保留 4 个，undo 按
+  `(track_uid, plugin_path)` 复用；不要为了省内存立刻 `close`/drop component。
+- **VST3 UI 命令必须带超时**：open/state/close/hide 统一 10s；超时把句柄标记
+  closed，不能把 UI 线程无限期挂住。
+- **宿主进程退出时不要 drop Engine/走 Kontakt 析构**：Kontakt 会在
+  `bmemory.cpp` 对未锁定页 `VirtualUnlock`，刷 `errno=158`。退出时直接
+  `mem::forget(engine)` + `process::exit`，内存交还 OS；不要用 stderr 过滤
+  掩盖这些日志。
+- **不要周期/退出自动保存**：工程状态只由 Ctrl+S 写进 `.motiflow`。
+  换设备/采样率/换源/删轨这种会销毁实例的内部重建，只把当前音色抓成内存临时
+  handoff，不能写 `<工程>.motiflow-data`，也不能每 15 秒或关程序时偷偷写。
+- **离线导出也要恢复 state**：插件轨导出前必须把 bundle 里的 state（或当前实例
+  抓到的 handoff）交给离线引擎，否则导出的只是默认音色。
 - MIDI 事件要带块内 sample offset；同一 tick 的顺序：note off 在 note on 前。
 - 播放循环时，块要跨 loop 边界拆分；不要在回绕后用回绕后的 tick 当扫描基准。
 - 渲染缓冲在控制线程预分配，音频回调只复用；块大小不得超过 `sfizz_set_samples_per_block`。

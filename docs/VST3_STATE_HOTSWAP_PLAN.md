@@ -1,9 +1,20 @@
 # VST3 状态保存/恢复与热替换专项方案
 
-> 状态：方案，未实施。2026-11-18 代码核对；行号以本次核对为准，实施时会漂移。
+> 状态：**已实施（D1/D3/D4 主体 + D5 换源恢复 + P0/P1 状态健壮化）**。2026-11-24 实施；
+> P0 见 §0.2（稳定 uid / manifest / 超时 / 隔离 / 保留池 / 离线导出 / 关窗警告），
+> P1 见 §0.3（两阶段提交 / project_id 重命名 / 检查器状态 / GC+锁），
+> D6 与 Kontakt 实测见 §0.4。D2 的强类型 `confirmed/desired/inflight` 没有单独
+> 建类，改由 `AudioController::sync_project` 的快照比较承担；D6 已实施，Kontakt
+> 的 0 字节 state 是 `MemoryStream` 语义 bug，修好后可保存/恢复，切采样率走
+> 整引擎重建。
 > 目标：**会话内任何工程编辑都不销毁插件实例**；工程保存/打开/另存为/宿主崩溃重启后尽量恢复插件状态；无法恢复时明确告诉用户，绝不静默丢音色。
 > 上游：[`VST3_HOST_PLAN.md`](VST3_HOST_PLAN.md)、[`BASELINE_PLAN.md`](BASELINE_PLAN.md)、[`AGENTS.md`](../AGENTS.md)。
 > 范围：`motiflow-vst3` / `motiflow-audio` / `motiflow-app` 的 VST3 路径；不改 SFZ 语义，不改产品非目标。
+
+> **2026-11-25 收口**：插件 state 已改为存进单文件 `.motiflow` zip
+> （`vst3/<track_uid>.state`）。本文 §C / §0.3 里的 `<工程>.motiflow-data`、
+> committed/autosave、staged manifest/两阶段提交属于历史方案，不再是产品路径；
+> `StateStore` 现在只用于换设备/采样率/整引擎重建前的临时内存 handoff。
 
 ## 0. 结论先行
 
@@ -16,14 +27,136 @@
 
 - **A. 图重建替代整引擎重建**：控制线程把 `Renderer` 临时从音频回调**交还**，在控制线程重排/增删 `TrackNode`（插件实例随节点移动，不重载），再交回回调。回调在交接的几毫秒里输出静音，不做任何分配、加锁或插件销毁。
 - **B. 快照 diff 取代 `ChangeSet` 策略**：音频侧不再根据"整份工程被换掉了"直接重建，而是比较"引擎确认装载的工程"和"当前工程"，只有设备/宿主重启等真正需要全量的场景才 `Command::Load`。撤销/重做因此不再重载 Kontakt。
-- **C. 工程数据目录 + committed/autosave 分离**：state 跟着 `<工程>.motiflow-data/` 走，保存/另存为/首次保存都有明确迁移；周期保存只写 `autosave/`，只有用户显式保存才写 `committed/`。
+- **C. 工程数据目录 + committed/autosave 分离**：state 跟着 `<工程>.motiflow-data/` 走，保存/另存为/首次保存都有明确迁移；内部重建前只写 `autosave/` 交接，只有用户显式保存才写 `committed/`。
 - **D. 协议与可见性**：修正 VST3 state 三步恢复、补 `IAttributeList`、给 state 文件加版本和插件身份；每轨 state 的"已保存 / 插件未导出 / 失败"进入检查器和保存结果，不再只打 `eprintln!`。
 
-**关键前提（必须先实测）**：Kontakt 8 在加载 NKI 后是否导出非空 `IComponent::getState()`。历史记录里它多次返回 0 字节。若仍为 0 字节，**跨进程重启保留 Kontakt 音色不在 VST3 state 能力范围内**；本方案保证"会话内不销毁实例"，并在保存时明确警告"该插件未导出状态，重开需重新选音色"，不假装成功。
+**关键前提（必须先实测）**：Kontakt 8 在加载 NKI 后是否导出非空 `IComponent::getState()`。历史记录里它多次返回 0 字节。若仍为 0 字节，**跨进程重启保留 Kontakt 音色不在 VST3 state 能力范围内**；本方案保证"会话内不销毁实例"，并在保存时明确警告"该插件未导出状态，重开可能需重新选音色"，不假装成功。
+
+### 0.1 实施记录（2026-11-24）
+
+已落地：
+
+- **state 协议**：三步恢复（component → controller.setComponentState(component) →
+  controller.setState(controller)）、`HostContext::createInstance` 补 `IAttributeList`、
+  v2 信封（magic/版本/路径 hash/class ID/插件版本/长度上限），旧 8 字节格式仍可读。
+- **结构热同步**：新增 `Command::SyncProject` / `Engine::sync_project`。控制线程先在
+  交接窗口外加载新实例，再通过 `RendererHandoff` 把 Renderer 从回调手里接过来，按
+  `TrackId + Instrument` 复用节点、重建 `Shared`/`LiveControlState`，最后交回回调。
+  回调在交接窗口输出静音，前后各做一次一回调长度的淡出/淡入；超时会撤销请求、旧图
+  继续播。撤销/重做、加删轨、重排、改工程长度不再发 `Command::Load`。
+- **state 生命周期**：`<工程>.motiflow-data/vst3/{committed,autosave}`；未命名工程用
+  `%APPDATA%/motiflow/staging/<会话 id>/vst3/`（新建工程换新 id）。周期保存/退出只写
+  autosave，Ctrl+S 才写 committed；首次保存/另存为会先清目标目录、再把旧目录复制过去。
+  `Load` 带 `StatePreference`：打开工程/冷启动按 `Committed` 先读 committed，换设备/
+  手动重启/宿主崩溃恢复按 `Latest` 先读 autosave。恢复在 `Renderer` 交接窗口里做，
+  避免和 `process()` 抢插件状态。
+- **换源恢复**：`ReplaceInstrument` 在实例进音频图之前按 `track + plugin` 读
+  committed/autosave 并恢复；换源前三步保存旧 state 到 autosave。撤销换源/删轨
+  重加能找回音色（前提是插件导出非空 state）。
+- **可见性**：保存后宿主异步回 `StateReport`（Saved/Empty/Error/Restored），状态栏
+  显示"几轨已保存 / 几轨未导出（重开需重选音色）/ 失败原因"。打开工程时的恢复
+  结果也走同一通道。
+
+### 0.2 P0 落地（2026-11-24 第二轮）
+
+这一轮按“先让状态不丢、坏了不拖垮宿主”的顺序补了 P0：
+
+- **稳定轨道 id**：`Track.uid` + `Project.next_track_uid`；旧工程加载时
+  `ensure_ids` 补齐，删最大号轨再新建也不会复用 uid。state 的 manifest 以
+  `track_uid` 为键，`TrackId` 只用于旧格式兜底；旧 `<id>-<pathhash>.state`
+  第一次读到就迁移成 uid 键并删掉旧文件，避免新轨误读被删轨的状态。
+- **manifest + 内容寻址**：`<工程>.motiflow-data/vst3/{committed,autosave}/`
+  下新增 `manifest.json`（版本、txn、`complete`、每轨 plugin hash/文件/sha256/
+  bytes/saved_at/status）和 `states/<uid>-<sha16>.state`。读取时校验 sha256，
+  不匹配就移进 `quarantine/` 并清 manifest；manifest 损坏回退
+  `manifest.bak.json`；旧 `<id>-<pathhash>.state` 仍可读并自动迁移。
+- **保存事务（检测层）**：显式保存生成一个 txn，同时写进工程 JSON
+  (`Project.audio_state_txn`) 和 state manifest；打开时 committed 的 txn
+  对不上、或 manifest `complete=false`，就拒绝恢复并报警。完整的
+  staged-manifest 两阶段提交（JSON 与 state 同时提交）仍留在 P1。
+- **超时/熔断**：VST3 UI 命令（open/state/close/hide）统一 10s 超时，超时后
+  句柄标记 closed，不把 UI 线程卡死；恢复/保存失败把 state 移进 quarantine。
+  宿主 60s 内崩溃两次，下一次恢复自动进入 safe mode（`StatePreference::Skip`），
+  跳过所有插件 state，并在状态栏说明；手动重启音频会清掉 safe mode。
+- **保留池**：删轨/换源时 VST3 实例不再立即销毁，而是 `hide` 窗口后进
+  `Engine.retired_vst3`（最多 4 个）。撤销回来按 `(track_uid, plugin_path)`
+  直接复用同一个 component/controller，不依赖插件能否导出 state；超过上限
+  按最旧释放，退回 state 恢复。
+- **离线导出**：`ExportOptions.state_dirs` 把工程的 committed/autosave 目录
+  传给 `render_to_part`；离线渲染按“autosave 优先”恢复 VST3，再渲染，导出
+  不再只输出插件默认音色。
+- **关窗警告**：恢复/保存后把 Empty/Error/Quarantined 的轨收集成
+  `plugin_state_issues`；关窗时先弹“有插件轨的状态无法保存或恢复”，逐条列出
+  轨名，确认后再走“未保存改动”那层。Skipped（safe mode）只在状态栏提示，
+  不堆进警告。
+
+### 0.3 P1 落地（2026-11-24 第三轮）
+
+这一轮把 P0 里“能检测但不够好用”的部分补成完整流程：
+
+- **完整两阶段提交**：显式保存先把 state 写进 `staging/<txn>.json`（内容文件
+  仍在 `states/`），**工程 JSON 成功落盘后**才发 `CommitVst3States`，把
+  staged manifest 提升成 `manifest.json`。崩在 JSON 之前：staged txn 和工程
+  txn 对不上，打开时不会提升；崩在 JSON 之后、Commit 之前：打开时按工程里的
+  txn 自动提升 staged。保存失败/插件返回 Error 时 staged 不完整，不会提升，
+  旧 committed 和 autosave 都保留。
+- **暂存不丢旧轨**：staged manifest 从当前 committed manifest 起步；这次
+  Empty/Error 的轨保留上一份 state，不会因为一次失败把整个 index 清空。
+- **project_id / 重命名**：工程 JSON 增加稳定 `project_id`（第一次显式保存
+  时补），`%APPDATA%/motiflow/projects.json` 记录 id → state 目录。打开时
+  先看新路径的 `.motiflow-data` 是否存在；没有就用 id 找回旧目录。工程只
+  改名、没搬数据目录也能恢复；下次保存再把 state 迁到新路径。移动工程时
+  连 `.motiflow-data` 一起搬则直接走新路径。
+- **per-track 检查器状态**：`StateReport` 带 `track_uid`，检查器 VST3 轨多一行
+  “插件状态”（已保存/已恢复/未导出/安全模式/失败/已隔离），完整原因和字节数
+  在 tooltip。`TrackId` 复用不会串到别的轨。
+- **GC / 锁 / staging 清理**：保存后删 `states/` 里 manifest 不再引用的旧
+  sha 文件；`state.lock`（`create_new` + 5 分钟 stale）阻止两个实例同时写；
+  清理超过 7 天的 `staging/*.json` 和未命名工程的旧 staging 目录。
+- **pending 保存更严**：保存时音频引擎还在构建，装好后只有工程仍干净且
+  工程 txn 没变才补写 state；用户在构建期间又改过，就不拿当前实例冒充那次
+  保存的状态。
+
+仍未做（P2 / 环境受限）：
+
+- **跨机器重命名**：`projects.json` 在本地配置目录；工程文件单独拷到另一台
+  机器、又不带 `.motiflow-data` 时，无法按 id 找回旧 state。带数据目录一起
+  移动仍然工作。
+- **headless**：CLI `--headless` 只跑内置 demo，没有工程文件；CLI
+  `--render <project>` 已经带 state 目录，离线导出会恢复插件状态。
+- **插件编辑标脏**已做（见 §0.1）：参数编辑置全局 dirty，显式保存成功后清掉；
+  插件参数仍不进 undo。
+
+### 0.4 D6 采样率热切换与 Kontakt 实测（2026-11-25）
+
+耳机接入、WASAPI 可用之后补了实机证据：
+
+- **D6 已落地**：`Command::ReconfigureSampleRate` 复用同一个宿主进程；`Engine`
+  停旧流、从回调交接 Renderer，按
+  `setActive(0) → setupProcessing(新采样率) → setActive(1)` 改 VST3，SFZ 调
+  `sfizz_set_sample_rate`，重建音频轨/传输/节拍器/限幅器，再装新流。TestSynth
+  实机验证切换后实例、state 入口、播放头都保留；播放头短暂停顿来自换流，不是
+  实例重建。
+- **“滋啦”根因**：`RendererHandoff::grab` 留下的 `request` 没清，新流每块都
+  淡出再交还 Renderer，形成持续淡入淡出。装新流前清 `request`，并加实机断言。
+- **Kontakt 0 字节根因**：最初 `IComponent::getState` /
+  `IEditController::getState` 都写 0 字节。对照 VST3 SDK 的
+  `MemoryStream` 和 Ardour/JUCE 的 state 路径后确认：我们的
+  `MemoryStream` 要求 `numBytesRead/numBytesWritten/seek result` 非空，并把
+  `seek` 夹到当前长度；而 SDK 允许这些输出指针为空、允许 seek 到未来位置。
+  Kontakt 正好这么用，结果“返回成功但没写”。按 SDK 语义修好后，Kontakt
+  导出 4 KB（空 patch）到 64 KB（实际音色）component state，setState 也能恢复；
+  实机打开工程日志为 `restored VST3 state Kontakt (64079 bytes)`。
+- **Kontakt 采样率策略**：Kontakt 仍不能在活实例上 `setupProcessing`（会弹窗
+  要求重启），所以有 Kontakt 时采样率走整引擎重建：先保存 state，再关窗重启并
+  恢复；播放头短暂停顿，音色会回来。不再禁止切采样率。
+- **未做**：Kontakt 的编辑器窗口不能跨进程保留，重建期间会短暂消失再自动重开。
 
 ## 1. 现状取证
 
 ### 1.1 会话内仍会销毁插件的路径
+
+> 本节是实施前的取证，保留作回归清单；当前行为见 §0.1/§0.2。
 
 | 触发 | 当前代码路径 | 后果 |
 |---|---|---|
@@ -113,7 +246,7 @@ state_key = "saved:<工程绝对路径>" | "untitled:<进程 id>"
 - **I2**：插件实例的销毁只发生在：换音源、删轨、关闭工程/退出、全量重建、宿主崩溃。删轨/换源前先抓 state。
 - **I3**：state 恢复严格按 `component.setState → controller.setComponentState(component bytes) → controller.setState(controller bytes)`；任何一步失败都要记录，不允许静默跳过。
 - **I4**：state 文件带 magic、版本、插件身份；读不了就报错，不把坏文件当空状态。
-- **I5**：只有用户显式保存才写 `committed/`；周期保存只写 `autosave/`。
+- **I5**：只有用户显式保存才写 `committed/`；不做周期保存，只有内部重建前写 `autosave/`。
 - **I6**：`AudioController` 的"引擎已装载快照"只在该命令被宿主确认后更新；结构性命令在途时只保留最新 desired，避免用旧快照做错误决策。
 - **I7**：UI 线程不做插件加载、不做 `getState` 等待；这些都在音频宿主控制线程或专用 worker 上。
 
@@ -371,7 +504,7 @@ controller bytes
 
 | 情况 | 行为 |
 |---|---|
-| 插件返回 0 字节，且从未有过非空 state | `Unsupported`/`Empty`；保存工程时警告"该插件未导出状态，重开需重新选择音色" |
+| 插件返回 0 字节，且从未有过非空 state | `Unsupported`/`Empty`；保存工程时警告"该插件未导出状态，重开可能需重新选择音色" |
 | 插件返回 0 字节，但磁盘上有旧 state | 保留旧文件，manifest 标 `stale`；重开时恢复旧状态并提示"可能不是当前音色" |
 | 插件返回非空 state，写盘失败 | `Error`；工程 JSON 仍可保存，状态栏明确"插件状态未保存" |
 | 插件升级后 state 不兼容 | 保留旧文件，报身份/版本不匹配；不自动清空 |
@@ -456,7 +589,7 @@ song.motiflow-data/
 
 ```text
 插件状态：已保存 12.3 KB（2026-11-18 21:40）
-插件状态：未导出（重开工程后需重新选择音色）
+插件状态：未导出（重开工程后可能需重新选择音色）
 插件状态：恢复失败（插件身份不匹配）
 插件状态：上次保存为空，将恢复 2026-11-18 20:12 的旧状态
 ```

@@ -146,6 +146,7 @@ impl ExportJob {
         let worker_progress = Arc::clone(&progress);
         let worker_cancel = Arc::clone(&cancel);
         let worker_path = path.clone();
+        let worker_options = options.clone();
         std::thread::Builder::new()
             .name("motiflow-export".to_owned())
             .spawn(move || {
@@ -169,7 +170,7 @@ impl ExportJob {
                         project_dir.as_deref(),
                         &gains,
                         &worker_path,
-                        options,
+                        worker_options.clone(),
                         &mut on_progress,
                     ) {
                         Ok(summary) => ExportOutcome::Done(ExportDone { summary, format }),
@@ -183,7 +184,7 @@ impl ExportJob {
                             project_dir.as_deref(),
                             &gains,
                             &worker_path,
-                            options,
+                            worker_options.clone(),
                             format,
                             &mut on_progress,
                             &worker_cancel,
@@ -235,6 +236,7 @@ impl ExportJob {
         let worker_progress = Arc::clone(&progress);
         let worker_cancel = Arc::clone(&cancel);
         let worker_dir = dir.clone();
+        let worker_options = options.clone();
         std::thread::Builder::new()
             .name("motiflow-export-stems".to_owned())
             .spawn(move || {
@@ -244,7 +246,7 @@ impl ExportJob {
                     project_dir.as_deref(),
                     &gains,
                     &worker_dir,
-                    options,
+                    worker_options.clone(),
                     |frame_progress| {
                         worker_progress
                             .frames_done

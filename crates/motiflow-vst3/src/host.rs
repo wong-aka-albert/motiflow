@@ -310,6 +310,18 @@ impl IHostApplicationTrait for HostContext {
                 return kResultOk;
             }
         }
+        // processor 与 controller 之间传消息时，插件会向宿主申请属性表。
+        // 少了这一支，部分插件（Kontakt 的 resource 同步）会直接放弃同步。
+        if matches(&IAttributeList::IID) {
+            if std::env::var_os("MOTIFLOW_VST3_TRACE").is_some() {
+                eprintln!("[vst3] host createInstance(IAttributeList)");
+            }
+            let list = ComWrapper::new(AttributeList::new());
+            if let Some(list) = list.to_com_ptr::<IAttributeList>() {
+                *obj = list.into_raw() as *mut c_void;
+                return kResultOk;
+            }
+        }
         kNoInterface
     }
 }
@@ -320,6 +332,8 @@ impl IComponentHandlerTrait for HostContext {
     }
 
     unsafe fn performEdit(&self, _id: u32, _value: f64) -> tresult {
+        // 参数变化意味着插件状态已经和工程保存点不同。
+        crate::mark_plugin_edited();
         kResultOk
     }
 
@@ -328,12 +342,16 @@ impl IComponentHandlerTrait for HostContext {
     }
 
     unsafe fn restartComponent(&self, _flags: i32) -> tresult {
+        crate::mark_plugin_edited();
         kResultOk
     }
 }
 
 impl IComponentHandler2Trait for HostContext {
-    unsafe fn setDirty(&self, _state: u8) -> tresult {
+    unsafe fn setDirty(&self, state: u8) -> tresult {
+        if state != 0 {
+            crate::mark_plugin_edited();
+        }
         kResultOk
     }
 

@@ -752,7 +752,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     let Some(track) = app.project().tracks.get(ti) else {
         return;
     };
-    let (name, color, instrument, volume, pan, armed, loaded, is_audio) = (
+    let (name, color, instrument, volume, pan, armed, loaded, is_audio, track_uid) = (
         track.name.clone(),
         track.color,
         data::instrument_label(&track.instrument),
@@ -761,6 +761,7 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         track.armed,
         track.instrument.is_loaded(),
         track.kind == motiflow_core::project::TrackKind::Audio,
+        track.uid,
     );
     // VST3 有插件自己的界面（只有插件能画），SFZ 没有。
     let track_is_vst3 = matches!(
@@ -1302,6 +1303,26 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
         if resp.clicked() {
             app.open_selected_vst3_editor();
         }
+        y += 25.0;
+    }
+
+    // 插件状态：保存/恢复后每轨一行，短状态在行内，完整原因在 tooltip。
+    if track_is_vst3 {
+        let badge = app
+            .plugin_state_badges
+            .get(&track_uid)
+            .cloned()
+            .unwrap_or_default();
+        let state_rect = mix_row_rect(body, y);
+        #[cfg(test)]
+        crate::ui::probe::record_inspector_row("plugin_state", state_rect);
+        let resp = ui.interact(
+            state_rect,
+            ui.scope_id().with("ins_plugin_state"),
+            Sense::hover(),
+        );
+        mix_row(&p, state_rect, "插件状态", &badge.short, badge.color, None);
+        let _ = resp.on_hover_text(&badge.detail);
         y += 25.0;
     }
 

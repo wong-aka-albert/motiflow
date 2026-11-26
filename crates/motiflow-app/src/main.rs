@@ -25,6 +25,7 @@ mod gain;
 mod library;
 mod logging;
 mod midi;
+mod project_bundle;
 mod refs;
 mod session;
 mod settings_controller;
@@ -372,10 +373,13 @@ fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
 /// 命令行导出用的工程：给了路径就打开，没给就用 demo（和 `--offline` 同一个）。
 fn cli_project(cli: &Cli) -> (Project, Option<PathBuf>) {
     match cli.project.as_deref() {
-        Some(file) => match storage::load(file) {
-            Ok(project) => {
+        Some(file) => match project_bundle::load_any(file) {
+            Ok(loaded) => {
+                if loaded.legacy_json {
+                    eprintln!("旧 JSON 工程：保存后会转成单文件，插件音色可能需要重选");
+                }
                 println!("工程: {}", file.display());
-                (project, file.parent().map(Path::to_path_buf))
+                (loaded.project, file.parent().map(Path::to_path_buf))
             }
             Err(err) => {
                 eprintln!("打开工程失败: {err}");
@@ -401,6 +405,15 @@ fn cli_export_options(cli: &Cli) -> motiflow_audio::ExportOptions {
         tail_seconds: cli.render_tail.unwrap_or(0.0),
         master_gain: settings.master_gain,
         limiter: settings.limiter,
+        // GUI 的 state 在 `.motiflow` bundle 里；CLI 渲染目前只保留旧 sidecar
+        // 兼容，还没接 bundle → 临时 handoff 的恢复路径。
+        state_dirs: cli.project.as_ref().map(|path| {
+            let base = path.with_extension("motiflow-data").join("vst3");
+            motiflow_audio::ipc::StateDirs {
+                committed: base.join("committed"),
+                autosave: base.join("autosave"),
+            }
+        }),
     }
 }
 
@@ -434,7 +447,7 @@ fn run_render(cli: Cli) {
         project_dir.as_deref(),
         &gains,
         &path,
-        options,
+        options.clone(),
         |progress| {
             // 每 5% 打一行，避免刷屏；最后一块一定打（100%）。
             let pct = (progress.frames_done * 100)
@@ -517,7 +530,7 @@ fn run_render_stems(cli: Cli) {
         project_dir.as_deref(),
         &gains,
         &dir,
-        options,
+        options.clone(),
         |progress| {
             let pct = (progress.frames_done * 100)
                 .checked_div(progress.frames_total)

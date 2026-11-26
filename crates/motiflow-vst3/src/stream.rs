@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use vst3::Class;
 use vst3::Steinberg::{
     IBStream, IBStream_::IStreamSeekMode_, IBStreamTrait, kInternalError, kInvalidArgument,
-    kResultOk, tresult,
+    kResultTrue, tresult,
 };
 
 struct State {
@@ -60,7 +60,10 @@ impl IBStreamTrait for MemoryStream {
         num_bytes: i32,
         num_bytes_read: *mut i32,
     ) -> tresult {
-        if buffer.is_null() || num_bytes_read.is_null() || num_bytes < 0 {
+        // 对照 VST3 SDK 的 MemoryStream：`numBytesRead` 允许为空，缓冲区为空
+        // 只在确实要读字节时才算错。Kontakt 会用 `seek(..., nullptr)` 和
+        // 空计数指针，严格拒绝会让它把 state 写成 0 字节。
+        if num_bytes < 0 || (num_bytes > 0 && buffer.is_null()) {
             return kInvalidArgument;
         }
         let Ok(mut state) = self.state.lock() else {
@@ -68,12 +71,20 @@ impl IBStreamTrait for MemoryStream {
         };
         let available = state.data.len().saturating_sub(state.pos);
         let count = available.min(num_bytes as usize);
-        unsafe {
-            ptr::copy_nonoverlapping(state.data.as_ptr().add(state.pos), buffer as *mut u8, count);
-            *num_bytes_read = count as i32;
+        if count > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    state.data.as_ptr().add(state.pos),
+                    buffer as *mut u8,
+                    count,
+                );
+            }
+        }
+        if !num_bytes_read.is_null() {
+            unsafe { *num_bytes_read = count as i32 };
         }
         state.pos += count;
-        kResultOk
+        kResultTrue
     }
 
     unsafe fn write(
@@ -82,7 +93,7 @@ impl IBStreamTrait for MemoryStream {
         num_bytes: i32,
         num_bytes_written: *mut i32,
     ) -> tresult {
-        if buffer.is_null() || num_bytes_written.is_null() || num_bytes < 0 {
+        if num_bytes < 0 || (num_bytes > 0 && buffer.is_null()) {
             return kInvalidArgument;
         }
         let Ok(mut state) = self.state.lock() else {
@@ -90,25 +101,26 @@ impl IBStreamTrait for MemoryStream {
         };
         let count = num_bytes as usize;
         let end = state.pos.saturating_add(count);
-        if state.data.len() < end {
-            state.data.resize(end, 0);
+        if count > 0 {
+            if state.data.len() < end {
+                state.data.resize(end, 0);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    buffer as *const u8,
+                    state.data.as_mut_ptr().add(state.pos),
+                    count,
+                );
+            }
         }
-        unsafe {
-            ptr::copy_nonoverlapping(
-                buffer as *const u8,
-                state.data.as_mut_ptr().add(state.pos),
-                count,
-            );
-            *num_bytes_written = count as i32;
+        if !num_bytes_written.is_null() {
+            unsafe { *num_bytes_written = count as i32 };
         }
         state.pos = end;
-        kResultOk
+        kResultTrue
     }
 
     unsafe fn seek(&self, pos: i64, mode: i32, result: *mut i64) -> tresult {
-        if result.is_null() {
-            return kInvalidArgument;
-        }
         let Ok(mut state) = self.state.lock() else {
             return kInternalError;
         };
@@ -121,12 +133,12 @@ impl IBStreamTrait for MemoryStream {
         } else {
             return kInvalidArgument;
         };
-        let target = (base + pos).max(0) as usize;
-        state.pos = target.min(state.data.len());
-        unsafe {
-            *result = state.pos as i64;
+        // SDK 允许 seek 超出当前长度（随后 write 会扩容），也允许 result 为空。
+        state.pos = (base + pos).max(0) as usize;
+        if !result.is_null() {
+            unsafe { *result = state.pos as i64 };
         }
-        kResultOk
+        kResultTrue
     }
 
     unsafe fn tell(&self, pos: *mut i64) -> tresult {
@@ -139,6 +151,50 @@ impl IBStreamTrait for MemoryStream {
         unsafe {
             *pos = state.pos as i64;
         }
-        kResultOk
+        kResultTrue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_and_write_allow_null_out_params_and_past_end() {
+        let stream = MemoryStream::new();
+        unsafe {
+            assert_eq!(
+                stream.seek(16, IStreamSeekMode_::kIBSeekSet, ptr::null_mut()),
+                kResultTrue
+            );
+            let data = [1u8, 2, 3];
+            assert_eq!(
+                stream.write(
+                    data.as_ptr() as *mut c_void,
+                    data.len() as i32,
+                    ptr::null_mut()
+                ),
+                kResultTrue
+            );
+            let bytes = stream.bytes();
+            assert_eq!(bytes.len(), 19);
+            assert_eq!(&bytes[16..], &data);
+        }
+    }
+
+    #[test]
+    fn read_without_count_pointer_still_advances() {
+        let stream = MemoryStream::from_bytes(vec![7, 8, 9]);
+        let mut out = [0u8; 2];
+        unsafe {
+            assert_eq!(
+                stream.read(out.as_mut_ptr() as *mut c_void, 2, ptr::null_mut()),
+                kResultTrue
+            );
+        }
+        assert_eq!(out, [7, 8]);
+        let mut tell = 0i64;
+        unsafe { assert_eq!(stream.tell(&mut tell), kResultTrue) };
+        assert_eq!(tell, 2);
     }
 }

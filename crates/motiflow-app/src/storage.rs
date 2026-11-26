@@ -1,7 +1,7 @@
-//! 工程存盘/读取。
+//! 工程路径/旧格式兼容与本地配置。
 //!
-//! 文件是带版本号的 JSON：core 的 `Project` 直接序列化，不再维护第二套存档结构。
-//! 采样数据不进工程，只保存 SFZ 路径。
+//! 新工程由 [`crate::project_bundle`] 写成单文件 zip；这里保留旧 JSON 工程的
+//! **只读**解析，打开后下一次保存会转成单文件。设置/最近工程仍用 JSON。
 
 use std::fs;
 use std::io::Write;
@@ -72,7 +72,14 @@ pub fn with_extension(path: &Path) -> PathBuf {
     path
 }
 
+/// 只给测试造旧 JSON 工程用；产品保存统一走 `project_bundle::save`。
+#[cfg(test)]
 pub fn save(project: &Project, path: &Path) -> Result<(), String> {
+    // 旧工程/测试里手工搭的工程可能还没有 uid；落盘前补齐，保证下次打开
+    // 插件 state 仍能按同一个 uid 找回。
+    let mut project = project.clone();
+    project.ensure_ids();
+    let project = &project;
     let path = with_extension(path);
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -118,6 +125,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// 读旧 JSON 工程（只读兼容）。新工程请走 `project_bundle::load`。
 pub fn load(path: &Path) -> Result<Project, String> {
     let text =
         fs::read_to_string(path).map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
@@ -149,6 +157,8 @@ pub fn load(path: &Path) -> Result<Project, String> {
         serde_json::from_value(project_value).map_err(|err| format!("工程数据不完整：{err}"))?;
     // 音频片段的 tick 长度是缓存：按文件里的速度表重算，不能信任旧文件。
     project.refresh_audio_lengths();
+    // 旧工程没有 Track.uid；先补再校验（校验会拒绝重复 uid）。
+    project.ensure_ids();
     project.validate()?;
     Ok(project)
 }
@@ -244,6 +254,143 @@ pub fn remember_in(file: &Path, project: &Path) -> Vec<PathBuf> {
         let _ = fs::write(file, text);
     }
     list
+}
+
+/// 清掉超过 `max_age` 的未命名工程 staging 目录（崩溃/直接关掉留下的）。
+/// 返回删除的目录数。当前会话的 staging id 每次启动都是新的，不会被误删。
+pub fn cleanup_old_staging(max_age: std::time::Duration) -> usize {
+    let root = config_dir().join("staging");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for item in entries.flatten() {
+        let path = item.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let old = item
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if old && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 工程 id → state 目录的映射。工程改名/移动后，路径算出的新目录不存在，
+/// 但 id 还能找回旧目录；下次保存再把 state 迁到新路径。
+#[cfg(not(test))]
+pub fn projects_file() -> PathBuf {
+    config_dir().join("projects.json")
+}
+
+pub fn project_state_dir(project_id: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = project_id;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        project_state_dir_in(&projects_file(), project_id)
+    }
+}
+
+pub fn register_project_state_dir(project_id: &str, state_dir: &Path) -> Result<(), String> {
+    // 单测不碰开发者真实配置目录；写路径由 `_in` 版本单独测。
+    #[cfg(test)]
+    {
+        let _ = (project_id, state_dir);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        register_project_state_dir_in(&projects_file(), project_id, state_dir)
+    }
+}
+
+fn project_state_dir_in(file: &Path, project_id: &str) -> Option<PathBuf> {
+    if project_id.is_empty() {
+        return None;
+    }
+    let text = fs::read_to_string(file).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    value
+        .get("projects")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(|id| id.as_str()) == Some(project_id))?
+        .get("state_dir")
+        .and_then(|dir| dir.as_str())
+        .map(PathBuf::from)
+}
+
+fn register_project_state_dir_in(
+    file: &Path,
+    project_id: &str,
+    state_dir: &Path,
+) -> Result<(), String> {
+    if project_id.is_empty() {
+        return Ok(());
+    }
+    let state_dir = absolute(state_dir);
+    let mut entries: Vec<(String, PathBuf, u64)> = fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("projects")
+                .and_then(|projects| projects.as_array())
+                .map(|projects| {
+                    projects
+                        .iter()
+                        .filter_map(|entry| {
+                            let id = entry.get("id")?.as_str()?.to_owned();
+                            let dir = PathBuf::from(entry.get("state_dir")?.as_str()?);
+                            let at = entry.get("updated_at")?.as_u64().unwrap_or(0);
+                            Some((id, dir, at))
+                        })
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    entries.retain(|(id, _, _)| id != project_id);
+    entries.insert(0, (project_id.to_owned(), state_dir, now_secs()));
+    entries.truncate(256);
+    let projects: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|(id, dir, updated_at)| {
+            serde_json::json!({
+                "id": id,
+                "state_dir": dir.display().to_string(),
+                "updated_at": updated_at,
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "version": 1,
+        "projects": projects,
+    });
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|err| format!("序列化工程目录表失败：{err}"))?;
+    if let Some(dir) = file.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
+    }
+    write_atomic(file, text.as_bytes())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- VST3 插件
@@ -778,6 +925,28 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn project_state_registry_finds_dirs_across_renames() {
+        let file = std::env::temp_dir().join(format!(
+            "motiflow-storage-{}-projects.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&file);
+        let old = std::env::temp_dir().join("old/song.motiflow-data/vst3");
+        let new = std::env::temp_dir().join("new/song.motiflow-data/vst3");
+
+        assert!(project_state_dir_in(&file, "p1").is_none());
+        register_project_state_dir_in(&file, "p1", &old).unwrap();
+        assert_eq!(project_state_dir_in(&file, "p1"), Some(absolute(&old)));
+
+        // 同一个 id 换目录（Save As）以最新一次为准。
+        register_project_state_dir_in(&file, "p1", &new).unwrap();
+        assert_eq!(project_state_dir_in(&file, "p1"), Some(absolute(&new)));
+        assert!(project_state_dir_in(&file, "").is_none());
+
+        let _ = fs::remove_file(&file);
+    }
+
     fn sample_project() -> Project {
         let mut project = Project::new(100.0, motiflow_core::time::TimeSignature::new(4, 4), 8);
         project.key = "A 小调".to_owned();
@@ -816,7 +985,8 @@ mod tests {
     #[test]
     fn save_and_load_roundtrip_keeps_everything() {
         let path = temp_path("roundtrip");
-        let project = sample_project();
+        let mut project = sample_project();
+        project.ensure_ids();
         save(&project, &path).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded, project);
@@ -829,6 +999,7 @@ mod tests {
         let mut project = sample_project();
         let at = project.meter.bar_start(4).unwrap();
         project.meter.insert(at, TimeSignature::new(6, 8));
+        project.ensure_ids();
 
         save(&project, &path).unwrap();
         let loaded = load(&path).unwrap();
@@ -849,6 +1020,7 @@ mod tests {
         assert!(project.tempo.set_curve(Tick::ZERO, Curve::Ramp));
         let ramp_sec = project.tempo.tick_to_sec(Tick(4 * PPQ));
         assert!(ramp_sec > 2.4, "渐慢必须比匀速晚到：{ramp_sec}");
+        project.ensure_ids();
 
         save(&project, &path).unwrap();
         let loaded = load(&path).unwrap();
@@ -895,14 +1067,16 @@ mod tests {
             std::process::id()
         ));
         let converted = path.with_extension(EXTENSION);
+        let mut expected = sample_project();
+        expected.ensure_ids();
         let value = serde_json::json!({
             "format": LEGACY_FORMAT,
             "version": VERSION,
-            "project": sample_project(),
+            "project": expected,
         });
         fs::write(&path, value.to_string()).unwrap();
         let project = load(&path).unwrap();
-        assert_eq!(project, sample_project());
+        assert_eq!(project, expected);
         assert_eq!(
             with_extension(&path),
             converted,

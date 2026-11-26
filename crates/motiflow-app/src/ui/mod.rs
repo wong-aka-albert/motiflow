@@ -11,6 +11,8 @@
 mod arrange;
 mod automation;
 
+use crate::project_bundle;
+
 /// 能导入的音频扩展名。全部由程序内的 symphonia 解码，不调用任何外部工具。
 /// Opus/WMA 这类 symphonia 不支持的格式不在列表里。
 fn is_supported_audio_extension(ext: &str) -> bool {
@@ -94,6 +96,200 @@ fn materialize_audio_assets(
     Ok(())
 }
 
+/// 一个工程的 VST3 状态放在 `<工程>.motiflow-data/vst3/`：
+/// `committed/` 只由用户显式保存写，`autosave/` 由宿主周期/退出写。
+///
+/// 未命名工程放在配置目录的 `staging/<会话 id>/vst3/`，同一个 UI 会话里
+/// 音频宿主崩溃重启仍能找到自动保存的状态。
+/// 未命名工程的会话 id。新建工程必须换一个，否则新工程会读到上一个
+/// 未命名工程留在同一个 staging 目录里的 state。
+fn fresh_staging_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default()
+    )
+}
+
+// 旧 `.motiflow-data` 状态目录的兼容计算。新工程的 state 已存在 `.motiflow`
+// bundle 里；这里只服务旧工程、导出和内部临时 handoff 的路径构造。
+fn state_dirs_from_base(base: PathBuf) -> motiflow_audio::ipc::StateDirs {
+    motiflow_audio::ipc::StateDirs {
+        committed: base.join("committed"),
+        autosave: base.join("autosave"),
+    }
+}
+
+fn audio_state_dirs_for(
+    project_path: Option<&Path>,
+    staging_id: &str,
+) -> motiflow_audio::ipc::StateDirs {
+    let base = match project_path {
+        Some(path) => path.with_extension("motiflow-data").join("vst3"),
+        None => storage::config_dir()
+            .join("staging")
+            .join(staging_id)
+            .join("vst3"),
+    };
+    state_dirs_from_base(base)
+}
+
+/// 有工程文件时的状态目录：优先新路径自己的 `.motiflow-data`；没有的话
+/// 按 `project_id` 找回旧目录（工程改名/移动但没搬数据目录）。找到旧目录
+/// 后不立即改登记，等下一次保存把 state 迁到新路径。
+fn audio_state_dirs_for_project(
+    project_path: Option<&Path>,
+    project_id: &str,
+    staging_id: &str,
+) -> motiflow_audio::ipc::StateDirs {
+    let Some(path) = project_path else {
+        return audio_state_dirs_for(None, staging_id);
+    };
+    let data_dir = path.with_extension("motiflow-data");
+    let path_base = data_dir.join("vst3");
+    if data_dir.is_dir() {
+        if !project_id.is_empty() {
+            let _ = storage::register_project_state_dir(project_id, &path_base);
+        }
+        return state_dirs_from_base(path_base);
+    }
+    if !project_id.is_empty()
+        && let Some(base) = storage::project_state_dir(project_id)
+        && base.is_dir()
+    {
+        return state_dirs_from_base(base);
+    }
+    if !project_id.is_empty() {
+        let _ = storage::register_project_state_dir(project_id, &path_base);
+    }
+    state_dirs_from_base(path_base)
+}
+
+/// 递归复制状态目录。用于未命名 → 首次保存、另存为：插件状态跟着工程走。
+/// 源目录不存在算成功（这份工程本来就没有插件状态）。
+fn copy_state_dir(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to || from.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(to).map_err(|err| format!("创建状态目录失败：{err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取状态目录失败：{err}"))?;
+        let name = entry.file_name();
+        // 锁和暂存 manifest 是运行期临时文件：复制过去会让新目录一上来就
+        // “被锁住”，或者把旧 txn 的半截保存带进新工程。
+        if name == "state.lock" || name == "staging" {
+            continue;
+        }
+        let source = entry.path();
+        let target = to.join(&name);
+        if source.is_dir() {
+            copy_state_dir(&source, &target)?;
+        } else {
+            std::fs::copy(&source, &target).map_err(|err| {
+                format!(
+                    "复制插件状态失败（{} → {}）：{err}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_state_dirs(
+    from: &motiflow_audio::ipc::StateDirs,
+    to: &motiflow_audio::ipc::StateDirs,
+) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    // 另存为到一个已有工程：目标目录里可能躺着旧工程的孤儿 state。先清掉，
+    // 只保留这次真的从源工程带过来的。
+    let _ = std::fs::remove_dir_all(&to.committed);
+    let _ = std::fs::remove_dir_all(&to.autosave);
+    copy_state_dir(&from.committed, &to.committed)?;
+    copy_state_dir(&from.autosave, &to.autosave)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod vst3_state_tests {
+    use super::*;
+
+    #[test]
+    fn state_dirs_live_next_to_the_project_file() {
+        let dirs = audio_state_dirs_for(Some(Path::new(r"C:\music\song.motiflow")), "unused");
+        assert_eq!(
+            dirs.committed,
+            PathBuf::from(r"C:\music\song.motiflow-data\vst3\committed")
+        );
+        assert_eq!(
+            dirs.autosave,
+            PathBuf::from(r"C:\music\song.motiflow-data\vst3\autosave")
+        );
+    }
+
+    #[test]
+    fn migrate_state_dirs_copies_committed_and_autosave() {
+        let root = std::env::temp_dir().join(format!(
+            "motiflow-state-migrate-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = motiflow_audio::ipc::StateDirs {
+            committed: root.join("old/committed"),
+            autosave: root.join("old/autosave"),
+        };
+        let new = motiflow_audio::ipc::StateDirs {
+            committed: root.join("new/committed"),
+            autosave: root.join("new/autosave"),
+        };
+        std::fs::create_dir_all(&old.committed).unwrap();
+        std::fs::create_dir_all(&old.autosave).unwrap();
+        std::fs::write(old.committed.join("1-abc.state"), b"committed").unwrap();
+        std::fs::write(old.autosave.join("1-abc.state"), b"autosave").unwrap();
+
+        migrate_state_dirs(&old, &new).unwrap();
+
+        assert_eq!(
+            std::fs::read(new.committed.join("1-abc.state")).unwrap(),
+            b"committed"
+        );
+        assert_eq!(
+            std::fs::read(new.autosave.join("1-abc.state")).unwrap(),
+            b"autosave"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_migration_source_is_not_an_error() {
+        let root = std::env::temp_dir().join(format!(
+            "motiflow-state-empty-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let old = motiflow_audio::ipc::StateDirs {
+            committed: root.join("missing/committed"),
+            autosave: root.join("missing/autosave"),
+        };
+        let new = motiflow_audio::ipc::StateDirs {
+            committed: root.join("new/committed"),
+            autosave: root.join("new/autosave"),
+        };
+        assert!(migrate_state_dirs(&old, &new).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// 给音频素材挑一个不覆盖已有文件的路径；重名时带片段 ID/序号。
 fn unique_asset_path(dir: &std::path::Path, stem: &str, clip_id: core::ClipId) -> PathBuf {
     let mut target = dir.join(format!("{stem}-{}.wav", clip_id.0));
@@ -137,6 +333,7 @@ use automation::AutomationDrag;
 use lanes::{ExpressionLane, LaneDrag, LaneMarquee, LaneValueEdit};
 
 use eframe::egui::{self, Frame, Ui};
+use motiflow_audio::ipc::{PluginStateStatus, StatePreference, StateTarget, TrackStateReport};
 use motiflow_audio::{
     Capture, CaptureProgress, DecodedAudio, Engine, EngineOptions, ExportOptions, ExportRange,
     InputDeviceInfo, LiveDropStats, LiveSender, OutputDeviceInfo, RecordedEvent, RecordedKind,
@@ -437,7 +634,10 @@ enum AudioOperation {
         missing_device: Option<String>,
         used_default_rate: bool,
     },
+    /// 普通结构编辑的整引擎重建（没有现成引擎时才会走到）。
     Rebuild,
+    /// 打开/新建工程：读 committed 的插件状态，而不是当前会话的 autosave。
+    OpenProject,
     ManualRestart,
     Instrument {
         name: String,
@@ -613,10 +813,52 @@ fn decode_clip_for_punch(
     Ok(Some(motiflow_audio::resample(&segment, sample_rate)))
 }
 
+/// 检查器里显示的插件状态徽标。`short` 只占一行，完整原因/字节数在 tooltip。
+#[derive(Clone, Debug)]
+pub struct PluginStateBadge {
+    pub short: String,
+    pub detail: String,
+    pub color: egui::Color32,
+}
+
+impl Default for PluginStateBadge {
+    fn default() -> Self {
+        Self {
+            short: "未保存".to_owned(),
+            detail: "还没有保存或恢复记录；Ctrl+S 后这里会显示结果".to_owned(),
+            color: theme::TEXT_FAINT,
+        }
+    }
+}
+
 pub struct App {
     /// `None` 表示音频设备/引擎没起来或正在后台构建；UI 仍然可编辑。
     pub audio: Option<AudioController>,
     pub audio_error: Option<String>,
+    /// 当前工程的 VST3 状态目录（committed / autosave）。
+    audio_state_dirs: motiflow_audio::ipc::StateDirs,
+    /// 打开工程时从 bundle 取出的插件 state，等下一次建引擎时交给宿主。
+    carried_plugin_states: Vec<project_bundle::StateBlob>,
+    /// 未命名工程的状态暂存目录 id。同一个 UI 会话内宿主重启也用它，
+    /// 这样崩溃恢复还能找到自动保存的插件状态。
+    audio_staging_id: String,
+    /// 保存工程时音频引擎正在后台构建：装好之后补一次显式 state 抓取。
+    audio_state_save_pending: bool,
+    /// 补抓时使用的 txn（和工程 JSON 里的是同一个）。
+    audio_state_save_pending_txn: Option<String>,
+    /// 补抓写入的目录（首次保存/另存为时和宿主当前目录不同）。
+    audio_state_save_pending_dirs: Option<motiflow_audio::ipc::StateDirs>,
+    /// 插件 GUI 改过参数/音色：工程需要提示保存。
+    plugin_state_dirty: bool,
+    /// 当前工程里无法保存/恢复的插件轨，关窗时要再提醒一次。
+    plugin_state_issues: Vec<String>,
+    /// 每轨（按稳定 uid）最近一次保存/恢复结果，检查器用。
+    pub plugin_state_badges: HashMap<u64, PluginStateBadge>,
+    /// 用户当前打开着原生编辑器的 VST3 轨。采样率整引擎重建（Kontakt 必须
+    /// 重启）后据此把窗口重新打开；手工关窗的窗口不会被感知，重开一次可接受。
+    open_vst3_tracks: HashSet<TrackId>,
+    /// 关窗被插件状态警告拦下：正在等用户确认。
+    plugin_state_close_prompt: bool,
     /// 音频流错误和 MIDI 回调共用的 UI 唤醒器；audio crate 不依赖 egui。
     repaint: Arc<dyn Fn() + Send + Sync>,
     /// 单 worker：在途最多一份，pending 只保留最新一份，避免连续编辑堆积大 SFZ。
@@ -630,6 +872,8 @@ pub struct App {
     /// 连续宿主崩溃计数：避免 Kontakt 每次加载都崩时无限拉起新进程。
     host_crash_streak: u32,
     last_host_crash: Option<Instant>,
+    /// 崩溃熔断后下一次重建跳过插件状态，避免坏 state 把宿主反复带崩。
+    audio_safe_mode: bool,
 
     /// 当前工程文件；`None` 表示还没保存过。
     pub project_path: Option<PathBuf>,
@@ -1236,6 +1480,8 @@ impl App {
     fn create(ctx: egui::Context, boot: Boot) -> Self {
         trace::trace("app: start（MOTIFLOW_UI_TRACE 已生效）");
         let mut instruments = if boot.disk {
+            // 崩溃/强退留下的未命名工程 staging 目录不会自己消失。
+            let _ = storage::cleanup_old_staging(std::time::Duration::from_secs(7 * 24 * 3600));
             storage::Registry::load()
         } else {
             storage::Registry::default()
@@ -1278,6 +1524,10 @@ impl App {
         // 启动也不能同步加载：大 SFZ 在 App::new 里卡住同样会表现为窗口假死。
         let audio: Option<AudioController> = None;
         let live = None;
+        // 未命名工程的状态放在本次会话的 staging 目录；同一个 UI 会话里音频宿主
+        // 崩溃重启也用它，自动保存的插件状态不会因为重启换了一个 pid 就找不到。
+        let audio_staging_id = fresh_staging_id();
+        let audio_state_dirs = audio_state_dirs_for(None, &audio_staging_id);
         let repaint: Arc<dyn Fn() + Send + Sync> = {
             let ctx = ctx.clone();
             Arc::new(move || ctx.request_repaint())
@@ -1348,6 +1598,17 @@ impl App {
             session,
             audio,
             audio_error,
+            audio_state_dirs,
+            carried_plugin_states: Vec::new(),
+            audio_staging_id,
+            audio_state_save_pending: false,
+            audio_state_save_pending_txn: None,
+            audio_state_save_pending_dirs: None,
+            plugin_state_dirty: false,
+            plugin_state_issues: Vec::new(),
+            plugin_state_badges: HashMap::new(),
+            open_vst3_tracks: HashSet::new(),
+            plugin_state_close_prompt: false,
             repaint,
             audio_loader,
             audio_next_generation: 0,
@@ -1357,6 +1618,7 @@ impl App {
             audio_closing: false,
             host_crash_streak: 0,
             last_host_crash: None,
+            audio_safe_mode: false,
             project_path: None,
             menu_open: None,
             track_heads: Vec::new(),
@@ -1510,6 +1772,8 @@ impl App {
         self.hint_locked = false;
         // 大 SFZ 在后台 worker 加载；这里只接收已经完成的拥有权，不做 I/O。
         self.poll_audio_loader();
+        // 插件状态保存/恢复是宿主异步上报的，不阻塞保存动作。
+        self.pump_audio_state_reports();
         // 导出也在后台线程；这里只读进度/结果，不阻塞帧循环。
         self.poll_export(ctx);
         // 流错误回调只负责唤醒；停止、清音和设备恢复都在 UI/控制线程执行。
@@ -4276,6 +4540,7 @@ impl App {
         if matches!(operation, AudioOperation::ManualRestart) {
             self.host_crash_streak = 0;
             self.last_host_crash = None;
+            self.audio_safe_mode = false;
         }
         self.audio_next_generation += 1;
         self.audio_pending_job = Some(AudioJob {
@@ -4391,7 +4656,9 @@ impl App {
     // ---------------------------------------------------------------- 工程存盘
 
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty()
+        // 插件 GUI 改参数不算工程编辑（不进 undo），但状态需要写盘，所以也
+        // 参与「该不该提示保存」。
+        self.session.is_dirty() || self.plugin_state_dirty
     }
 
     pub fn project_name(&self) -> String {
@@ -4547,7 +4814,9 @@ impl App {
             audio
                 .engine
                 .open_vst3_editor(track_id, track_name)
-                .map_err(|err| format!("{track_name}: {err}"))
+                .map_err(|err| format!("{track_name}: {err}"))?;
+            self.open_vst3_tracks.insert(track_id);
+            Ok(())
         }
         #[cfg(not(feature = "vst3"))]
         {
@@ -4812,6 +5081,7 @@ impl App {
             // 和播放一致：主推子 + 限幅开关都取当前设置。
             master_gain: self.settings.master_gain(),
             limiter: self.settings.limiter(),
+            state_dirs: Some(self.audio_state_dirs.clone()),
         };
         let repaint = Arc::clone(&self.repaint);
         if dialog.stems {
@@ -5002,6 +5272,21 @@ impl App {
         self.status_hint = "已取消".to_owned();
     }
 
+    /// 插件状态警告里点「仍然退出」：再走未保存改动那层（如果有）。
+    pub fn confirm_plugin_state_close(&mut self) {
+        self.plugin_state_close_prompt = false;
+        if self.is_dirty() || self.recording || self.audio_recording.is_some() {
+            self.pending = Some(PendingAction::Quit);
+        } else {
+            self.perform_action(PendingAction::Quit);
+        }
+    }
+
+    pub fn cancel_plugin_state_close(&mut self) {
+        self.plugin_state_close_prompt = false;
+        self.status_hint = "已取消退出".to_owned();
+    }
+
     fn perform_action(&mut self, action: PendingAction) {
         // 录音先收尾（它会提交自己那份事务），再收手势——顺序反了会把
         // 录音的预览片段当成「拖到一半」取消掉。
@@ -5019,6 +5304,7 @@ impl App {
                     self.status_hint = "还有操作没收尾，没有新建".to_owned();
                     return;
                 }
+                self.carried_plugin_states.clear();
                 self.replace_project(None);
                 // rebuild 失败时 status_hint 里是「音频重建失败：…」，别用这句把它盖掉——
                 // 盖掉的后果是用户看到一切正常、却怎么按都没声音。
@@ -5089,6 +5375,13 @@ impl App {
             }
             return;
         }
+        // 插件状态无法保存/恢复时，先让用户看到具体哪几轨；确认后再走
+        // 「未保存改动」那层。顺序反过来，保存/放弃会直接退出，警告就没了。
+        if !self.plugin_state_issues.is_empty() && !self.plugin_state_close_prompt {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.plugin_state_close_prompt = true;
+            return;
+        }
         if !self.is_dirty() {
             // 没改动就直接关，不必再弹一层；输出和 MIDI 仍要显式收尾。
             self.prepare_to_close();
@@ -5126,13 +5419,28 @@ impl App {
             self.status_hint = format!("保存失败：{err}");
             return false;
         }
-        match storage::save(&snapshot, path) {
+        snapshot.ensure_ids();
+        snapshot.ensure_project_id();
+        let saved_path = storage::absolute(&storage::with_extension(path));
+        // 插件 state 和工程数据进同一个 zip；抓取失败就明确报错，不写半份。
+        let states = match &self.audio {
+            Some(audio) => match project_bundle::capture_states(&audio.engine, &snapshot) {
+                Ok(states) => states,
+                Err(error) => {
+                    self.status_hint = format!("保存失败：抓取插件状态失败：{error}");
+                    return false;
+                }
+            },
+            None => Vec::new(),
+        };
+        match project_bundle::save(path, &snapshot, &states) {
             Ok(()) => {
-                let path = storage::absolute(&storage::with_extension(path));
+                let path = saved_path;
                 self.project_path = Some(path.clone());
                 self.sync_audio_project_dir();
                 self.session.replace_paths_after_save(snapshot);
                 self.session.mark_saved();
+                self.plugin_state_dirty = false;
                 self.recent = storage::remember_in(recent_file, &path);
                 // 音频素材路径可能刚被规范化到新目录；让引擎按新基准重载一次，
                 // 否则波形缓存还会按旧路径找文件。
@@ -5145,7 +5453,6 @@ impl App {
                     self.request_audio_rebuild();
                 }
                 self.status_hint = format!("已保存：{}", path.display());
-                // 「保存并继续」：保存成功后接着执行用户原本要做的操作。
                 if let Some(action) = self.save_then.take() {
                     self.perform_action(action);
                 }
@@ -5171,8 +5478,14 @@ impl App {
     ) -> bool {
         self.cancel_gesture();
         self.drop_gesture_ui();
-        match storage::load(path) {
-            Ok(project) => {
+        match project_bundle::load_any(path) {
+            Ok(loaded) => {
+                let project_bundle::LoadedBundle {
+                    project,
+                    states,
+                    legacy_json,
+                } = loaded;
+                self.carried_plugin_states = states;
                 if self.recording {
                     self.stop_recording();
                 }
@@ -5186,6 +5499,12 @@ impl App {
                 // 「打开成功」只说明工程数据读到了，不能盖住音源/设备故障。
                 let overlaps = data::overlapping_clip_pairs(self.project());
                 let mut notices = Vec::new();
+                if legacy_json {
+                    notices.push(
+                        "旧 JSON 工程：插件音色不在文件里，可能需要重选；Ctrl+S 后转为单文件"
+                            .to_owned(),
+                    );
+                }
                 if overlaps > 0 {
                     notices.push(format!("有 {overlaps} 处片段重叠，会同时发声"));
                 }
@@ -5388,6 +5707,17 @@ impl App {
         self.session.mark_saved();
         self.project_path = path;
         self.sync_audio_project_dir();
+        // 状态目录先不切：旧引擎还要按**旧目录**保存一次 autosave。切早了会把
+        // 上一个工程的插件状态写进新工程的 .motiflow-data。
+        // 上一个工程按下 Ctrl+S 时引擎还在构建的补抓请求，不能带到新工程。
+        self.audio_state_save_pending = false;
+        self.audio_state_save_pending_txn = None;
+        self.audio_state_save_pending_dirs = None;
+        self.plugin_state_dirty = false;
+        self.plugin_state_issues.clear();
+        self.plugin_state_badges.clear();
+        self.open_vst3_tracks.clear();
+        self.plugin_state_close_prompt = false;
 
         self.clear_note_selection();
         self.note_drag = None;
@@ -5482,7 +5812,15 @@ impl App {
         self.midi.set_sender(None);
         self.playing = false;
         self.audio_resume = ResumeIntent::default();
-        self.restart_audio();
+        // 旧引擎已经交出去（它会在宿主里按旧目录保存 autosave）；现在才把
+        // 状态目录切到新工程，下一次 Load 用新目录。
+        if self.project_path.is_none() {
+            // 新建的未命名工程必须换 staging 目录，不能读到上一个工程的 state。
+            self.audio_staging_id = fresh_staging_id();
+        }
+        self.audio_state_dirs = self.audio_state_dirs();
+        // 打开工程读 committed，不能把当前会话的 autosave 当成新工程的状态。
+        self.restart_audio_with(AudioOperation::OpenProject);
     }
 
     /// 把一份拥有所有权的工程快照交给唯一后台 worker。旧引擎先停止/清音，
@@ -5496,10 +5834,21 @@ impl App {
             .map(Path::to_path_buf);
     }
 
-    fn audio_state_key(&self) -> String {
-        match self.project_path.as_ref() {
-            Some(path) => format!("saved:{}", path.display()),
-            None => format!("untitled:{}", std::process::id()),
+    /// 当前工程该用的 VST3 状态目录。
+    fn audio_state_dirs(&self) -> motiflow_audio::ipc::StateDirs {
+        audio_state_dirs_for_project(
+            self.project_path.as_deref(),
+            &self.project().project_id,
+            &self.audio_staging_id,
+        )
+    }
+
+    /// 工程路径变了以后把状态目录切过去。旧目录的内容必须由调用方先复制，
+    /// 这里只负责告诉宿主新位置。
+    fn switch_audio_state_dirs(&mut self, dirs: motiflow_audio::ipc::StateDirs) {
+        self.audio_state_dirs = dirs.clone();
+        if let Some(audio) = &self.audio {
+            audio.engine.set_state_dirs(dirs);
         }
     }
 
@@ -5530,22 +5879,36 @@ impl App {
             }
             _ => None,
         };
-        let keep_engine = replace.is_some() && self.audio.is_some();
+        // 普通结构编辑（加/删/重排轨、改长度、撤销/重做）只对账轨道图：
+        // 音频流和未受影响的插件实例都不重建。OpenProject 真正执行时通常已经没有
+        // 旧引擎；但打开工程构建期间又改工程会带着它排队，此时按热同步处理。
+        let sync = matches!(
+            &job.operation,
+            AudioOperation::Rebuild | AudioOperation::OpenProject
+        ) && self.audio.is_some();
+        // 换采样率复用同一个宿主/引擎：插件实例和窗口不销毁。
+        // Kontakt 明确要求采样率变化后重启插件，所以它走既有整引擎重建；
+        // 先把窗口按常规路径关掉，避免让 Kontakt 在活实例上改 rate。
+        let has_kontakt = self.project_has_kontakt();
+        let reconfigure_sample_rate =
+            matches!(&job.operation, AudioOperation::SampleRate { .. }) && !has_kontakt;
+        let keep_engine =
+            (replace.is_some() || sync || reconfigure_sample_rate) && self.audio.is_some();
 
         let mut old = self.audio.take();
         let had_engine = old.is_some();
-        if let Some(audio) = &mut old
-            && !keep_engine
-        {
+        if let Some(audio) = &mut old {
             // 必须先于 stop 捕获位置。播放/停止意图以 UI 的明确操作为准：
             // 远程 Status 可能滞后，录音停止后不能再把缓存里的 true 续播出去。
             self.audio_resume = ResumeIntent {
                 playing: self.playing,
                 position: audio.engine.position(),
             };
-            audio.engine.stop();
-            // 原生 view 属于当前 UI 线程；不能等 loader 退休引擎时才关。
-            audio.engine.close_vst3_editors();
+            if !keep_engine {
+                audio.engine.stop();
+                // 原生 view 属于当前 UI 线程；不能等 loader 退休引擎时才关。
+                audio.engine.close_vst3_editors();
+            }
         }
         if !keep_engine {
             self.panic_live_notes();
@@ -5570,14 +5933,40 @@ impl App {
             self.status_hint = Self::audio_loading_hint(&job.operation);
         }
 
+        // 打开工程/冷启动读「已保存」的 committed；换设备/重启/崩溃恢复读
+        // 当前会话最新的 autosave，用户刚调过的音色不能因为换声卡退回旧版本。
+        let state_preference = if self.audio_safe_mode
+            && matches!(
+                job.operation,
+                AudioOperation::Recovery { .. }
+                    | AudioOperation::Startup { .. }
+                    | AudioOperation::Output { .. }
+                    | AudioOperation::Buffer { .. }
+                    | AudioOperation::SampleRate { .. }
+                    | AudioOperation::Restore { .. }
+            ) {
+            StatePreference::Skip
+        } else {
+            match &job.operation {
+                AudioOperation::Startup { .. } | AudioOperation::OpenProject => {
+                    StatePreference::Committed
+                }
+                _ => StatePreference::Latest,
+            }
+        };
         let request = BuildRequest {
             generation: job.generation,
             project: self.project().clone(),
             options: self.audio_options.clone(),
             gains: self.instruments.engine_gains(),
-            state_key: self.audio_state_key(),
+            state_dirs: self.audio_state_dirs.clone(),
+            state_preference,
+            state_txn: self.project().audio_state_txn.clone(),
             old,
             replace,
+            sync,
+            reconfigure_sample_rate,
+            carried_states: std::mem::take(&mut self.carried_plugin_states),
         };
         let sent = self
             .audio_loader
@@ -5600,6 +5989,7 @@ impl App {
         match operation {
             AudioOperation::Startup { .. } => "正在后台加载音频与音源…".to_owned(),
             AudioOperation::Rebuild => "正在后台同步音频与音源…".to_owned(),
+            AudioOperation::OpenProject => "正在后台加载工程音源…".to_owned(),
             AudioOperation::ManualRestart => "正在后台重启音频引擎…".to_owned(),
             AudioOperation::Instrument {
                 name, track_name, ..
@@ -5625,6 +6015,180 @@ impl App {
 
     /// 后台完成后由 UI 线程接收。若有更新 pending，当前结果直接退休并立即派发
     /// 最新快照；旧成功/失败都不能覆盖新一代的工程和设置。
+    /// 取走宿主异步上报的插件状态结果，并把它变成用户看得见的一句话。
+    ///
+    /// `request == 0` 是打开工程时的恢复结果；其余是显式保存的结果。周期保存
+    /// 不产生事件，避免每 15 秒刷一次状态栏。
+    fn pump_audio_state_reports(&mut self) {
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.engine.take_plugin_edited())
+        {
+            self.plugin_state_dirty = true;
+        }
+        let reports = self
+            .audio
+            .as_ref()
+            .map(|audio| audio.engine.take_state_reports())
+            .unwrap_or_default();
+        for (request, target, reports) in reports {
+            if request == 0 {
+                self.note_restore_report(&reports);
+            } else if target == StateTarget::Committed {
+                self.note_save_report(&reports);
+            }
+        }
+    }
+
+    fn update_plugin_badges(&mut self, reports: &[TrackStateReport]) {
+        let mut badges = HashMap::new();
+        for report in reports {
+            let (short, color) = match &report.status {
+                PluginStateStatus::Saved { .. } => ("已保存", theme::ACCENT),
+                PluginStateStatus::Restored { .. } => ("已恢复", theme::ACCENT),
+                PluginStateStatus::Empty => ("未导出", theme::ACCENT),
+                PluginStateStatus::Unsupported => ("不支持", theme::TEXT_DIM),
+                PluginStateStatus::NotApplicable => ("不需要", theme::TEXT_FAINT),
+                PluginStateStatus::Skipped => ("安全模式", theme::TEXT_DIM),
+                PluginStateStatus::Error(_) => ("失败", theme::REC),
+                PluginStateStatus::Quarantined(_) => ("已隔离", theme::REC),
+            };
+            let detail = match &report.status {
+                PluginStateStatus::Saved { bytes } | PluginStateStatus::Restored { bytes } => {
+                    format!("{}：{} 字节", report.name, bytes)
+                }
+                PluginStateStatus::Empty => {
+                    format!("{}：插件没有导出状态，重开可能需重新选音色", report.name)
+                }
+                PluginStateStatus::Unsupported => {
+                    format!("{}：插件不支持状态导出/恢复", report.name)
+                }
+                PluginStateStatus::NotApplicable => {
+                    format!("{}：当前音源不需要插件状态", report.name)
+                }
+                PluginStateStatus::Skipped => {
+                    format!("{}：安全模式跳过了插件状态", report.name)
+                }
+                PluginStateStatus::Error(error) | PluginStateStatus::Quarantined(error) => {
+                    format!("{}：{error}", report.name)
+                }
+            };
+            badges.insert(
+                report.track_uid,
+                PluginStateBadge {
+                    short: short.to_owned(),
+                    detail,
+                    color,
+                },
+            );
+        }
+        self.plugin_state_badges = badges;
+    }
+
+    fn note_restore_report(&mut self, reports: &[TrackStateReport]) {
+        self.update_plugin_badges(reports);
+        let restored = reports
+            .iter()
+            .filter(|report| matches!(report.status, PluginStateStatus::Restored { .. }))
+            .count();
+        let skipped = reports
+            .iter()
+            .filter(|report| matches!(report.status, PluginStateStatus::Skipped))
+            .count();
+        let unsupported: Vec<&str> = reports
+            .iter()
+            .filter(|report| {
+                matches!(
+                    report.status,
+                    PluginStateStatus::Empty
+                        | PluginStateStatus::Unsupported
+                        | PluginStateStatus::NotApplicable
+                )
+            })
+            .map(|report| report.name.as_str())
+            .collect();
+        let errors: Vec<String> = reports
+            .iter()
+            .filter_map(|report| match &report.status {
+                PluginStateStatus::Error(error) | PluginStateStatus::Quarantined(error) => {
+                    Some(format!("{}：{error}", report.name))
+                }
+                _ => None,
+            })
+            .collect();
+        // 关窗提醒只收「重开一定丢/可能丢」的轨；Skipped 是用户主动安全模式，
+        // 单独在状态栏说一句，不堆进问题列表。
+        self.plugin_state_issues = reports
+            .iter()
+            .filter_map(|report| match &report.status {
+                PluginStateStatus::Empty => Some(format!("{}：插件未导出状态", report.name)),
+                PluginStateStatus::Error(error) | PluginStateStatus::Quarantined(error) => {
+                    Some(format!("{}：{error}", report.name))
+                }
+                _ => None,
+            })
+            .collect();
+        if !errors.is_empty() {
+            self.status_hint = format!("插件状态恢复失败：{}", errors.join("；"));
+        } else if restored > 0 {
+            self.status_hint = format!("已恢复 {restored} 轨插件状态");
+        } else if skipped > 0 {
+            self.status_hint = format!("安全模式：已跳过 {skipped} 轨插件状态");
+        } else if !unsupported.is_empty() {
+            self.status_hint = format!(
+                "{} 轨没有可恢复的插件状态（重开工程后可能需重新选择音色）",
+                unsupported.len()
+            );
+        }
+    }
+
+    fn note_save_report(&mut self, reports: &[TrackStateReport]) {
+        self.update_plugin_badges(reports);
+        let saved = reports
+            .iter()
+            .filter(|report| matches!(report.status, PluginStateStatus::Saved { .. }))
+            .count();
+        let empty = reports
+            .iter()
+            .filter(|report| matches!(report.status, PluginStateStatus::Empty))
+            .count();
+        let errors: Vec<String> = reports
+            .iter()
+            .filter_map(|report| match &report.status {
+                PluginStateStatus::Error(error) | PluginStateStatus::Quarantined(error) => {
+                    Some(format!("{}：{error}", report.name))
+                }
+                _ => None,
+            })
+            .collect();
+        self.plugin_state_issues = reports
+            .iter()
+            .filter_map(|report| match &report.status {
+                PluginStateStatus::Empty => Some(format!("{}：插件未导出状态", report.name)),
+                PluginStateStatus::Error(error) | PluginStateStatus::Quarantined(error) => {
+                    Some(format!("{}：{error}", report.name))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut parts = Vec::new();
+        if saved > 0 {
+            parts.push(format!("{saved} 轨插件状态已保存"));
+        }
+        if empty > 0 {
+            parts.push(format!("{empty} 轨插件未导出状态（重开可能需重新选音色）"));
+        }
+        if !errors.is_empty() {
+            parts.push(format!("保存失败：{}", errors.join("；")));
+            // 没写成功就继续算脏：下一次 Ctrl+S 再试，不能假装已经存好。
+            self.plugin_state_dirty = true;
+        }
+        if !parts.is_empty() {
+            self.status_hint = parts.join(" · ");
+        }
+    }
+
     fn poll_audio_loader(&mut self) {
         if self.audio_closing {
             return;
@@ -5685,6 +6249,9 @@ impl App {
         audio.engine.set_stream_error_wakeup(move || repaint());
         audio.engine.set_loop_enabled(self.loop_on);
         audio.engine.set_metronome(self.metro_on);
+        // 宿主可能刚重启：把当前工程的插件状态目录再钉一次，后续自动保存
+        // 不能写回旧工程/旧会话。
+        audio.engine.set_state_dirs(self.audio_state_dirs.clone());
         self.settings.apply_to(&audio.engine);
         audio.engine.set_monitor_track(monitor);
         if !hot_swap {
@@ -5702,6 +6269,48 @@ impl App {
             audio.engine.track_statuses()
         ));
         self.audio = Some(audio);
+        // 采样率整引擎重建时 Kontakt 必须关窗重启；用户之前开着的 VST3
+        // 编辑器在装好新引擎后重新打开，别让窗口“凭空消失”。
+        if !hot_swap && matches!(&job.operation, AudioOperation::SampleRate { .. }) {
+            let reopen: Vec<(TrackId, String)> = self
+                .project()
+                .tracks
+                .iter()
+                .filter(|track| {
+                    self.open_vst3_tracks.contains(&track.id)
+                        && matches!(&track.instrument, core::Instrument::Vst3 { .. })
+                })
+                .map(|track| (track.id, track.name.clone()))
+                .collect();
+            for (track, name) in reopen {
+                let _ = self.open_vst3_editor_for_track(track, &name);
+            }
+        }
+        // 保存时引擎正在构建：现在装好了，补一次显式 state 抓取。
+        if self.audio_state_save_pending {
+            let txn = self
+                .audio_state_save_pending_txn
+                .take()
+                .unwrap_or_else(motiflow_audio::ipc::new_state_txn);
+            let dirs = self.audio_state_save_pending_dirs.take();
+            // 保存之后用户又改过工程，就不能拿现在的实例冒充那次保存的
+            // state；宁可保留旧 committed/空 manifest，让打开时按 txn 报警。
+            let still_same =
+                !self.is_dirty() && self.project().audio_state_txn.as_deref() == Some(txn.as_str());
+            if still_same {
+                if let Some(audio) = &self.audio {
+                    audio
+                        .engine
+                        .save_vst3_states(StateTarget::Committed, &txn, dirs.as_ref());
+                    // staged 写完立刻 commit；这条路径下 JSON 早就在盘上了。
+                    audio.engine.commit_vst3_states(&txn, dirs.as_ref());
+                }
+            } else {
+                self.status_hint =
+                    "工程在音频引擎就绪前又改过，这次保存的插件状态未写入".to_owned();
+            }
+            self.audio_state_save_pending = false;
+        }
         // 构建期间用户还可能改过推子/自动化；新引擎装好后按当前工程再推一遍，
         // 避免用到派发那一刻的旧快照。
         self.push_realtime_params();
@@ -5722,6 +6331,7 @@ impl App {
             self.playhead = data::tick_to_bars(self.project(), resume.position);
         }
 
+        let loading_hint = Self::audio_loading_hint(&job.operation);
         match job.operation {
             AudioOperation::Startup {
                 missing_device,
@@ -5730,9 +6340,8 @@ impl App {
             } => {
                 self.status_hint = self.audio_ready_hint(missing_device, used_default_rate);
             }
-            AudioOperation::Rebuild => {
-                let loading = Self::audio_loading_hint(&AudioOperation::Rebuild);
-                if self.status_hint == loading {
+            AudioOperation::Rebuild | AudioOperation::OpenProject => {
+                if self.status_hint == loading_hint {
                     self.status_hint = "音频与音源后台加载完成".to_owned();
                 }
             }
@@ -5937,6 +6546,7 @@ impl App {
                         format!("音频后台启动失败：{err}")
                     }
                     AudioOperation::Rebuild => format!("音频后台重建失败：{err}"),
+                    AudioOperation::OpenProject => format!("工程音频后台加载失败：{err}"),
                     AudioOperation::ManualRestart => format!("音频重启失败：{err}"),
                     AudioOperation::Instrument { name, .. } => {
                         format!("「{name}」已写入工程，但后台加载失败：{err}")
@@ -7266,6 +7876,11 @@ impl App {
             }
             self.host_crash_streak += 1;
             self.last_host_crash = Some(now);
+            if self.host_crash_streak >= 2 {
+                // 上一次恢复可能又被同一个 state 带崩；下一次先用 safe mode
+                // 打开（只加载插件路径，不喂 state），至少能进工程。
+                self.audio_safe_mode = true;
+            }
             if self.host_crash_streak > 3 {
                 self.audio = None;
                 self.live = None;
@@ -7426,6 +8041,35 @@ impl App {
         self.settings.set_buffer_size(size);
         self.audio_options.buffer_size = size;
         self.restart_audio_with(AudioOperation::Buffer { size, previous });
+    }
+
+    /// 工程里有没有 Kontakt。Kontakt 不允许在活实例上改采样率，必须整引擎
+    /// 重建并从 autosave 恢复音色；这里只用来选择重建路径，不阻止切换。
+    fn project_has_kontakt(&self) -> bool {
+        if self.project().tracks.iter().any(|track| {
+            let core::Instrument::Vst3 { plugin_path } = &track.instrument else {
+                return false;
+            };
+            plugin_path
+                .file_name()
+                .map(|name| {
+                    name.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("kontakt")
+                })
+                .unwrap_or(false)
+        }) {
+            return true;
+        }
+        self.audio.as_ref().is_some_and(|audio| {
+            audio.engine.track_statuses().iter().any(|status| {
+                matches!(
+                    &status.source,
+                    SourceStatus::Vst3 { name, .. }
+                        if name.to_ascii_lowercase().contains("kontakt")
+                )
+            })
+        })
     }
 
     /// 切采样率。失败（`UnsupportedConfig` 之类）**回退到上一个能用的值**。
@@ -8609,6 +9253,7 @@ impl App {
 
         chrome::export_audio(self, &ctx);
         chrome::export_overwrite_confirm(self, &ctx);
+        chrome::confirm_plugin_state(self, &ctx);
         chrome::confirm_unsaved(self, &ctx);
         chrome::inline_editor(self, &ctx);
         chrome::value_editor(self, &ctx);
@@ -9641,8 +10286,15 @@ mod audio_import_tests {
         let clip_end = track.clips[0].end();
         app.project().validate().unwrap();
         assert!(app.save_project_to(&dir.join("song.motiflow")));
-        let loaded = crate::storage::load(&dir.join("song.motiflow")).unwrap();
+        let loaded = crate::project_bundle::load(&dir.join("song.motiflow"))
+            .unwrap()
+            .project;
         loaded.validate().unwrap();
+        assert!(
+            !loaded.project_id.is_empty(),
+            "保存时必须补上跨文件名的 project_id"
+        );
+        assert_eq!(loaded.project_id, app.project().project_id);
         assert!(
             loaded.tracks[index].clips[0]
                 .audio
@@ -9812,7 +10464,7 @@ mod audio_import_tests {
         assert!(track.clips[0].audio.is_some());
 
         assert!(bench.app.save_project_to(&project_file));
-        let loaded = crate::storage::load(&project_file).unwrap();
+        let loaded = crate::project_bundle::load(&project_file).unwrap().project;
         loaded.validate().unwrap();
         let audio = loaded.tracks.last().unwrap().clips[0]
             .audio
@@ -9825,7 +10477,7 @@ mod audio_import_tests {
         let moved_dir = dir.join("moved");
         let moved = moved_dir.join("copy.motiflow");
         assert!(bench.app.save_project_to(&moved));
-        let loaded_moved = crate::storage::load(&moved).unwrap();
+        let loaded_moved = crate::project_bundle::load(&moved).unwrap().project;
         loaded_moved.validate().unwrap();
         assert!(
             moved_dir.join("audio").is_dir(),

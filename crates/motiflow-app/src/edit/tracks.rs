@@ -126,7 +126,7 @@ pub fn set_armed(p: &mut Project, id: TrackId, arm: bool) -> Result<ChangeSet, E
 }
 
 /// 追加一条轨道。ID 必须没用过，**轨道里的片段 ID 也不行**。
-pub fn add_track(p: &mut Project, track: Track) -> Result<(TrackId, ChangeSet), EditError> {
+pub fn add_track(p: &mut Project, mut track: Track) -> Result<(TrackId, ChangeSet), EditError> {
     if p.track(track.id).is_some() {
         return Err(EditError::DuplicateTrackId(track.id));
     }
@@ -141,6 +141,13 @@ pub fn add_track(p: &mut Project, track: Track) -> Result<(TrackId, ChangeSet), 
         if repeated_inside || taken {
             return Err(EditError::DuplicateClipId(clip.id));
         }
+    }
+    // uid 是插件 state / 保留池的主键，必须跨会话稳定；调用方没填就从工程
+    // 游标里取一个，填了但撞车就拒绝（撤销回来的是同一个 uid，应该复用）。
+    if track.uid == 0 {
+        track.uid = p.take_track_uid();
+    } else if p.tracks.iter().any(|existing| existing.uid == track.uid) {
+        return Err(EditError::DuplicateTrackUid(track.uid));
     }
     let id = track.id;
     p.tracks.push(track);

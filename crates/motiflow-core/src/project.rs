@@ -4,6 +4,8 @@
 //! 音频设备或线程。音源只保存 SFZ 路径，采样数据永远不进工程文件。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::performance::{
     AutomationState, AutomationTarget, PerformanceEvent, TrackAutomationLane, validate,
@@ -227,6 +229,11 @@ impl Clip {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Track {
     pub id: TrackId,
+    /// 跨会话稳定的轨道身份。`TrackId` 是运行期引用，删掉最大号轨后
+    /// `next_track_id` 会复用同一个值；插件 state、保留池必须用 `uid` 做键。
+    /// 旧工程没有这个字段时由 [`Project::ensure_ids`] 补齐。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub uid: u64,
     pub name: String,
     /// `0xRRGGBB`，UI 用。
     pub color: u32,
@@ -257,6 +264,7 @@ impl Track {
     pub fn new(id: TrackId, name: impl Into<String>, instrument: Instrument) -> Self {
         Self {
             id,
+            uid: 0,
             name: name.into(),
             color: 0x7aa2f7,
             kind: TrackKind::Midi,
@@ -456,6 +464,17 @@ impl std::fmt::Display for Key {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Project {
+    /// 下一次分配的轨道 uid。旧工程加载时由 [`Project::ensure_ids`] 补齐。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_track_uid: u64,
+    /// 最近一次显式保存时插件状态 manifest 的代号。打开工程时用它判断
+    /// state 和工程文件是不是同一次保存；旧工程/没保存过插件状态时为空。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub audio_state_txn: Option<String>,
+    /// 跨文件名/移动稳定存在的工程身份。插件状态目录按它反查，工程改名
+    /// 后仍能找到旧 state；旧工程为空，第一次保存时补。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub project_id: String,
     pub tempo: TempoMap,
     pub meter: MeterMap,
     /// 工程总长度。为空工程时可以是 0。
@@ -489,6 +508,9 @@ impl Project {
         let meter = MeterMap::constant(ts);
         let length = Tick(bars.max(0) * ts.ticks_per_bar());
         Self {
+            next_track_uid: 1,
+            audio_state_txn: None,
+            project_id: String::new(),
             tempo: TempoMap::constant(bpm),
             meter,
             length,
@@ -497,6 +519,58 @@ impl Project {
             sections: Vec::new(),
             chords: Vec::new(),
             key: String::new(),
+        }
+    }
+
+    /// 给旧工程补一个工程 id。只在保存路径里调用；不在 `Project::new`
+    /// 里自动生成，避免测试里两个等价工程因为 id 不同而不相等。
+    pub fn ensure_project_id(&mut self) {
+        if !self.project_id.is_empty() {
+            return;
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        self.project_id = format!(
+            "{nanos:x}-{}-{:x}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+    }
+
+    /// 给旧工程和手工构造的工程补齐稳定的轨道 uid。
+    ///
+    /// `uid == 0` 表示还没分配；重复 uid 也在这里重新分配（旧文件可能被手工
+    /// 改坏）。分配是确定性的：按轨道顺序取当前 `next_track_uid` 起的空位，
+    /// 所以同一个文件反复加载得到同一组 uid。
+    pub fn ensure_ids(&mut self) {
+        let mut used = std::collections::HashSet::new();
+        let mut next = self.next_track_uid.max(1);
+        for track in &mut self.tracks {
+            if track.uid != 0 && used.insert(track.uid) {
+                next = next.max(track.uid + 1);
+                continue;
+            }
+            while used.contains(&next) {
+                next += 1;
+            }
+            track.uid = next;
+            used.insert(next);
+            next += 1;
+        }
+        self.next_track_uid = next;
+    }
+
+    /// 取一个还没用过的轨道 uid，并把游标推进。
+    pub fn take_track_uid(&mut self) -> u64 {
+        loop {
+            let uid = self.next_track_uid.max(1);
+            self.next_track_uid = uid + 1;
+            if !self.tracks.iter().any(|track| track.uid == uid) {
+                return uid;
+            }
         }
     }
 
@@ -520,10 +594,14 @@ impl Project {
             }
         }
         let mut track_ids = std::collections::HashSet::new();
+        let mut track_uids = std::collections::HashSet::new();
         let mut clip_ids = std::collections::HashSet::new();
         for track in &self.tracks {
             if !track_ids.insert(track.id) {
                 return Err(format!("轨道 ID 重复：{}", track.id.0));
+            }
+            if track.uid != 0 && !track_uids.insert(track.uid) {
+                return Err(format!("轨道 uid 重复：{}", track.uid));
             }
             if track.kind == TrackKind::Audio && track.instrument.is_loaded() {
                 return Err(format!(
@@ -998,6 +1076,38 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_project_id_is_stable_once_assigned() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        assert!(project.project_id.is_empty());
+        project.ensure_project_id();
+        let id = project.project_id.clone();
+        assert!(!id.is_empty());
+        project.ensure_project_id();
+        assert_eq!(project.project_id, id, "已经有 id 时不能再生成");
+    }
+
+    #[test]
+    fn ensure_ids_backfills_and_never_reuses_a_uid() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        project
+            .tracks
+            .push(Track::new(TrackId(1), "A", Instrument::Unloaded));
+        project
+            .tracks
+            .push(Track::new(TrackId(2), "B", Instrument::Unloaded));
+        project.ensure_ids();
+        assert_eq!(project.tracks[0].uid, 1);
+        assert_eq!(project.tracks[1].uid, 2);
+        assert_eq!(project.next_track_uid, 3);
+
+        // 删掉最大号轨再新建 TrackId 会复用，但 uid 必须继续往后走。
+        project.tracks.pop();
+        let uid = project.take_track_uid();
+        assert_eq!(uid, 3);
+        assert_ne!(uid, project.tracks[0].uid);
+    }
 
     #[test]
     fn sections_extend_to_the_next_marker() {

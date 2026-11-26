@@ -627,6 +627,8 @@ fn export_options(app: &App, dialog: &ExportDialog) -> ExportOptions {
         tail_seconds: dialog.tail_seconds,
         master_gain: app.settings.master_gain(),
         limiter: app.settings.limiter(),
+        // 离线导出是新建插件实例；不恢复 state 会拿默认音色渲染。
+        state_dirs: Some(app.audio_state_dirs.clone()),
     }
 }
 

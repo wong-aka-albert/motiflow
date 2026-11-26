@@ -431,6 +431,46 @@ impl LiveControlState {
         }
         Some(self.monitor_bend.load(Ordering::Acquire) as i16)
     }
+
+    /// 结构热同步时把一条旧轨的最终 CC/弯音状态搬到新轨。
+    ///
+    /// 轨道顺序会变，但用户手里的踏板/弯音棒不会因此松开。复制值的同时置脏位，
+    /// 新渲染器的第一个块就会把这组状态下发给（可能是新加载的）插件实例。
+    pub(crate) fn copy_track_state(&self, from: &LiveControlState, from_index: usize, to: usize) {
+        if from_index >= from.cc.len() || to >= self.cc.len() {
+            return;
+        }
+        for controller in 0..128usize {
+            let value = from.cc[from_index][controller].load(Ordering::Acquire);
+            self.cc[to][controller].store(value, Ordering::Release);
+            if value != default_cc(controller as u8) {
+                self.cc_dirty[to][controller / 64]
+                    .fetch_or(1u64 << (controller % 64), Ordering::Release);
+            }
+        }
+        let bend = from.bend[from_index].load(Ordering::Acquire);
+        self.bend[to].store(bend, Ordering::Release);
+        if bend != 0 {
+            self.bend_dirty[to].store(true, Ordering::Release);
+        }
+    }
+
+    /// 没有显式轨道的实时状态（电脑键盘/MIDI 键盘）也跟着图重建走。
+    pub(crate) fn copy_monitor_state(&self, from: &LiveControlState) {
+        for controller in 0..128usize {
+            let value = from.monitor_cc[controller].load(Ordering::Acquire);
+            self.monitor_cc[controller].store(value, Ordering::Release);
+            if value != default_cc(controller as u8) {
+                self.monitor_dirty[controller / 64]
+                    .fetch_or(1u64 << (controller % 64), Ordering::Release);
+            }
+        }
+        let bend = from.monitor_bend.load(Ordering::Acquire);
+        self.monitor_bend.store(bend, Ordering::Release);
+        if bend != 0 {
+            self.monitor_bend_dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Expression（CC11）默认满值，其余控制器默认 0。与 `ExpressionTarget` 一致：
@@ -495,6 +535,23 @@ impl LiveSender {
         LiveSendOutcome {
             queued: self.queue.try_push(QueuedLiveEvent::new(event, enqueued)),
             state,
+        }
+    }
+
+    /// 换一张「TrackId → 轨道槽位」映射，共用同一条队列。
+    ///
+    /// 结构热同步后轨道顺序变了，但已经入队的事件是安全的（它们存 TrackId）；
+    /// 只有最终 CC/弯音状态按槽位存，需要跟着新图重建。保留同一个 `Queue`，
+    /// 音频线程的接收端不需要换。
+    pub fn with_routing(
+        &self,
+        control: Option<Arc<LiveControlState>>,
+        track_ids: Vec<TrackId>,
+    ) -> Self {
+        Self {
+            queue: Arc::clone(&self.queue),
+            control,
+            track_ids: Arc::from(track_ids),
         }
     }
 

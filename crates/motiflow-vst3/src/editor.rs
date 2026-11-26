@@ -23,6 +23,13 @@ fn err(message: impl Into<String>) -> Vst3Error {
     Vst3Error(message.into())
 }
 
+/// 插件 GUI/状态调用不能无限等：Kontakt 卡住一个 getState，宿主控制线程
+/// 就再也不能处理保存/关闭。超时返回错误，由宿主把该轨标成离线/隔离。
+const UI_TIMEOUT: Duration = Duration::from_secs(10);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+const SET_STATE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vst3EditorStatus {
     Closed,
@@ -68,7 +75,7 @@ impl Vst3Editor {
                 reply: reply_tx,
             })
             .map_err(|_| err("VST3 UI 线程已退出"))?;
-        match reply_rx.recv() {
+        match reply_rx.recv_timeout(UI_TIMEOUT) {
             Ok(Ok(())) => {
                 self.status = Vst3EditorStatus::Open;
                 Ok(())
@@ -77,8 +84,31 @@ impl Vst3Editor {
                 self.status = Vst3EditorStatus::Failed(error.clone());
                 Err(err(error))
             }
-            Err(_) => Err(err("VST3 UI 线程没有返回打开结果")),
+            Err(RecvTimeoutError::Timeout) => Err(err("打开 VST3 窗口超时（插件无响应）")),
+            Err(RecvTimeoutError::Disconnected) => Err(err("VST3 UI 线程没有返回打开结果")),
         }
+    }
+
+    /// 只关原生窗口，保留 component/controller 和句柄。
+    ///
+    /// 删轨/换源时实例要留到 undo 之后再销毁；直接 `close()` 会把 VST3 UI
+    /// 线程里的 NativeEditor 也删掉，撤销回来只能重新加载。
+    pub fn hide(&mut self) {
+        if self.closed {
+            return;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+        if self
+            .commands
+            .send(HostCommand::Hide {
+                id: self.id,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv_timeout(UI_TIMEOUT);
+        }
+        self.status = Vst3EditorStatus::Closed;
     }
 
     /// 关闭原生窗口并释放 view；可重复调用。
@@ -97,7 +127,7 @@ impl Vst3Editor {
             })
             .is_ok()
         {
-            let _ = reply_rx.recv();
+            let _ = reply_rx.recv_timeout(UI_TIMEOUT);
         }
     }
 
@@ -113,9 +143,10 @@ impl Vst3Editor {
                 reply: reply_tx,
             })
             .map_err(|_| err("VST3 UI 线程已退出"))?;
-        match reply_rx.recv() {
+        match reply_rx.recv_timeout(STATE_TIMEOUT) {
             Ok(result) => result.map_err(err),
-            Err(_) => Err(err("VST3 UI 线程没有返回状态")),
+            Err(RecvTimeoutError::Timeout) => Err(err("读取 VST3 状态超时（插件无响应）")),
+            Err(RecvTimeoutError::Disconnected) => Err(err("VST3 UI 线程没有返回状态")),
         }
     }
 
@@ -132,9 +163,10 @@ impl Vst3Editor {
                 reply: reply_tx,
             })
             .map_err(|_| err("VST3 UI 线程已退出"))?;
-        match reply_rx.recv() {
+        match reply_rx.recv_timeout(SET_STATE_TIMEOUT) {
             Ok(result) => result.map_err(err),
-            Err(_) => Err(err("VST3 UI 线程没有返回状态恢复结果")),
+            Err(RecvTimeoutError::Timeout) => Err(err("恢复 VST3 状态超时（插件无响应）")),
+            Err(RecvTimeoutError::Disconnected) => Err(err("VST3 UI 线程没有返回状态恢复结果")),
         }
     }
 }
@@ -145,13 +177,15 @@ impl Drop for Vst3Editor {
     }
 }
 
-pub(crate) type EditorParts = (
-    String,
-    ComPtr<IComponent>,
-    ComPtr<IEditController>,
-    ComWrapper<HostContext>,
-    Arc<PluginModule>,
-);
+pub(crate) struct EditorParts {
+    pub name: String,
+    pub component: ComPtr<IComponent>,
+    pub controller: ComPtr<IEditController>,
+    pub host: ComWrapper<HostContext>,
+    pub module: Arc<PluginModule>,
+    /// 与 `Vst3Instrument` 共享的插件身份，用于 state 信封校验。
+    pub identity: crate::state::StateIdentity,
+}
 
 enum HostCommand {
     Load {
@@ -187,6 +221,11 @@ enum HostCommand {
         id: u64,
         reply: SyncSender<()>,
     },
+    /// 只关窗口，不销毁 NativeEditor（保留池用）。
+    Hide {
+        id: u64,
+        reply: SyncSender<()>,
+    },
     Shutdown {
         reply: SyncSender<()>,
     },
@@ -218,7 +257,7 @@ pub fn shutdown_host() {
         .send(HostCommand::Shutdown { reply: reply_tx })
         .is_ok()
     {
-        let _ = reply_rx.recv();
+        let _ = reply_rx.recv_timeout(Duration::from_secs(5));
     }
     let Some(join) = HOST_JOIN.get() else {
         return;
@@ -260,10 +299,11 @@ pub fn load_with_editor(
             reply: reply_tx,
         })
         .map_err(|_| err("VST3 UI 线程不可用"))?;
-    reply_rx
-        .recv()
-        .map_err(|_| err("VST3 UI 线程没有返回加载结果"))?
-        .map_err(err)
+    match reply_rx.recv_timeout(LOAD_TIMEOUT) {
+        Ok(result) => result.map_err(err),
+        Err(RecvTimeoutError::Timeout) => Err(err("加载 VST3 插件超时（插件无响应）")),
+        Err(RecvTimeoutError::Disconnected) => Err(err("VST3 UI 线程没有返回加载结果")),
+    }
 }
 
 /// 为一个已经加载的实例补建原生编辑器句柄。
@@ -275,10 +315,11 @@ pub(crate) fn create_editor(parts: EditorParts) -> Result<Vst3Editor, Vst3Error>
             reply: reply_tx,
         })
         .map_err(|_| err("VST3 UI 线程不可用"))?;
-    reply_rx
-        .recv()
-        .map_err(|_| err("VST3 UI 线程没有返回编辑器结果"))?
-        .map_err(err)
+    match reply_rx.recv_timeout(UI_TIMEOUT) {
+        Ok(result) => result.map_err(err),
+        Err(RecvTimeoutError::Timeout) => Err(err("创建 VST3 编辑器超时（插件无响应）")),
+        Err(RecvTimeoutError::Disconnected) => Err(err("VST3 UI 线程没有返回编辑器结果")),
+    }
 }
 
 fn run_host(commands: Receiver<HostCommand>, sender: Sender<HostCommand>) {
@@ -317,7 +358,7 @@ fn run_host(commands: Receiver<HostCommand>, sender: Sender<HostCommand>) {
             Ok(HostCommand::CreateEditor { parts, reply }) => {
                 let id = next_id;
                 next_id += 1;
-                let name = parts.0.clone();
+                let name = parts.name.clone();
                 editors.insert(id, NativeEditor::new(parts));
                 let handle = Vst3Editor {
                     id,
@@ -341,6 +382,12 @@ fn run_host(commands: Receiver<HostCommand>, sender: Sender<HostCommand>) {
             }
             Ok(HostCommand::Close { id, reply }) => {
                 if let Some(mut editor) = editors.remove(&id) {
+                    editor.close();
+                }
+                let _ = reply.send(());
+            }
+            Ok(HostCommand::Hide { id, reply }) => {
+                if let Some(editor) = editors.get_mut(&id) {
                     editor.close();
                 }
                 let _ = reply.send(());
@@ -389,18 +436,27 @@ struct NativeEditor {
     controller: ComPtr<IEditController>,
     host: ComWrapper<HostContext>,
     _module: Arc<PluginModule>,
+    identity: crate::state::StateIdentity,
     session: Option<EditorSession>,
 }
 
 impl NativeEditor {
     fn new(parts: EditorParts) -> Self {
-        let (name, component, controller, host, module) = parts;
+        let EditorParts {
+            name,
+            component,
+            controller,
+            host,
+            module,
+            identity,
+        } = parts;
         Self {
             name,
             component,
             controller,
             host,
             _module: module,
+            identity,
             session: None,
         }
     }
@@ -455,36 +511,60 @@ impl NativeEditor {
             component.len(),
             controller.len()
         );
-        let mut combined = Vec::with_capacity(8 + component.len() + controller.len());
-        combined.extend_from_slice(&(component.len() as u32).to_le_bytes());
-        combined.extend_from_slice(&(controller.len() as u32).to_le_bytes());
-        combined.extend_from_slice(&component);
-        combined.extend_from_slice(&controller);
-        Ok(combined)
+        Ok(crate::state::encode(
+            &self.identity,
+            &component,
+            &controller,
+        ))
     }
 
+    /// 恢复顺序必须是 VST3 规范的三步：
+    ///
+    /// 1. `IComponent::setState(component 字节)` —— 先让 processor 恢复；
+    /// 2. `IEditController::setComponentState(**同一份 component 字节**)` ——
+    ///    controller 跟 processor 重新同步；
+    /// 3. `IEditController::setState(controller 自己的字节)` —— 恢复 controller
+    ///    自己的参数视图/界面状态。
+    ///
+    /// 过去第 2 步喂的是 controller 自己的字节、第 3 步整个缺失，所以
+    /// 「保存成功、恢复没生效」是必然的，不是插件问题。
     fn set_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let (component, controller) = split_state(bytes)?;
-        // 两次读取都要各自一份流：IBStream 的读位置是有状态的。
-        if !component.is_empty() {
-            let component_input = ComWrapper::new(MemoryStream::from_bytes(component.to_vec()));
-            let component_ptr = component_input
+        let parts =
+            crate::state::decode(bytes, &self.identity).map_err(|error| error.to_string())?;
+
+        if !parts.component.is_empty() {
+            let input = ComWrapper::new(MemoryStream::from_bytes(parts.component.clone()));
+            let stream = input
                 .to_com_ptr::<vst3::Steinberg::IBStream>()
                 .ok_or_else(|| "创建 VST3 状态流失败".to_owned())?;
-            let result = unsafe { self.component.setState(component_ptr.as_ptr()) };
+            let result = unsafe { self.component.setState(stream.as_ptr()) };
             if result != kResultOk && result != vst3::Steinberg::kResultTrue {
                 return Err(format!("IComponent::setState 失败: {result}"));
             }
         }
 
-        if !controller.is_empty() {
-            let controller_input = ComWrapper::new(MemoryStream::from_bytes(controller.to_vec()));
-            let controller_ptr = controller_input
+        if !parts.component.is_empty() {
+            // 重新一份流：IBStream 的读位置是有状态的，复用上一份会从末尾开始。
+            let input = ComWrapper::new(MemoryStream::from_bytes(parts.component.clone()));
+            let stream = input
                 .to_com_ptr::<vst3::Steinberg::IBStream>()
                 .ok_or_else(|| "创建 VST3 controller 状态流失败".to_owned())?;
-            let result = unsafe { self.controller.setComponentState(controller_ptr.as_ptr()) };
+            let result = unsafe { self.controller.setComponentState(stream.as_ptr()) };
             if result != kResultOk && result != vst3::Steinberg::kResultTrue {
-                return Err(format!("IEditController::setComponentState 失败: {result}"));
+                // 部分插件允许 controller 不参与 processor 状态；声音已经恢复，
+                // 只是界面参数可能不完整。记录但不判整次失败。
+                eprintln!("[audio-host] IEditController::setComponentState 返回 {result}（继续）");
+            }
+        }
+
+        if !parts.controller.is_empty() {
+            let input = ComWrapper::new(MemoryStream::from_bytes(parts.controller));
+            let stream = input
+                .to_com_ptr::<vst3::Steinberg::IBStream>()
+                .ok_or_else(|| "创建 VST3 controller 状态流失败".to_owned())?;
+            let result = unsafe { self.controller.setState(stream.as_ptr()) };
+            if result != kResultOk && result != vst3::Steinberg::kResultTrue {
+                eprintln!("[audio-host] IEditController::setState 返回 {result}（继续）");
             }
         }
         Ok(())
@@ -513,19 +593,6 @@ fn controller_state(controller: &ComPtr<IEditController>) -> Result<Vec<u8>, Str
         return Err(format!("IEditController::getState 失败: {result}"));
     }
     Ok(stream.bytes().to_vec())
-}
-
-fn split_state(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
-    if bytes.len() < 8 {
-        return Err("VST3 状态文件过短".to_owned());
-    }
-    let component_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let controller_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let end = 8 + component_len + controller_len;
-    if end != bytes.len() {
-        return Err("VST3 状态文件长度不匹配".to_owned());
-    }
-    Ok((&bytes[8..8 + component_len], &bytes[8 + component_len..end]))
 }
 
 impl Drop for NativeEditor {

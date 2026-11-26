@@ -1,6 +1,6 @@
 # Motiflow
 
-> 2026-11 改名：原 `arranger` → `Motiflow`。旧 `.arranger` 工程可打开，保存时写同名 `.motiflow` 并保留旧文件；`%APPDATA%/arranger` 配置会自动兼容/迁移。
+> 2026-11 改名：原 `arranger` → `Motiflow`。旧 `.arranger` / 旧 JSON `.motiflow` 工程可打开，保存时会转成新的单文件格式并保留原文件；`%APPDATA%/arranger` 配置会自动兼容/迁移。
 
 能跑回放的 MIDI 编曲工作台。
 
@@ -34,7 +34,7 @@
   拖到同轨别的片段身上会被挡住——停在最后合法位置、描边变红、光标变禁止符号；
   粘贴和新建录音落点被占会直接拒绝并说明是哪一块；已有 MIDI/音频片段内则进入补录。卷帘里不发声的音符压到 40% 透明，
   标题报「N 个在片段外」；
-- 文件菜单新建/打开/保存/另存为（`.motiflow` JSON），`Ctrl+N/O/S/Shift+S`；打开旧 `.arranger` 后按 Ctrl+S 会保存到同名 `.motiflow`，不会原地改写旧文件；
+- 文件菜单新建/打开/保存/另存为（`.motiflow` 单文件：工程 + MIDI + VST3 state，zip 容器），`Ctrl+N/O/S/Shift+S`；旧 `.arranger` / 旧 JSON 工程可直接打开，保存时转成新格式，不会原地改写旧文件；
 - `Space` 播放/暂停；暂停会立即静音，不留 release 尾音；`Ctrl+Z/Y` 撤销/重做；
 - 输出流运行中断会明确提示，并优先按名字恢复原设备、缺失时回退到可用输出；恢复后保持停止，不自动续播；
 - MIDI 断连、换音色/结构重建和关窗会显式全局清音；该请求走独立原子标志，不会被饱和的普通 MIDI 队列挤掉；
@@ -80,6 +80,21 @@ VST3 乐器走可选模块：图形界面下 cpal、SFZ、Kontakt 和所有 VST3
 `motiflow.exe --audio-host` 子进程里，主进程只做 UI/工程控制。Kontakt 崩溃只会终止
 音频宿主，主界面存活并自动重启；详细协议与已知限制见
 [`docs/VST3_HOST_PLAN.md`](docs/VST3_HOST_PLAN.md)。
+
+**插件实例不随编辑销毁**：音符/片段/表情编辑走单轨时间线热更新；撤销/重做、加删轨、
+重排、改工程长度走 `SyncProject`——音频流和未受影响的插件实例保持不动，只在交接的
+一两毫秒里静音。换音源只换目标轨。插件状态**直接存在工程 `.motiflow` 里**
+（`vst3/<track_uid>.state`）：Ctrl+S 从当前音频宿主抓 component state，和工程数据
+写进同一个 zip，没有 `<工程>.motiflow-data/` sidecar；移动/改名工程只需管一个文件。
+只有换设备/采样率/换源这种会销毁实例的内部重建，才把当前音色临时写进内存临时目录
+交给新实例；打开工程时只从 bundle 恢复，不再回退旧 sidecar。状态带插件身份校验
+（路径 hash + class ID + 版本）；插件不导出 state 时，该轨就没有可随工程恢复的
+音色。删轨/换源后实例最多保留 4 个，undo 直接复用，不依赖插件能否导出 state；
+VST3 UI 命令 10s 超时，宿主 60s 内崩两次会自动跳过插件状态。工程里保留了
+`project_id`；检查器 VST3 轨会显示每轨“插件状态”。采样率切换会原位改 VST3/SFZ，
+不销毁实例；Kontakt 不允许在活实例上改率，所以会走“保存 state → 关窗重启 →
+恢复 state”的整引擎重建，期间播放头会短暂停顿，但音色会回来。
+方案与实施记录见 [`docs/VST3_STATE_HOTSWAP_PLAN.md`](docs/VST3_STATE_HOTSWAP_PLAN.md)。
 
 ## 音频轨（录音 / 波形 / 混合播放 / 拖入）
 
@@ -156,7 +171,7 @@ cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
 cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
 cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
-cargo test --workspace                             # 657 个测试（653 通过 / 4 ignored：core 113 / audio 130 / app 396 / architecture 8 / record 0 / sfizz 1 / vst3 5）
+cargo test --workspace                             # 688 个测试（683 通过 / 5 ignored：core 113 / audio 133 / app 419 / architecture 9 / record 0 / sfizz 1 / vst3 13）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有

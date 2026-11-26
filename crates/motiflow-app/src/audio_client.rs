@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use motiflow_audio::ipc::{Command, Event, LoadedInfo, Status};
+use motiflow_audio::ipc::{
+    Command, Event, LoadedInfo, StateDirs, StatePreference, StateTarget, Status, TrackStateReport,
+};
 use motiflow_audio::live::{self, LiveReceiver, LiveSender};
 use motiflow_audio::{
     EngineError, EngineOptions, InstrumentGains, LiveDropStats, LiveEvent, RecordedEvent,
@@ -29,6 +31,7 @@ const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
 const INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(120);
 type EditorReply = (u64, SyncSender<Result<(), String>>);
 type InstrumentReply = (u64, SyncSender<Result<TrackStatus, String>>);
+type SyncReply = (u64, SyncSender<Result<Vec<TrackStatus>, String>>);
 
 pub struct RemoteEngine {
     commands: Sender<Command>,
@@ -66,6 +69,11 @@ struct SharedState {
     editor_seq: AtomicU64,
     instrument_reply: Mutex<Option<InstrumentReply>>,
     instrument_seq: AtomicU64,
+    sync_reply: Mutex<Option<SyncReply>>,
+    sync_seq: AtomicU64,
+    state_save_seq: AtomicU64,
+    state_reports: Mutex<VecDeque<(u64, StateTarget, Vec<TrackStateReport>)>>,
+    plugin_edited: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -96,6 +104,11 @@ impl SharedState {
             editor_seq: AtomicU64::new(1),
             instrument_reply: Mutex::new(None),
             instrument_seq: AtomicU64::new(1),
+            sync_reply: Mutex::new(None),
+            sync_seq: AtomicU64::new(1),
+            state_save_seq: AtomicU64::new(1),
+            state_reports: Mutex::new(VecDeque::new()),
+            plugin_edited: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -124,7 +137,9 @@ impl RemoteEngine {
         project: &Project,
         options: &EngineOptions,
         gains: &InstrumentGains,
-        state_key: &str,
+        state_dirs: &StateDirs,
+        state_preference: StatePreference,
+        state_txn: Option<&str>,
     ) -> Result<Self, EngineError> {
         let exe = std::env::current_exe().map_err(|err| {
             EngineError::UnsupportedConfig(format!("找不到音频宿主可执行文件：{err}"))
@@ -189,8 +204,48 @@ impl RemoteEngine {
             forward_stop,
             forward_join: Some(forward_join),
         };
-        engine.load(project, options, gains, state_key)?;
+        engine.load(
+            project,
+            options,
+            gains,
+            state_dirs,
+            state_preference,
+            state_txn,
+        )?;
         Ok(engine)
+    }
+
+    /// 只换采样率：复用同一个宿主进程，让宿主原地改插件/流。
+    pub(crate) fn reconfigure_sample_rate(
+        &self,
+        project: &Project,
+        options: &EngineOptions,
+        gains: &InstrumentGains,
+    ) -> Result<(), EngineError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+        *self
+            .state
+            .load_reply
+            .lock()
+            .map_err(|_| EngineError::UnsupportedConfig("音频宿主状态锁损坏".to_owned()))? =
+            Some(reply_tx);
+        self.commands
+            .send(Command::ReconfigureSampleRate {
+                project: Box::new(project.clone()),
+                options: options.clone(),
+                gains: gains.clone(),
+            })
+            .map_err(|_| EngineError::UnsupportedConfig("音频宿主控制连接已断开".to_owned()))?;
+        match reply_rx.recv_timeout(LOAD_TIMEOUT) {
+            Ok(Ok(info)) => {
+                self.store_loaded(&info);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(EngineError::UnsupportedConfig(error)),
+            Err(_) => Err(EngineError::UnsupportedConfig(
+                "音频宿主切采样率超时（插件可能阻塞在状态切换）".to_owned(),
+            )),
+        }
     }
 
     fn load(
@@ -198,7 +253,9 @@ impl RemoteEngine {
         project: &Project,
         options: &EngineOptions,
         gains: &InstrumentGains,
-        state_key: &str,
+        state_dirs: &StateDirs,
+        state_preference: StatePreference,
+        state_txn: Option<&str>,
     ) -> Result<(), EngineError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         *self
@@ -213,7 +270,9 @@ impl RemoteEngine {
                 project: Box::new(project.clone()),
                 options: options.clone(),
                 gains: gains.clone(),
-                state_key: state_key.to_owned(),
+                state_dirs: state_dirs.clone(),
+                state_preference,
+                state_txn: state_txn.map(str::to_owned),
             })
             .map_err(|_| EngineError::UnsupportedConfig("音频宿主控制连接已断开".to_owned()))?;
         match reply_rx.recv_timeout(LOAD_TIMEOUT) {
@@ -516,6 +575,115 @@ impl RemoteEngine {
         }
     }
 
+    /// 结构对账：轨道增删/重排/长度/换源，宿主复用未受影响的插件实例。
+    ///
+    /// 可能较慢（要加载新增插件），调用方必须在后台线程上调用。
+    pub fn sync_project(
+        &mut self,
+        project: &Project,
+        gains: &InstrumentGains,
+        project_dir: Option<std::path::PathBuf>,
+    ) -> Result<Vec<TrackStatus>, String> {
+        let request = self.state.sync_seq.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+        {
+            let mut slot = self
+                .state
+                .sync_reply
+                .lock()
+                .map_err(|_| "音频宿主状态锁损坏".to_owned())?;
+            if slot.is_some() {
+                return Err("上一个结构同步请求仍在处理".to_owned());
+            }
+            *slot = Some((request, reply_tx));
+        }
+        self.commands
+            .send(Command::SyncProject {
+                request,
+                project: Box::new(project.clone()),
+                gains: gains.clone(),
+                project_dir,
+            })
+            .map_err(|_| "音频宿主控制连接已断开".to_owned())?;
+        let result = match reply_rx.recv_timeout(LOAD_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => Err("结构同步超时（插件可能仍在加载）".to_owned()),
+        };
+        if let Ok(mut slot) = self.state.sync_reply.lock() {
+            *slot = None;
+        }
+        result
+    }
+
+    pub fn set_state_dirs(&self, dirs: StateDirs) {
+        self.send(Command::SetStateDirs { dirs });
+    }
+
+    /// 请求宿主抓取并保存插件状态；结果异步从 [`Self::take_state_reports`] 取。
+    pub fn save_vst3_states(
+        &self,
+        target: StateTarget,
+        txn: &str,
+        dirs: Option<&StateDirs>,
+    ) -> u64 {
+        let request = self.state.state_save_seq.fetch_add(1, Ordering::Relaxed);
+        self.send(Command::SaveVst3States {
+            request,
+            target,
+            txn: txn.to_owned(),
+            dirs: dirs.cloned(),
+        });
+        request
+    }
+
+    /// 同步抓取 state，等宿主把这一批写完再返回。
+    ///
+    /// 只用于保存/重建交接；不能让 UI 在异步保存还没落盘时就去读目录。
+    pub fn save_vst3_states_blocking(
+        &self,
+        target: StateTarget,
+        txn: &str,
+        dirs: Option<&StateDirs>,
+    ) -> Result<Vec<TrackStateReport>, String> {
+        let request = self.save_vst3_states(target, txn, dirs);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(mut reports) = self.state.state_reports.lock()
+                && let Some(index) = reports.iter().position(|(id, _, _)| *id == request)
+            {
+                let Some((_, _, report)) = reports.remove(index) else {
+                    continue;
+                };
+                return Ok(report);
+            }
+            if Instant::now() >= deadline {
+                return Err("等待宿主保存插件状态超时".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 工程 JSON 已经落盘：把这次 txn 的 staged manifest 提升为 committed。
+    pub fn commit_vst3_states(&self, txn: &str, dirs: Option<&StateDirs>) {
+        self.send(Command::CommitVst3States {
+            txn: txn.to_owned(),
+            dirs: dirs.cloned(),
+        });
+    }
+
+    pub fn take_state_reports(&self) -> Vec<(u64, StateTarget, Vec<TrackStateReport>)> {
+        self.state
+            .state_reports
+            .lock()
+            .map(|mut reports| reports.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// 插件 GUI 改过参数/音色；取走即清零。
+    pub fn take_plugin_edited(&self) -> bool {
+        self.state.plugin_edited.swap(false, Ordering::AcqRel)
+    }
+
     pub fn drain_recorded(&self) -> Vec<RecordedEvent> {
         self.state
             .recorded
@@ -719,6 +887,35 @@ fn read_events(stream: TcpStream, state: Arc<SharedState>) {
                     let _ = reply.send(result);
                 }
             }
+            Ok(Event::SyncApplied { request, result }) => {
+                if let Ok(statuses) = &result
+                    && let Ok(mut slot) = state.statuses.lock()
+                {
+                    *slot = statuses.clone();
+                }
+                if let Ok(mut slot) = state.sync_reply.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == request)
+                    && let Some((_, reply)) = slot.take()
+                {
+                    let _ = reply.send(result);
+                }
+            }
+            Ok(Event::StateReport {
+                request,
+                target,
+                reports,
+            }) => {
+                if let Ok(mut slot) = state.state_reports.lock() {
+                    slot.push_back((request, target, reports));
+                }
+                state.wakeup();
+            }
+            Ok(Event::PluginEdited) => {
+                state.plugin_edited.store(true, Ordering::Release);
+                state.wakeup();
+            }
             Err(err) => state.push_error(format!("解析音频宿主状态失败：{err}")),
         }
     }
@@ -738,6 +935,11 @@ fn read_events(stream: TcpStream, state: Arc<SharedState>) {
         let _ = reply.send(Err("音频宿主进程已退出".to_owned()));
     }
     if let Ok(mut slot) = state.instrument_reply.lock()
+        && let Some((_, reply)) = slot.take()
+    {
+        let _ = reply.send(Err("音频宿主进程已退出".to_owned()));
+    }
+    if let Ok(mut slot) = state.sync_reply.lock()
         && let Some((_, reply)) = slot.take()
     {
         let _ = reply.send(Err("音频宿主进程已退出".to_owned()));
