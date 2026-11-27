@@ -123,9 +123,10 @@
   断掉——听起来就是“某些音特别弱”。`SfizzSynth::load` 固定设成
   `PRELOAD_FLOATS = 65536`（约 0.7 秒）；改小会复现断音，调大只会线性拖慢加载
   （1M floats 时 Headroom 要 2.4 秒），没有收益。smoke test 会断言这个值。
-- **采样库本身的按音高电平差异不补偿**：Headroom Piano 的 DECCA 麦克风在
-  A4/D#5 上比 C5 高 5–7 dB，是采样文件的真实电平；引擎只做整体音源校准
-  （`gain_db`），不要加逐键增益表。
+- **采样库本身的按音高电平/音色差异不补偿**：Headroom Piano 的采样块之间
+  有电平和音色差异，**不要**加逐键增益表，也不要重写 vendor 里的 SFZ
+  （用户不接受音色变化）。曾尝试展开成扁平 SFZ + 逐键 volume 补偿，已撤回；
+  引擎只做整体音源校准（`gain_db`）。
 - **`MemoryStream` 必须按 VST3 SDK 语义实现**：`read`/`write` 的
   `numBytesRead`/`numBytesWritten` 可以为 null；`seek` 的 result 可以为 null，
   且允许 seek 到当前长度之后（写时再扩容）。严格拒绝会让 Kontakt 的
