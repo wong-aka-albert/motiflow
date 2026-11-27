@@ -306,6 +306,7 @@ pub(crate) mod bench;
 mod chrome;
 pub(crate) mod data;
 mod icons;
+mod instrument_kind;
 mod lanes;
 mod menu;
 #[cfg(test)]

@@ -73,6 +73,10 @@ pub fn bd() -> FontFamily {
 pub fn mono() -> FontFamily {
     FontFamily::Monospace
 }
+/// 乐器图标用的 emoji 家族（见 [`install`]）。
+pub fn emoji() -> FontFamily {
+    FontFamily::Name("ui-emoji".into())
+}
 
 pub fn f(size: f32) -> FontId {
     FontId::new(size, ui())
@@ -85,6 +89,10 @@ pub fn fbd(size: f32) -> FontId {
 }
 pub fn fmono(size: f32) -> FontId {
     FontId::new(size, mono())
+}
+/// emoji 字形（音色列表左侧的乐器图标）。字号就是图标边长。
+pub fn femo(size: f32) -> FontId {
+    FontId::new(size, emoji())
 }
 
 fn load(fonts: &mut FontDefinitions, name: &str, path: &str, index: u32) -> bool {
@@ -117,6 +125,10 @@ pub fn install(ctx: &egui::Context) {
     load(&mut fonts, "msyh", "C:/Windows/Fonts/msyh.ttc", 0);
     load(&mut fonts, "msyhbd", "C:/Windows/Fonts/msyhbd.ttc", 0);
     load(&mut fonts, "consola", "C:/Windows/Fonts/consola.ttf", 0);
+    // 乐器图标用的 emoji：只认 **Segoe UI Symbol**，不认 Segoe UI Emoji。
+    // 后者是彩色字体（COLR/CPAL），epaint 只会画出它底下的空轮廓；
+    // Segoe UI Symbol 是普通的单色轮廓字体，🥁🎛🔌 这些新 emoji 它全都有。
+    load(&mut fonts, "seguisym", "C:/Windows/Fonts/seguisym.ttf", 0);
 
     let prop_fallback = fallback(&fonts, FontFamily::Proportional);
     let mono_fallback = fallback(&fonts, FontFamily::Monospace);
@@ -165,6 +177,19 @@ pub fn install(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name("ui-bd".into()), bold);
     fonts.families.insert(FontFamily::Monospace, mono_family);
+
+    // emoji 家族排在普通文字之外：它只用来画音色列表里的乐器图标，
+    // 混进 `Proportional` 会改变正文里那些符号的字形（●、×、→ 都有人用）。
+    // Segoe UI Symbol 缺席时退回 egui 自带的那套（Noto Emoji），
+    // 少数新 emoji（🥁🎛）在那套里没有字形，会画成方框——不致命。
+    let mut emoji_family = Vec::new();
+    if fonts.font_data.contains_key("seguisym") {
+        emoji_family.push("seguisym".to_owned());
+    }
+    emoji_family.extend(prop_fallback.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name("ui-emoji".into()), emoji_family);
 
     ctx.set_fonts(fonts);
 
@@ -270,6 +295,22 @@ pub fn text_elided(
     let g = p.layout_job(j);
     let at = anchor(pos, align, g.size());
     p.galley(at, g, color);
+}
+
+/// 乐器类别的 emoji 图标：居中画在 `center`，`size` 既是字号也是图标边长。
+///
+/// 单独一个函数是为了三处（浏览器行 / 检查器音色行 / 轨头）用同一套字号和
+/// 垂直校正——emoji 字形的基线位置和普通文字不一样，各画各的就会高低不齐。
+pub fn emoji_icon(p: &Painter, center: Pos2, emoji: &str, size: f32, color: Color32) {
+    text(
+        p,
+        center,
+        Align2::CENTER_CENTER,
+        emoji,
+        femo(size),
+        color,
+        0.0,
+    );
 }
 
 /// 多行、可换行，`line_height` 对应 CSS 的 line-height。

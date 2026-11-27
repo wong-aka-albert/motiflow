@@ -20,6 +20,7 @@ thread_local! {
     static EDITOR_GRID: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static EDITOR_AXES: RefCell<Option<(Rect, Rect)>> = const { RefCell::new(None) };
     static BROWSER: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
+    static BROWSER_ICONS: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_HITS: RefCell<Vec<(usize, Rect)>> = const { RefCell::new(Vec::new()) };
     static BROWSER_LIST: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static INSPECTOR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -49,6 +50,7 @@ pub fn clear() {
     EDITOR_AXES.with(|slot| *slot.borrow_mut() = None);
     BROWSER.with(|rows| rows.borrow_mut().clear());
     BROWSER_HITS.with(|rows| rows.borrow_mut().clear());
+    BROWSER_ICONS.with(|rows| rows.borrow_mut().clear());
     BROWSER_LIST.with(|slot| *slot.borrow_mut() = None);
     INSPECTOR.with(|rows| rows.borrow_mut().clear());
     FADERS.with(|faders| faders.borrow_mut().clear());
@@ -245,6 +247,20 @@ pub fn automation_point(track: u64, target: u8, index: usize) -> Option<Rect> {
 /// 浏览器里第 `index` 条音源的**名字区**这一帧画在哪（拖动从这儿开始）。
 pub fn record_browser_row(index: usize, rect: Rect) {
     BROWSER.with(|rows| rows.borrow_mut().push((index, rect)));
+}
+
+/// 第 `index` 条音源左侧那个**乐器图标**这一帧画在哪（测试验「图标画了没有」）。
+pub fn record_browser_icon(index: usize, rect: Rect) {
+    BROWSER_ICONS.with(|rows| rows.borrow_mut().push((index, rect)));
+}
+
+pub fn browser_icon(index: usize) -> Option<Rect> {
+    BROWSER_ICONS.with(|rows| {
+        rows.borrow()
+            .iter()
+            .find(|(recorded, _)| *recorded == index)
+            .map(|(_, rect)| *rect)
+    })
 }
 
 /// 同一行的**命中矩形**（已经裁到列表视口）。半可见行只登记视口内那一截。

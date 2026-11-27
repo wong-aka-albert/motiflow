@@ -11,6 +11,7 @@ use motiflow_core::time::Tick;
 use crate::ui::App;
 use crate::ui::data;
 use crate::ui::icons::{self, Icon};
+use crate::ui::instrument_kind::InstrumentKind;
 use crate::ui::menu;
 use crate::ui::theme::*;
 
@@ -462,7 +463,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             let hot = name_hover || close_hover || chip_hover;
             if used {
                 p.rect_filled(r, CornerRadius::same(4), alpha(ACCENT, 0.14));
-                p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, ACCENT);
             } else if cursor || hot {
                 p.rect_filled(r, CornerRadius::same(4), HOVER);
             }
@@ -494,6 +494,32 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             } else {
                 TEXT_DIM
             };
+            // 乐器图标：一行里最先看到的东西，类别只看名字（`ui::instrument_kind`）。
+            // 这个位置原来是「正在使用」的小圆点：点太小，既看不出是哪一轨在用，
+            // 也说不出这一条是什么乐器。现在这里画乐器 emoji——正在使用的那条
+            // 图标是 ACCENT，加上整行的淡橙底色，比一个 5px 的点显眼。
+            let kind = if vst3 {
+                InstrumentKind::Plugin
+            } else {
+                InstrumentKind::of_path(path)
+            };
+            #[cfg(test)]
+            crate::ui::probe::record_browser_icon(
+                *index,
+                Rect::from_center_size(pos2(r.left() + 9.0, r.center().y), Vec2::splat(12.0)),
+            );
+            emoji_icon(
+                &p,
+                pos2(r.left() + 9.0, r.center().y),
+                kind.emoji(),
+                12.0,
+                if used || missing {
+                    color
+                } else {
+                    alpha(color, 0.78)
+                },
+            );
+
             // VST3 条目挂一个「VST3」小标签：名字旁边不标的话，和 SFZ 音色在
             // 列表里长得一模一样，用户根本分不清哪个双击是采样器、哪个是插件。
             let badge = vst3.then(|| {
@@ -1142,21 +1168,43 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
     // 按钮，正好盖在音色名上（`warm_替换`）。
     let caret = pos2(slot.right() - 10.0, slot.center().y);
     let value_right = caret.x - 10.0;
+    let value_max = (value_right - (slot.left() + 41.0)).max(0.0);
+    let value_color = if missing_file {
+        REC
+    } else if loaded {
+        TEXT
+    } else {
+        TEXT_FAINT
+    };
     text_elided(
         &p,
         pos2(value_right, slot.center().y),
         Align2::RIGHT_CENTER,
         &instrument,
         f(11.0),
+        value_color,
+        0.0,
+        value_max,
+    );
+    // 乐器图标贴着**名字**左边，不是贴着「音色」标签：这一行是右对齐的，
+    // 固定位置的话，短名字（`Pad`）和长名字的图标会离名字一大截。
+    // `value_w` 是被省略号砍过之后的实际宽度——砍过就按 `value_max` 算。
+    let value_w = text_size(&p, &instrument, f(11.0), 0.0).x.min(value_max);
+    let icon_cx = (value_right - value_w - 9.0).max(slot.left() + 41.0);
+    let kind = match app.selected_track().map(|track| track.instrument.clone()) {
+        Some(instrument) => InstrumentKind::of_instrument(&instrument),
+        None => InstrumentKind::Other,
+    };
+    emoji_icon(
+        &p,
+        pos2(icon_cx, slot.center().y),
+        kind.emoji(),
+        11.0,
         if missing_file {
             REC
-        } else if loaded {
-            TEXT
         } else {
-            TEXT_FAINT
+            alpha(value_color, 0.85)
         },
-        0.0,
-        (value_right - (slot.left() + 41.0)).max(0.0),
     );
     // 小三角：这一行能点开。
     let caret_color = if pick.hovered() || hovering_slot {
@@ -1221,12 +1269,19 @@ pub fn inspector(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| {
                 for entry in &app.instruments.entries {
                     let is_current = current_path.as_deref() == Some(entry.path.as_path());
+                    // 名字前面挂乐器图标：列表里几十条同名/近名的音色时，
+                    // 「哪几条是鼓」靠图标扫一眼就有。
                     // VST3 后面挂个小标签：两种音源在列表里同名时，用户得能分清点的是哪个。
                     // 不拼字符串——库上千条时每帧一次 format 是白花的分配。
-                    let picked = if entry.is_vst3() {
-                        menu::check_tag(ui, entry.name.as_str(), "VST3", is_current)
+                    let kind = if entry.is_vst3() {
+                        InstrumentKind::Plugin
                     } else {
-                        menu::check(ui, entry.name.as_str(), is_current)
+                        InstrumentKind::of_path(&entry.path)
+                    };
+                    let picked = if entry.is_vst3() {
+                        menu::check_emoji(ui, kind.emoji(), entry.name.as_str(), "VST3", is_current)
+                    } else {
+                        menu::check_emoji(ui, kind.emoji(), entry.name.as_str(), "", is_current)
                     };
                     if picked.clicked() {
                         pick_path = Some(entry.path.clone());

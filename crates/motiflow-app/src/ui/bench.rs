@@ -3854,6 +3854,39 @@ mod tests {
         );
     }
 
+    /// 浏览器每行左侧的乐器图标：Pad 挂 🎛，钢琴挂 🎹。
+    ///
+    /// 只验「画了字」不够：类别认错（把 pad 画成钢琴）对用户是误导。
+    #[test]
+    fn browser_rows_show_the_matching_instrument_icon() {
+        let mut bench = Bench::new();
+        bench.app.instruments.entries = vec![
+            crate::storage::Entry {
+                name: "warm_pad".to_owned(),
+                path: "C:/sfz/warm_pad.sfz".into(),
+                gain_db: 0.0,
+            },
+            crate::storage::Entry {
+                name: "Headroom Piano".to_owned(),
+                path: "C:/pianos/headroom/Headroom Piano.sfz".into(),
+                gain_db: 0.0,
+            },
+        ];
+        let shapes = bench.frame_capture();
+        for (row, expected) in [(0usize, "🎛"), (1, "🎹")] {
+            let icon = probe::browser_icon(row).expect("浏览器每一行都该画出图标区");
+            let texts: Vec<String> = texts_in_frame(&shapes)
+                .into_iter()
+                .filter(|(_, rect)| icon.intersects(*rect))
+                .map(|(text, _)| text)
+                .collect();
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "第 {row} 行的图标该是 {expected}，实际画出来的是 {texts:?}"
+            );
+        }
+    }
+
     /// 这一帧里压在 `area` 上的 ACCENT 描边，按绘制顺序给下标。
     fn accent_strokes_over(shapes: &[egui::epaint::ClippedShape], area: egui::Rect) -> Vec<usize> {
         rects_in_paint_order(shapes)

@@ -92,9 +92,9 @@ pub fn check(ui: &mut Ui, label: &str, checked: bool) -> Response {
     row(ui, label, "", true, Some(checked))
 }
 
-/// 带勾选圆点、右侧再挂一枚小标签的菜单项（音源列表里的 VST3）。
-pub fn check_tag(ui: &mut Ui, label: &str, tag: &str, checked: bool) -> Response {
-    row(ui, label, tag, true, Some(checked))
+/// 带勾选圆点、左侧再挂一个乐器 emoji 的菜单项（检查器的音源列表）。
+pub fn check_emoji(ui: &mut Ui, emoji: &str, label: &str, tag: &str, checked: bool) -> Response {
+    row_with_emoji(ui, Some(emoji), label, tag, true, Some(checked))
 }
 
 /// 两段式行：左边名字、右边灰色补充（最近工程：文件名 + 目录）。
@@ -170,6 +170,18 @@ pub fn list_height(rows: usize, seps: usize) -> f32 {
 }
 
 fn row(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>) -> Response {
+    row_with_emoji(ui, None, label, shortcut, enabled, checked)
+}
+
+/// 行内带一个 emoji 图标（音源列表里的乐器类别）。
+fn row_with_emoji(
+    ui: &mut Ui,
+    emoji: Option<&str>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: Option<bool>,
+) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     let p = ui.painter();
@@ -178,17 +190,6 @@ fn row(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<
         p.rect_filled(rect, CornerRadius::same(4), HOVER);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let text_x = if let Some(on) = checked {
-        let dot = pos2(rect.left() + INSET, rect.center().y);
-        if on {
-            p.circle_filled(dot, 2.5, ACCENT);
-        } else {
-            p.circle_stroke(dot, 2.5, Stroke::new(1.0, BORDER_HI));
-        }
-        rect.left() + INSET + 10.0
-    } else {
-        rect.left() + INSET
-    };
     let color = if !enabled {
         TEXT_FAINT
     } else if hot {
@@ -196,6 +197,29 @@ fn row(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<
     } else {
         TEXT_DIM
     };
+    let mut text_x = rect.left() + INSET;
+    // 图标占的是原来「勾选圆点」的位置：图标 + 圆点 + 名字，一行里只多 14px。
+    if let Some(emoji) = emoji {
+        emoji_icon(
+            p,
+            pos2(text_x + 6.0, rect.center().y),
+            emoji,
+            12.0,
+            alpha(color, 0.85),
+        );
+        text_x += 16.0;
+    }
+    if let Some(on) = checked {
+        let dot = pos2(text_x, rect.center().y);
+        // 带图标的列表不画「空心圆」：图标 + 空心圆并排看着像两个项目符号。
+        // 位置照留，选中时点一个橙点，整列还是对齐的。
+        if on {
+            p.circle_filled(dot, 2.5, ACCENT);
+        } else if emoji.is_none() {
+            p.circle_stroke(dot, 2.5, Stroke::new(1.0, BORDER_HI));
+        }
+        text_x += 10.0;
+    }
     let shortcut_w = if shortcut.is_empty() {
         0.0
     } else {

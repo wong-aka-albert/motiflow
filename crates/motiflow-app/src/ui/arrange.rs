@@ -15,6 +15,7 @@ use super::TempoDrag;
 use super::automation;
 use super::data;
 use super::icons;
+use super::instrument_kind::InstrumentKind;
 use super::menu;
 use super::theme::*;
 use super::widgets;
@@ -1508,7 +1509,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
         }
 
         // 片段
-        let (tid, tname, tinstr, tcolor, tvol, tclips, tmuted, tsolo, tarmed) = {
+        let (tid, tname, tinstr, tkind, tcolor, tvol, tclips, tmuted, tsolo, tarmed) = {
             let t = &app.project().tracks[ti];
             (
                 t.id,
@@ -1521,6 +1522,17 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     }
                 } else {
                     data::instrument_label(&t.instrument)
+                },
+                // 音源名前面那个图标：音频轨按输入源区分（麦克风/内录），
+                // 其余按音色名猜乐器类别。
+                if t.is_audio() {
+                    if t.input == core::AudioInputSource::Loopback {
+                        InstrumentKind::Audio
+                    } else {
+                        InstrumentKind::Vocal
+                    }
+                } else {
+                    InstrumentKind::of_instrument(&t.instrument)
                 },
                 data::color32(t.color),
                 data::volume_percent(t.volume),
@@ -2084,15 +2096,24 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             0.0,
             head.width() - 25.0 - 106.0,
         );
+        // 音源名前面挂一个乐器 emoji：轨头最窄，图标只占 10px，也不放到
+        // 上面那行轨道名里——那儿已经要挤 5 个按钮了。
+        emoji_icon(
+            &p,
+            pos2(head.left() + 10.0, head.top() + 28.0),
+            tkind.emoji(),
+            9.5,
+            alpha(TEXT_FAINT, if audible { 1.0 } else { 0.55 }),
+        );
         text_elided(
             &p,
-            pos2(head.left() + 11.0, head.top() + 28.0),
+            pos2(head.left() + 17.0, head.top() + 28.0),
             Align2::LEFT_CENTER,
             &tinstr,
             f(8.5),
             TEXT_FAINT,
             0.0,
-            head.width() - 22.0,
+            head.width() - 27.0,
         );
 
         let s = Rect::from_min_size(
