@@ -1698,6 +1698,7 @@ mod tests {
             crate::ui::Boot {
                 disk: false,
                 audio: true,
+                demo: true,
             },
         );
         wait_for_audio(&mut app);
@@ -1737,6 +1738,7 @@ mod tests {
             crate::ui::Boot {
                 disk: false,
                 audio: true,
+                demo: true,
             },
         );
         wait_for_audio(&mut app);
@@ -1781,6 +1783,7 @@ mod tests {
             crate::ui::Boot {
                 disk: false,
                 audio: true,
+                demo: true,
             },
         );
         wait_for_audio(&mut app);

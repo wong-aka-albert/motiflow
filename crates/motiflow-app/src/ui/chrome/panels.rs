@@ -576,11 +576,27 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             // 拖动按增量改（0.25 dB/px）：单击不会把值一下甩到 +36，
             // 双击回 0 dB。增益只写登记表一处。
             if chip_hit.as_ref().is_some_and(|resp| resp.double_clicked()) {
+                app.gain_drag = None;
                 regrade = Some((path.clone(), 0.0));
             } else if let Some(resp) = chip_hit.as_ref().filter(|resp| resp.dragged()) {
+                // egui 0.37 的 `drag_delta()` 是**本帧位移**（pointer.delta），
+                // 在上一帧的增益上累加；拖动中不落盘，松手统一保存。
+                if app.gain_drag.as_deref() != Some(path.as_path()) {
+                    app.gain_drag = Some(path.clone());
+                }
                 let delta = resp.drag_delta().x * 0.25;
                 if delta.abs() > 0.0 {
                     regrade = Some((path.clone(), gain_db + delta));
+                }
+            }
+            if chip_hit.as_ref().is_some_and(|resp| resp.drag_stopped()) {
+                let was_dragging = app.gain_drag.take().is_some();
+                // 拖动中为了不卡，每次改值都没落盘；松手补一次。
+                if was_dragging
+                    && app.registry_persist
+                    && let Err(err) = app.instruments.save()
+                {
+                    app.status_hint = format!("增益已生效，但写配置失败：{err}");
                 }
             }
 

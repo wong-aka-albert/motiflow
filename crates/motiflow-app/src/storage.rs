@@ -579,10 +579,12 @@ impl Registry {
     }
 
     /// 一条轨道应该用多大的增益（线性）：认它的音源路径，没挂音源按 1.0。
+    ///
+    /// VST3 和 SFZ 一样是「音源」：增益跟着插件路径走，不能只对 SFZ 生效。
     pub fn gain_of_track(&self, track: &motiflow_core::project::Track) -> f32 {
         match &track.instrument {
             motiflow_core::project::Instrument::Sfizz { sfz_path } => self.gain_of(sfz_path),
-            motiflow_core::project::Instrument::Vst3 { .. } => 1.0,
+            motiflow_core::project::Instrument::Vst3 { plugin_path } => self.gain_of(plugin_path),
             motiflow_core::project::Instrument::Unloaded => 1.0,
         }
     }
@@ -1422,6 +1424,31 @@ mod tests {
         // 没登记的音源没有增益，但按 0 dB 用。
         assert_eq!(loaded.gain_db_of(&dir.join("nope.sfz")), None);
         assert_eq!(loaded.gain_of(&dir.join("nope.sfz")), 1.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// VST3 和 SFZ 共用同一套音源增益：按插件路径查表，不是一律 1.0。
+    #[test]
+    fn vst3_instrument_gain_follows_registry() {
+        let dir = temp_dir("registry-vst3-gain");
+        let plugin = dir.join("Kontakt 8.vst3");
+        fs::write(&plugin, b"//").unwrap();
+        let mut registry = Registry::default();
+        assert!(registry.insert(&plugin));
+        assert!(registry.set_gain(&plugin, -4.6));
+
+        let track = motiflow_core::project::Track::new(
+            motiflow_core::project::TrackId(1),
+            "Kontakt",
+            motiflow_core::project::Instrument::Vst3 {
+                plugin_path: plugin.clone(),
+            },
+        );
+        let gain = registry.gain_of_track(&track);
+        assert!(
+            (gain - crate::gain::db_to_gain(-4.6)).abs() < 1e-5,
+            "VST3 轨必须按插件路径拿到登记表增益，实际 {gain}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

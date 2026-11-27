@@ -335,8 +335,8 @@ fn run_gui(project: Option<PathBuf>) {
         options,
         Box::new(move |cc| {
             let mut app = ui::App::new(cc);
-            // 命令行给了工程就直接替换掉启动时的 demo；失败时不退出，
-            // 保留 demo 并把原因打到 stderr（状态栏也会显示失败信息）。
+            // 命令行给了工程就直接替换掉启动时的空工程；失败时不退出，
+            // 保留空工程并把原因打到 stderr（状态栏也会显示失败信息）。
             if let Some(path) = project.as_deref()
                 && !app.open_project(path)
             {

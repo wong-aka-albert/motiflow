@@ -437,7 +437,7 @@ pub fn demo_project(pad_sfz: Option<&Path>) -> core::Project {
     project
 }
 
-/// 新建工程：8 小节、一轨内置音源，立刻可以弹/录。
+/// 新建/启动用的空工程：8 小节、一轨待挂音源（已 armed，挂上音色就能录）。
 pub fn new_project() -> core::Project {
     let ts = TimeSignature::new(4, 4);
     let mut project = core::Project::new(120.0, ts, 8);

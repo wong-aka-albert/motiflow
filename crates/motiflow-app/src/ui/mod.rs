@@ -567,8 +567,11 @@ pub fn tracks_using(tracks: &[core::Track], path: &Path) -> Vec<usize> {
     tracks
         .iter()
         .enumerate()
-        .filter(|(_, track)| {
-            matches!(&track.instrument, core::Instrument::Sfizz { sfz_path } if sfz_path == path)
+        .filter(|(_, track)| match &track.instrument {
+            core::Instrument::Sfizz { sfz_path } => sfz_path == path,
+            // VST3 的增益同样挂在音源路径上；漏掉它会让 Kontakt 推子完全没反应。
+            core::Instrument::Vst3 { plugin_path } => plugin_path == path,
+            core::Instrument::Unloaded => false,
         })
         .map(|(index, _)| index)
         .collect()
@@ -945,6 +948,11 @@ pub struct App {
     pub inspector_open: bool,
     /// 浏览器列表的纵向滚动（音源很多时用）。
     pub browser_scroll: f32,
+    /// 音源增益拖动：正在拖哪一条音源。
+    ///
+    /// 只用来判断“拖动中不落盘”（`set_instrument_gain` 每帧写 3 KB JSON
+    /// 会让拖动发抖）；数值本身用 `drag_delta()` 的**帧间位移**累加。
+    pub gain_drag: Option<PathBuf>,
     /// 左右面板宽度；拖动中栏两侧的把手调整。
     pub sidebar_w: f32,
     pub inspector_w: f32,
@@ -1451,6 +1459,9 @@ struct Boot {
     disk: bool,
     /// 打开声卡（测试不要：并行跑的测试会抢设备）。
     audio: bool,
+    /// 启动工程用 4 轨 demo。只有测试台要它铺满编排区/卷帘；
+    /// 正式启动是空工程，和「文件 → 新建」一致。
+    demo: bool,
 }
 
 impl App {
@@ -1461,11 +1472,12 @@ impl App {
             Boot {
                 disk: true,
                 audio: true,
+                demo: false,
             },
         )
     }
 
-    /// 测试台用：不碰磁盘、不开声卡。
+    /// 测试台用：不碰磁盘、不开声卡，用 demo 工程铺满布局。
     #[cfg(test)]
     pub(crate) fn for_test(ctx: egui::Context) -> Self {
         theme::install(&ctx);
@@ -1474,6 +1486,7 @@ impl App {
             Boot {
                 disk: false,
                 audio: false,
+                demo: true,
             },
         )
     }
@@ -1495,8 +1508,14 @@ impl App {
             }
         }
         let pad_sfz = crate::demo::default_pad_sfz_path();
-        let sfz_available = boot.disk && pad_sfz.is_file();
-        let project = data::demo_project(sfz_available.then_some(pad_sfz.as_path()));
+        // 正式启动不装 demo：空工程 + 一条待挂音源的轨道，和「文件 → 新建」一致。
+        // 测试台保留 demo，让编排区/卷帘/检查器都有真实内容可断言。
+        let project = if boot.demo {
+            let sfz_available = boot.disk && pad_sfz.is_file();
+            data::demo_project(sfz_available.then_some(pad_sfz.as_path()))
+        } else {
+            data::new_project()
+        };
         let session = Session::new(project.clone());
         let loop_on = project.is_looping();
 
@@ -1564,9 +1583,12 @@ impl App {
         if let Some(audio) = &audio {
             audio.engine.set_monitor_track(monitor_track);
         }
+        // 没有片段（空工程）就不展开卷帘，等用户新建/录第一块再打开。
+        let editor_open = project.tracks.iter().any(|track| !track.clips.is_empty());
 
         // 跨帧引用一次性立起来：选中轨 + 编辑目标（demo 的第 3 轨第 1 块）。
-        let mut refs = EditorRefs::with_editor_clip(project.clip_ref(2, 0));
+        let mut refs =
+            EditorRefs::with_editor_clip(project.clip_ref(2, 0).or_else(|| project.clip_ref(0, 0)));
         refs.selected_track = selected_track;
         refs.refresh(&project);
 
@@ -1644,9 +1666,10 @@ impl App {
             marker_drag: None,
             marker_click: None,
             tempo_seg_click: None,
-            show_tempo_lane: true,
+            // 编排区默认只铺段落轨；速度/和弦轨道按需从「视图」菜单打勾打开。
+            show_tempo_lane: false,
             show_section_lane: true,
-            show_chord_lane: true,
+            show_chord_lane: false,
             tempo_selected: None,
             marker_press: None,
             bar_w: 88.0,
@@ -1655,9 +1678,10 @@ impl App {
             sidebar_open: true,
             inspector_open: true,
             browser_scroll: 0.0,
+            gain_drag: None,
             sidebar_w: theme::SIDEBAR_W,
             inspector_w: theme::INSPECTOR_W,
-            editor_open: true,
+            editor_open,
             editor_h: theme::EDITOR_H,
             editor_zoom_x: 30.0,
             editor_zoom_y: 10.0,
@@ -5705,6 +5729,14 @@ impl App {
 
     /// 替换工程并重置所有与旧工程绑定的选择/录音/撤销状态。
     fn replace_project(&mut self, path: Option<PathBuf>) {
+        // 拖动音源增益时换工程：先把最后一次改动落盘，再丢掉拖动句柄
+        // （拖动中为了不卡，每次改值都没写盘）。
+        if self.gain_drag.take().is_some()
+            && self.registry_persist
+            && let Err(err) = self.instruments.save()
+        {
+            self.status_hint = format!("增益已生效，但写配置失败：{err}");
+        }
         self.session.mark_saved();
         self.project_path = path;
         self.sync_audio_project_dir();
@@ -7748,7 +7780,10 @@ impl App {
         for index in tracks_using(&self.project().tracks, path) {
             self.sync_track_mix(index);
         }
-        if self.registry_persist
+        // 拖动中不落盘：每帧写 3 KB JSON 会让拖动发抖；松手时由
+        // `panels::browser` 统一保存一次。
+        if self.gain_drag.is_none()
+            && self.registry_persist
             && let Err(err) = self.instruments.save()
         {
             self.status_hint = format!("增益已生效，但写配置失败：{err}");
@@ -9603,11 +9638,22 @@ mod tests {
                     sfz_path: other.to_path_buf(),
                 },
             ),
-            core::Track::new(TrackId(4), "Empty", core::Instrument::Unloaded),
+            core::Track::new(
+                TrackId(4),
+                "Kontakt",
+                core::Instrument::Vst3 {
+                    plugin_path: PathBuf::from("Plugins/Kontakt 8.vst3"),
+                },
+            ),
+            core::Track::new(TrackId(5), "Empty", core::Instrument::Unloaded),
         ];
 
         assert_eq!(tracks_using(&tracks, sfz), vec![0, 1]);
         assert!(tracks_using(&tracks, other).eq(&[2]));
+        assert!(
+            tracks_using(&tracks, Path::new("Plugins/Kontakt 8.vst3")).eq(&[3]),
+            "VST3 音源的增益也要能实时下发给正在用它的轨道"
+        );
         assert!(tracks_using(&tracks, Path::new("a/none.sfz")).is_empty());
     }
 
@@ -9917,6 +9963,40 @@ mod tests {
         assert_eq!(computer_key_offset(egui::Key::J), Some(11));
         assert_eq!(computer_key_offset(egui::Key::Semicolon), Some(16));
         assert_eq!(computer_key_offset(egui::Key::Z), None);
+    }
+
+    /// 正式启动是空工程：和「文件 → 新建」一致，不预装 demo 的轨道/片段/段落。
+    #[test]
+    fn fresh_start_is_an_empty_project() {
+        let app = App::create(
+            egui::Context::default(),
+            Boot {
+                disk: false,
+                audio: false,
+                demo: false,
+            },
+        );
+        assert_eq!(app.project().tracks.len(), 1, "只留一条待录音的轨道");
+        assert!(
+            app.project()
+                .tracks
+                .iter()
+                .all(|track| track.clips.is_empty()),
+            "启动不该带任何片段"
+        );
+        assert!(app.project().sections.is_empty(), "启动不该带段落");
+        assert!(app.project().chords.is_empty(), "启动不该带和弦");
+        assert!(app.project_path.is_none());
+        assert!(!app.editor_open, "没有片段时不该展开卷帘");
+        assert!(!app.show_tempo_lane, "速度轨默认隐藏");
+        assert!(app.show_section_lane, "默认只显示段落轨");
+        assert!(!app.show_chord_lane, "和弦轨默认隐藏");
+        assert_eq!(app.refs.editor_clip, None);
+        assert_eq!(
+            app.refs.selected_track,
+            Some(app.project().tracks[0].id),
+            "空工程默认选中那一条轨道"
+        );
     }
 
     #[test]
