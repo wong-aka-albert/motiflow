@@ -94,10 +94,10 @@ fn print_usage() {
 
 用法:
   motiflow                       打开 UI
-  motiflow <工程.motiflow>       打开指定工程
+  motiflow <工程.mtfl>           打开指定工程
   motiflow --headless            跑 4 轨音频 demo
   motiflow --offline             离线渲染，不开声卡
-  motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.motiflow）
+  motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.mtfl）
   motiflow --render-stems <dir>  分轨导出：00_Mix.wav + 每轨 NN_轨名.wav
   motiflow --export-midi <out.mid>  导出 MIDI（type 1，含速度/拍号/段落/和弦）
   motiflow --list-devices        列出音频输出设备
@@ -150,7 +150,7 @@ struct Cli {
     render_range: motiflow_audio::ExportRange,
     /// 收尾余量（秒）。
     render_tail: Option<f32>,
-    /// 命令行直接打开的工程（`motiflow foo.motiflow`）。
+    /// 命令行直接打开的工程（`motiflow foo.mtfl`）。
     project: Option<PathBuf>,
 }
 
@@ -413,7 +413,7 @@ fn cli_export_options(cli: &Cli) -> motiflow_audio::ExportOptions {
         tail_seconds: cli.render_tail.unwrap_or(0.0),
         master_gain: settings.master_gain,
         limiter: settings.limiter,
-        // GUI 的 state 在 `.motiflow` bundle 里；CLI 渲染目前只保留旧 sidecar
+        // GUI 的 state 在 `.mtfl` bundle 里；CLI 渲染目前只保留旧 sidecar
         // 兼容，还没接 bundle → 临时 handoff 的恢复路径。
         state_dirs: cli.project.as_ref().map(|path| {
             let base = path.with_extension("motiflow-data").join("vst3");

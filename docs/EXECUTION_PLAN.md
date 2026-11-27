@@ -227,7 +227,7 @@ cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 
 **2026-11-13 执行结果**：七步全部完成。`p6_project_survives_reopen_meter_deletion_and_undo_redo`
 覆盖同一工程的多点编辑、循环、存盘重开、删点和 undo/redo；
-`legacy_project_can_be_saved_as_a_new_motiflow_file` 验证旧文件不变、新文件使用 `motiflow-project`。
+`legacy_project_can_be_saved_as_a_new_mtfl_file` 验证旧文件不变、新文件使用 `motiflow-project`。
 真实窗口建立 6/8 与后续 3/4、修改 tick 0、检查编排区/卷帘、跨点播放及末尾 seek 循环回跳；
 最终读盘为 100→90 BPM、3/4 + 6/8 + 3/4、48 个音符。未留下可复现阻塞。
 

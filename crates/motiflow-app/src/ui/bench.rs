@@ -2705,7 +2705,7 @@ mod tests {
 
         // 走 App 的真实保存/打开实现，只把 recent 列表指到临时文件。
         let path = std::env::temp_dir().join(format!(
-            "motiflow-p6-integration-{}.motiflow",
+            "motiflow-p6-integration-{}.mtfl",
             std::process::id()
         ));
         let recent = std::env::temp_dir().join(format!(
@@ -2756,7 +2756,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("motiflow-open-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("song.motiflow");
+        let path = dir.join("song.mtfl");
         let recent = dir.join("recent.json");
         let mut bench = Bench::new();
         crate::project_bundle::save(&path, bench.project(), &[]).unwrap();
@@ -2793,7 +2793,7 @@ mod tests {
             std::env::temp_dir().join(format!("motiflow-open-project-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("valid.motiflow");
+        let path = dir.join("valid.mtfl");
         let recent = dir.join("recent.json");
         let mut bench = Bench::new();
         crate::project_bundle::save(&path, bench.project(), &[]).unwrap();
@@ -2817,7 +2817,7 @@ mod tests {
         assert!(bench.app.record_txn.is_none());
         assert!(!bench.app.session.is_open());
 
-        let broken = dir.join("broken.motiflow");
+        let broken = dir.join("broken.mtfl");
         std::fs::write(&broken, r#"{"format":"other","version":1}"#).unwrap();
         let before = bench.project().clone();
         let before_path = bench.app.project_path.clone();
@@ -2831,7 +2831,7 @@ mod tests {
         let mut clip = overlapping.tracks[0].clips[0].clone();
         clip.id = crate::ui::data::next_clip_id(&overlapping);
         overlapping.tracks[0].clips.push(clip);
-        let overlap_path = dir.join("overlap.motiflow");
+        let overlap_path = dir.join("overlap.mtfl");
         crate::project_bundle::save(&overlap_path, &overlapping, &[]).unwrap();
         assert!(bench.app.open_project_with_recent(&overlap_path, &recent));
         assert!(
@@ -2962,7 +2962,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("motiflow-missing-sfz-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("missing.motiflow");
+        let path = dir.join("missing.mtfl");
         let recent = dir.join("recent.json");
         let missing = dir.join("not-there.sfz");
         let mut bench = Bench::new();
@@ -3000,7 +3000,7 @@ mod tests {
 
         // 随后做一次不相干的普通保存，也不能把之前取消的退出补执行。
         let path = std::env::temp_dir().join(format!(
-            "motiflow-cancelled-save-{}.motiflow",
+            "motiflow-cancelled-save-{}.mtfl",
             std::process::id()
         ));
         let recent = path.with_extension("recent.json");

@@ -214,7 +214,7 @@ def main() -> int:
         sys.exit("力度要按从弱到强写")
 
     work = Path(tempfile.mkdtemp(prefix="motiflow-velocity-"))
-    project_path = work / "velocity.motiflow"
+    project_path = work / "velocity.mtfl"
     wav_path = work / "velocity.wav"
     project_path.write_text(
         json.dumps(

@@ -96,7 +96,7 @@ fn materialize_audio_assets(
     Ok(())
 }
 
-/// 一个工程的 VST3 状态放在 `<工程>.motiflow-data/vst3/`：
+/// 一个工程的 VST3 状态放在 `<工程>.motiflow-data/vst3/`（旧版 sidecar 兼容路径）：
 /// `committed/` 只由用户显式保存写，`autosave/` 由宿主周期/退出写。
 ///
 /// 未命名工程放在配置目录的 `staging/<会话 id>/vst3/`，同一个 UI 会话里
@@ -114,7 +114,7 @@ fn fresh_staging_id() -> String {
     )
 }
 
-// 旧 `.motiflow-data` 状态目录的兼容计算。新工程的 state 已存在 `.motiflow`
+// 旧 `.motiflow-data` 状态目录的兼容计算。新工程的 state 已存在 `.mtfl`
 // bundle 里；这里只服务旧工程、导出和内部临时 handoff 的路径构造。
 fn state_dirs_from_base(base: PathBuf) -> motiflow_audio::ipc::StateDirs {
     motiflow_audio::ipc::StateDirs {
@@ -9923,7 +9923,7 @@ mod tests {
     fn pending_actions_describe_themselves() {
         assert_eq!(PendingAction::NewProject.label(), "新建工程");
         assert_eq!(PendingAction::Quit.label(), "退出 Motiflow");
-        let label = PendingAction::Open(PathBuf::from("projects/demo.motiflow")).label();
+        let label = PendingAction::Open(PathBuf::from("projects/demo.mtfl")).label();
         assert_eq!(label, "打开「demo」");
     }
 
@@ -10271,7 +10271,7 @@ mod audio_import_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::for_test(egui::Context::default());
-        app.project_path = Some(dir.join("song.motiflow"));
+        app.project_path = Some(dir.join("song.mtfl"));
         app.add_audio_track();
         let index = app.project().tracks.len() - 1;
         assert!(app.add_empty_clip(index, Tick(100)));
@@ -10286,8 +10286,8 @@ mod audio_import_tests {
         let clip_start = track.clips[0].start;
         let clip_end = track.clips[0].end();
         app.project().validate().unwrap();
-        assert!(app.save_project_to(&dir.join("song.motiflow")));
-        let loaded = crate::project_bundle::load(&dir.join("song.motiflow"))
+        assert!(app.save_project_to(&dir.join("song.mtfl")));
+        let loaded = crate::project_bundle::load(&dir.join("song.mtfl"))
             .unwrap()
             .project;
         loaded.validate().unwrap();
@@ -10365,7 +10365,7 @@ mod audio_import_tests {
         motiflow_audio::capture::write_pcm24(&source, &old_samples, 2, 48_000).unwrap();
 
         let mut app = App::for_test(egui::Context::default());
-        app.project_path = Some(dir.join("song.motiflow"));
+        app.project_path = Some(dir.join("song.mtfl"));
         app.add_audio_track();
         let index = app.project().tracks.len() - 1;
         assert!(app.import_audio_file(&source));
@@ -10455,7 +10455,7 @@ mod audio_import_tests {
         writer.finish().unwrap();
 
         let mut bench = Bench::new();
-        let project_file = dir.join("test.motiflow");
+        let project_file = dir.join("test.mtfl");
         bench.app.project_path = Some(project_file.clone());
         bench.app.sync_audio_project_dir();
         assert!(bench.app.import_audio_file(&wav));
@@ -10476,7 +10476,7 @@ mod audio_import_tests {
 
         // 另存到子目录：素材要跟着搬，工程里仍指向新目录下的相对路径。
         let moved_dir = dir.join("moved");
-        let moved = moved_dir.join("copy.motiflow");
+        let moved = moved_dir.join("copy.mtfl");
         assert!(bench.app.save_project_to(&moved));
         let loaded_moved = crate::project_bundle::load(&moved).unwrap().project;
         loaded_moved.validate().unwrap();

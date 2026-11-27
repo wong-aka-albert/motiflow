@@ -122,7 +122,7 @@ pub fn capture_states(engine: &RemoteEngine, project: &Project) -> Result<Vec<St
     Ok(states)
 }
 
-/// 保存完整工程容器。`path` 可以带/不带 `.motiflow` 后缀。
+/// 保存完整工程容器。`path` 可以带/不带 `.mtfl` 后缀。
 pub fn save(path: &Path, project: &Project, states: &[StateBlob]) -> Result<(), String> {
     let path = crate::storage::with_extension(path);
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -151,7 +151,7 @@ pub fn save(path: &Path, project: &Project, states: &[StateBlob]) -> Result<(), 
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "project.motiflow".to_owned());
+        .unwrap_or_else(|| "project.mtfl".to_owned());
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
     let file =
         fs::File::create(&tmp).map_err(|error| format!("创建 {} 失败：{error}", tmp.display()))?;
@@ -193,8 +193,8 @@ pub fn save(path: &Path, project: &Project, states: &[StateBlob]) -> Result<(), 
 
 /// 打开工程：新单文件优先；旧 JSON 工程只读兼容，下次保存自动转成 zip。
 ///
-/// 先看用户点开的原文件是不是 JSON，避免打开旧 `.arranger` 时被同名
-/// `.motiflow` 抢走；新格式则是 zip，继续走 [`load`]。
+/// 先看用户点开的原文件是不是 JSON，避免打开旧 `.arranger` / `.motiflow` 时被同名
+/// `.mtfl` 抢走；新格式则是 zip，继续走 [`load`]。
 pub fn load_any(path: &Path) -> Result<LoadedBundle, String> {
     if looks_like_json(path) {
         let project = crate::storage::load(path)?;
@@ -454,7 +454,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("motiflow-bundle-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("song.motiflow");
+        let path = dir.join("song.mtfl");
         let project = project();
         let states = vec![StateBlob {
             track_uid: 1,
@@ -475,8 +475,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("motiflow-bundle-json-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        // 上一版 `.motiflow` 可以还是 JSON：手写夹具，不能走会迁移扩展名的 save。
         let path = dir.join("old.motiflow");
-        crate::storage::save(&project(), &path).unwrap();
+        let mut project = project();
+        project.ensure_ids();
+        let value = serde_json::json!({
+            "format": crate::storage::FORMAT,
+            "version": crate::storage::VERSION,
+            "project": project,
+        });
+        fs::write(&path, value.to_string()).unwrap();
         assert!(looks_like_json(&path), "测试夹具必须是旧 JSON");
 
         let loaded = load_any(&path).unwrap();
@@ -484,8 +492,10 @@ mod tests {
         assert_eq!(loaded.project.tracks[0].clips[0].notes.len(), 1);
 
         save(&path, &loaded.project, &[]).unwrap();
-        assert!(!looks_like_json(&path), "保存后必须变成 zip");
-        let reopened = load(&path).unwrap();
+        let converted = path.with_extension("mtfl");
+        assert!(!looks_like_json(&converted), "保存后必须变成 zip");
+        assert!(looks_like_json(&path), "旧 .motiflow 不能被原地覆盖");
+        let reopened = load(&converted).unwrap();
         assert_eq!(reopened.project.tracks[0].clips[0].notes.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }

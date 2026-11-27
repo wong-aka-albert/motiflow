@@ -13,9 +13,13 @@ pub const FORMAT: &str = "motiflow-project";
 /// 改名前的工程格式。只读兼容：打开旧工程照常工作，保存时写新格式。
 pub const LEGACY_FORMAT: &str = "arranger-project";
 pub const VERSION: u32 = 4;
-pub const EXTENSION: &str = "motiflow";
-/// 改名前的扩展名。打开旧工程时认它；保存时迁移为 [`EXTENSION`]，不原地覆盖旧文件。
-pub const LEGACY_EXTENSION: &str = "arranger";
+pub const EXTENSION: &str = "mtfl";
+/// 改名前的扩展名；打开旧工程时都认，保存时迁移为 [`EXTENSION`]，不原地覆盖旧文件。
+///
+/// 顺序是新的在前：`.motiflow`（上一版单文件/JSON 工程）、`.arranger`（更早的 JSON 工程）。
+pub const LEGACY_EXTENSIONS: [&str; 2] = ["motiflow", "arranger"];
+/// 打开对话框接受的工程后缀（当前格式 + 历史格式）。
+pub const OPENABLE_EXTENSIONS: [&str; 3] = [EXTENSION, LEGACY_EXTENSIONS[0], LEGACY_EXTENSIONS[1]];
 /// 最近工程列表保留的条数。
 pub const RECENT_LIMIT: usize = 8;
 
@@ -52,15 +56,23 @@ pub fn default_dir() -> PathBuf {
     exe_dir.join("projects")
 }
 
+/// 路径后缀是否命中给定集合（不区分大小写）。
+fn has_extension(path: &Path, known: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| known.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
 /// 补上默认扩展名，避免用户输入 `demo` 时存成无后缀文件。
 ///
-/// 旧 `.arranger` 路径保存到同名 `.motiflow`：新格式不原地写进旧扩展名，旧文件保留。
+/// 旧 `.motiflow` / `.arranger` 路径保存到同名 `.mtfl`：新格式不原地写进旧扩展名，
+/// 旧文件保留。后缀比较不区分大小写，避免 `DEMO.MTFL` 被叠成双后缀。
 pub fn with_extension(path: &Path) -> PathBuf {
-    if path.extension().is_some_and(|ext| ext == EXTENSION) {
+    if has_extension(path, &[EXTENSION]) {
         return path.to_path_buf();
     }
     let mut path = path.to_path_buf();
-    if path.extension().is_some_and(|ext| ext == LEGACY_EXTENSION) {
+    if has_extension(&path, &LEGACY_EXTENSIONS) {
         path.set_extension(EXTENSION);
         return path;
     }
@@ -920,7 +932,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "motiflow-storage-{}-{name}.motiflow",
+            "motiflow-storage-{}-{name}.mtfl",
             std::process::id()
         ))
     }
@@ -1059,7 +1071,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// 改名前的 `.arranger` / `arranger-project` 仍能打开；保存迁移到同名新扩展名。
+    /// 改名前的 `.arranger` / `.motiflow` / 旧 `arranger-project` 仍能打开；保存迁移到同名新扩展名。
     #[test]
     fn loads_legacy_arranger_projects_and_save_migrates_their_extension() {
         let path = std::env::temp_dir().join(format!(
@@ -1080,7 +1092,7 @@ mod tests {
         assert_eq!(
             with_extension(&path),
             converted,
-            "保存旧工程要写同名 .motiflow，不能原地覆盖或叠成双后缀"
+            "保存旧工程要写同名 .mtfl，不能原地覆盖或叠成双后缀"
         );
 
         save(&project, &path).expect("保存时迁移旧扩展名");
@@ -1093,8 +1105,73 @@ mod tests {
         let _ = fs::remove_file(converted);
     }
 
+    /// 后缀识别：当前后缀原样保留，两个历史后缀迁到 `.mtfl`，其他名字补后缀。
     #[test]
-    fn legacy_project_can_be_saved_as_a_new_motiflow_file() {
+    fn extension_normalization_handles_current_legacy_and_case() {
+        assert_eq!(
+            with_extension(Path::new("demo.mtfl")),
+            PathBuf::from("demo.mtfl")
+        );
+        assert_eq!(
+            with_extension(Path::new("DEMO.MTFL")),
+            PathBuf::from("DEMO.MTFL"),
+            "大小写不同的当前后缀不能再叠一层"
+        );
+        assert_eq!(
+            with_extension(Path::new("song.motiflow")),
+            PathBuf::from("song.mtfl")
+        );
+        assert_eq!(
+            with_extension(Path::new("song.arranger")),
+            PathBuf::from("song.mtfl")
+        );
+        assert_eq!(
+            with_extension(Path::new("song.MOTIFLOW")),
+            PathBuf::from("song.mtfl"),
+            "历史后缀也该不区分大小写"
+        );
+        assert_eq!(
+            with_extension(Path::new("song")),
+            PathBuf::from("song.mtfl")
+        );
+        assert_eq!(
+            with_extension(Path::new("song.wav")),
+            PathBuf::from("song.wav.mtfl"),
+            "非工程后缀只追加，不改写用户文件名"
+        );
+    }
+
+    /// 上一版 `.motiflow` 路径保存时迁到同名 `.mtfl`，旧文件保留。
+    #[test]
+    fn legacy_motiflow_path_saves_as_mtfl_without_touching_old_file() {
+        let path = std::env::temp_dir().join(format!(
+            "motiflow-storage-legacy-motiflow-{}.motiflow",
+            std::process::id()
+        ));
+        let converted = path.with_extension(EXTENSION);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&converted);
+        fs::write(&path, "old project").unwrap();
+
+        save(&sample_project(), &path).expect("保存旧 .motiflow");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "old project",
+            "旧 .motiflow 必须原样保留"
+        );
+        assert!(converted.is_file(), "新文件要落在同名 .mtfl");
+        assert_eq!(load(&converted).unwrap(), {
+            let mut expected = sample_project();
+            expected.ensure_ids();
+            expected
+        });
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(converted);
+    }
+
+    #[test]
+    fn legacy_project_can_be_saved_as_a_new_mtfl_file() {
         let legacy = std::env::temp_dir().join(format!(
             "motiflow-storage-convert-{}.arranger",
             std::process::id()
@@ -1111,8 +1188,8 @@ mod tests {
         fs::write(&legacy, legacy_value.to_string()).unwrap();
         let project = load(&legacy).expect("打开旧 .arranger");
 
-        save(&project, &converted_base).expect("另存为 .motiflow");
-        assert!(converted.is_file(), "保存必须真正补上 .motiflow");
+        save(&project, &converted_base).expect("另存为 .mtfl");
+        assert!(converted.is_file(), "保存必须真正补上 .mtfl");
         let converted_value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&converted).unwrap()).unwrap();
         assert_eq!(converted_value["format"], FORMAT);
@@ -1161,7 +1238,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("motiflow-storage-dir-{}", std::process::id()));
         let path = dir.join("nested/demo");
         save(&sample_project(), &path).unwrap();
-        let expected = dir.join("nested/demo.motiflow");
+        let expected = dir.join("nested/demo.mtfl");
         assert!(expected.is_file());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1211,7 +1288,7 @@ mod tests {
     #[test]
     fn overwrite_leaves_no_temp_file_behind() {
         let dir = temp_dir("atomic");
-        let path = dir.join("demo.motiflow");
+        let path = dir.join("demo.mtfl");
         let mut project = sample_project();
         save(&project, &path).unwrap();
         project.key = "C 大调".to_owned();
@@ -1223,7 +1300,7 @@ mod tests {
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["demo.motiflow".to_owned()], "临时文件没清掉");
+        assert_eq!(entries, vec!["demo.mtfl".to_owned()], "临时文件没清掉");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1244,8 +1321,8 @@ mod tests {
     fn recent_list_keeps_newest_first_and_drops_missing_files() {
         let dir = temp_dir("recent");
         let file = dir.join("recent.json");
-        let a = dir.join("a.motiflow");
-        let b = dir.join("b.motiflow");
+        let a = dir.join("a.mtfl");
+        let b = dir.join("b.mtfl");
         save(&sample_project(), &a).unwrap();
         save(&sample_project(), &b).unwrap();
 
@@ -1267,7 +1344,7 @@ mod tests {
         let file = dir.join("recent.json");
         let mut last = PathBuf::new();
         for index in 0..RECENT_LIMIT + 3 {
-            last = dir.join(format!("p{index}.motiflow"));
+            last = dir.join(format!("p{index}.mtfl"));
             save(&sample_project(), &last).unwrap();
             remember_in(&file, &last);
         }
@@ -1284,7 +1361,7 @@ mod tests {
         fs::write(&file, "not json").unwrap();
         assert!(load_recent_from(&file).is_empty());
         // 坏文件不阻止新条目写入。
-        let project = dir.join("demo.motiflow");
+        let project = dir.join("demo.mtfl");
         save(&sample_project(), &project).unwrap();
         assert_eq!(remember_in(&file, &project), vec![absolute(&project)]);
         let _ = fs::remove_dir_all(&dir);

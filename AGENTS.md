@@ -31,7 +31,7 @@
 - M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `motiflow-audio::live`
   无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
   基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
-- 工程存盘已接：`.motiflow` JSON、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
+- 工程存盘已接：`.mtfl` 单文件（zip）、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
 - 轨道可增删改名；检查器音量/声像可拖。
 - **增益是音源的属性**（`instruments.json` 里每条一个 `gain_db`，±36 dB）：
   只存这一处，**工程文件里没有增益字段**（`Track` 没有 `gain`）。
@@ -62,7 +62,7 @@
   `motiflow-audio::capture` 提供麦克风（cpal）和系统内录（WASAPI loopback），
   `motiflow-record` 是验证工具（→ wav，不碰工程）。音频轨的数据模型、引擎混音、
   UI 波形和录音进轨设计稿见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)，
-  按 S1–S3 落地。识别实验已移除，不再维护。`motiflow <工程.motiflow>` 命令行入口保留。
+  按 S1–S3 落地。识别实验已移除，不再维护。`motiflow <工程.mtfl>` 命令行入口保留。
 - **音频导出已接（`feature/audio-export` 分支）**：文件 →「导出音频…」或
   `motiflow --render out.wav [工程]`。渲染统一走 `motiflow-audio::export` 的
   `OfflineSession`（和实时播放同一套建轨/混音/主总线），先写 `.part` 成功后才改名；
@@ -109,7 +109,7 @@
   不要在实例已经 `process()` 时从控制线程调 `setState`。
 - **state 键是 `Track.uid`，不是 `TrackId`**：`TrackId` 删最大号轨后会复用；
   删除/换源时按 `(track_uid, plugin_path)` 管理保留池。
-- **VST3 state 只存在工程 `.motiflow` 里**：zip 里的 `vst3/<track_uid>.state`
+- **VST3 state 只存在工程 `.mtfl` 里**：zip 里的 `vst3/<track_uid>.state`
   是唯一持久化位置；不要再写/读 `<工程>.motiflow-data` sidecar、两阶段
   manifest 或 autosave 目录。`StateStore` 只用于换设备/采样率/整引擎重建前的
   临时内存交接（`project_bundle::capture_states` / `write_handoff`）。
@@ -137,7 +137,7 @@
   `bmemory.cpp` 对未锁定页 `VirtualUnlock`，刷 `errno=158`。退出时直接
   `mem::forget(engine)` + `process::exit`，内存交还 OS；不要用 stderr 过滤
   掩盖这些日志。
-- **不要周期/退出自动保存**：工程状态只由 Ctrl+S 写进 `.motiflow`。
+- **不要周期/退出自动保存**：工程状态只由 Ctrl+S 写进 `.mtfl`。
   换设备/采样率/换源/删轨这种会销毁实例的内部重建，只把当前音色抓成内存临时
   handoff，不能写 `<工程>.motiflow-data`，也不能每 15 秒或关程序时偷偷写。
 - **离线导出也要恢复 state**：插件轨导出前必须把 bundle 里的 state（或当前实例

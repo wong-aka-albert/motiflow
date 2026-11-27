@@ -21,10 +21,7 @@ pub fn pick_project() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("打开工程")
         .set_directory(&dir)
-        .add_filter(
-            PROJECT_FILTER,
-            &[storage::EXTENSION, storage::LEGACY_EXTENSION],
-        )
+        .add_filter(PROJECT_FILTER, &storage::OPENABLE_EXTENSIONS)
         .pick_file()
 }
 
