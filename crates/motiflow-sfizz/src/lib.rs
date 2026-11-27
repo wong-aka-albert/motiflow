@@ -20,6 +20,8 @@ type CreateSynth = unsafe extern "C" fn() -> *mut c_void;
 type FreeSynth = unsafe extern "C" fn(*mut c_void);
 type SetSampleRate = unsafe extern "C" fn(*mut c_void, f32);
 type SetSamplesPerBlock = unsafe extern "C" fn(*mut c_void, i32);
+type SetPreloadSize = unsafe extern "C" fn(*mut c_void, u32);
+type GetPreloadSize = unsafe extern "C" fn(*mut c_void) -> u32;
 type LoadFile = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
 type NoteOn = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
 type NoteOff = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
@@ -36,6 +38,8 @@ struct Api {
     free: FreeSynth,
     set_sample_rate: SetSampleRate,
     set_samples_per_block: SetSamplesPerBlock,
+    set_preload_size: SetPreloadSize,
+    get_preload_size: GetPreloadSize,
     load_file: LoadFile,
     note_on: NoteOn,
     note_off: NoteOff,
@@ -63,6 +67,8 @@ impl Api {
                 free: sym!("sfizz_free", FreeSynth),
                 set_sample_rate: sym!("sfizz_set_sample_rate", SetSampleRate),
                 set_samples_per_block: sym!("sfizz_set_samples_per_block", SetSamplesPerBlock),
+                set_preload_size: sym!("sfizz_set_preload_size", SetPreloadSize),
+                get_preload_size: sym!("sfizz_get_preload_size", GetPreloadSize),
                 load_file: sym!("sfizz_load_file", LoadFile),
                 note_on: sym!("sfizz_send_note_on", NoteOn),
                 note_off: sym!("sfizz_send_note_off", NoteOff),
@@ -89,6 +95,14 @@ pub struct SfizzSynth {
 // SfizzSynth 在加载完成后整体移交给音频线程，因此只需 Send。
 unsafe impl Send for SfizzSynth {}
 
+/// sfizz 默认只预载 8192 个 float（约 0.09 秒立体声）。
+///
+/// 超出预载的部分要靠流式读盘；长钢琴采样在默认值下播到约 0.2 秒就会断掉，
+/// 听起来正是「某些音特别弱」。这里把起音段预载到约 0.7 秒（44.1 kHz 立体声），
+/// 尾音再流式读。实测 32768 起不再断流，65536 留一倍余量；再调大加载时间
+/// 会线性增长（1M floats 时 Headroom 要 2.4 秒），不值得。
+pub const PRELOAD_FLOATS: u32 = 65_536;
+
 impl SfizzSynth {
     /// 创建并加载一个 SFZ。必须在控制线程调用；返回后可以把所有权移到音频线程。
     pub fn load(
@@ -107,6 +121,9 @@ impl SfizzSynth {
         unsafe {
             (library.api.set_sample_rate)(synth, sample_rate);
             (library.api.set_samples_per_block)(synth, max_block.min(i32::MAX as usize) as i32);
+            // 先把预载调到能覆盖起音段，再读 SFZ：`load_file` 会按这个值决定
+            // 每个采样预载多少。默认 8192 会让长采样在 0.2 秒后断流。
+            (library.api.set_preload_size)(synth, PRELOAD_FLOATS);
         }
         let path = sfz_path.as_ref();
         let c_path = CString::new(path.to_string_lossy().as_bytes())
@@ -211,6 +228,11 @@ impl SfizzSynth {
     /// 当前 SFZ 有效 region 数；0 通常意味着采样路径/映射有问题。
     pub fn num_regions(&self) -> i32 {
         unsafe { (self.api.num_regions)(self.synth) }
+    }
+
+    /// 当前预载大小（float 数）；用于回归测试确认长采样不会断流。
+    pub fn preload_size(&self) -> u32 {
+        unsafe { (self.api.get_preload_size)(self.synth) }
     }
 }
 
