@@ -35,6 +35,7 @@ pub fn add_clip(
                     .clip(other)
                     .map(|existing| existing.name.clone())
                     .unwrap_or_default(),
+                blocking: ClipRef { track, clip: other },
             });
         }
     }
@@ -70,6 +71,226 @@ pub fn replace_notes(
         .map(|clip| clip.performance.clone())
         .ok_or(EditError::ClipMissing(at))?;
     super::performance::set_clip_content(p, at, notes, performance)
+}
+
+/// 片段改名只是元数据变化：不碰音频调度，也不伪造 Moved/Resized。
+pub fn rename_clip(p: &mut Project, at: ClipRef, name: &str) -> Result<ChangeSet, EditError> {
+    let Some(clip) = p.clip_mut(at) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    if clip.name == name {
+        return Ok(ChangeSet::default());
+    }
+    clip.name = name.to_owned();
+    Ok(ChangeSet {
+        clip_names: vec![at.clip],
+        ..Default::default()
+    })
+}
+
+/// 把片段放到目标轨、起点和可选的新长度。所有计算先在局部候选上完成，
+/// 校验通过前不摘原片段，因此任何错误都保持工程原样。
+///
+/// - MIDI 与空白音频区域直接使用请求的 tick 长度；未给长度则保持原值；
+/// - 真实音频未给长度时保留源帧，只按新起点处的速度重算时间线长度；
+/// - 真实音频显式改长时从当前 source_frame 调整源窗口，超出素材则拒绝，
+///   不做 UI 拖动式的静默夹取。缩短始终原样保留 notes/performance，重新拉长
+///   可以恢复它们；严格拒绝越界音符只是 Agent API 的写入策略，不删除领域数据。
+pub fn place(
+    p: &mut Project,
+    at: ClipRef,
+    target_track: TrackId,
+    start: Tick,
+    length: Option<Tick>,
+) -> Result<(ClipRef, ChangeSet), EditError> {
+    let Some((source_index, clip_index)) = p.clip_index(at) else {
+        return Err(EditError::ClipMissing(at));
+    };
+    let Some(target_index) = p.track_index(target_track) else {
+        return Err(EditError::TrackMissing(target_track));
+    };
+    if start < Tick::ZERO {
+        return Err(EditError::ClipOutsideProject(at));
+    }
+    if length.is_some_and(|length| length <= Tick::ZERO) {
+        return Err(EditError::InvalidClipLength(at));
+    }
+    if let Some(length) = length {
+        let end = start
+            .0
+            .checked_add(length.0)
+            .ok_or(EditError::ClipOutsideProject(at))?;
+        if end > p.length.0 {
+            return Err(EditError::ClipOutsideProject(at));
+        }
+    }
+
+    let original = p.tracks[source_index].clips[clip_index].clone();
+    let mut clip = original.clone();
+    if p.tracks[target_index].is_audio() != clip.is_audio() {
+        return Err(EditError::ClipKindMismatch {
+            track: target_track,
+            audio: clip.is_audio(),
+        });
+    }
+    match &mut clip.audio {
+        None => {
+            if let Some(length) = length {
+                clip.length = length;
+            }
+        }
+        Some(audio) if audio.is_empty() => {
+            if let Some(length) = length {
+                clip.length = length;
+            }
+            clamp_audio_fades(audio, clip.length);
+        }
+        Some(audio) => {
+            if audio.sample_rate == 0 {
+                return Err(EditError::InvalidAudioSampleRate(at));
+            }
+            if !p.tempo.is_valid() {
+                return Err(EditError::InvalidTempoMap);
+            }
+            if let Some(length) = length {
+                let end = Tick(start.0 + length.0); // 上面已做 checked_add 与工程边界检查。
+                let seconds = p.tempo.tick_to_sec(end) - p.tempo.tick_to_sec(start);
+                let wanted_frames = rounded_audio_frames(seconds, audio.sample_rate)
+                    .ok_or(EditError::AudioSourceOutOfRange(at))?;
+                let file_frames = if audio.file_frames == 0 {
+                    audio.source_frame.saturating_add(audio.frames)
+                } else {
+                    audio.file_frames
+                };
+                let source_end = audio.source_frame.checked_add(wanted_frames);
+                if source_end.is_none_or(|end| end > file_frames) {
+                    return Err(EditError::AudioSourceOutOfRange(at));
+                }
+                audio.frames = wanted_frames;
+            }
+            // 纯移动保持 source_frame/frames；显式改长则上面的源窗口已经更新。
+            clip.length = p.audio_length_ticks(start, audio);
+            clamp_audio_fades(audio, clip.length);
+        }
+    }
+    clip.start = start;
+
+    // 即使候选与原片段完全相同，也不能把工程外的旧数据当成合法 no-op。
+    // 是否显式传 length 只影响音频源窗口，不改变最终范围的边界契约。
+    let end = start
+        .0
+        .checked_add(clip.length.0)
+        .ok_or(EditError::ClipOutsideProject(at))?;
+    if clip.length <= Tick::ZERO || start >= p.length || end > p.length.0 {
+        return Err(EditError::ClipOutsideProject(at));
+    }
+    if target_track == at.track && clip == original {
+        return Ok((at, ChangeSet::default()));
+    }
+    if let Some(other) = p.tracks[target_index].clip_overlapping(start, Tick(end), Some(at.clip)) {
+        let name = p.tracks[target_index]
+            .clip(other)
+            .map(|clip| clip.name.clone())
+            .unwrap_or_default();
+        return Err(EditError::ClipOverlap {
+            bar: p.meter.bar_index_at(start) + 1,
+            name,
+            blocking: ClipRef {
+                track: target_track,
+                clip: other,
+            },
+        });
+    }
+
+    let mut changes = ChangeSet::default();
+    let new_at = ClipRef {
+        track: target_track,
+        clip: at.clip,
+    };
+    if target_track != at.track || original.start != clip.start {
+        changes.clips.push(ClipChange::Moved { at: new_at });
+    }
+    if original.length != clip.length {
+        changes.clips.push(ClipChange::Resized { at: new_at });
+    }
+    if original.audio != clip.audio {
+        changes.clips.push(ClipChange::AudioChanged { at: new_at });
+    }
+
+    p.tracks[source_index].clips.remove(clip_index);
+    // 只重插被移动的片段；旧文件即使未排序，也不能借一次编辑顺手重排其他对象。
+    let insert_at = p.tracks[target_index]
+        .clips
+        .iter()
+        .position(|other| other.start > start)
+        .unwrap_or(p.tracks[target_index].clips.len());
+    p.tracks[target_index].clips.insert(insert_at, clip);
+    Ok((new_at, changes))
+}
+
+/// 比较事务起点和终点，只报告仍存在片段的最终摆放变化。按 ClipId 匹配并排序，
+/// 跨轨引用取提交后的位置；添加、删除、内容和音频源窗口不属于这个 diff 的职责。
+pub fn clip_placement_diff(before: &Project, after: &Project) -> ChangeSet {
+    let previous: std::collections::HashMap<ClipId, ClipRef> = before
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            track.clips.iter().map(move |clip| {
+                (
+                    clip.id,
+                    ClipRef {
+                        track: track.id,
+                        clip: clip.id,
+                    },
+                )
+            })
+        })
+        .collect();
+    let mut current = Vec::new();
+    for track in &after.tracks {
+        for clip in &track.clips {
+            current.push((
+                ClipRef {
+                    track: track.id,
+                    clip: clip.id,
+                },
+                clip,
+            ));
+        }
+    }
+    current.sort_by_key(|(at, _)| at.clip.0);
+
+    let mut changes = ChangeSet::default();
+    for (new_at, clip) in current {
+        let Some(old_at) = previous.get(&new_at.clip).copied() else {
+            continue;
+        };
+        let old = before.clip(old_at).expect("刚从前一快照收集的片段必须存在");
+        if old_at.track != new_at.track || old.start != clip.start {
+            changes.clips.push(ClipChange::Moved { at: new_at });
+        }
+        if old.length != clip.length {
+            changes.clips.push(ClipChange::Resized { at: new_at });
+        }
+    }
+    changes
+}
+
+fn rounded_audio_frames(seconds: f64, sample_rate: u32) -> Option<u64> {
+    let wanted = (seconds * f64::from(sample_rate)).round();
+    // u64::MAX as f64 会舍入成 2^64；等号也必须拒绝，且要先于转换，
+    // 否则 Rust 的浮点→整数饱和转换会把这个边界悄悄变成 u64::MAX。
+    if !wanted.is_finite() || wanted < 1.0 || wanted >= u64::MAX as f64 {
+        None
+    } else {
+        Some(wanted as u64)
+    }
+}
+
+fn clamp_audio_fades(audio: &mut motiflow_core::project::AudioClip, length: Tick) {
+    let half = Tick(length.0 / 2);
+    audio.fade_in = audio.fade_in.clamp(Tick::ZERO, half);
+    audio.fade_out = audio.fade_out.clamp(Tick::ZERO, half);
 }
 
 /// 补录完成后替换同一片段的音频引用。ID、起点、名字和选区都保持不变，
@@ -337,7 +558,11 @@ mod tests {
             err,
             EditError::ClipOverlap {
                 bar: 1,
-                name: "c".to_owned()
+                name: "c".to_owned(),
+                blocking: ClipRef {
+                    track: TrackId(1),
+                    clip: ClipId(10),
+                }
             }
         );
         assert_eq!(project, before, "拒绝时不能改工程");
@@ -380,7 +605,11 @@ mod tests {
             err,
             EditError::ClipOverlap {
                 bar: 6,
-                name: "existing".to_owned()
+                name: "existing".to_owned(),
+                blocking: ClipRef {
+                    track: TrackId(1),
+                    clip: ClipId(10),
+                }
             }
         );
     }
@@ -753,5 +982,203 @@ mod tests {
             add_clip(&mut project, TrackId(1), clip),
             Err(EditError::ClipKindMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn rename_is_metadata_and_place_reports_exact_placement_facts() {
+        let (mut project, at) = project_with_notes(&[note(0, 480)]);
+        let original_notes = project.clip(at).unwrap().notes.clone();
+        let renamed = rename_clip(&mut project, at, "Renamed").unwrap();
+        assert_eq!(renamed.clip_names, vec![ClipId(10)]);
+        assert!(renamed.clips.is_empty());
+        assert!(rename_clip(&mut project, at, "Renamed").unwrap().is_empty());
+
+        let (new_at, changes) = place(&mut project, at, TrackId(1), Tick(7680), Some(Tick(1920)))
+            .expect("MIDI 片段可以移动并缩短");
+        assert_eq!(new_at, at);
+        assert_eq!(
+            changes.clips,
+            vec![ClipChange::Moved { at }, ClipChange::Resized { at }]
+        );
+        assert_eq!(project.clip(at).unwrap().name, "Renamed");
+        assert_eq!(project.clip(at).unwrap().notes, original_notes);
+        assert!(
+            place(&mut project, at, TrackId(1), Tick(7680), Some(Tick(1920)))
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cross_track_place_preserves_identity_and_content() {
+        let (mut project, at) = project_with_notes(&[note(0, 480), note(960, 480)]);
+        project.tracks.push(Track::new(
+            TrackId(2),
+            "Second",
+            motiflow_core::project::Instrument::Unloaded,
+        ));
+        let before_notes = project.clip(at).unwrap().notes.clone();
+
+        let (new_at, changes) = place(&mut project, at, TrackId(2), Tick(7680), None).unwrap();
+        assert_eq!(
+            new_at,
+            ClipRef {
+                track: TrackId(2),
+                clip: ClipId(10)
+            }
+        );
+        assert_eq!(changes.clips, vec![ClipChange::Moved { at: new_at }]);
+        assert!(project.clip(at).is_none());
+        assert_eq!(project.clip(new_at).unwrap().notes, before_notes);
+        assert!(project.track(TrackId(1)).unwrap().clips.is_empty());
+
+        project.tracks.push(Track::new_audio(TrackId(3), "Audio"));
+        let before_with_audio = project.clone();
+        assert_eq!(
+            place(&mut project, new_at, TrackId(3), Tick::ZERO, None).unwrap_err(),
+            EditError::ClipKindMismatch {
+                track: TrackId(3),
+                audio: false
+            }
+        );
+        assert_eq!(project, before_with_audio);
+    }
+
+    #[test]
+    fn place_rejects_overlap_and_project_overflow_without_mutation() {
+        let mut project = project_with(TrackId(1), &[ClipId(10), ClipId(11)]);
+        let target = at(TrackId(1), ClipId(10));
+        let before = project.clone();
+        assert!(matches!(
+            place(
+                &mut project,
+                target,
+                TrackId(1),
+                Tick(1920),
+                Some(Tick(3840))
+            ),
+            Err(EditError::ClipOverlap { .. })
+        ));
+        assert_eq!(project, before);
+        let near_end = project.length - Tick(1920);
+        assert_eq!(
+            place(&mut project, target, TrackId(1), near_end, Some(Tick(3840))).unwrap_err(),
+            EditError::ClipOutsideProject(target)
+        );
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn same_track_place_preserves_unrelated_legacy_order() {
+        let mut project = project_with(TrackId(1), &[ClipId(10), ClipId(11), ClipId(12)]);
+        project.tracks[0].clips.reverse();
+        let target = at(TrackId(1), ClipId(10));
+
+        place(&mut project, target, TrackId(1), Tick(11_520), None).unwrap();
+        let ids: Vec<ClipId> = project.tracks[0].clips.iter().map(|clip| clip.id).collect();
+        assert_eq!(ids, [ClipId(12), ClipId(11), ClipId(10)]);
+    }
+
+    #[test]
+    fn real_audio_move_keeps_source_frames_and_resize_checks_the_source_window() {
+        let mut project = project_with(TrackId(1), &[]);
+        project.tempo.insert(Tick(3840), 60.0);
+        let audio = motiflow_core::project::AudioClip {
+            path: "take.wav".into(),
+            source_frame: 0,
+            frames: 48_000,
+            file_frames: 48_000,
+            sample_rate: 48_000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        let clip = Clip::new_audio(ClipId(10), "take", Tick::ZERO, length, audio.clone());
+        project.tracks = vec![Track::new_audio(TrackId(1), "Audio")];
+        let (at, _) = add_clip(&mut project, TrackId(1), clip).unwrap();
+
+        let expected_length = project.audio_length_ticks(Tick(3840), &audio);
+        let (_, moved) = place(&mut project, at, TrackId(1), Tick(3840), None).unwrap();
+        let placed = project.clip(at).unwrap();
+        assert_eq!(placed.length, expected_length);
+        assert_eq!(placed.audio.as_ref().unwrap().frames, audio.frames);
+        assert!(moved.clips.contains(&ClipChange::Moved { at }));
+        assert!(moved.clips.contains(&ClipChange::Resized { at }));
+
+        let (_, resized) = place(&mut project, at, TrackId(1), Tick(3840), Some(Tick(480)))
+            .expect("缩到源文件内的半秒");
+        assert_eq!(
+            project.clip(at).unwrap().audio.as_ref().unwrap().frames,
+            24_000
+        );
+        assert!(resized.clips.contains(&ClipChange::Resized { at }));
+        assert!(resized.clips.contains(&ClipChange::AudioChanged { at }));
+
+        let before = project.clone();
+        assert_eq!(
+            place(&mut project, at, TrackId(1), Tick(3840), Some(Tick(3840))).unwrap_err(),
+            EditError::AudioSourceOutOfRange(at)
+        );
+        assert_eq!(project, before, "超出素材末尾不能静默夹取或部分修改");
+    }
+
+    #[test]
+    fn place_rejects_an_outside_legacy_noop_with_or_without_explicit_length() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let target = at(TrackId(1), ClipId(10));
+        let outside = project.length;
+        project.tracks[0].clips[0].start = outside;
+        let before = project.clone();
+
+        for length in [None, Some(Tick(3840))] {
+            assert_eq!(
+                place(&mut project, target, TrackId(1), outside, length).unwrap_err(),
+                EditError::ClipOutsideProject(target)
+            );
+            assert_eq!(project, before, "拒绝 no-op 也不能修改旧工程");
+        }
+    }
+
+    #[test]
+    fn audio_frame_rounding_rejects_the_float_representation_of_two_to_64() {
+        assert_eq!(rounded_audio_frames(1.0, 1000), Some(1000));
+        assert_eq!(rounded_audio_frames(f64::NAN, 1000), None);
+        assert_eq!(rounded_audio_frames(0.0, 1000), None);
+        assert_eq!(u64::MAX as f64, 18_446_744_073_709_551_616.0);
+        assert_eq!(rounded_audio_frames(u64::MAX as f64, 1), None);
+    }
+
+    #[test]
+    fn real_audio_rejects_source_end_overflow_even_with_max_file_frames() {
+        let mut project = project_with(TrackId(1), &[]);
+        let audio = motiflow_core::project::AudioClip {
+            path: "take.wav".into(),
+            source_frame: u64::MAX - 10,
+            frames: 10,
+            file_frames: u64::MAX,
+            sample_rate: 1000,
+            channels: 1,
+            gain_db: 0.0,
+            fade_in: Tick::ZERO,
+            fade_out: Tick::ZERO,
+        };
+        let length = project.audio_length_ticks(Tick::ZERO, &audio);
+        project.tracks = vec![Track::new_audio(TrackId(1), "Audio")];
+        let (at, _) = add_clip(
+            &mut project,
+            TrackId(1),
+            Clip::new_audio(ClipId(10), "take", Tick::ZERO, length, audio),
+        )
+        .unwrap();
+        let before = project.clone();
+
+        assert_eq!(
+            place(&mut project, at, TrackId(1), Tick::ZERO, Some(Tick(3840))).unwrap_err(),
+            EditError::AudioSourceOutOfRange(at)
+        );
+        assert_eq!(project, before);
     }
 }

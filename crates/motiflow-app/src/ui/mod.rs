@@ -4392,11 +4392,13 @@ impl App {
             self.gesture_kind = None;
             return false;
         };
-        let changed = self.session.commit(txn);
-        if changed {
+        let commit = self.session.commit_with_changes(txn);
+        if commit.changed {
+            // 这里已有完整工程同步路径；placement diff 供事实/revision 消费，
+            // 不能拿局部 diff 替换 notes/performance 手势的音频同步。
             self.sync_after_gesture(kind);
         }
-        changed
+        commit.changed
     }
 
     /// 手势取消（Esc / 拖动中按撤销）：工程和编辑目标回起点，不占历史。

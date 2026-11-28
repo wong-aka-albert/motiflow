@@ -190,12 +190,16 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
             "instruments_list",
             "project_check",
             "clip_create",
-            "clip_write"
+            "clip_write",
+            "clip_update"
         ]
     );
     assert!(tools.iter().all(|tool| tool["outputSchema"].is_object()));
     assert!(tools.iter().all(|tool| {
-        let write = matches!(tool["name"].as_str(), Some("clip_create" | "clip_write"));
+        let write = matches!(
+            tool["name"].as_str(),
+            Some("clip_create" | "clip_write" | "clip_update")
+        );
         tool["annotations"]["readOnlyHint"] == !write
     }));
 
@@ -396,6 +400,67 @@ fn stdio_create_write_and_read_back_share_one_mutable_session() {
     assert_eq!(read_back["data"]["note_count"], 2);
     assert_eq!(read_back["data"]["notes"][0]["offset_tick"], 960);
     assert_eq!(read_back["data"]["notes"][1]["offset_tick"], 3000);
+
+    let update_arguments = |dry_run| {
+        json!({
+            "clip_id":"c1", "name":"Moved", "at":"4.1.0", "length_bars":1,
+            "if_rev":read_back["rev"],
+            "if_placement_rev":read_back["data"]["placement_rev"],
+            "dry_run":dry_run, "label":"AI: stdio move"
+        })
+    };
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":7, "method":"tools/call",
+            "params":{"name":"clip_update", "arguments":update_arguments(true)}
+        }),
+    );
+    let preview = read_message(&lines_rx);
+    let preview = &preview["result"]["structuredContent"];
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["changed"], false);
+    assert_eq!(preview["rev"], 3);
+    assert_eq!(preview["data"]["start"]["tick"], 11_520);
+    assert_eq!(preview["data"]["length_ticks"], 3840);
+    assert_eq!(
+        preview["data"]["placement_rev"],
+        read_back["data"]["placement_rev"]
+    );
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":8, "method":"tools/call",
+            "params":{"name":"clip_update", "arguments":update_arguments(false)}
+        }),
+    );
+    let moved = read_message(&lines_rx);
+    let moved = &moved["result"]["structuredContent"];
+    assert_eq!(moved["ok"], true, "{moved}");
+    assert_eq!(moved["changed"], true);
+    assert_eq!(moved["rev"], 4);
+    assert_eq!(moved["data"]["name"], "Moved");
+    assert_eq!(moved["undo"]["label"], "AI: stdio move");
+    assert_ne!(
+        moved["data"]["placement_rev"],
+        read_back["data"]["placement_rev"]
+    );
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":9, "method":"tools/call",
+            "params":{"name":"clip_get", "arguments":{"clip_id":"c1"}}
+        }),
+    );
+    let moved_read = read_message(&lines_rx);
+    let moved_read = &moved_read["result"]["structuredContent"];
+    assert_eq!(moved_read["ok"], true, "{moved_read}");
+    assert_eq!(moved_read["data"]["start"]["tick"], 11_520);
+    assert_eq!(moved_read["data"]["length_ticks"], 3840);
+    assert_eq!(moved_read["data"]["notes"][0]["offset_tick"], 960);
+    assert_eq!(moved_read["data"]["notes"][1]["offset_tick"], 3000);
 
     drop(stdin);
     assert_eq!(guard.wait().code(), Some(0));

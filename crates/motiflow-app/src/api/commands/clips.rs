@@ -10,11 +10,11 @@ use crate::api::coordinates::{
     uses_bar_coordinates,
 };
 use crate::api::document::Document;
-use crate::api::dto::{ChangeCounts, MutationReport, PositionInput, RangeView, UndoView};
+use crate::api::dto::{ChangeCounts, MutationReport, Position, PositionInput, RangeView, UndoView};
 use crate::api::error::{ApiError, BlockingClip};
 use crate::api::queries::{clip_id, find_clip, parse_clip_id, parse_track_id, track_id};
 use crate::api::revision::{ClipRevisions, clip_revisions};
-use crate::edit::{self, ChangeSet};
+use crate::edit::{self, ChangeSet, EditError};
 
 const MAX_WRITE_NOTES: usize = 4096;
 
@@ -87,6 +87,49 @@ pub struct ClipWriteRequest {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)]
+    pub protocol: Option<String>,
+    pub clip_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<PositionInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_bars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<DurationInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_placement_rev: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClipUpdateView {
+    pub clip_id: String,
+    pub track_id: String,
+    pub name: String,
+    pub start: Position,
+    pub end: Position,
+    pub length_ticks: i64,
+    pub content_rev: u64,
+    pub placement_rev: u64,
+    pub note_count: usize,
+    pub performance_event_count: usize,
+    pub dry_run: bool,
+    pub would_change: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -351,6 +394,344 @@ pub fn clip_write(
     }
 }
 
+pub fn clip_update(
+    document: &mut dyn Document,
+    request: ClipUpdateRequest,
+) -> Result<WriteExecution, ApiError> {
+    document.ensure_writable()?;
+    ensure_meter(document.project())?;
+    let id = parse_clip_id(&request.clip_id)?;
+    if request.length_bars.is_some() && request.length.is_some() {
+        return Err(ApiError::invalid_field(
+            "length",
+            "length_bars 与 length 最多只能提供一个",
+        ));
+    }
+    let has_placement = request.at.is_some()
+        || request.length_bars.is_some()
+        || request.length.is_some()
+        || request.target_track_id.is_some();
+    if has_placement && request.if_rev.is_none() {
+        return Err(ApiError::invalid_field(
+            "if_rev",
+            "修改片段摆放或目标轨时必须提供工程 rev",
+        ));
+    }
+    if has_placement && request.if_placement_rev.is_none() {
+        return Err(ApiError::invalid_field(
+            "if_placement_rev",
+            "修改片段摆放或目标轨时必须提供 placement_rev",
+        ));
+    }
+    if let Some(expected) = request.if_rev
+        && expected != document.revision()
+    {
+        return Err(ApiError::stale_revision(document.revision()));
+    }
+    let length_field = if request.length_bars.is_some() {
+        "length_bars"
+    } else {
+        "length"
+    };
+    let label = command_label(request.label.as_deref(), "AI: 更新片段摆放")?;
+    let dry_run = request.dry_run;
+    let mut target = None;
+    let mut requested_length = None;
+    let mut before_clip = None;
+
+    let mut operation = |project: &mut Project| -> Result<ChangeSet, ApiError> {
+        let Some((source_track, clip)) = find_clip(project, id) else {
+            return Err(ApiError::missing_clip(&request.clip_id));
+        };
+        before_clip = Some(ClipUpdateBefore::new(clip));
+        let source_at = ClipRef {
+            track: source_track.id,
+            clip: clip.id,
+        };
+        let revisions = clip_revisions(project, clip);
+        if let Some(expected) = request.if_placement_rev
+            && expected != revisions.placement
+        {
+            return Err(ApiError::stale_placement_revision(
+                &request.clip_id,
+                revisions.placement,
+            ));
+        }
+        let target_track = match request.target_track_id.as_deref() {
+            Some(external) => {
+                let uid = parse_track_id(external).map_err(|mut error| {
+                    error.field = Some("target_track_id".to_owned());
+                    error
+                })?;
+                let Some(track) = project.tracks.iter().find(|track| track.uid == uid) else {
+                    let mut error = ApiError::missing_track(external);
+                    error.field = Some("target_track_id".to_owned());
+                    return Err(error);
+                };
+                track.id
+            }
+            None => source_track.id,
+        };
+        let overlap_track = request
+            .target_track_id
+            .clone()
+            .unwrap_or_else(|| track_id(source_track));
+        let start = request
+            .at
+            .as_ref()
+            .map(|at| parse_position(at, &project.meter, "at"))
+            .transpose()?
+            .unwrap_or(clip.start);
+        if has_placement && start >= project.length {
+            let mut error = ApiError::invalid_field(
+                "at",
+                format!(
+                    "片段新起点 {} 已达到或超出工程末尾 {}",
+                    start.0, project.length.0
+                ),
+            );
+            error.hint = Some("把 at 移到工程内，或先通过后续 timeline API 扩展工程".to_owned());
+            return Err(error);
+        }
+        let new_length = match (request.length_bars, request.length.as_ref()) {
+            (Some(bars), None) => Some(length_from_bars(project, start, bars)?),
+            (None, Some(length)) => Some(parse_duration(length, length_field)?),
+            (None, None) => None,
+            _ => unreachable!("入口已拒绝两种长度同时出现"),
+        };
+        requested_length = new_length;
+
+        // Agent 的缩短操作不能顺手把已有音符变成越界数据；纯移动和 DAW 的
+        // 非破坏手势不受影响。真实音频没有 MIDI notes，走源窗口校验。
+        if let Some(length) = new_length
+            && length < clip.length
+            && let Some((index, note)) = clip
+                .notes
+                .iter()
+                .enumerate()
+                .find(|(_, note)| note.end() > length)
+        {
+            return Err(ApiError::note_outside_clip(
+                length_field,
+                &request.clip_id,
+                format!(
+                    "新长度 {} 会使 notes[{index}] 的范围 [{}, {}) 越界；不会静默截断",
+                    length.0,
+                    note.at.0,
+                    note.end().0
+                ),
+            ));
+        }
+
+        let mut changes = ChangeSet::default();
+        if let Some(name) = request.name.as_deref() {
+            changes.merge(edit::clips::rename_clip(project, source_at, name)?);
+        }
+        let new_at = if has_placement {
+            let (new_at, placed) =
+                edit::clips::place(project, source_at, target_track, start, new_length).map_err(
+                    |error| {
+                        clip_place_error(
+                            project,
+                            error,
+                            &request.clip_id,
+                            &overlap_track,
+                            length_field,
+                            new_length.is_some(),
+                        )
+                    },
+                )?;
+            changes.merge(placed);
+            new_at
+        } else {
+            source_at
+        };
+        target = Some(new_at);
+        Ok(changes)
+    };
+
+    if dry_run {
+        let before = document.project().clone();
+        let mut work = before.clone();
+        operation(&mut work)?;
+        let at = target.expect("成功的 clip_update 必须保留目标片段");
+        update_execution(
+            &work,
+            &before,
+            at,
+            before_clip.expect("成功的 clip_update 必须记录修改前片段"),
+            requested_length,
+            MutationState {
+                dry_run: true,
+                would_change: work != before,
+                changed: false,
+            },
+        )
+    } else {
+        let commit = document.apply(&label, &mut operation)?;
+        let at = target.expect("成功的 clip_update 必须保留目标片段");
+        update_execution(
+            document.project(),
+            document.project(),
+            at,
+            before_clip.expect("成功的 clip_update 必须记录修改前片段"),
+            requested_length,
+            MutationState {
+                dry_run: false,
+                would_change: commit.changed,
+                changed: commit.changed,
+            },
+        )
+        .map(|mut execution| {
+            execution.undo = UndoView {
+                layers: usize::from(commit.changed),
+                label: commit.changed.then_some(label),
+            };
+            execution
+        })
+    }
+}
+
+fn clip_place_error(
+    project: &Project,
+    error: EditError,
+    clip: &str,
+    target_track: &str,
+    length_field: &str,
+    has_explicit_length: bool,
+) -> ApiError {
+    match error {
+        EditError::ClipOutsideProject(_) => {
+            let field = if has_explicit_length {
+                length_field
+            } else {
+                "at"
+            };
+            let mut error = ApiError::invalid_field(
+                field,
+                "片段新范围必须完整位于当前工程内；不会隐式延长工程",
+            );
+            error.hint = Some("调整 at/长度，或先通过后续 timeline API 扩展工程".to_owned());
+            error
+        }
+        EditError::AudioSourceOutOfRange(_) => {
+            let mut error = ApiError::invalid_field(
+                length_field,
+                "目标长度超出音频素材剩余范围；不会静默夹到素材末尾",
+            );
+            error.hint = Some("缩短 length，或先在外部编辑器中准备更长的音频素材".to_owned());
+            error
+        }
+        EditError::ClipOverlap { name, blocking, .. } => {
+            let Ok(range) = clip_range(project, blocking) else {
+                return ApiError::internal("重叠错误返回后无法读回阻挡片段");
+            };
+            let blocking_clip = project
+                .clip(blocking)
+                .expect("clip_range 刚验证了阻挡片段存在");
+            ApiError::clip_overlap(
+                target_track.to_owned(),
+                BlockingClip {
+                    clip_id: clip_id(blocking_clip),
+                    range,
+                },
+                format!("目标范围与片段「{name}」重叠"),
+            )
+        }
+        EditError::ClipKindMismatch { audio, .. } => ApiError::clip_kind_mismatch(
+            Some(target_track.to_owned()),
+            Some(clip.to_owned()),
+            if audio {
+                "音频片段只能移到音频轨"
+            } else {
+                "MIDI 片段只能移到 MIDI 轨"
+            },
+        ),
+        other => other.into(),
+    }
+}
+
+fn update_execution(
+    project: &Project,
+    token_project: &Project,
+    at: ClipRef,
+    before: ClipUpdateBefore,
+    requested_length: Option<Tick>,
+    state: MutationState,
+) -> Result<WriteExecution, ApiError> {
+    let clip = project
+        .clip(at)
+        .ok_or_else(|| ApiError::internal("片段摆放提交后无法读回"))?;
+    let track = project
+        .track(at.track)
+        .ok_or_else(|| ApiError::internal("片段目标轨提交后无法读回"))?;
+    let (_, token_clip) = find_clip(token_project, at.clip)
+        .ok_or_else(|| ApiError::internal("dry-run 后真实片段无法读回"))?;
+    let revisions = clip_revisions(token_project, token_clip);
+    // 移走或缩短也会改变旧区间；报告外包范围，客户端才不会只复查新位置。
+    let affected_from = before.start.min(clip.start);
+    let affected_to = before.end.max(clip.end());
+    let mut report = MutationReport {
+        affected_range: Some(RangeView {
+            from: position(&project.meter, affected_from),
+            to: position(&project.meter, affected_to),
+        }),
+        ..Default::default()
+    };
+    if state.would_change {
+        report.updated.clips = 1;
+    }
+    if let Some(requested) = requested_length
+        && requested != clip.length
+    {
+        report.adjustments.push(format!(
+            "时间线长度按源帧与速度换算为 {} tick（请求 {} tick）",
+            clip.length.0, requested.0
+        ));
+    }
+    if let Some(audio) = clip.audio.as_ref() {
+        for (label, previous, current) in [
+            ("淡入", before.fade_in, audio.fade_in),
+            ("淡出", before.fade_out, audio.fade_out),
+        ] {
+            if let Some(previous) = previous
+                && previous != current
+            {
+                report.adjustments.push(format!(
+                    "{label}按新片段长度夹取为 {} tick（原 {} tick）",
+                    current.0, previous.0
+                ));
+            }
+        }
+    }
+    let view = ClipUpdateView {
+        clip_id: clip_id(clip),
+        track_id: track_id(track),
+        name: clip.name.clone(),
+        start: position(&project.meter, clip.start),
+        end: position(&project.meter, clip.end()),
+        length_ticks: clip.length.0,
+        content_rev: revisions.content,
+        placement_rev: revisions.placement,
+        note_count: clip.notes.len(),
+        performance_event_count: clip.performance.len(),
+        dry_run: state.dry_run,
+        would_change: state.would_change,
+    };
+    let data = serde_json::to_value(view)
+        .map_err(|error| ApiError::internal(format!("序列化摆放结果失败：{error}")))?;
+    Ok(WriteExecution {
+        data,
+        changed: state.changed,
+        dry_run: state.dry_run,
+        report,
+        undo: UndoView {
+            layers: 0,
+            label: None,
+        },
+    })
+}
+
 fn ensure_meter(project: &Project) -> Result<(), ApiError> {
     if project.meter.is_valid() {
         Ok(())
@@ -479,6 +860,25 @@ fn convert_notes(
             })
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+struct ClipUpdateBefore {
+    start: Tick,
+    end: Tick,
+    fade_in: Option<Tick>,
+    fade_out: Option<Tick>,
+}
+
+impl ClipUpdateBefore {
+    fn new(clip: &Clip) -> Self {
+        Self {
+            start: clip.start,
+            end: clip.end(),
+            fade_in: clip.audio.as_ref().map(|audio| audio.fade_in),
+            fade_out: clip.audio.as_ref().map(|audio| audio.fade_out),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

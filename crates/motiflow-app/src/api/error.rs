@@ -18,6 +18,7 @@ pub enum ErrorCode {
     NoteOutsideClip,
     StaleRevision,
     Busy,
+    TimelineBadTempo,
     TimelineBadMeter,
     TooLarge,
     NotSupported,
@@ -37,6 +38,7 @@ impl ErrorCode {
             Self::NoteOutsideClip => "note.outside_clip",
             Self::StaleRevision => "stale_revision",
             Self::Busy => "busy",
+            Self::TimelineBadTempo => "timeline.bad_tempo",
             Self::TimelineBadMeter => "timeline.bad_meter",
             Self::TooLarge => "too_large",
             Self::NotSupported => "not_supported",
@@ -164,6 +166,17 @@ impl ApiError {
 
     pub fn too_large(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TooLarge, message, Recovery::ChangeArguments)
+    }
+
+    pub fn invalid_tempo_map() -> Self {
+        let mut error = Self::new(
+            ErrorCode::TimelineBadTempo,
+            "工程速度表无效，无法安全换算音频时间",
+            Recovery::ContactUser,
+        );
+        error.field = Some("tempo".to_owned());
+        error.hint = Some("修复或重新加载工程速度表；服务不会索引空表或猜测非法速度".to_owned());
+        error
     }
 
     pub fn invalid_meter_map() -> Self {
@@ -351,7 +364,7 @@ impl From<crate::edit::EditError> for ApiError {
                     "MIDI 片段不能放进音频轨"
                 },
             ),
-            EditError::ClipOverlap { bar, name } => {
+            EditError::ClipOverlap { bar, name, .. } => {
                 let mut error = Self::new(
                     ErrorCode::ClipOverlap,
                     format!("第 {bar} 小节已有「{name}」"),
@@ -370,6 +383,19 @@ impl From<crate::edit::EditError> for ApiError {
                 error
             }
             EditError::InvalidClipLength(_) => Self::invalid_field("length", "片段长度必须大于 0"),
+            EditError::InvalidTempoMap => Self::invalid_tempo_map(),
+            EditError::InvalidAudioSampleRate(at) => {
+                let clip_id = format!("c{}", at.clip.0);
+                let mut error = Self::internal(format!(
+                    "音频片段 `{clip_id}` 的采样率为 0；不会按 1 Hz 猜测或改写源帧"
+                ));
+                error.r#where = Some(ErrorLocation {
+                    track_id: None,
+                    clip_id: Some(clip_id),
+                });
+                error.hint = Some("修复或重新加载音频元数据后再更新片段".to_owned());
+                error
+            }
             EditError::InvalidPerformance(message) => Self::invalid_field("performance", message),
             EditError::DuplicateClipId(id) => {
                 Self::internal(format!("分配的片段 ID c{} 意外冲突", id.0))

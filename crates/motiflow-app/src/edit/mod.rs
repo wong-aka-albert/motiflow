@@ -29,6 +29,9 @@ pub struct ChangeSet {
     /// 片段内的 CC / Pitch Bend 变了。音频侧要重建调度表。
     pub performance: Vec<PerformanceChange>,
     pub clips: Vec<ClipChange>,
+    /// 只改片段名字：不进音频调度，也不推进 content/placement token。
+    /// 不新增 `ClipChange::Renamed`，避免把纯元数据误当成时间线变化。
+    pub clip_names: Vec<ClipId>,
     pub tracks: Vec<TrackChange>,
     pub project_length: bool,
     pub tempo_map: bool,
@@ -50,6 +53,7 @@ impl ChangeSet {
         self.notes.is_empty()
             && self.performance.is_empty()
             && self.clips.is_empty()
+            && self.clip_names.is_empty()
             && self.tracks.is_empty()
             && !self.project_length
             && !self.tempo_map
@@ -67,6 +71,7 @@ impl ChangeSet {
         self.notes.append(&mut other.notes);
         self.performance.append(&mut other.performance);
         self.clips.append(&mut other.clips);
+        self.clip_names.append(&mut other.clip_names);
         self.tracks.append(&mut other.tracks);
         self.project_length |= other.project_length;
         self.tempo_map |= other.tempo_map;
@@ -159,8 +164,12 @@ pub enum ClipChange {
     Removed {
         from: ClipRef,
     },
-    /// 音频补录完成：同一个 ClipRef 保留，源文件/帧范围被替换。
+    /// 同一个 ClipRef 保留，音频源文件、源帧窗口或淡入淡出发生变化。
     AudioChanged {
+        at: ClipRef,
+    },
+    /// 起点或所属轨道改变；`at` 是提交后的引用，跨轨移动也保留同一个 ClipId。
+    Moved {
         at: ClipRef,
     },
     /// 片段的时间线长度改变；普通内容替换不会产生这个事实。
@@ -241,12 +250,20 @@ pub enum EditError {
     InvalidAutomation(String),
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
-    /// 音频替换后的时间线长度必须为正。
+    /// 时间线长度必须为正。
     InvalidClipLength(ClipRef),
+    /// 新摆放必须完整位于当前工程范围内；Agent 不用隐式延长工程。
+    ClipOutsideProject(ClipRef),
+    /// 音频改长不能超过源文件剩余帧，不能静默夹到素材末尾。
+    AudioSourceOutOfRange(ClipRef),
+    /// 非空音频没有合法采样率，不能按 1 Hz 猜测并改写源帧。
+    InvalidAudioSampleRate(ClipRef),
     /// 这一小节已经有一块片段了（同一轨同时只该有一块在响）。
     ClipOverlap {
         bar: i64,
         name: String,
+        /// 目标轨上真正挡住本次编辑的片段，供外部 API 返回稳定定位。
+        blocking: ClipRef,
     },
     /// 音频片段进了 MIDI 轨，或 MIDI 片段进了音频轨。
     ClipKindMismatch {
@@ -267,6 +284,8 @@ pub enum EditError {
     TrackUidExhausted,
     /// 速度不是有限数（NaN / inf）。
     InvalidTempo,
+    /// 已有工程的速度表结构非法；音频换算前必须拒绝，不能索引空表。
+    InvalidTempoMap,
     /// 拍号非法（分子 0、分母不是 2 的幂……见 `TimeSignature::is_valid`）。
     InvalidTimeSignature,
     /// 拍号变化点不在工程的小节线上（负数或小节中间）。
@@ -306,8 +325,17 @@ impl fmt::Display for EditError {
             Self::InvalidClipLength(at) => {
                 write!(f, "片段 {} 的长度必须大于 0", at.clip.0)
             }
+            Self::ClipOutsideProject(at) => {
+                write!(f, "片段 {} 必须完整位于工程范围内", at.clip.0)
+            }
+            Self::AudioSourceOutOfRange(at) => {
+                write!(f, "片段 {} 的改长超出音频素材剩余范围", at.clip.0)
+            }
+            Self::InvalidAudioSampleRate(at) => {
+                write!(f, "音频片段 {} 的采样率为 0，无法安全换算", at.clip.0)
+            }
             Self::DuplicateClipId(id) => write!(f, "片段 ID 已被占用（{}）", id.0),
-            Self::ClipOverlap { bar, name } => {
+            Self::ClipOverlap { bar, name, .. } => {
                 write!(f, "第 {bar} 小节已有「{name}」，先删掉它或换个位置")
             }
             Self::ClipKindMismatch { track, audio } => {
@@ -327,6 +355,9 @@ impl fmt::Display for EditError {
             Self::DuplicateTrackUid(uid) => write!(f, "轨道 uid 已被占用（{uid}）"),
             Self::TrackUidExhausted => write!(f, "轨道 uid 空间已耗尽，不能安全新建轨道"),
             Self::InvalidTempo => write!(f, "速度必须是有限数"),
+            Self::InvalidTempoMap => {
+                write!(f, "速度表为空、顺序非法或含非正/非有限 BPM")
+            }
             Self::InvalidTimeSignature => write!(f, "拍号不合法"),
             Self::MeterChangeOffBarLine => write!(f, "拍号变化点必须放在小节线上"),
             Self::InvalidProjectLength(bars) => write!(

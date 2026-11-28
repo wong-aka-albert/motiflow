@@ -1,6 +1,6 @@
 # MCP 与 Agent Editing API 设计
 
-状态：二次复核修订版；P0 已实施，P1 首批 clip_create/clip_write 已实施，其余 P1 与 P2–P4 未实施。
+状态：二次复核修订版；P0 已实施，P1 的 clip_create/clip_write/clip_update 已实施，其余 P1 与 P2–P4 未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -269,8 +269,8 @@ crates/motiflow-app/src/mcp/
   除结构条件外还必须带 `if_placement_rev`；只改名不推进内容版本。
 - `clip_write/notes_add/notes_update/notes_transform/notes_delete` 必须带 `if_content_rev`；
   请求或 selection 中只要出现 `bar.beat.tick`，还必须带 `if_placement_rev`。
-- 纯 tick、`"4:120"` 坐标不校验 `placement_rev`。片段移动/加长后，命令仍在**当前**长度和
-  边界上完整校验；结果合法即可提交，非法则报 `note.outside_clip`，不能拿旧长度写入。
+- 纯 tick、`"4:120"` 坐标可以省略 `placement_rev`，显式提供时仍必须校验。片段移动/加长后，
+  命令仍在**当前**长度和边界上完整校验；结果合法即可提交，非法则报 `note.outside_clip`，不能拿旧长度写入。
 - `content_rev` 变化时旧 `note_ref` 全部失效，返回 `stale_ref` 并要求重新 `clip_get`。
   `placement_rev` 变化不杀 note_ref，只使依赖音乐坐标的旧写入条件失效。
 - 片段移动/改长/拆分更新 placement token；只有 notes/performance 内容变化才更新 content token。
@@ -578,6 +578,15 @@ crates/motiflow-app/src/mcp/
 `clip_update.target_track_id` 只允许同类型轨，保留 clip_id、notes 和 performance，并检查目标轨重叠；
 不能用删除重建冒充移动。`track_reorder {track_id,to_index}` 的 index 只是本次摆放目标，
 仍以稳定 track_id 指定被移动对象，并由 if_rev 防止列表变化后的错排。
+
+`clip_update` 的 name/at/length_bars/length/target_track_id 都是可选字段，length_bars 与 length
+互斥；至少一个摆放字段出现时必须同时提供 if_rev 和 if_placement_rev，纯改名可省略二者，
+显式提供的 token 仍一律校验。新范围必须完整位于当前工程内，不隐式延长工程。MIDI 缩短若会把
+已有音符截出边界，API 整批拒绝；底层 `place` 仍保持 DAW 的非破坏语义，原样保留内容。
+真实音频省略 length 时保留 source_frame/frames，并按新起点处的 TempoMap 重算实际 tick 长度；
+显式 length 表示固定 source_frame 的右缘裁剪，源窗口超出素材时拒绝而不 clamp。响应返回实际
+start/end/length_ticks，源帧/tick 取整差异写入 report.adjustments。多字段更新共用一次闭包和
+一层带标签撤销；dry-run 返回预览摆放和真实文档局部 token。
 
 ### 7.2 乐句级写入
 
@@ -1089,11 +1098,12 @@ Score 行为使用无 GUI、无声卡的 TestDocument + fixture 工程；手势�
 | **P4 完整听觉与打磨** | render_cancel、进度/健康状态、长范围和 attach render、export_midi、resources/prompts、路径白名单、限流、文档与黄金 demo | 冷启动完成 16 小节 demo；超时/取消语义稳定；静音/离线/越界能被工具反馈发现 |
 
 **当前实施切片（2026-11-28）**：P1 已落地持久单调 `next_clip_id`、带 label/origin 的
-共用 Session 提交、`clip_create`、`clip_write`、dry-run 和三种 revision 前置条件；普通
-`set_clip_content/replace_notes` 不再接收 length，录音改走专用 `set_recorded_clip_content`
-并报告 Resized。真实 stdio create → write → read 已覆盖。此切片尚未开放
-`clip_update`、`track_reorder`、`notes_*`、`project_save`，也没有 batch/idempotency/run
-journal；因此 **P1 整行仍不能标记为全部完成**。独立 stdio 的当前写入仅在内存生效。
+共用 Session 提交、`clip_create`、`clip_write`、`clip_update`、dry-run 和三种 revision 前置条件；
+普通 `set_clip_content/replace_notes` 不再接收 length，录音改走专用
+`set_recorded_clip_content`。领域 `place` 与手势收尾 diff 报告 Moved/Resized，真实 stdio
+create → write → update → read 已覆盖。尚未开放 `track_reorder`、`notes_*`、`project_save`，
+也没有 batch/idempotency/run journal；因此 **P1 整行仍不能标记为全部完成**。独立 stdio
+的当前写入仅在内存生效。
 
 P0–P2 先证明「API 是否适合模型与事务」，P3 才增加 GUI 附着复杂度。
 `api/` 本身也可被 CLI、测试或未来 `motiflow --exec task.json` 复用；MCP 是分发方式，

@@ -17,7 +17,7 @@ fn note(at: i64, key: u8) -> Note {
     }
 }
 
-fn midi_document(with_performance: bool) -> FileDocument {
+fn midi_project(with_performance: bool) -> Project {
     let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
     let mut track = Track::new(TrackId(1), "Bass", Instrument::Unloaded);
     let mut clip = Clip::new(ClipId(12), "Verse", Tick(3840), Tick(7680));
@@ -33,7 +33,11 @@ fn midi_document(with_performance: bool) -> FileDocument {
     }
     track.clips.push(clip);
     project.tracks.push(track);
-    FileDocument::new(project, None, Registry::default())
+    project
+}
+
+fn midi_document(with_performance: bool) -> FileDocument {
+    FileDocument::new(midi_project(with_performance), None, Registry::default())
 }
 
 fn call(document: &mut FileDocument, tool: &str, arguments: Value) -> ApiResponse {
@@ -400,6 +404,535 @@ fn bar_offsets_require_placement_revision_but_exact_ticks_do_not() {
         document.project().tracks[0].clips[0].notes[0].at,
         Tick(3960)
     );
+}
+
+#[test]
+fn clip_update_previews_commits_and_undoes_one_atomic_placement_change() {
+    let mut document = midi_document(true);
+    let rev = document.revision();
+    let (content, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    let arguments = |dry_run| {
+        json!({
+            "clip_id":"c12", "name":"Chorus", "at":"4.1.0", "length_bars":1,
+            "if_rev":rev, "if_placement_rev":placement, "dry_run":dry_run,
+            "label":"AI: 移动副歌"
+        })
+    };
+
+    let preview = call(&mut document, "clip_update", arguments(true));
+    assert!(preview.ok, "{:?}", preview.error);
+    assert_eq!(preview.rev, rev);
+    assert_eq!(preview.changed, Some(false));
+    let data = preview.data.as_ref().unwrap();
+    assert_eq!(data["name"], "Chorus");
+    assert_eq!(data["start"]["tick"], 11_520);
+    assert_eq!(data["length_ticks"], 3840);
+    assert_eq!(data["content_rev"], content);
+    assert_eq!(data["placement_rev"], placement);
+    assert_eq!(data["would_change"], true);
+    assert_eq!(preview.report.as_ref().unwrap().updated.clips, 1);
+    assert_eq!(preview.undo.as_ref().unwrap().layers, 0);
+    assert_eq!(document.project(), &before);
+
+    let updated = call(&mut document, "clip_update", arguments(false));
+    assert!(updated.ok, "{:?}", updated.error);
+    assert_eq!(updated.rev, rev + 1);
+    assert_eq!(updated.changed, Some(true));
+    assert_eq!(updated.undo.as_ref().unwrap().layers, 1);
+    assert_eq!(
+        updated.undo.as_ref().unwrap().label.as_deref(),
+        Some("AI: 移动副歌")
+    );
+    let data = updated.data.as_ref().unwrap();
+    assert_eq!(data["content_rev"], content, "摆放不推进内容 token");
+    assert_ne!(data["placement_rev"], placement);
+    let clip = &document.project().tracks[0].clips[0];
+    assert_eq!(clip.name, "Chorus");
+    assert_eq!(clip.start, Tick(11_520));
+    assert_eq!(clip.length, Tick(3840));
+    assert_eq!(clip.notes, before.tracks[0].clips[0].notes);
+    assert_eq!(clip.performance, before.tracks[0].clips[0].performance);
+
+    assert!(document.undo_for_test());
+    assert_eq!(document.project().tracks, before.tracks);
+}
+
+#[test]
+fn clip_update_rename_only_needs_no_placement_token_and_noop_stays_clean() {
+    let mut document = midi_document(false);
+    let rev = document.revision();
+    let (content, placement) = clip_revisions(&mut document, "c12");
+    let renamed = call(
+        &mut document,
+        "clip_update",
+        json!({"clip_id":"c12", "name":"Verse 2", "label":"AI: 改名"}),
+    );
+    assert!(renamed.ok, "{:?}", renamed.error);
+    assert_eq!(renamed.rev, rev + 1);
+    assert_eq!(renamed.changed, Some(true));
+    assert_eq!(renamed.data.as_ref().unwrap()["content_rev"], content);
+    assert_eq!(renamed.data.as_ref().unwrap()["placement_rev"], placement);
+    let after = document.project().clone();
+
+    let noop = call(
+        &mut document,
+        "clip_update",
+        json!({"clip_id":"c12", "name":"Verse 2"}),
+    );
+    assert!(noop.ok, "{:?}", noop.error);
+    assert_eq!(noop.rev, rev + 1);
+    assert_eq!(noop.changed, Some(false));
+    assert_eq!(noop.data.as_ref().unwrap()["would_change"], false);
+    assert_eq!(noop.undo.as_ref().unwrap().layers, 0);
+    assert_eq!(document.project(), &after);
+}
+
+#[test]
+fn clip_update_requires_and_verifies_both_placement_preconditions() {
+    let mut document = midi_document(false);
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    for (arguments, field) in [
+        (
+            json!({"clip_id":"c12", "at":"4.1.0", "if_placement_rev":placement}),
+            "if_rev",
+        ),
+        (
+            json!({"clip_id":"c12", "at":"4.1.0", "if_rev":rev}),
+            "if_placement_rev",
+        ),
+    ] {
+        let response = call(&mut document, "clip_update", arguments);
+        assert_eq!(response.error.as_ref().unwrap().code, "invalid_arg");
+        assert_eq!(
+            response.error.as_ref().unwrap().field.as_deref(),
+            Some(field)
+        );
+        assert_eq!(document.project(), &before);
+    }
+
+    let stale_rev = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "at":"4.1.0", "if_rev":rev + 1,
+            "if_placement_rev":placement
+        }),
+    );
+    assert_eq!(stale_rev.error.as_ref().unwrap().code, "stale_revision");
+    assert_eq!(stale_rev.error.as_ref().unwrap().actual_rev, Some(rev));
+
+    let stale_placement = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "at":"4.1.0", "if_rev":rev,
+            "if_placement_rev":placement ^ 1
+        }),
+    );
+    assert_eq!(
+        stale_placement.error.as_ref().unwrap().actual_placement_rev,
+        Some(placement)
+    );
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn clip_update_rejects_overlap_shortening_and_kind_mismatch_atomically() {
+    let mut project = midi_project(false);
+    project.tracks[0]
+        .clips
+        .push(Clip::new(ClipId(13), "Intro", Tick::ZERO, Tick(3840)));
+    project.tracks.push(Track::new_audio(TrackId(2), "Audio"));
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+
+    let overlap = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "at":"1.1.0", "length_bars":1,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    let error = overlap.error.as_ref().unwrap();
+    assert_eq!(error.code, "clip.overlap");
+    assert_eq!(error.blocking.as_ref().unwrap().clip_id, "c13");
+    assert_eq!(error.blocking.as_ref().unwrap().range.from.tick, 0);
+    assert_eq!(error.blocking.as_ref().unwrap().range.to.tick, 3840);
+    assert_eq!(
+        error.r#where.as_ref().unwrap().track_id.as_deref(),
+        Some("t1")
+    );
+    assert_eq!(document.project(), &before);
+
+    let shortened = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "length":480,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    assert_eq!(shortened.error.as_ref().unwrap().code, "note.outside_clip");
+    assert_eq!(
+        shortened.error.as_ref().unwrap().field.as_deref(),
+        Some("length")
+    );
+    assert_eq!(document.project(), &before);
+
+    let malformed_track = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "target_track_id":"not-a-track",
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    assert_eq!(
+        malformed_track.error.as_ref().unwrap().field.as_deref(),
+        Some("target_track_id")
+    );
+    assert_eq!(document.project(), &before);
+
+    let mismatch = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "target_track_id":"t2",
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    let error = mismatch.error.unwrap();
+    assert_eq!(error.code, "clip.kind_mismatch");
+    assert_eq!(
+        error.r#where.as_ref().unwrap().track_id.as_deref(),
+        Some("t2")
+    );
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn clip_update_cross_track_preserves_clip_and_content() {
+    let mut project = midi_project(true);
+    project
+        .tracks
+        .push(Track::new(TrackId(2), "Second", Instrument::Unloaded));
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let (content, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    let response = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "target_track_id":"t2",
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(response.data.as_ref().unwrap()["track_id"], "t2");
+    assert_eq!(response.data.as_ref().unwrap()["content_rev"], content);
+    assert_eq!(response.data.as_ref().unwrap()["placement_rev"], placement);
+    assert!(document.project().tracks[0].clips.is_empty());
+    let clip = &document.project().tracks[1].clips[0];
+    assert_eq!(clip.id, ClipId(12));
+    assert_eq!(clip.notes, before.tracks[0].clips[0].notes);
+    assert_eq!(clip.performance, before.tracks[0].clips[0].performance);
+
+    assert!(document.undo_for_test());
+    assert_eq!(document.project().tracks, before.tracks);
+}
+
+#[test]
+fn clip_update_real_audio_move_keeps_frames_and_rejects_source_overrun() {
+    let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+    project.tempo.insert(Tick(3840), 60.0);
+    let audio = AudioClip {
+        path: "take.wav".into(),
+        source_frame: 0,
+        frames: 48_000,
+        file_frames: 48_000,
+        sample_rate: 48_000,
+        channels: 1,
+        gain_db: 0.0,
+        fade_in: Tick::ZERO,
+        fade_out: Tick::ZERO,
+    };
+    let length = project.audio_length_ticks(Tick::ZERO, &audio);
+    let mut track = Track::new_audio(TrackId(1), "Audio");
+    track.clips.push(Clip::new_audio(
+        ClipId(1),
+        "Take",
+        Tick::ZERO,
+        length,
+        audio.clone(),
+    ));
+    project.tracks.push(track);
+    let expected_length = project.audio_length_ticks(Tick(3840), &audio);
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let (content, placement) = clip_revisions(&mut document, "c1");
+    let moved = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c1", "at":"2.1.0", "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    assert!(moved.ok, "{:?}", moved.error);
+    assert_eq!(
+        moved.data.as_ref().unwrap()["length_ticks"],
+        expected_length.0
+    );
+    assert_eq!(moved.data.as_ref().unwrap()["content_rev"], content);
+    let clip = &document.project().tracks[0].clips[0];
+    assert_eq!(clip.audio.as_ref().unwrap().source_frame, 0);
+    assert_eq!(clip.audio.as_ref().unwrap().frames, 48_000);
+
+    let current_rev = document.revision();
+    let (_, current_placement) = clip_revisions(&mut document, "c1");
+    let before = document.project().clone();
+    let overrun = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c1", "length":3840,
+            "if_rev":current_rev, "if_placement_rev":current_placement
+        }),
+    );
+    assert_eq!(overrun.error.as_ref().unwrap().code, "invalid_arg");
+    assert_eq!(
+        overrun.error.as_ref().unwrap().field.as_deref(),
+        Some("length")
+    );
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn clip_update_outside_start_is_attributed_to_at_with_either_length() {
+    let mut document = midi_document(false);
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+
+    for arguments in [
+        json!({
+            "clip_id":"c12", "at":"9.1.0", "length_bars":1,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+        json!({
+            "clip_id":"c12", "at":"9.1.0", "length":3840,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    ] {
+        let response = call(&mut document, "clip_update", arguments);
+        let error = response.error.as_ref().unwrap();
+        assert_eq!(error.code, "invalid_arg");
+        assert_eq!(error.field.as_deref(), Some("at"));
+        assert_eq!(document.project(), &before);
+    }
+}
+
+#[test]
+fn clip_update_rename_only_still_checks_explicit_stale_tokens() {
+    let mut document = midi_document(false);
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+
+    let stale_rev = call(
+        &mut document,
+        "clip_update",
+        json!({"clip_id":"c12", "name":"Never", "if_rev":rev + 1}),
+    );
+    let error = stale_rev.error.as_ref().unwrap();
+    assert_eq!(error.code, "stale_revision");
+    assert_eq!(error.actual_rev, Some(rev));
+    assert_eq!(document.project(), &before);
+
+    let stale_placement = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "name":"Never", "if_placement_rev":placement ^ 1
+        }),
+    );
+    let error = stale_placement.error.as_ref().unwrap();
+    assert_eq!(error.code, "stale_revision");
+    assert_eq!(error.actual_placement_rev, Some(placement));
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn clip_update_rejects_conflicting_lengths_and_off_bar_length_bars() {
+    let mut document = midi_document(false);
+    let before = document.project().clone();
+    let conflict = call(
+        &mut document,
+        "clip_update",
+        json!({"clip_id":"c12", "length_bars":1, "length":3840}),
+    );
+    let error = conflict.error.as_ref().unwrap();
+    assert_eq!(error.code, "invalid_arg");
+    assert_eq!(error.field.as_deref(), Some("length"));
+    assert_eq!(document.project(), &before);
+
+    let mut project = midi_project(false);
+    project.tracks[0].clips[0].start = Tick(100);
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    let off_bar = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c12", "length_bars":1,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    let error = off_bar.error.as_ref().unwrap();
+    assert_eq!(error.code, "invalid_arg");
+    assert_eq!(error.field.as_deref(), Some("length_bars"));
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn clip_update_real_audio_crop_reports_rounding_fades_and_old_range() {
+    let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+    let audio = AudioClip {
+        path: "take.wav".into(),
+        source_frame: 0,
+        frames: 1000,
+        file_frames: 1000,
+        sample_rate: 1000,
+        channels: 1,
+        gain_db: 0.0,
+        fade_in: Tick(500),
+        fade_out: Tick(500),
+    };
+    let old_length = project.audio_length_ticks(Tick::ZERO, &audio);
+    assert_eq!(old_length, Tick(1920));
+    let mut track = Track::new_audio(TrackId(1), "Audio");
+    track.clips.push(Clip::new_audio(
+        ClipId(1),
+        "Take",
+        Tick::ZERO,
+        old_length,
+        audio,
+    ));
+    project.tracks.push(track);
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let (_, placement) = clip_revisions(&mut document, "c1");
+
+    // 1 tick @120 BPM = 0.520833 源帧，合法取整为 1 帧；1 帧再换回
+    // 时间线是 2 tick。两个 500 tick 的淡化也都必须夹到新长度的一半。
+    let response = call(
+        &mut document,
+        "clip_update",
+        json!({
+            "clip_id":"c1", "length":1,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(response.data.as_ref().unwrap()["length_ticks"], 2);
+    let clip = &document.project().tracks[0].clips[0];
+    let audio = clip.audio.as_ref().unwrap();
+    assert_eq!(audio.frames, 1);
+    assert_eq!(audio.fade_in, Tick(1));
+    assert_eq!(audio.fade_out, Tick(1));
+
+    let report = response.report.as_ref().unwrap();
+    let range = report.affected_range.as_ref().unwrap();
+    assert_eq!(range.from.tick, 0);
+    assert_eq!(range.to.tick, old_length.0, "缩短也影响原区间");
+    assert_eq!(report.adjustments.len(), 3);
+    assert!(report.adjustments[0].contains("2 tick（请求 1 tick）"));
+    assert!(
+        report
+            .adjustments
+            .iter()
+            .any(|item| item.contains("淡入") && item.contains("1 tick（原 500 tick）"))
+    );
+    assert!(
+        report
+            .adjustments
+            .iter()
+            .any(|item| item.contains("淡出") && item.contains("1 tick（原 500 tick）"))
+    );
+}
+
+#[test]
+fn clip_update_rejects_invalid_audio_metadata_and_tempo_without_mutation() {
+    fn real_audio_project(sample_rate: u32) -> Project {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new_audio(TrackId(1), "Audio");
+        track.clips.push(Clip::new_audio(
+            ClipId(1),
+            "Take",
+            Tick::ZERO,
+            Tick(1920),
+            AudioClip {
+                path: "take.wav".into(),
+                source_frame: 0,
+                frames: 1000,
+                file_frames: 1000,
+                sample_rate,
+                channels: 1,
+                gain_db: 0.0,
+                fade_in: Tick::ZERO,
+                fade_out: Tick::ZERO,
+            },
+        ));
+        project.tracks.push(track);
+        project
+    }
+
+    let mut zero_rate = FileDocument::new(real_audio_project(0), None, Registry::default());
+    let rev = zero_rate.revision();
+    let (_, placement) = clip_revisions(&mut zero_rate, "c1");
+    let before = zero_rate.project().clone();
+    let response = call(
+        &mut zero_rate,
+        "clip_update",
+        json!({
+            "clip_id":"c1", "length":480,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    let error = response.error.as_ref().unwrap();
+    assert_eq!(error.code, "internal");
+    assert_eq!(
+        error.r#where.as_ref().unwrap().clip_id.as_deref(),
+        Some("c1")
+    );
+    assert_eq!(zero_rate.project(), &before);
+
+    let mut project = real_audio_project(1000);
+    project.tempo = serde_json::from_value(json!({"segs":[]})).unwrap();
+    let mut invalid_tempo = FileDocument::new(project, None, Registry::default());
+    let rev = invalid_tempo.revision();
+    let (_, placement) = clip_revisions(&mut invalid_tempo, "c1");
+    let before = invalid_tempo.project().clone();
+    let response = call(
+        &mut invalid_tempo,
+        "clip_update",
+        json!({
+            "clip_id":"c1", "length":480,
+            "if_rev":rev, "if_placement_rev":placement
+        }),
+    );
+    let error = response.error.as_ref().unwrap();
+    assert_eq!(error.code, "timeline.bad_tempo");
+    assert_eq!(error.field.as_deref(), Some("tempo"));
+    assert_eq!(invalid_tempo.project(), &before);
 }
 
 #[test]

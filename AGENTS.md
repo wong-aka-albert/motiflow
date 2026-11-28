@@ -208,7 +208,8 @@
   `write_project`（手势里每帧）、`write_tempo_point`（速度点拖动专用，内部也走
   `write_project` + `edit::project`）。再扩路径之前先想清楚，并同步
   `architecture.rs` 的 grep 断言。
-- **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销。
+- **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销；
+  `commit_with_changes` 从真实事务起点计算最终 Moved/Resized，不在逐帧路径发中间事实。
   不要每帧压栈，也不要每帧克隆整份 `Project`（`Project` 里全是嵌套 `Vec`/`String`）。
   速度点拖动就是按这条做的：`TempoMap::set_point(index, tick, bpm)` 就地改一段，
   不整表替换。收尾前先判 `in_gesture()`——句柄被 `cancel_gesture` / 换工程丢掉之后
@@ -216,11 +217,12 @@
 - **跨帧状态用稳定 ID**（`TrackId`/`ClipId`），不要存 `Vec` 下标；下标只在当帧命中测试与绘制里用。
 - **同一条规则只写一份**：越界夹取、整组位移收紧、重叠判定这类约束放 `edit/*` 纯函数，
   UI 只传意图。画音符/录音落 clip 已经走 `edit::notes::insert_notes`、
-  `edit::clips::add_clip` / `replace_notes`——别再退回 UI 里手写 `push`
-  （`tests/architecture.rs` 会失败）。
+  `edit::clips::add_clip` / `replace_notes`，Agent 摆放走 `edit::clips::place`——别再退回
+  UI 或 API 里手写 `push`（`tests/architecture.rs` 会失败）。
 - **片段重叠只有一条判定**：`Track::clip_overlapping(start, end, ignore)`（半开区间，
-  首尾相接不算）。粘贴/再制走 `edit::clips::add_clip`，拖动走 `ui::arrange::apply_clip_drag`，
-  录音落点走 `start_recording` + `clamp_to_next_clip`；不要再各写一份区间比较。
+  首尾相接不算）。粘贴/再制走 `edit::clips::add_clip`，API 摆放走 `edit::clips::place`，
+  拖动走 `ui::arrange::apply_clip_drag`，录音落点走 `start_recording` + `clamp_to_next_clip`；
+  不要再各写一份区间比较。
 - 音频设备、SFZ 路径、MIDI 输入必须能在设置/浏览器里选，不能写死。
 
 ## 5. 依赖与许可

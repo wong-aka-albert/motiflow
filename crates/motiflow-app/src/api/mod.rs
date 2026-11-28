@@ -45,6 +45,19 @@ const CLIP_WRITE_FIELDS: &[&str] = &[
     "dry_run",
     "label",
 ];
+const CLIP_UPDATE_FIELDS: &[&str] = &[
+    "protocol",
+    "clip_id",
+    "name",
+    "at",
+    "length_bars",
+    "length",
+    "target_track_id",
+    "if_rev",
+    "if_placement_rev",
+    "dry_run",
+    "label",
+];
 
 pub(crate) struct WriteExecution {
     pub data: Value,
@@ -112,6 +125,11 @@ fn execute_inner(request: &ApiRequest, document: &mut dyn Document) -> Result<Ex
         "clip_write" => {
             let input = decode(arguments.as_ref(), CLIP_WRITE_FIELDS)?;
             commands::clips::clip_write(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "clip_update" => {
+            let input = decode(arguments.as_ref(), CLIP_UPDATE_FIELDS)?;
+            commands::clips::clip_update(document, input)
                 .map(|write| Execution::Write(Box::new(write)))
         }
         other => Err(ApiError::not_supported(format!(

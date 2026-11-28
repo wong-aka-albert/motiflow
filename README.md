@@ -179,7 +179,7 @@ cargo test --workspace                             # 全量单元、集成、架
 `vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
 UI 的 pad 音色在仓库内，不依赖 Headroom。
 
-### MCP stdio 服务（P0 + P1 首批写入）
+### MCP stdio 服务（P0 + P1 写入切片）
 
 `motiflow --mcp-stdio [工程.mtfl]` 在不打开 GUI、不初始化声卡的情况下提供 MCP stdio
 服务；省略工程路径时读取一个未命名的空工程。读取工具为 `project_get`、
@@ -191,13 +191,19 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 `arrangement_get` 将同片段的逐音符 warning 聚合为带 `count` 的摘要，详细定位仍由
 `project_check` 提供。
 
-P1 已开放首批写工具 `clip_create` 和 `clip_write`：创建片段时摆放、长度和音符一次
-提交；整块重写必须带 `if_content_rev`，使用 `bar.beat.tick` 音符偏移时另带
+P1 已开放 `clip_create` 和 `clip_write`：创建片段时摆放、长度和音符一次提交；
+整块重写必须带 `if_content_rev`，使用 `bar.beat.tick` 音符偏移时另带
 `if_placement_rev`，并显式选择 `performance:"keep"|"clear"`。纯 tick 和 `beat:tick` 可省略
-placement token，但只要显式提供就一律校验。两者都支持 `dry_run`、
-带标签的一层撤销和结构化 report；dry-run 对已有对象返回真实局部 revision，新对象预览的
-局部 revision 为 `null`，不会发放预览内容的新 token。音频片段、越界音符与重叠摆放整批
-拒绝，绝不自动延长片段。ClipId 持久单调，删除和撤销后不复用；普通内容替换的底层入口也不再接收 length。
+placement token，但只要显式提供就一律校验。这些写工具都支持 `dry_run`、带标签的一层撤销和
+结构化 report；dry-run 对已有对象返回真实局部 revision，新对象预览的局部 revision 为 `null`，
+不会发放预览内容的新 token。`clip_write` 拒绝音频内容写入、越界音符与隐式改长；
+普通内容替换的底层入口也不再接收 length。ClipId 持久单调，删除和撤销后不复用。
+
+`clip_update` 已开放改名、移动、改长和跨同类型轨，保留 ClipId、notes 和 performance；
+摆放/跨轨必须同时带 `if_rev` 与 `if_placement_rev`，重叠、类型错误和工程越界整批拒绝，
+不会隐式延长工程。真实音频纯移动保留源帧并按新位置速度重算 tick 长度；显式改长固定
+source_frame、调整右缘源窗口，超出素材末尾会拒绝而不是静默夹取。缩短 MIDI 片段时，
+API 拒绝把已有音符截出边界，领域层仍保留非破坏数据语义。
 
 **stdout 只承载 MCP JSON-RPC 帧**，诊断只写 stderr；客户端应直接启动编译后的
 `motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。当前写入只改变

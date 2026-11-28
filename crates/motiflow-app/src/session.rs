@@ -296,19 +296,33 @@ impl Session {
     }
 
     /// 收尾：真改了才记一层，没改就什么都不留（空拖动不该出现「撤销没反应」）。
-    ///
-    /// 句柄不对就什么都不做、也不关掉别人的事务。
-    /// 返回是否产生了历史层。
+    /// 这是只需要布尔值的录音/测试路径包装；需要最终事实时调用
+    /// [`Session::commit_with_changes`]。
     pub fn commit(&mut self, txn: Txn) -> bool {
+        self.commit_with_changes(txn).changed
+    }
+
+    /// 从事务真正的起点计算一次最终 diff，不在逐帧拖动中发中间 Moved/Resized。
+    /// 句柄不对时不关掉别人的事务；`changed` 独立于 placement diff 是否为空，
+    /// 因为同一个事务入口也服务音符、表情等其他编辑。
+    pub fn commit_with_changes(&mut self, txn: Txn) -> Commit<()> {
+        let unchanged = || Commit {
+            changed: false,
+            value: (),
+            changes: ChangeSet::default(),
+        };
         if !self.owns(txn) {
-            return false;
+            return unchanged();
         }
         let Some(open) = self.open.take() else {
-            return false;
+            return unchanged();
         };
         if self.project == open.project {
-            return false;
+            return unchanged();
         }
+        let mut changes = crate::edit::clips::clip_placement_diff(&open.project, &self.project);
+        changes.project_length = open.project.length != self.project.length;
+        changes.loop_range = open.project.loop_range != self.project.loop_range;
         let bytes = open.project.undo_weight();
         self.undo.push(Revision {
             project: open.project,
@@ -322,7 +336,11 @@ impl Session {
         self.redo.clear();
         self.state = self.next();
         self.trim();
-        true
+        Commit {
+            changed: true,
+            value: (),
+            changes,
+        }
     }
 
     /// 取消：工程和编辑目标都回起点，**不占历史**。
@@ -528,7 +546,7 @@ mod tests {
     };
     use motiflow_core::time::{Tick, TimeSignature};
 
-    use crate::edit;
+    use crate::edit::{self, ClipChange};
 
     fn project() -> Project {
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
@@ -1265,6 +1283,53 @@ mod tests {
         assert_eq!(session.project(), &before, "撤销要回到拖动开始前");
     }
 
+    #[test]
+    fn commit_reports_only_the_final_cross_track_placement() {
+        let mut session = Session::new(two_track_project());
+        let refs = EditorRefs::default();
+        let txn = begin(&mut session, &refs);
+        session
+            .write(txn, |p| p.tracks[0].clips[0].start = Tick(3840))
+            .unwrap();
+        session
+            .write(txn, |p| {
+                let mut clip = p.tracks[0].clips.remove(0);
+                clip.start = Tick(7680);
+                clip.length = Tick(1920);
+                p.tracks[1].clips.push(clip);
+            })
+            .unwrap();
+
+        let commit = session.commit_with_changes(txn);
+        let at = ClipRef {
+            track: TrackId(2),
+            clip: ClipId(10),
+        };
+        assert!(commit.changed);
+        assert_eq!(
+            commit.changes.clips,
+            vec![ClipChange::Moved { at }, ClipChange::Resized { at }],
+            "只能报告事务起点到终点的最终事实，不能泄露中间位置"
+        );
+    }
+
+    #[test]
+    fn commit_reports_project_growth_and_loop_changes() {
+        let mut session = Session::new(project());
+        let refs = EditorRefs::default();
+        let txn = begin(&mut session, &refs);
+        session
+            .write(txn, |p| {
+                let length = p.meter.bar_start(9).unwrap();
+                p.set_length(length);
+            })
+            .unwrap();
+        let commit = session.commit_with_changes(txn);
+        assert!(commit.changed);
+        assert!(commit.changes.project_length);
+        assert!(commit.changes.loop_range);
+    }
+
     /// 挪了 2 像素又挪回来：没有变化就不该留下「按了没反应」的一层。
     #[test]
     fn a_gesture_that_changes_nothing_leaves_no_history() {
@@ -1278,7 +1343,9 @@ mod tests {
         session
             .write(txn, |p| p.tracks[0].clips[0].start = Tick(0))
             .unwrap();
-        assert!(!session.commit(txn));
+        let commit = session.commit_with_changes(txn);
+        assert!(!commit.changed);
+        assert!(commit.changes.is_empty());
 
         assert_eq!(session.undo_depth(), 0);
         assert!(!session.can_undo());

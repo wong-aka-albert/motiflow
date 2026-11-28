@@ -428,6 +428,15 @@ mod tests {
     }
 
     #[test]
+    fn clip_name_changes_do_not_reach_the_engine() {
+        let changes = ChangeSet {
+            clip_names: vec![ClipId(10)],
+            ..Default::default()
+        };
+        assert_eq!(plan(&changes), AudioSync::Nothing);
+    }
+
+    #[test]
     fn key_changes_do_not_reach_the_engine() {
         let changes = ChangeSet {
             key: true,
@@ -455,10 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn clip_add_remove_and_resize_update_the_timeline_without_reloading_instruments() {
+    fn clip_placement_changes_update_the_timeline_without_reloading_instruments() {
         for change in [
             ClipChange::Added { at: clip() },
             ClipChange::Removed { from: clip() },
+            ClipChange::Moved { at: clip() },
             ClipChange::Resized { at: clip() },
         ] {
             let changes = ChangeSet {
@@ -467,6 +477,16 @@ mod tests {
             };
             assert_eq!(plan(&changes), AudioSync::Timeline, "{change:?}");
         }
+    }
+
+    #[test]
+    fn clip_move_with_project_growth_rebuilds_instead_of_only_replacing_timeline() {
+        let changes = ChangeSet {
+            clips: vec![ClipChange::Moved { at: clip() }],
+            project_length: true,
+            ..Default::default()
+        };
+        assert_eq!(plan(&changes), AudioSync::Rebuild);
     }
 
     #[test]

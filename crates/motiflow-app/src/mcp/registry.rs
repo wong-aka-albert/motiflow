@@ -3,7 +3,9 @@
 use rmcp::handler::server::common::{schema_for_input, schema_for_output};
 use rmcp::model::{Tool, ToolAnnotations};
 
-use crate::api::commands::clips::{ClipCreateRequest, ClipMutationView, ClipWriteRequest};
+use crate::api::commands::clips::{
+    ClipCreateRequest, ClipMutationView, ClipUpdateRequest, ClipUpdateView, ClipWriteRequest,
+};
 use crate::api::dto::ApiResponseSchema;
 use crate::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
 use crate::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
@@ -12,7 +14,7 @@ use crate::api::queries::project::{
     InstrumentsListRequest, InstrumentsView, ProjectGetRequest, ProjectView,
 };
 
-pub const TOOL_NAMES: [&str; 7] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "project_get",
     "arrangement_get",
     "clip_get",
@@ -20,6 +22,7 @@ pub const TOOL_NAMES: [&str; 7] = [
     "project_check",
     "clip_create",
     "clip_write",
+    "clip_update",
 ];
 
 pub fn tools() -> Vec<Tool> {
@@ -51,6 +54,10 @@ pub fn tools() -> Vec<Tool> {
         write_tool::<ClipWriteRequest, ClipMutationView>(
             TOOL_NAMES[6],
             "Replace all notes in one MIDI clip without changing its length. if_content_rev is required; bar.beat.tick offsets also require if_placement_rev. Explicitly keep or clear performance events. This does not save the file.",
+        ),
+        write_tool::<ClipUpdateRequest, ClipUpdateView>(
+            TOOL_NAMES[7],
+            "Rename, move, resize or relocate one clip while preserving its ClipId and content. Placement and target-track changes require if_rev and if_placement_rev; target tracks must have the same kind and no overlap. This does not save the file.",
         ),
     ]
 }
@@ -95,7 +102,10 @@ mod tests {
             names.len()
         );
         for tool in tools {
-            let expected_read_only = !matches!(tool.name.as_ref(), "clip_create" | "clip_write");
+            let expected_read_only = !matches!(
+                tool.name.as_ref(),
+                "clip_create" | "clip_write" | "clip_update"
+            );
             assert_eq!(
                 tool.annotations
                     .as_ref()
@@ -120,6 +130,7 @@ mod tests {
                 "clip_get" => &["clip_id"],
                 "clip_create" => &["track_id", "name", "at"],
                 "clip_write" => &["clip_id", "if_content_rev", "performance", "notes"],
+                "clip_update" => &["clip_id"],
                 _ => &[],
             };
             let required: Vec<&str> = tool
@@ -183,6 +194,9 @@ mod tests {
                 "clip_id":"c1", "if_content_rev":content_rev,
                 "performance":"clear", "notes":[]
             }),
+            serde_json::json!({
+                "clip_id":"c1", "name":"Renamed", "dry_run":true
+            }),
         ];
         for (tool, arguments) in tools().into_iter().zip(arguments) {
             let input_schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
@@ -205,6 +219,11 @@ mod tests {
                 assert_eq!(data["note_count"], 1);
                 assert!(data["content_rev"].is_null());
                 assert!(data["placement_rev"].is_null());
+            }
+            if tool.name == "clip_update" {
+                assert!(response.ok, "{:?}", response.error);
+                assert_eq!(response.data.as_ref().unwrap()["name"], "Renamed");
+                assert_eq!(response.data.as_ref().unwrap()["dry_run"], true);
             }
             let instance = serde_json::to_value(response).unwrap();
             let schema = serde_json::Value::Object(tool.output_schema.unwrap().as_ref().clone());
