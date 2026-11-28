@@ -301,7 +301,7 @@ fn parse_fmt(bytes: &[u8]) -> Result<WavFormat, String> {
         3 => SampleKind::Float,
         _ => return Err(format!("不支持的 WAV 编码 tag={tag}")),
     };
-    if bits == 0 || bits % 8 != 0 {
+    if bits == 0 || !bits.is_multiple_of(8) {
         return Err(format!("不支持的位深 {bits}"));
     }
     Ok(WavFormat {

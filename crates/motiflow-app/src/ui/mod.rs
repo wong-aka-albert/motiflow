@@ -7562,7 +7562,7 @@ impl App {
             return false;
         }
         let at = commit.value;
-        let placed = self.project().clip_index(at).map(|(ti, ci)| (ti, ci));
+        let placed = self.project().clip_index(at);
         self.set_selected_track(track_index);
         if let Some((ti, ci)) = placed {
             self.set_editor_clip(ti, ci);
