@@ -171,7 +171,7 @@ cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
 cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
 cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
-cargo test --workspace                             # 688 个测试（683 通过 / 5 ignored：core 113 / audio 133 / app 419 / architecture 9 / record 0 / sfizz 1 / vst3 13）
+cargo test --workspace                             # 732 个测试（724 通过 / 8 ignored：core 115 / audio 144 / app 440 / architecture 9 / record 0 / sfizz 1 / vst3 15）
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有

@@ -6,6 +6,10 @@
 //!
 //! 连接/断连在 UI 线程；回调线程只做解析和 send，不碰 UI。
 //!
+//! **扫描只更新设备列表，不建立连接**：启动、手动「重新扫描」和后台热插拔
+//! 发现设备都只把名字放进列表，只有用户显式选择设备（[`MidiState::select`]）
+//! 才连上并开始接收/转发演奏事件。
+//!
 //! 热插拔由一条独立的扫描线程盯着：它只在设备列表**真的变了**的时候
 //! 请求重绘。所以空闲时 UI 一帧都不用画，CPU 归零，插拔仍然秒级响应。
 
@@ -146,6 +150,29 @@ pub struct MidiState {
     repaint: Repaint,
 }
 
+/// 一份新设备列表该引起的连接动作。
+///
+/// **故意没有「连接某个设备」这一项**：连接只能由用户显式选择
+/// （[`MidiState::select`]）建立。把这条决策提成纯函数，是为了让
+/// 「扫描发现设备也不自动连」能在没有 MIDI 硬件的环境里回归。
+#[derive(Debug, PartialEq, Eq)]
+enum PortAction {
+    /// 只更新列表；选择和连接都保持原样。
+    Keep,
+    /// 显式选中的设备已不在列表里：断开、清空选择并报错。
+    SelectedGone(String),
+}
+
+/// 只看「显式选中的设备还在不在」：没有选择时永远返回 `Keep`，**不碰连接**。
+fn decide_ports(selected: Option<&str>, devices: &[String]) -> PortAction {
+    match selected {
+        Some(selected) if !devices.iter().any(|device| device == selected) => {
+            PortAction::SelectedGone(selected.to_owned())
+        }
+        _ => PortAction::Keep,
+    }
+}
+
 impl MidiState {
     pub fn new(relay: LiveRelay, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (monitor_tx, monitor_rx) = mpsc::channel();
@@ -163,13 +190,15 @@ impl MidiState {
             relay,
             repaint,
         };
-        // refresh() 会重新枚举并自动连上唯一的输入设备，
-        // 省得用户每次开工程都要点一下。
+        // refresh() 只重新枚举设备填列表；不在这里建立连接——
+        // 连接只由用户显式选择（select）建立。
         state.refresh();
         state
     }
 
     /// 立刻重新枚举设备（手点「刷新」时用）。扫描线程每 2 s 也会走同一条路。
+    ///
+    /// 刷新**只更新列表**：不会因为发现了设备就自动连上/自动选中。
     pub fn refresh(&mut self) {
         match list_ports() {
             Ok(names) => self.apply_ports(names),
@@ -181,24 +210,27 @@ impl MidiState {
         }
     }
 
-    /// 按一份新的设备列表调整连接。选中的设备消失时主动断开，
-    /// 避免 UI 误以为还连着；出现新设备时自动接上第一个。
+    /// 按一份新的设备列表调整状态。选中的设备消失时主动断开，
+    /// 避免 UI 误以为还连着。
+    ///
+    /// 出现新设备时**什么都不做**：连接只走 [`Self::select`]，免得插上键盘
+    /// 还没选就出声（回归：启动/热插拔自动连第一个设备）。
     fn apply_ports(&mut self, names: Vec<String>) {
         self.devices = names;
-        if let Some(selected) = self.selected.clone() {
-            if !self.devices.iter().any(|name| name == &selected) {
+        match decide_ports(self.selected.as_deref(), &self.devices) {
+            PortAction::Keep => {}
+            PortAction::SelectedGone(selected) => {
                 self.disconnect();
                 self.selected = None;
                 self.error = Some(format!("MIDI 设备已断开：{selected}"));
             }
-        } else if self.connection.is_none()
-            && let Some(first) = self.devices.first().cloned()
-        {
-            // 热插拔后自动连接新出现的第一个设备。
-            self.connect(&first);
         }
     }
 
+    /// 用户显式选择设备：**唯一**会建立连接的入口。
+    ///
+    /// 启动、手动刷新和热插拔扫描都只更新设备列表，不会走到这里。
+    /// 选的是同一个且已经连着时直接返回，不做无谓的断连再连。
     pub fn select(&mut self, name: &str) {
         if self.selected.as_deref() == Some(name) && self.connection.is_some() {
             return;
@@ -227,7 +259,7 @@ impl MidiState {
     /// 只处理最后一个会让其余按键永远不高亮；Note Off 被吞掉还会留下挂音。
     pub fn poll(&mut self) -> Vec<MidiMonitor> {
         // 扫描线程只在设备列表变化时推一份；中间态没有意义，
-        // 连着插拔两次也只按最后那份列表重连。
+        // 连着插拔两次也只按最后那份列表更新状态（连接仍然只走显式选择）。
         let mut latest = None;
         while let Ok(names) = self.scan_rx.try_recv() {
             latest = Some(names);
@@ -494,5 +526,52 @@ mod tests {
 
         assert!(!relay.send(LiveEvent::note_on(None, 60, 100)));
         assert_eq!(relay.take_send_failures(), 1);
+    }
+
+    /// 回归：启动、手动刷新、热插拔扫描发现设备，都不能自动连接或替用户选中。
+    ///
+    /// 决策里根本没有「连接」这一项（[`PortAction`] 只有 `Keep` / `SelectedGone`），
+    /// `select` 才是唯一调用 `connect` 的地方。直接钉住纯决策，不需要 midir、
+    /// 扫描线程或任何真实 MIDI 硬件。
+    #[test]
+    fn port_scans_never_decide_to_connect() {
+        let nord = "Nord Piano 4 MIDI".to_owned();
+        assert_eq!(decide_ports(None, &[]), PortAction::Keep, "空列表没有动作");
+        assert_eq!(
+            decide_ports(None, std::slice::from_ref(&nord)),
+            PortAction::Keep,
+            "扫描发现一个设备也不能自动连/自动选中"
+        );
+        assert_eq!(
+            decide_ports(None, &[nord.clone(), "MPK mini".to_owned()]),
+            PortAction::Keep,
+            "热插拔新增设备同样只更新列表"
+        );
+    }
+
+    /// 显式选中的设备还在列表里：扫描保持选择和连接，不产生断连。
+    #[test]
+    fn port_scans_keep_an_existing_selection() {
+        let nord = "Nord Piano 4 MIDI".to_owned();
+        assert_eq!(
+            decide_ports(Some(&nord), &[nord.clone(), "MPK mini".to_owned()]),
+            PortAction::Keep
+        );
+    }
+
+    /// 显式选中的设备消失：唯一需要动作的情况，带上设备名让调用方断开并报错。
+    #[test]
+    fn port_scans_report_a_selected_device_that_vanished() {
+        let nord = "Nord Piano 4 MIDI".to_owned();
+        assert_eq!(
+            decide_ports(Some(&nord), &["MPK mini".to_owned()]),
+            PortAction::SelectedGone(nord.clone()),
+            "选中设备不在新列表里必须报断开"
+        );
+        assert_eq!(
+            decide_ports(Some(&nord), &[]),
+            PortAction::SelectedGone(nord),
+            "设备全部拔掉同样要报断开"
+        );
     }
 }
