@@ -197,6 +197,7 @@ impl ApiResponse {
         dry_run: bool,
         report: MutationReport,
         undo: UndoView,
+        warnings: Vec<WriteWarning>,
     ) -> Self {
         Self {
             ok: true,
@@ -206,7 +207,7 @@ impl ApiResponse {
             error: None,
             changed: Some(changed),
             report: Some(report),
-            warnings: Some(Vec::new()),
+            warnings: Some(warnings),
             effects: Some(WriteEffects {
                 project: if dry_run {
                     "preview_only"

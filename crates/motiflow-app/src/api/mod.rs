@@ -15,7 +15,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use document::Document;
-use dto::{ApiRequest, ApiResponse, MAX_REQUEST_BYTES, MutationReport, PROTOCOL, UndoView};
+use dto::{
+    ApiRequest, ApiResponse, MAX_REQUEST_BYTES, MutationReport, PROTOCOL, UndoView, WriteWarning,
+};
 use error::ApiError;
 
 const PROJECT_GET_FIELDS: &[&str] = &["protocol", "include_path", "include_recent_runs"];
@@ -58,6 +60,38 @@ const CLIP_UPDATE_FIELDS: &[&str] = &[
     "dry_run",
     "label",
 ];
+const TRACK_REORDER_FIELDS: &[&str] = &[
+    "protocol", "track_id", "to_index", "if_rev", "dry_run", "label",
+];
+const NOTES_ADD_FIELDS: &[&str] = &[
+    "protocol",
+    "clip_id",
+    "if_content_rev",
+    "if_placement_rev",
+    "notes",
+    "dry_run",
+    "label",
+];
+const NOTES_UPDATE_FIELDS: &[&str] = &[
+    "protocol",
+    "clip_id",
+    "if_content_rev",
+    "if_placement_rev",
+    "selection",
+    "set",
+    "dry_run",
+    "label",
+];
+const NOTES_DELETE_FIELDS: &[&str] = &[
+    "protocol",
+    "clip_id",
+    "if_content_rev",
+    "if_placement_rev",
+    "selection",
+    "dry_run",
+    "label",
+];
+const PROJECT_SAVE_FIELDS: &[&str] = &["protocol", "path", "overwrite", "dry_run"];
 
 pub(crate) struct WriteExecution {
     pub data: Value,
@@ -65,6 +99,7 @@ pub(crate) struct WriteExecution {
     pub dry_run: bool,
     pub report: MutationReport,
     pub undo: UndoView,
+    pub warnings: Vec<WriteWarning>,
 }
 
 enum Execution {
@@ -86,6 +121,7 @@ pub fn execute(request: &ApiRequest, document: &mut dyn Document) -> ApiResponse
             write.dry_run,
             write.report,
             write.undo,
+            write.warnings,
         ),
         Err(error) => ApiResponse::failure(rev, error),
     }
@@ -130,6 +166,31 @@ fn execute_inner(request: &ApiRequest, document: &mut dyn Document) -> Result<Ex
         "clip_update" => {
             let input = decode(arguments.as_ref(), CLIP_UPDATE_FIELDS)?;
             commands::clips::clip_update(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "track_reorder" => {
+            let input = decode(arguments.as_ref(), TRACK_REORDER_FIELDS)?;
+            commands::tracks::track_reorder(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "notes_add" => {
+            let input = decode(arguments.as_ref(), NOTES_ADD_FIELDS)?;
+            commands::notes::notes_add(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "notes_update" => {
+            let input = decode(arguments.as_ref(), NOTES_UPDATE_FIELDS)?;
+            commands::notes::notes_update(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "notes_delete" => {
+            let input = decode(arguments.as_ref(), NOTES_DELETE_FIELDS)?;
+            commands::notes::notes_delete(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "project_save" => {
+            let input = decode(arguments.as_ref(), PROJECT_SAVE_FIELDS)?;
+            commands::project::project_save(document, input)
                 .map(|write| Execution::Write(Box::new(write)))
         }
         other => Err(ApiError::not_supported(format!(
@@ -215,7 +276,20 @@ fn decode<T: DeserializeOwned>(arguments: &Value, allowed: &[&str]) -> Result<T,
             let owner_path = path.strip_suffix(&field_suffix).unwrap_or(path.as_str());
             let nested_allowed: &[&str] = if owner_path == "range" {
                 &["from", "to"]
-            } else if owner_path.starts_with("notes[") && owner_path.ends_with(']') {
+            } else if owner_path == "selection.filter" {
+                &[
+                    "from",
+                    "to",
+                    "pitches",
+                    "pitch_range",
+                    "velocity_min",
+                    "velocity_max",
+                ]
+            } else if owner_path == "selection.all" {
+                &[]
+            } else if owner_path == "set"
+                || (owner_path.starts_with("notes[") && owner_path.ends_with(']'))
+            {
                 &["offset", "pitch", "duration", "velocity"]
             } else {
                 &["tick"]

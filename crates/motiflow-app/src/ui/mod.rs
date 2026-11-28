@@ -12,6 +12,7 @@ mod arrange;
 mod automation;
 
 use crate::project_bundle;
+use crate::project_bundle::{materialize_audio_assets, unique_asset_path};
 
 /// 能导入的音频扩展名。全部由程序内的 symphonia 解码，不调用任何外部工具。
 /// Opus/WMA 这类 symphonia 不支持的格式不在列表里。
@@ -35,65 +36,6 @@ fn convert_audio_to_wav(source: &std::path::Path, target: &std::path::Path) -> R
         )),
         Err(DecodeError::Failed(reason)) => Err(reason),
     }
-}
-
-/// 保存前把音频片段引用的素材复制到目标工程同目录的 `audio/`，并把快照里的
-/// 路径改成相对路径。源文件缺失时保留原路径，不让「素材被手动删掉」阻止存工程。
-fn materialize_audio_assets(
-    project: &mut core::Project,
-    old_dir: Option<&Path>,
-    project_path: &Path,
-) -> Result<(), String> {
-    let Some(target_dir) = project_path.parent() else {
-        return Ok(());
-    };
-    let asset_dir = target_dir.join("audio");
-    for track in &mut project.tracks {
-        if track.kind != core::TrackKind::Audio {
-            continue;
-        }
-        for clip in &mut track.clips {
-            let Some(audio) = &mut clip.audio else {
-                continue;
-            };
-            if audio.is_empty() {
-                continue;
-            }
-            let source = if audio.path.is_absolute() {
-                audio.path.clone()
-            } else if let Some(dir) = old_dir {
-                dir.join(&audio.path)
-            } else {
-                continue;
-            };
-            if !source.is_file() {
-                continue;
-            }
-            if source.starts_with(&asset_dir) {
-                audio.path = source
-                    .strip_prefix(target_dir)
-                    .map(Path::to_path_buf)
-                    .unwrap_or(source);
-                continue;
-            }
-            let stem = source
-                .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "audio".to_owned());
-            let target = unique_asset_path(&asset_dir, &stem, clip.id);
-            if source != target {
-                std::fs::create_dir_all(&asset_dir)
-                    .map_err(|err| format!("创建音频目录失败：{err}"))?;
-                std::fs::copy(&source, &target)
-                    .map_err(|err| format!("复制音频素材失败：{err}"))?;
-            }
-            audio.path = target
-                .strip_prefix(target_dir)
-                .map(Path::to_path_buf)
-                .unwrap_or(target);
-        }
-    }
-    Ok(())
 }
 
 /// 一个工程的 VST3 状态放在 `<工程>.motiflow-data/vst3/`（旧版 sidecar 兼容路径）：
@@ -288,17 +230,6 @@ mod vst3_state_tests {
         assert!(migrate_state_dirs(&old, &new).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
-}
-
-/// 给音频素材挑一个不覆盖已有文件的路径；重名时带片段 ID/序号。
-fn unique_asset_path(dir: &std::path::Path, stem: &str, clip_id: core::ClipId) -> PathBuf {
-    let mut target = dir.join(format!("{stem}-{}.wav", clip_id.0));
-    let mut suffix = 2;
-    while target.exists() {
-        target = dir.join(format!("{stem}-{}-{suffix}.wav", clip_id.0));
-        suffix += 1;
-    }
-    target
 }
 
 #[cfg(test)]

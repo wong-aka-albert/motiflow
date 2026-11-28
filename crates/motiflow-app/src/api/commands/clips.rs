@@ -729,10 +729,11 @@ fn update_execution(
             layers: 0,
             label: None,
         },
+        warnings: Vec::new(),
     })
 }
 
-fn ensure_meter(project: &Project) -> Result<(), ApiError> {
+pub(crate) fn ensure_meter(project: &Project) -> Result<(), ApiError> {
     if project.meter.is_valid() {
         Ok(())
     } else {
@@ -740,7 +741,7 @@ fn ensure_meter(project: &Project) -> Result<(), ApiError> {
     }
 }
 
-fn check_note_limit(count: usize) -> Result<(), ApiError> {
+pub(crate) fn check_note_limit(count: usize) -> Result<(), ApiError> {
     if count > MAX_WRITE_NOTES {
         Err(ApiError::too_large(format!(
             "单次最多写 {MAX_WRITE_NOTES} 只音符，收到 {count}；不会静默截断"
@@ -750,7 +751,7 @@ fn check_note_limit(count: usize) -> Result<(), ApiError> {
     }
 }
 
-fn command_label(label: Option<&str>, fallback: &str) -> Result<String, ApiError> {
+pub(crate) fn command_label(label: Option<&str>, fallback: &str) -> Result<String, ApiError> {
     let label = label.unwrap_or(fallback).trim();
     if label.is_empty() {
         return Err(ApiError::invalid_field("label", "label 不能为空字符串"));
@@ -789,7 +790,7 @@ fn length_from_bars(project: &Project, start: Tick, bars: u32) -> Result<Tick, A
     Ok(length)
 }
 
-fn parse_duration(input: &DurationInput, field: &str) -> Result<Tick, ApiError> {
+pub(crate) fn parse_duration(input: &DurationInput, field: &str) -> Result<Tick, ApiError> {
     let duration = match input {
         DurationInput::Ticks(ticks) => Tick(*ticks),
         DurationInput::Text(text) => parse_duration_text(text, field)?,
@@ -800,7 +801,7 @@ fn parse_duration(input: &DurationInput, field: &str) -> Result<Tick, ApiError> 
     Ok(duration)
 }
 
-fn convert_notes(
+pub(crate) fn convert_notes(
     project: &Project,
     at: ClipRef,
     inputs: &[NoteInput],
@@ -1004,6 +1005,7 @@ fn execution(
             layers: 0,
             label: None,
         },
+        warnings: Vec::new(),
     })
 }
 

@@ -6,6 +6,11 @@ use rmcp::model::{Tool, ToolAnnotations};
 use crate::api::commands::clips::{
     ClipCreateRequest, ClipMutationView, ClipUpdateRequest, ClipUpdateView, ClipWriteRequest,
 };
+use crate::api::commands::notes::{
+    NotesAddRequest, NotesDeleteRequest, NotesMutationView, NotesUpdateRequest,
+};
+use crate::api::commands::project::{ProjectSaveRequest, ProjectSaveView};
+use crate::api::commands::tracks::{TrackReorderRequest, TrackReorderView};
 use crate::api::dto::ApiResponseSchema;
 use crate::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
 use crate::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
@@ -14,7 +19,7 @@ use crate::api::queries::project::{
     InstrumentsListRequest, InstrumentsView, ProjectGetRequest, ProjectView,
 };
 
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 13] = [
     "project_get",
     "arrangement_get",
     "clip_get",
@@ -23,6 +28,11 @@ pub const TOOL_NAMES: [&str; 8] = [
     "clip_create",
     "clip_write",
     "clip_update",
+    "track_reorder",
+    "notes_add",
+    "notes_update",
+    "notes_delete",
+    "project_save",
 ];
 
 pub fn tools() -> Vec<Tool> {
@@ -58,6 +68,26 @@ pub fn tools() -> Vec<Tool> {
         write_tool::<ClipUpdateRequest, ClipUpdateView>(
             TOOL_NAMES[7],
             "Rename, move, resize or relocate one clip while preserving its ClipId and content. Placement and target-track changes require if_rev and if_placement_rev; target tracks must have the same kind and no overlap. This does not save the file.",
+        ),
+        write_tool::<TrackReorderRequest, TrackReorderView>(
+            TOOL_NAMES[8],
+            "Move one stable track_id to an explicit zero-based final to_index. Requires if_rev; rejects an out-of-range index instead of clamping. Returns the complete resulting track order.",
+        ),
+        write_tool::<NotesAddRequest, NotesMutationView>(
+            TOOL_NAMES[9],
+            "Append a bounded batch of MIDI notes atomically and return their new note_ref values. Requires if_content_rev, plus if_placement_rev for bar.beat.tick offsets. Audio clips and out-of-clip notes are rejected.",
+        ),
+        write_tool::<NotesUpdateRequest, NotesMutationView>(
+            TOOL_NAMES[10],
+            "Set target offset/pitch/duration/velocity on selection all/refs/filter. Multi-note offset or pitch is rejected; use shift/transpose when available. Requires content and applicable placement revisions.",
+        ),
+        write_tool::<NotesDeleteRequest, NotesMutationView>(
+            TOOL_NAMES[11],
+            "Delete notes selected by all/refs/filter in one atomic command. Empty selections are explicit no-ops with selection.empty; stale or malformed refs require a fresh clip_get.",
+        ),
+        write_tool::<ProjectSaveRequest, ProjectSaveView>(
+            TOOL_NAMES[12],
+            "Explicitly save the current headless project to its current path or an optional new .mtfl path. Saving is not undoable and does not advance rev; write then reread verification is required. Existing alternate targets are not overwritten by default.",
         ),
     ]
 }
@@ -104,7 +134,14 @@ mod tests {
         for tool in tools {
             let expected_read_only = !matches!(
                 tool.name.as_ref(),
-                "clip_create" | "clip_write" | "clip_update"
+                "clip_create"
+                    | "clip_write"
+                    | "clip_update"
+                    | "track_reorder"
+                    | "notes_add"
+                    | "notes_update"
+                    | "notes_delete"
+                    | "project_save"
             );
             assert_eq!(
                 tool.annotations
@@ -131,6 +168,10 @@ mod tests {
                 "clip_create" => &["track_id", "name", "at"],
                 "clip_write" => &["clip_id", "if_content_rev", "performance", "notes"],
                 "clip_update" => &["clip_id"],
+                "track_reorder" => &["track_id", "to_index", "if_rev"],
+                "notes_add" => &["clip_id", "if_content_rev", "notes"],
+                "notes_update" => &["clip_id", "if_content_rev", "selection", "set"],
+                "notes_delete" => &["clip_id", "if_content_rev", "selection"],
                 _ => &[],
             };
             let required: Vec<&str> = tool
@@ -163,7 +204,7 @@ mod tests {
         use motiflow_core::project::{Clip, ClipId, Instrument, Project, Track, TrackId};
         use motiflow_core::time::{Tick, TimeSignature};
 
-        use crate::api::document::FileDocument;
+        use crate::api::document::{Document, FileDocument};
         use crate::api::dto::ApiRequest;
         use crate::api::execute;
         use crate::storage::Registry;
@@ -177,6 +218,11 @@ mod tests {
         let content_rev =
             crate::api::revision::clip_revisions(&project, &project.tracks[0].clips[0]).content;
         let mut document = FileDocument::new(project, None, Registry::default());
+        let rev = document.revision();
+        let save_path = std::env::temp_dir().join(format!(
+            "motiflow-registry-save-{}.mtfl",
+            std::process::id()
+        ));
         let arguments = [
             serde_json::json!({}),
             serde_json::json!({"from":"1.1.0", "to":"2.1.0"}),
@@ -196,6 +242,24 @@ mod tests {
             }),
             serde_json::json!({
                 "clip_id":"c1", "name":"Renamed", "dry_run":true
+            }),
+            serde_json::json!({
+                "track_id":"t1", "to_index":0, "if_rev":rev, "dry_run":true
+            }),
+            serde_json::json!({
+                "clip_id":"c1", "if_content_rev":content_rev, "dry_run":true,
+                "notes":[{"offset":{"tick":0}, "pitch":60, "duration":240, "velocity":90}]
+            }),
+            serde_json::json!({
+                "clip_id":"c1", "if_content_rev":content_rev, "dry_run":true,
+                "selection":{"all":{}}, "set":{"velocity":90}
+            }),
+            serde_json::json!({
+                "clip_id":"c1", "if_content_rev":content_rev, "dry_run":true,
+                "selection":{"filter":{"pitches":[]}}
+            }),
+            serde_json::json!({
+                "path":save_path.to_string_lossy(), "dry_run":true
             }),
         ];
         for (tool, arguments) in tools().into_iter().zip(arguments) {

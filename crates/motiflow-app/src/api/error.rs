@@ -17,6 +17,7 @@ pub enum ErrorCode {
     NoteOutOfRange,
     NoteOutsideClip,
     StaleRevision,
+    StaleRef,
     Busy,
     TimelineBadTempo,
     TimelineBadMeter,
@@ -37,6 +38,7 @@ impl ErrorCode {
             Self::NoteOutOfRange => "note.out_of_range",
             Self::NoteOutsideClip => "note.outside_clip",
             Self::StaleRevision => "stale_revision",
+            Self::StaleRef => "stale_ref",
             Self::Busy => "busy",
             Self::TimelineBadTempo => "timeline.bad_tempo",
             Self::TimelineBadMeter => "timeline.bad_meter",
@@ -250,6 +252,38 @@ impl ApiError {
             clip_id: Some(clip_id.to_owned()),
         });
         error.hint = Some("重新调用 clip_get，使用新的 content_rev 和 note_ref".to_owned());
+        error
+    }
+
+    pub fn stale_note_ref(field: &str, clip_id: &str, actual_content_rev: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::StaleRef,
+            format!("片段 `{clip_id}` 的 note_ref 已过期或不属于当前内容"),
+            Recovery::Reread,
+        );
+        error.field = Some(field.to_owned());
+        error.actual_content_rev = Some(actual_content_rev);
+        error.r#where = Some(ErrorLocation {
+            track_id: None,
+            clip_id: Some(clip_id.to_owned()),
+        });
+        error.hint = Some("重新调用 clip_get，使用当前 content_rev 和完整 note_ref".to_owned());
+        error
+    }
+
+    pub fn note_ref_out_of_range(field: &str, clip_id: &str, actual_content_rev: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::NoteOutOfRange,
+            format!("片段 `{clip_id}` 的 note_ref 指向不存在的音符"),
+            Recovery::Reread,
+        );
+        error.field = Some(field.to_owned());
+        error.actual_content_rev = Some(actual_content_rev);
+        error.r#where = Some(ErrorLocation {
+            track_id: None,
+            clip_id: Some(clip_id.to_owned()),
+        });
+        error.hint = Some("重新调用 clip_get；不要从数组位置自行构造 note_ref".to_owned());
         error
     }
 

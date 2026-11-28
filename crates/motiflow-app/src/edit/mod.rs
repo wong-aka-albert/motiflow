@@ -248,6 +248,9 @@ pub enum EditError {
     InvalidPerformance(String),
     /// 轨道自动化内容不合法（负 tick、非有限值、越界、未排序）。
     InvalidAutomation(String),
+    /// 音符更新的目标值不合法（长度/力度/音高/位置越界，或多选改位置）。
+    /// `Display` 直接给用户看。
+    InvalidNoteUpdate(String),
     /// 想用的 ID 已经被占了：撞了的话音频层按 ID 索引会指向别人。
     DuplicateClipId(ClipId),
     /// 时间线长度必须为正。
@@ -322,6 +325,7 @@ impl fmt::Display for EditError {
             ),
             Self::InvalidPerformance(reason) => write!(f, "表情事件不合法：{reason}"),
             Self::InvalidAutomation(reason) => write!(f, "轨道自动化不合法：{reason}"),
+            Self::InvalidNoteUpdate(reason) => write!(f, "音符更新不合法：{reason}"),
             Self::InvalidClipLength(at) => {
                 write!(f, "片段 {} 的长度必须大于 0", at.clip.0)
             }
@@ -439,6 +443,10 @@ mod tests {
         assert_eq!(
             EditError::NoteOutOfRange { at, index: 4 }.to_string(),
             "音符下标越界（2:7 上第 4 个）"
+        );
+        assert_eq!(
+            EditError::InvalidNoteUpdate("力度必须在 1..=127".to_owned()).to_string(),
+            "音符更新不合法：力度必须在 1..=127"
         );
     }
 }

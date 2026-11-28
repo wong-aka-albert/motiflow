@@ -936,6 +936,324 @@ fn clip_update_rejects_invalid_audio_metadata_and_tempo_without_mutation() {
 }
 
 #[test]
+fn notes_add_update_and_delete_share_selection_and_revision_rules() {
+    let mut document = midi_document(false);
+    let (content, placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    let missing_token = call(
+        &mut document,
+        "notes_add",
+        json!({
+            "clip_id":"c12", "if_content_rev":content,
+            "notes":[{"offset":"1.1.0", "pitch":60, "duration":240, "velocity":90}]
+        }),
+    );
+    assert_eq!(
+        missing_token.error.unwrap().field.as_deref(),
+        Some("if_placement_rev")
+    );
+    assert_eq!(document.project(), &before);
+
+    let stale = call(
+        &mut document,
+        "notes_add",
+        json!({
+            "clip_id":"c12", "if_content_rev":content + 1,
+            "notes":[{"offset":{"tick":0}, "pitch":60, "duration":240, "velocity":90}]
+        }),
+    );
+    assert_eq!(stale.error.unwrap().code, "stale_revision");
+    assert_eq!(document.project(), &before);
+
+    let added = call(
+        &mut document,
+        "notes_add",
+        json!({
+            "clip_id":"c12", "if_content_rev":content, "if_placement_rev":placement,
+            "notes":[{"offset":"1.1.0", "pitch":60, "duration":240, "velocity":90}],
+            "label":"AI: 添加音符"
+        }),
+    );
+    assert!(added.ok, "{:?}", added.error);
+    assert_eq!(added.changed, Some(true));
+    assert_eq!(added.data.as_ref().unwrap()["note_count"], 3);
+    assert_eq!(added.data.as_ref().unwrap()["matched"], 1);
+    assert_eq!(added.report.as_ref().unwrap().added.notes, 1);
+    assert_eq!(added.undo.as_ref().unwrap().layers, 1);
+    let new_content = added.data.as_ref().unwrap()["content_rev"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(new_content, content);
+    assert_eq!(added.data.as_ref().unwrap()["placement_rev"], placement);
+    assert!(
+        added.data.as_ref().unwrap()["note_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reference| reference.as_str().unwrap().ends_with("_2"))
+    );
+
+    let (_, current_placement) = clip_revisions(&mut document, "c12");
+    let multi_offset = call(
+        &mut document,
+        "notes_update",
+        json!({
+            "clip_id":"c12", "if_content_rev":new_content, "if_placement_rev":current_placement,
+            "selection":{"all":{}}, "set":{"offset":{"tick":0}}
+        }),
+    );
+    let error = multi_offset.error.as_ref().unwrap();
+    assert_eq!(error.code, "invalid_arg");
+    assert_eq!(error.field.as_deref(), Some("set.offset"));
+
+    let updated = call(
+        &mut document,
+        "notes_update",
+        json!({
+            "clip_id":"c12", "if_content_rev":new_content, "if_placement_rev":current_placement,
+            "selection":{"all":{}}, "set":{"velocity":85},
+            "label":"AI: 更新力度"
+        }),
+    );
+    assert!(updated.ok, "{:?}", updated.error);
+    assert_eq!(updated.data.as_ref().unwrap()["matched"], 3);
+    assert_eq!(updated.data.as_ref().unwrap()["note_count"], 3);
+    assert_eq!(updated.report.as_ref().unwrap().updated.notes, 3);
+    let update_content = updated.data.as_ref().unwrap()["content_rev"]
+        .as_u64()
+        .unwrap();
+
+    let (_, latest_placement) = clip_revisions(&mut document, "c12");
+    let empty = call(
+        &mut document,
+        "notes_delete",
+        json!({
+            "clip_id":"c12", "if_content_rev":update_content, "if_placement_rev":latest_placement,
+            "selection":{"refs":[]}
+        }),
+    );
+    assert!(empty.ok, "{:?}", empty.error);
+    assert_eq!(empty.changed, Some(false));
+    assert_eq!(empty.data.as_ref().unwrap()["matched"], 0);
+    let warnings = serde_json::to_value(empty.warnings.as_ref().unwrap()).unwrap();
+    assert_eq!(warnings[0]["code"], "selection.empty");
+    assert_eq!(empty.undo.as_ref().unwrap().layers, 0);
+
+    let stale_ref = call(
+        &mut document,
+        "notes_delete",
+        json!({
+            "clip_id":"c12", "if_content_rev":update_content,
+            "selection":{"refs":["n0000000000000000_0"]}
+        }),
+    );
+    let error = stale_ref.error.as_ref().unwrap();
+    assert_eq!(error.code, "stale_ref");
+    assert_eq!(error.actual_content_rev, Some(update_content));
+
+    let deleted = call(
+        &mut document,
+        "notes_delete",
+        json!({
+            "clip_id":"c12", "if_content_rev":update_content,
+            "selection":{"all":{}},
+            "label":"AI: 清空音符"
+        }),
+    );
+    assert!(deleted.ok, "{:?}", deleted.error);
+    assert_eq!(deleted.data.as_ref().unwrap()["note_count"], 0);
+    assert_eq!(deleted.report.as_ref().unwrap().removed.notes, 3);
+    assert!(document.project().tracks[0].clips[0].notes.is_empty());
+}
+
+#[test]
+fn notes_commands_reject_audio_and_bad_filters_atomically() {
+    let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
+    let mut track = Track::new_audio(TrackId(1), "Audio");
+    track.clips.push(Clip::new_audio(
+        ClipId(1),
+        "Take",
+        Tick::ZERO,
+        Tick(3840),
+        AudioClip::empty(),
+    ));
+    project.tracks.push(track);
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let (content, placement) = clip_revisions(&mut document, "c1");
+    let before = document.project().clone();
+    let response = call(
+        &mut document,
+        "notes_add",
+        json!({
+            "clip_id":"c1", "if_content_rev":content, "if_placement_rev":placement, "notes":[]
+        }),
+    );
+    assert_eq!(response.error.unwrap().code, "clip.kind_mismatch");
+    assert_eq!(document.project(), &before);
+
+    let mut document = midi_document(false);
+    let (content, midi_placement) = clip_revisions(&mut document, "c12");
+    let before = document.project().clone();
+    let bad_filter = call(
+        &mut document,
+        "notes_delete",
+        json!({
+            "clip_id":"c12", "if_content_rev":content, "if_placement_rev":midi_placement,
+            "selection":{"filter":{"from":"2.1.0", "to":"1.1.0"}}
+        }),
+    );
+    assert_eq!(
+        bad_filter.error.unwrap().field.as_deref(),
+        Some("selection.filter.to")
+    );
+    assert_eq!(document.project(), &before);
+}
+
+#[test]
+fn track_reorder_preserves_identity_and_rejects_explicit_out_of_range_index() {
+    let mut project = midi_project(false);
+    project
+        .tracks
+        .push(Track::new(TrackId(2), "Second", Instrument::Unloaded));
+    let mut document = FileDocument::new(project, None, Registry::default());
+    let rev = document.revision();
+    let before = document.project().clone();
+
+    let preview = call(
+        &mut document,
+        "track_reorder",
+        json!({"track_id":"t1", "to_index":1, "if_rev":rev, "dry_run":true}),
+    );
+    assert!(preview.ok, "{:?}", preview.error);
+    assert_eq!(preview.changed, Some(false));
+    assert_eq!(
+        preview.data.as_ref().unwrap()["track_order"],
+        json!(["t2", "t1"])
+    );
+    assert_eq!(document.project(), &before);
+
+    let stale = call(
+        &mut document,
+        "track_reorder",
+        json!({"track_id":"t1", "to_index":1, "if_rev":rev + 1}),
+    );
+    assert_eq!(stale.error.unwrap().code, "stale_revision");
+    let out_of_range = call(
+        &mut document,
+        "track_reorder",
+        json!({"track_id":"t1", "to_index":2, "if_rev":rev}),
+    );
+    assert_eq!(
+        out_of_range.error.unwrap().field.as_deref(),
+        Some("to_index")
+    );
+    assert_eq!(document.project(), &before);
+
+    let moved = call(
+        &mut document,
+        "track_reorder",
+        json!({
+            "track_id":"t1", "to_index":1, "if_rev":rev,
+            "label":"AI: 重排轨道"
+        }),
+    );
+    assert!(moved.ok, "{:?}", moved.error);
+    assert_eq!(moved.changed, Some(true));
+    assert_eq!(moved.data.as_ref().unwrap()["from_index"], 0);
+    assert_eq!(moved.data.as_ref().unwrap()["to_index"], 1);
+    assert_eq!(
+        moved.data.as_ref().unwrap()["track_order"],
+        json!(["t2", "t1"])
+    );
+    assert_eq!(
+        moved.undo.as_ref().unwrap().label.as_deref(),
+        Some("AI: 重排轨道")
+    );
+    assert_eq!(document.project().tracks[1].id, TrackId(1));
+    assert!(document.undo_for_test());
+    assert_eq!(document.project().tracks, before.tracks);
+}
+
+#[test]
+fn project_save_preflight_atomic_writes_and_verifies_by_reread() {
+    let dir = std::env::temp_dir().join(format!(
+        "motiflow-project-save-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.mtfl");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut document = midi_document(false);
+        let (content, _) = clip_revisions(&mut document, "c12");
+        let preview = call(
+            &mut document,
+            "project_save",
+            json!({"path":path.to_string_lossy(), "dry_run":true}),
+        );
+        assert!(preview.ok, "{:?}", preview.error);
+        assert_eq!(preview.data.as_ref().unwrap()["saved"], false);
+        assert_eq!(preview.data.as_ref().unwrap()["verified"], false);
+        assert_eq!(preview.changed, Some(false));
+        assert!(!path.exists(), "dry-run 不能写文件");
+
+        let other = dir.join("existing.mtfl");
+        std::fs::write(&other, b"not a project").unwrap();
+        let protected = call(
+            &mut document,
+            "project_save",
+            json!({"path":other.to_string_lossy()}),
+        );
+        assert_eq!(protected.error.unwrap().field.as_deref(), Some("overwrite"));
+        assert_eq!(std::fs::read(&other).unwrap(), b"not a project");
+
+        let updated = call(
+            &mut document,
+            "notes_update",
+            json!({
+                "clip_id":"c12", "if_content_rev":content,
+                "selection":{"refs":[]}, "set":{"velocity":100}
+            }),
+        );
+        assert!(updated.ok, "{:?}", updated.error);
+
+        let saved = call(
+            &mut document,
+            "project_save",
+            json!({"path":path.to_string_lossy()}),
+        );
+        assert!(saved.ok, "{:?}", saved.error);
+        assert_eq!(saved.changed, Some(false));
+        assert_eq!(saved.data.as_ref().unwrap()["saved"], true);
+        assert_eq!(saved.data.as_ref().unwrap()["verified"], true);
+        assert!(saved.data.as_ref().unwrap()["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(saved.undo.as_ref().unwrap().layers, 0);
+        assert!(!document.is_dirty());
+
+        let mut reopened = FileDocument::open(&path).unwrap();
+        let (_, placement) = clip_revisions(&mut reopened, "c12");
+        let response = call(
+            &mut reopened,
+            "notes_delete",
+            json!({
+                "clip_id":"c12", "if_content_rev":content,
+                "if_placement_rev":placement,
+                "selection":{"all":{}}
+            }),
+        );
+        assert!(response.ok, "{:?}", response.error);
+        let saved_again = call(&mut reopened, "project_save", json!({}));
+        assert!(saved_again.ok, "{:?}", saved_again.error);
+        assert_eq!(saved_again.data.as_ref().unwrap()["verified"], true);
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
+}
+
+#[test]
 fn noop_clip_write_does_not_advance_any_revision_or_undo() {
     let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
     let mut track = Track::new(TrackId(1), "Empty", Instrument::Unloaded);

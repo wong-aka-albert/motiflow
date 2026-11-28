@@ -179,7 +179,7 @@ cargo test --workspace                             # 全量单元、集成、架
 `vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
 UI 的 pad 音色在仓库内，不依赖 Headroom。
 
-### MCP stdio 服务（P0 + P1 写入切片）
+### MCP stdio 服务（P0 + P1 核心写入）
 
 `motiflow --mcp-stdio [工程.mtfl]` 在不打开 GUI、不初始化声卡的情况下提供 MCP stdio
 服务；省略工程路径时读取一个未命名的空工程。读取工具为 `project_get`、
@@ -191,25 +191,29 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 `arrangement_get` 将同片段的逐音符 warning 聚合为带 `count` 的摘要，详细定位仍由
 `project_check` 提供。
 
-P1 已开放 `clip_create` 和 `clip_write`：创建片段时摆放、长度和音符一次提交；
-整块重写必须带 `if_content_rev`，使用 `bar.beat.tick` 音符偏移时另带
-`if_placement_rev`，并显式选择 `performance:"keep"|"clear"`。纯 tick 和 `beat:tick` 可省略
-placement token，但只要显式提供就一律校验。这些写工具都支持 `dry_run`、带标签的一层撤销和
-结构化 report；dry-run 对已有对象返回真实局部 revision，新对象预览的局部 revision 为 `null`，
-不会发放预览内容的新 token。`clip_write` 拒绝音频内容写入、越界音符与隐式改长；
-普通内容替换的底层入口也不再接收 length。ClipId 持久单调，删除和撤销后不复用。
+P1 核心写入已开放：`clip_create` 一次创建片段与音符；`clip_write` 整块重写并显式选择
+`performance:"keep"|"clear"`；`clip_update` 改名、移动、改长和跨同类型轨。写工具都支持
+`dry_run`、带标签的一层撤销和结构化 report；dry-run 对已有对象返回真实局部 revision，
+新建/预览产生的局部 token 为 `null`，不会发放预览内容的新 token。`clip_write` 拒绝音频
+内容写入、越界音符与隐式改长；普通内容替换的底层入口也不再接收 length。ClipId 持久单调，
+删除和撤销后不复用。`clip_update` 保留 ClipId、notes 和 performance；摆放/跨轨必须同时带
+`if_rev` 与 `if_placement_rev`，重叠、类型错误和工程越界整批拒绝，不会隐式延长工程。真实
+音频纯移动保留源帧并按新位置速度重算 tick 长度；显式改长固定 source_frame、调整右缘源
+窗口，超出素材末尾会拒绝而不是静默夹取。缩短 MIDI 片段时，API 拒绝把已有音符截出边界，
+领域层仍保留非破坏数据语义。
 
-`clip_update` 已开放改名、移动、改长和跨同类型轨，保留 ClipId、notes 和 performance；
-摆放/跨轨必须同时带 `if_rev` 与 `if_placement_rev`，重叠、类型错误和工程越界整批拒绝，
-不会隐式延长工程。真实音频纯移动保留源帧并按新位置速度重算 tick 长度；显式改长固定
-source_frame、调整右缘源窗口，超出素材末尾会拒绝而不是静默夹取。缩短 MIDI 片段时，
-API 拒绝把已有音符截出边界，领域层仍保留非破坏数据语义。
+`track_reorder` 按稳定 `track_id` 移到显式零基 `to_index`，越界不夹取；`notes_add` 批量
+追加音符并返回新 `note_ref`；`notes_update/delete` 支持 `all`、`refs` 和 `filter` 三种
+互斥 selection。`note_ref` 绑定当前 `content_rev`，过期或伪造引用会得到 `stale_ref`；多选
+`offset/pitch` 被拒绝，避免压平重叠或和弦。`project_save` 是显式副作用：不占撤销、不改
+rev，先写 `.mtfl` 再重读比对，`verified:true` 才算完成；省略 `path` 时保存当前工程，未
+命名工程必须给路径，另存到已有文件默认拒绝覆盖。保存会复用现有音频素材相对路径和 VST3
+state 容器规则。
 
 **stdout 只承载 MCP JSON-RPC 帧**，诊断只写 stderr；客户端应直接启动编译后的
-`motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。当前写入只改变
-独立进程的内存工程，`project_save` 尚未开放，退出不会自动保存。其余 P1 工具、
-batch/idempotency、GUI attach 和渲染仍在后续阶段；完整设计见
-[`docs/MCP_PLAN.md`](docs/MCP_PLAN.md)。
+`motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。P1 仍是单命令模式：
+`batch`/idempotency、run 回退、渲染反馈、GUI attach 和时间轴/标记工具属于 P2 及后续阶段；
+完整设计见 [`docs/MCP_PLAN.md`](docs/MCP_PLAN.md)。
 
 > 本机默认输出是显示器 HDMI。E5 实测设备 1 的 48/96 kHz 均可打开并播放，
 > `一个虚拟/板载声卡输出端点` 本次也能以 48 kHz 打开；实机听音仍需确认当前输出、显示器扬声器与音量。

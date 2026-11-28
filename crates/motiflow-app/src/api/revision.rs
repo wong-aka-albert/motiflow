@@ -77,6 +77,33 @@ pub fn note_ref(content_rev: u64, original_index: usize) -> String {
     format!("n{content_rev:016x}_{original_index}")
 }
 
+/// 解析本轮 content_rev 下的音符引用。格式只在服务端边界解析，客户端仍把它
+/// 当作 opaque 字符串；不同内容指纹的引用绝不退化成数组下标。
+pub fn parse_note_ref(
+    reference: &str,
+    actual_content_rev: u64,
+    field: &str,
+    clip_id: &str,
+) -> Result<usize, ApiError> {
+    let malformed =
+        || ApiError::invalid_field(field, "note_ref 格式无效；请重新调用 clip_get 获取当前引用");
+    let Some((revision, index)) = reference
+        .strip_prefix('n')
+        .and_then(|value| value.split_once('_'))
+    else {
+        return Err(malformed());
+    };
+    if revision.len() != 16 || index.is_empty() {
+        return Err(malformed());
+    }
+    let revision = u64::from_str_radix(revision, 16).map_err(|_| malformed())?;
+    let index = index.parse::<usize>().map_err(|_| malformed())?;
+    if revision != actual_content_rev {
+        return Err(ApiError::stale_note_ref(field, clip_id, actual_content_rev));
+    }
+    Ok(index)
+}
+
 pub fn encode_cursor(kind: char, first: u64, second: u64, offset: usize) -> String {
     format!("{kind}1.{first:016x}.{second:016x}.{offset}")
 }

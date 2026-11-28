@@ -161,6 +161,76 @@ pub fn capture_states(engine: &RemoteEngine, project: &Project) -> Result<Vec<St
     Ok(states)
 }
 
+/// 保存前把音频片段引用的素材复制到目标工程同目录的 `audio/`，并把快照里的
+/// 路径改成相对路径。源文件缺失时保留原路径，不让「素材被手动删掉」阻止存工程。
+/// Agent 与 GUI 共用这一套规则，避免保存到另一个目录后音频脱链。
+pub(crate) fn materialize_audio_assets(
+    project: &mut Project,
+    old_dir: Option<&Path>,
+    project_path: &Path,
+) -> Result<(), String> {
+    let Some(target_dir) = project_path.parent() else {
+        return Ok(());
+    };
+    let asset_dir = target_dir.join("audio");
+    for track in &mut project.tracks {
+        if track.kind != motiflow_core::project::TrackKind::Audio {
+            continue;
+        }
+        for clip in &mut track.clips {
+            let Some(audio) = &mut clip.audio else {
+                continue;
+            };
+            if audio.is_empty() {
+                continue;
+            }
+            let source = if audio.path.is_absolute() {
+                audio.path.clone()
+            } else if let Some(dir) = old_dir {
+                dir.join(&audio.path)
+            } else {
+                continue;
+            };
+            if !source.is_file() {
+                continue;
+            }
+            if source.starts_with(&asset_dir) {
+                audio.path = source
+                    .strip_prefix(target_dir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or(source);
+                continue;
+            }
+            let stem = source
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "audio".to_owned());
+            let target = unique_asset_path(&asset_dir, &stem, clip.id);
+            if source != target {
+                fs::create_dir_all(&asset_dir)
+                    .map_err(|error| format!("创建音频目录失败：{error}"))?;
+                fs::copy(&source, &target).map_err(|error| format!("复制音频素材失败：{error}"))?;
+            }
+            audio.path = target
+                .strip_prefix(target_dir)
+                .map(Path::to_path_buf)
+                .unwrap_or(target);
+        }
+    }
+    Ok(())
+}
+
+/// 给音频素材挑一个不覆盖已有文件的路径；重名时带片段 ID/序号。
+pub(crate) fn unique_asset_path(dir: &Path, stem: &str, clip_id: ClipId) -> PathBuf {
+    let mut target = dir.join(format!("{stem}-{}.wav", clip_id.0));
+    let mut suffix = 2;
+    while target.exists() {
+        target = dir.join(format!("{stem}-{}-{suffix}.wav", clip_id.0));
+        suffix += 1;
+    }
+    target
+}
+
 /// 保存完整工程容器。`path` 可以带/不带 `.mtfl` 后缀。
 pub fn save(path: &Path, project: &Project, states: &[StateBlob]) -> Result<(), String> {
     let path = crate::storage::with_extension(path);

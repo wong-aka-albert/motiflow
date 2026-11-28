@@ -16,7 +16,7 @@ use crate::api::revision::{Fingerprint, decode_cursor, encode_cursor};
 const SECTION_LIMIT: usize = 256;
 const DEFAULT_INSTRUMENT_LIMIT: usize = 256;
 const MAX_INSTRUMENT_LIMIT: usize = 1024;
-const FEATURES: [&str; 9] = [
+const FEATURES: [&str; 14] = [
     "project_get",
     "arrangement_get",
     "clip_get",
@@ -25,6 +25,11 @@ const FEATURES: [&str; 9] = [
     "clip_create",
     "clip_write",
     "clip_update",
+    "track_reorder",
+    "notes_add",
+    "notes_update",
+    "notes_delete",
+    "project_save",
     "stdio",
 ];
 

@@ -191,14 +191,28 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
             "project_check",
             "clip_create",
             "clip_write",
-            "clip_update"
+            "clip_update",
+            "track_reorder",
+            "notes_add",
+            "notes_update",
+            "notes_delete",
+            "project_save"
         ]
     );
     assert!(tools.iter().all(|tool| tool["outputSchema"].is_object()));
     assert!(tools.iter().all(|tool| {
         let write = matches!(
             tool["name"].as_str(),
-            Some("clip_create" | "clip_write" | "clip_update")
+            Some(
+                "clip_create"
+                    | "clip_write"
+                    | "clip_update"
+                    | "track_reorder"
+                    | "notes_add"
+                    | "notes_update"
+                    | "notes_delete"
+                    | "project_save"
+            )
         );
         tool["annotations"]["readOnlyHint"] == !write
     }));
@@ -461,6 +475,47 @@ fn stdio_create_write_and_read_back_share_one_mutable_session() {
     assert_eq!(moved_read["data"]["length_ticks"], 3840);
     assert_eq!(moved_read["data"]["notes"][0]["offset_tick"], 960);
     assert_eq!(moved_read["data"]["notes"][1]["offset_tick"], 3000);
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":10, "method":"tools/call",
+            "params":{"name":"notes_update", "arguments":{
+                "clip_id":"c1",
+                "if_content_rev":moved["data"]["content_rev"],
+                "if_placement_rev":moved["data"]["placement_rev"],
+                "selection":{"all":{}}, "set":{"velocity":90}
+            }}
+        }),
+    );
+    let updated = read_message(&lines_rx);
+    let updated = &updated["result"]["structuredContent"];
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(updated["data"]["matched"], 2);
+    assert_ne!(updated["data"]["content_rev"], moved["data"]["content_rev"]);
+    assert_eq!(
+        updated["data"]["placement_rev"],
+        moved["data"]["placement_rev"]
+    );
+
+    let saved_path = temp.0.join("stdio-saved.mtfl");
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":11, "method":"tools/call",
+            "params":{"name":"project_save", "arguments":{
+                "path":saved_path.to_string_lossy()
+            }}
+        }),
+    );
+    let saved = read_message(&lines_rx);
+    let saved = &saved["result"]["structuredContent"];
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["saved"], true);
+    assert_eq!(saved["data"]["verified"], true);
+    assert!(saved["data"]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(saved["changed"], false);
+    assert!(saved_path.is_file());
 
     drop(stdin);
     assert_eq!(guard.wait().code(), Some(0));

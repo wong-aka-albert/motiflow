@@ -1,6 +1,7 @@
 # MCP 与 Agent Editing API 设计
 
-状态：二次复核修订版；P0 已实施，P1 的 clip_create/clip_write/clip_update 已实施，其余 P1 与 P2–P4 未实施。
+状态：二次复核修订版；P0 与 P1 核心写入已实施（clip_create/write/update、track_reorder、
+notes_add/update/delete、project_save），P2–P4 未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -1097,13 +1098,13 @@ Score 行为使用无 GUI、无声卡的 TestDocument + fixture 工程；手势�
 | **P3 附着 GUI** | 代理独占 MCP Server、GUI 同步 JSON worker、按实例 discovery/token、AppDocument、ui_context、transport、保存权限开关 | 修改当前工程立即可见；Ctrl+Z 可退；断连不挂死；多实例可诊断；拖动能返回 busy |
 | **P4 完整听觉与打磨** | render_cancel、进度/健康状态、长范围和 attach render、export_midi、resources/prompts、路径白名单、限流、文档与黄金 demo | 冷启动完成 16 小节 demo；超时/取消语义稳定；静音/离线/越界能被工具反馈发现 |
 
-**当前实施切片（2026-11-28）**：P1 已落地持久单调 `next_clip_id`、带 label/origin 的
-共用 Session 提交、`clip_create`、`clip_write`、`clip_update`、dry-run 和三种 revision 前置条件；
+**当前实施切片（2026-11-28）**：P1 核心写入已完整落地持久单调 `next_clip_id`、带 label/origin 的
+共用 Session 提交、`clip_create`、`clip_write`、`clip_update`、`track_reorder`、
+`notes_add/update/delete`、显式 `project_save`、dry-run 和三种 revision 前置条件；
 普通 `set_clip_content/replace_notes` 不再接收 length，录音改走专用
 `set_recorded_clip_content`。领域 `place` 与手势收尾 diff 报告 Moved/Resized，真实 stdio
-create → write → update → read 已覆盖。尚未开放 `track_reorder`、`notes_*`、`project_save`，
-也没有 batch/idempotency/run journal；因此 **P1 整行仍不能标记为全部完成**。独立 stdio
-的当前写入仅在内存生效。
+create → write → update → notes_update → save 覆盖完整。`project_save` 做原子写、重读比对和
+保存点更新；不自动保存。batch/idempotency/run journal 仍未实现，因此 P2 整行尚未开始。
 
 P0–P2 先证明「API 是否适合模型与事务」，P3 才增加 GUI 附着复杂度。
 `api/` 本身也可被 CLI、测试或未来 `motiflow --exec task.json` 复用；MCP 是分发方式，
