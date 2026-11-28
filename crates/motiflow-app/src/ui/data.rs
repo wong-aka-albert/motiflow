@@ -239,17 +239,20 @@ pub fn next_track_id(project: &core::Project) -> core::TrackId {
     )
 }
 
+/// 旧 UI 路径先预览一个 ID，真正落位时 `add_clip`/`split_clip` 会登记它。
+/// 游标由 Project 持久化；不能再从当前最大 ID 推算，否则删除或撤销后会复用。
 pub fn next_clip_id(project: &core::Project) -> core::ClipId {
-    core::ClipId(
-        project
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.id.0)
-            .max()
-            .unwrap_or(0)
-            + 1,
-    )
+    // 少数测试/导入构造器尚未经过 Session::new 的 ensure_ids；预览仍须避开
+    // 当前已有 ID。经过 Session 后 next_clip_id 总是不小于这个下界。
+    let occupied_next = project
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .map(|clip| clip.id.0)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    core::ClipId(project.next_clip_id.max(occupied_next).max(1))
 }
 
 // ---------------------------------------------------------------- 演示工程

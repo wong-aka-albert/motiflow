@@ -5382,7 +5382,7 @@ mod tests {
                 length: Tick(bar),
             },
         ];
-        edit::clips::replace_notes(&mut project, at, notes.clone(), Tick(2 * bar)).unwrap();
+        edit::clips::replace_notes(&mut project, at, notes.clone()).unwrap();
 
         // 右端往回缩一小节。
         let drag = clip_drag(

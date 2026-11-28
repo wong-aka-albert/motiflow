@@ -1,6 +1,6 @@
 # MCP 与 Agent Editing API 设计
 
-状态：二次复核修订版；P0 读模型与 stdio 骨架已实施，P1–P4 未实施。
+状态：二次复核修订版；P0 已实施，P1 首批 clip_create/clip_write 已实施，其余 P1 与 P2–P4 未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -215,7 +215,7 @@ crates/motiflow-app/src/mcp/
 | 工程位置 `at` | `"9.1.0"` 或 `{"tick":30720}` | 1-based 小节、1-based 拍、拍内 tick；用于 clip/marker/transport 摆放 |
 | 片段内小节位置 `offset` | `"1.1.0"` 或 `{"tick":0}` | `bar.beat.tick` 仅用于**起点对齐小节线**的片段；否则用 tick 或拍偏移 |
 | 片段内拍偏移 `offset` | `"4:120"` | 从 clip.start 起 4 个**四分音符拍** + 120 tick，即 `4 * PPQ + 120`；不依赖拍号 |
-| 长度 `duration` | `"1/16"`、`"1/8."`、`"1/8T"`、整数 tick | 最终落成 Tick；三连/附点由服务端解析，分数以四分音符为基准 |
+| 长度 `duration` | `"1/16"`、`"3/8"`、`"1/8."`、`"1/8T"`、整数 tick | `N/D = N * (4 * PPQ) / D` Tick；附点/三连音作用于整个分数，不能精确落成整数 Tick 时拒绝 |
 | 片段长度 | `length_bars` 或 `length` | `length_bars` 要求 `at` 在小节线上；其他情况用明确 `length` |
 | 音高 | `60` 或 `"C4"` | MIDI 60 = C4；输出可同时给 number/name |
 | 力度 | `1..=127` | 0 拒绝，不静默改成 1 |
@@ -231,7 +231,8 @@ crates/motiflow-app/src/mcp/
 - 非小节线对齐片段不接受 `bar.beat.tick` offset；不引入「残小节」或隐式局部拍号。
   `"4:120"` 的拍固定是 PPQ 四分音符拍，不是 6/8 的八分音符分母拍，也不随片段移动改变。
 - 对**已有片段**使用 `bar.beat.tick`，或在 `clip_update` 中修改 `length_bars` 时，必须同时校验
-  `placement_rev`；纯 tick、`"4:120"`、音高和力度写入不校验它。`clip_create` 尚无既有 placement token，
+  `placement_rev`；纯 tick、`"4:120"`、音高和力度写入可以省略它，但客户端只要显式提供
+  `if_placement_rev` 就必须校验，不能按坐标类型静默忽略。`clip_create` 尚无既有 placement token，
   用 if_rev 和同一份工作副本中的当前 MeterMap 原子换算。服务端必须在坐标归一化成 Tick **之前**
   判断请求使用了哪种表达。
 - 音符过滤范围也使用 clip-local offset，采用半开区间 `[from,to)`，按音符起点判断。
@@ -306,8 +307,11 @@ crates/motiflow-app/src/mcp/
 
 - 在 `Project` 工作副本上执行与正式写入**同一个 command 闭包**。
 - 返回 `would_change`、report、warnings 和错误，不提交、不推进 rev/content_rev/placement_rev、不占撤销。
+  预览音符数和 report 来自工作副本，但响应中的局部 revision 必须读自**真实文档**；
+  不得把工作副本的新指纹当成可提交的前置条件返回。
 - dry-run 不写 run journal、不消耗 idempotency key；产生的新对象 ID 是预览信息，
-  不承诺可用于后续调用，正式创建以正式响应为准。
+  不承诺可用于后续调用，正式创建以正式响应为准。新对象尚无真实局部 revision，
+  预览响应的 `content_rev/placement_rev` 返回 `null`，不能拿预览 token 正式写入。
 - 首版用 `dry_run:true` 即可，不引入 Logic 式 saga/preflight 状态机。
 - 对高危险文件操作以后可增加 `plan_id + digest`；它不是普通 score 编辑的前置条件。
 
@@ -974,7 +978,7 @@ UI 手势继续走 `Session::begin/write/commit`；一次性 Agent command 只�
 
 | 位置 | 新增/调整 | 理由 |
 |---|---|---|
-| `core/project.rs` | 持久化 `next_clip_id` + `take_clip_id()` | 防止删除/撤销后 ClipId 复用 |
+| `core/project.rs` | 持久化 `next_clip_id` + `take_clip_id() -> Option<ClipId>`；TrackUid 同样显式处理耗尽 | 防止删除/撤销后 ClipId 复用；游标上溢时不回绕、不死循环 |
 | undo/redo | next_clip_id 与 next_track_uid 一样保持游标不倒退 | 跨轮引用安全 |
 | `session.rs` | 状态 token getter、history depth getter；Revision 增加 label/origin；新增共用提交实现的 `apply_labelled` | rev、工程摘要、可见 AI 撤销标签；保持保存点语义 |
 | `edit/mod.rs` | `ChangeSet::merge`；`ClipChange::Moved/Resized {at}` | 组合命令事实汇总；逐片段摆放归因和精确音频同步 |
@@ -1083,6 +1087,13 @@ Score 行为使用无 GUI、无声卡的 TestDocument + fixture 工程；手势�
 | **P2 原子组合、恢复与最小反馈** | Operation registry、外层 clip_preconditions edit_batch、idempotency、shift/transpose/quantize/velocity、run journal/revert_run、严格错误恢复、headless 短范围 render/render_status | 建轨+写片段及已有片段移动+重写均原子完成；重试不双写；run 回退保留无关用户编辑；完成「写→渲染→峰值/轨道状态→修正」闭环 |
 | **P3 附着 GUI** | 代理独占 MCP Server、GUI 同步 JSON worker、按实例 discovery/token、AppDocument、ui_context、transport、保存权限开关 | 修改当前工程立即可见；Ctrl+Z 可退；断连不挂死；多实例可诊断；拖动能返回 busy |
 | **P4 完整听觉与打磨** | render_cancel、进度/健康状态、长范围和 attach render、export_midi、resources/prompts、路径白名单、限流、文档与黄金 demo | 冷启动完成 16 小节 demo；超时/取消语义稳定；静音/离线/越界能被工具反馈发现 |
+
+**当前实施切片（2026-11-28）**：P1 已落地持久单调 `next_clip_id`、带 label/origin 的
+共用 Session 提交、`clip_create`、`clip_write`、dry-run 和三种 revision 前置条件；普通
+`set_clip_content/replace_notes` 不再接收 length，录音改走专用 `set_recorded_clip_content`
+并报告 Resized。真实 stdio create → write → read 已覆盖。此切片尚未开放
+`clip_update`、`track_reorder`、`notes_*`、`project_save`，也没有 batch/idempotency/run
+journal；因此 **P1 整行仍不能标记为全部完成**。独立 stdio 的当前写入仅在内存生效。
 
 P0–P2 先证明「API 是否适合模型与事务」，P3 才增加 GUI 附着复杂度。
 `api/` 本身也可被 CLI、测试或未来 `motiflow --exec task.json` 复用；MCP 是分发方式，

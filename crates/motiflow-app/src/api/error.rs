@@ -12,7 +12,12 @@ pub enum ErrorCode {
     UnsupportedProtocol,
     TrackMissing,
     ClipMissing,
+    ClipOverlap,
+    ClipKindMismatch,
+    NoteOutOfRange,
+    NoteOutsideClip,
     StaleRevision,
+    Busy,
     TimelineBadMeter,
     TooLarge,
     NotSupported,
@@ -26,7 +31,12 @@ impl ErrorCode {
             Self::UnsupportedProtocol => "unsupported_protocol",
             Self::TrackMissing => "track.missing",
             Self::ClipMissing => "clip.missing",
+            Self::ClipOverlap => "clip.overlap",
+            Self::ClipKindMismatch => "clip.kind_mismatch",
+            Self::NoteOutOfRange => "note.out_of_range",
+            Self::NoteOutsideClip => "note.outside_clip",
             Self::StaleRevision => "stale_revision",
+            Self::Busy => "busy",
             Self::TimelineBadMeter => "timeline.bad_meter",
             Self::TooLarge => "too_large",
             Self::NotSupported => "not_supported",
@@ -40,6 +50,7 @@ impl ErrorCode {
 pub enum Recovery {
     ChangeArguments,
     Reread,
+    RetryLater,
     QueryFeatures,
     ContactUser,
 }
@@ -52,12 +63,20 @@ pub struct ErrorLocation {
     pub clip_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BlockingClip {
+    pub clip_id: String,
+    pub range: super::dto::RangeView,
+}
+
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct ApiErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#where: Option<ErrorLocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<BlockingClip>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_rev: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,9 +212,202 @@ impl ApiError {
         error
     }
 
+    pub fn stale_revision(actual_rev: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::StaleRevision,
+            "工程结构已在读取后变化",
+            Recovery::Reread,
+        );
+        error.field = Some("if_rev".to_owned());
+        error.actual_rev = Some(actual_rev);
+        error.hint = Some("重新读取工程并核对结构后再试；不要自动重放创建命令".to_owned());
+        error
+    }
+
+    pub fn stale_content_revision(clip_id: &str, actual_content_rev: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::StaleRevision,
+            format!("片段 `{clip_id}` 的内容已在读取后变化"),
+            Recovery::Reread,
+        );
+        error.field = Some("if_content_rev".to_owned());
+        error.actual_content_rev = Some(actual_content_rev);
+        error.r#where = Some(ErrorLocation {
+            track_id: None,
+            clip_id: Some(clip_id.to_owned()),
+        });
+        error.hint = Some("重新调用 clip_get，使用新的 content_rev 和 note_ref".to_owned());
+        error
+    }
+
+    pub fn stale_placement_revision(clip_id: &str, actual_placement_rev: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::StaleRevision,
+            format!("片段 `{clip_id}` 的摆放或相关拍号已在读取后变化"),
+            Recovery::Reread,
+        );
+        error.field = Some("if_placement_rev".to_owned());
+        error.actual_placement_rev = Some(actual_placement_rev);
+        error.r#where = Some(ErrorLocation {
+            track_id: None,
+            clip_id: Some(clip_id.to_owned()),
+        });
+        error.hint = Some("重新调用 clip_get；纯 tick 或 beat:tick 坐标不依赖此 token".to_owned());
+        error
+    }
+
+    pub fn clip_overlap(
+        track_id: String,
+        blocking: BlockingClip,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(ErrorCode::ClipOverlap, message, Recovery::ChangeArguments);
+        error.field = Some("at".to_owned());
+        error.r#where = Some(ErrorLocation {
+            track_id: Some(track_id),
+            clip_id: None,
+        });
+        error.blocking = Some(blocking);
+        error.hint = Some("移到 blocking.range 之后，或选择另一条同类型空轨".to_owned());
+        error
+    }
+
+    pub fn clip_kind_mismatch(
+        track_id: Option<String>,
+        clip_id: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(
+            ErrorCode::ClipKindMismatch,
+            message,
+            Recovery::ChangeArguments,
+        );
+        error.r#where = Some(ErrorLocation { track_id, clip_id });
+        error.hint = Some("音频片段不能写 MIDI notes/performance；请改选 MIDI 片段".to_owned());
+        error
+    }
+
+    pub fn note_outside_clip(
+        field: impl Into<String>,
+        clip_id: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(
+            ErrorCode::NoteOutsideClip,
+            message,
+            Recovery::ChangeArguments,
+        );
+        error.field = Some(field.into());
+        error.r#where = Some(ErrorLocation {
+            track_id: None,
+            clip_id: Some(clip_id.to_owned()),
+        });
+        error.hint = Some("修改 offset/duration；延长片段应另走 clip_update".to_owned());
+        error
+    }
+
+    pub fn busy() -> Self {
+        let mut error = Self::new(
+            ErrorCode::Busy,
+            "正在拖动或录音，先收尾再写入",
+            Recovery::RetryLater,
+        );
+        error.retry_safe = true;
+        error.retry_after_ms = Some(100);
+        error.hint = Some("等待当前手势结束；读取工具仍可使用，不要紧密重试".to_owned());
+        error
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         let mut error = Self::new(ErrorCode::Internal, message, Recovery::ContactUser);
         error.hint = Some("查看服务端 stderr；不要根据内部错误反复重试".to_owned());
         error
+    }
+}
+
+impl From<crate::edit::EditError> for ApiError {
+    fn from(error: crate::edit::EditError) -> Self {
+        use crate::edit::EditError;
+
+        match error {
+            EditError::Busy => Self::busy(),
+            EditError::TrackMissing(_) => {
+                // TrackId 是可复用的内部 Vec 身份，不能伪装成外部 Track.uid 的 t<id>。
+                let mut error = Self::new(
+                    ErrorCode::TrackMissing,
+                    "目标轨道已不存在",
+                    Recovery::Reread,
+                );
+                error.hint = Some("重新调用 project_get 获取当前轨道".to_owned());
+                error
+            }
+            EditError::ClipMissing(at) => Self::missing_clip(&format!("c{}", at.clip.0)),
+            EditError::ClipKindMismatch { audio, .. } => Self::clip_kind_mismatch(
+                None,
+                None,
+                if audio {
+                    "音频片段不能写 MIDI notes/performance"
+                } else {
+                    "MIDI 片段不能放进音频轨"
+                },
+            ),
+            EditError::ClipOverlap { bar, name } => {
+                let mut error = Self::new(
+                    ErrorCode::ClipOverlap,
+                    format!("第 {bar} 小节已有「{name}」"),
+                    Recovery::ChangeArguments,
+                );
+                error.field = Some("at".to_owned());
+                error
+            }
+            EditError::NoteOutOfRange { index, .. } => {
+                let mut error = Self::new(
+                    ErrorCode::NoteOutOfRange,
+                    "音符引用超出当前片段",
+                    Recovery::Reread,
+                );
+                error.field = Some(format!("notes[{index}]"));
+                error
+            }
+            EditError::InvalidClipLength(_) => Self::invalid_field("length", "片段长度必须大于 0"),
+            EditError::InvalidPerformance(message) => Self::invalid_field("performance", message),
+            EditError::DuplicateClipId(id) => {
+                Self::internal(format!("分配的片段 ID c{} 意外冲突", id.0))
+            }
+            EditError::TrackUidExhausted => {
+                Self::internal("TrackUid 空间已耗尽；不会回绕或复用历史轨道身份")
+            }
+            other => Self::invalid_arg(other.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use motiflow_core::project::TrackId;
+
+    use super::*;
+    use crate::edit::EditError;
+
+    #[test]
+    fn internal_track_ids_never_become_external_track_uids() {
+        let missing = ApiError::from(EditError::TrackMissing(TrackId(41)));
+        assert_eq!(missing.code, "track.missing");
+        assert_eq!(missing.field.as_deref(), None);
+        assert!(missing.r#where.is_none());
+        assert!(!missing.message.contains("t41"));
+
+        let mismatch = ApiError::from(EditError::ClipKindMismatch {
+            track: TrackId(41),
+            audio: true,
+        });
+        assert_eq!(mismatch.code, "clip.kind_mismatch");
+        assert!(
+            mismatch
+                .r#where
+                .as_ref()
+                .is_none_or(|location| location.track_id.is_none())
+        );
+        assert!(!mismatch.message.contains("t41"));
     }
 }

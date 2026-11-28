@@ -61,6 +61,23 @@ impl ChangeSet {
             && !self.project_replaced
     }
 
+    /// 合并同一事务里多个领域步骤的事实。是否真的产生提交仍由 Session 比较
+    /// 完整工作副本决定；相互抵消的多步操作不会因为这里非空而制造空撤销层。
+    pub fn merge(&mut self, mut other: Self) {
+        self.notes.append(&mut other.notes);
+        self.performance.append(&mut other.performance);
+        self.clips.append(&mut other.clips);
+        self.tracks.append(&mut other.tracks);
+        self.project_length |= other.project_length;
+        self.tempo_map |= other.tempo_map;
+        self.meter_map |= other.meter_map;
+        self.loop_range |= other.loop_range;
+        self.key |= other.key;
+        self.sections |= other.sections;
+        self.chords |= other.chords;
+        self.project_replaced |= other.project_replaced;
+    }
+
     /// 只报「哪个片段的音符变了」。下标是否同时失效由调用方按自己的语义决定。
     pub fn notes_changed(clip: ClipId) -> Self {
         Self {
@@ -144,6 +161,10 @@ pub enum ClipChange {
     },
     /// 音频补录完成：同一个 ClipRef 保留，源文件/帧范围被替换。
     AudioChanged {
+        at: ClipRef,
+    },
+    /// 片段的时间线长度改变；普通内容替换不会产生这个事实。
+    Resized {
         at: ClipRef,
     },
     /// 拆成左右两块。`left` 和 `source` 是同一块（ID 不变），分开列出是为了
@@ -242,6 +263,8 @@ pub enum EditError {
     DuplicateTrackId(TrackId),
     /// 轨道 uid 撞了：插件 state / 保留池按 uid 索引，撞了指错人。
     DuplicateTrackUid(u64),
+    /// 单调 uid 游标已经耗尽；拒绝回绕，避免新轨道继承历史插件 state。
+    TrackUidExhausted,
     /// 速度不是有限数（NaN / inf）。
     InvalidTempo,
     /// 拍号非法（分子 0、分母不是 2 的幂……见 `TimeSignature::is_valid`）。
@@ -302,6 +325,7 @@ impl fmt::Display for EditError {
             }
             Self::DuplicateTrackId(id) => write!(f, "轨道 ID 已被占用（{}）", id.0),
             Self::DuplicateTrackUid(uid) => write!(f, "轨道 uid 已被占用（{uid}）"),
+            Self::TrackUidExhausted => write!(f, "轨道 uid 空间已耗尽，不能安全新建轨道"),
             Self::InvalidTempo => write!(f, "速度必须是有限数"),
             Self::InvalidTimeSignature => write!(f, "拍号不合法"),
             Self::MeterChangeOffBarLine => write!(f, "拍号变化点必须放在小节线上"),

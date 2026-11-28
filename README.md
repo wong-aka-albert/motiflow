@@ -168,7 +168,7 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
-cargo run -p motiflow-app -- --mcp-stdio song.mtfl # 启动只读 MCP stdio 服务
+cargo run -p motiflow-app -- --mcp-stdio song.mtfl # 启动 MCP stdio 服务（读取 + 首批写入）
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
 cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
 cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
@@ -179,10 +179,10 @@ cargo test --workspace                             # 全量单元、集成、架
 `vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
 UI 的 pad 音色在仓库内，不依赖 Headroom。
 
-### MCP 只读服务（P0）
+### MCP stdio 服务（P0 + P1 首批写入）
 
 `motiflow --mcp-stdio [工程.mtfl]` 在不打开 GUI、不初始化声卡的情况下提供 MCP stdio
-服务；省略工程路径时读取一个未命名的空工程。当前工具为 `project_get`、
+服务；省略工程路径时读取一个未命名的空工程。读取工具为 `project_get`、
 `arrangement_get`、`clip_get`、`instruments_list` 和 `project_check`。位置支持
 1-based 的 `bar.beat.tick` 或 `{"tick":...}`；`clip_get` 默认每页 512 只音符，最多 4096，
 游标必须原样传回。业务协议为 `motiflow/1`，可省略 `protocol`，不支持的版本会返回
@@ -191,9 +191,18 @@ UI 的 pad 音色在仓库内，不依赖 Headroom。
 `arrangement_get` 将同片段的逐音符 warning 聚合为带 `count` 的摘要，详细定位仍由
 `project_check` 提供。
 
+P1 已开放首批写工具 `clip_create` 和 `clip_write`：创建片段时摆放、长度和音符一次
+提交；整块重写必须带 `if_content_rev`，使用 `bar.beat.tick` 音符偏移时另带
+`if_placement_rev`，并显式选择 `performance:"keep"|"clear"`。纯 tick 和 `beat:tick` 可省略
+placement token，但只要显式提供就一律校验。两者都支持 `dry_run`、
+带标签的一层撤销和结构化 report；dry-run 对已有对象返回真实局部 revision，新对象预览的
+局部 revision 为 `null`，不会发放预览内容的新 token。音频片段、越界音符与重叠摆放整批
+拒绝，绝不自动延长片段。ClipId 持久单调，删除和撤销后不复用；普通内容替换的底层入口也不再接收 length。
+
 **stdout 只承载 MCP JSON-RPC 帧**，诊断只写 stderr；客户端应直接启动编译后的
-`motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。当前阶段只读，
-不包含写入、GUI attach、保存或渲染；完整阶段设计见
+`motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。当前写入只改变
+独立进程的内存工程，`project_save` 尚未开放，退出不会自动保存。其余 P1 工具、
+batch/idempotency、GUI attach 和渲染仍在后续阶段；完整设计见
 [`docs/MCP_PLAN.md`](docs/MCP_PLAN.md)。
 
 > 本机默认输出是显示器 HDMI。E5 实测设备 1 的 48/96 kHz 均可打开并播放，

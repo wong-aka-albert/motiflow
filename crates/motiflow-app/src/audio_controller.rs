@@ -455,10 +455,11 @@ mod tests {
     }
 
     #[test]
-    fn clip_add_and_remove_update_the_timeline_without_reloading_instruments() {
+    fn clip_add_remove_and_resize_update_the_timeline_without_reloading_instruments() {
         for change in [
             ClipChange::Added { at: clip() },
             ClipChange::Removed { from: clip() },
+            ClipChange::Resized { at: clip() },
         ] {
             let changes = ChangeSet {
                 clips: vec![change],

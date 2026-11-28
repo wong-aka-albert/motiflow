@@ -40,12 +40,22 @@ pub struct Commit<T> {
     pub changes: ChangeSet,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOrigin {
+    User,
+    Agent,
+}
+
 /// 一层历史：工程快照 + 当时的编辑目标 + 那一步的状态编号。
 struct Revision {
     project: Project,
     refs: EditorRefs,
     state: u64,
     bytes: usize,
+    /// 从这份快照前进到下一状态时的命令。undo/redo 搬运快照时一起搬运，
+    /// 因此「重做 AI: 写贝斯」仍然显示同一个命令，而不是变成无名用户编辑。
+    label: Option<String>,
+    origin: EditOrigin,
 }
 
 /// 一次事务的句柄。**谁拿到它，谁才是这段事务的写入者。**
@@ -77,6 +87,10 @@ pub struct Session {
     next_state: u64,
     /// 保存点所在的状态编号。`None` = 保存点已被裁掉，dirty 恒为真。
     saved: Option<u64>,
+    /// 磁盘保存点对应的持久 ID 游标。undo 可以恢复旧 state，但游标不回退；
+    /// 仅比较 state 会漏掉「保存点 → 新建 → 撤销」后仍需保存的游标。
+    saved_next_track_uid: u64,
+    saved_next_clip_id: u64,
     undo_bytes: usize,
     /// 上次裁剪发生过。读一次就清（状态栏提示一次）。
     trimmed: bool,
@@ -89,6 +103,8 @@ pub struct Session {
 impl Session {
     pub fn new(mut project: Project) -> Self {
         project.ensure_ids();
+        let saved_next_track_uid = project.next_track_uid;
+        let saved_next_clip_id = project.next_clip_id;
         Self {
             project,
             undo: Vec::new(),
@@ -96,6 +112,8 @@ impl Session {
             state: 1,
             next_state: 2,
             saved: Some(1),
+            saved_next_track_uid,
+            saved_next_clip_id,
             undo_bytes: 0,
             trimmed: false,
             open: None,
@@ -122,10 +140,23 @@ impl Session {
         !self.redo.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn last_undo_label(&self) -> Option<&str> {
+        self.undo
+            .last()
+            .and_then(|revision| revision.label.as_deref())
+    }
+
+    #[cfg(test)]
+    pub fn last_undo_origin(&self) -> Option<EditOrigin> {
+        self.undo.last().map(|revision| revision.origin)
+    }
+
     /// 自上次保存以来有没有真改动。
     ///
-    /// 两条路都在这里收敛：
-    /// - 事务收尾了：只看状态号（撤销/重做回到保存点就该是干净的）；
+    /// 两路都在这里收敛：
+    /// - 事务收尾了：比较状态号和持久 ID 游标。撤销/重做回到保存点通常干净，
+    ///   但若新建后撤销留下了领先磁盘的游标，仍必须保存才能防止重开复用 ID；
     /// - 事务还开着：写过东西就算脏。内容此刻不是任何历史状态，
     ///   哪怕最后拖回原点，也是 `commit` 时才发现「没变」，那会儿自然会变干净。
     pub fn is_dirty(&self) -> bool {
@@ -135,6 +166,8 @@ impl Session {
             return true;
         }
         self.saved != Some(self.state)
+            || self.project.next_track_uid != self.saved_next_track_uid
+            || self.project.next_clip_id != self.saved_next_clip_id
     }
 
     #[cfg(test)]
@@ -161,8 +194,37 @@ impl Session {
         refs: &mut EditorRefs,
         op: impl FnOnce(&mut Project) -> Result<(T, ChangeSet), EditError>,
     ) -> Result<Commit<T>, EditError> {
+        self.apply_labelled_with(refs, None, EditOrigin::User, op)
+    }
+
+    /// Agent 的一次性编辑。标签直接随本次调用进入历史，不使用可能残留到下一
+    /// 命令的 `set_next_label` 全局状态。
+    pub fn apply_labelled<T, E>(
+        &mut self,
+        refs: &mut EditorRefs,
+        label: &str,
+        op: impl FnOnce(&mut Project) -> Result<(T, ChangeSet), E>,
+    ) -> Result<Commit<T>, E>
+    where
+        E: From<EditError>,
+    {
+        self.apply_labelled_with(refs, Some(label), EditOrigin::Agent, op)
+    }
+
+    /// Document 适配层可以把 ApiError 直接带出工作副本；UI 仍使用 EditError。
+    /// 两种错误类型都收敛到这一个私有提交路径。
+    pub(crate) fn apply_labelled_with<T, E>(
+        &mut self,
+        refs: &mut EditorRefs,
+        label: Option<&str>,
+        origin: EditOrigin,
+        op: impl FnOnce(&mut Project) -> Result<(T, ChangeSet), E>,
+    ) -> Result<Commit<T>, E>
+    where
+        E: From<EditError>,
+    {
         if self.open.is_some() {
-            return Err(EditError::Busy);
+            return Err(E::from(EditError::Busy));
         }
         let mut work = self.project.clone();
         let (value, changes) = op(&mut work)?;
@@ -180,7 +242,7 @@ impl Session {
             "工程被改了但 ChangeSet 是空的：编辑函数漏报了事实"
         );
         let previous = std::mem::replace(&mut self.project, work);
-        self.push(previous, refs.clone());
+        self.push(previous, refs.clone(), label, origin);
         self.state = self.next();
         Ok(Commit {
             changed: true,
@@ -253,6 +315,8 @@ impl Session {
             refs: open.refs,
             state: open.state,
             bytes,
+            label: None,
+            origin: EditOrigin::User,
         });
         self.undo_bytes += bytes;
         self.redo.clear();
@@ -297,9 +361,13 @@ impl Session {
         // uid 游标必须单调：撤销一次「加轨」后如果再新建轨，不能把刚撤销
         // 那条的 uid 再发出去——保留池/state manifest 会把它当成同一条轨。
         let next_uid = self.project.next_track_uid;
+        let next_clip_id = self.project.next_clip_id;
         let project_id = self.project.project_id.clone();
+        let label = revision.label.clone();
+        let origin = revision.origin;
         let previous = std::mem::replace(&mut self.project, revision.project);
         self.project.next_track_uid = self.project.next_track_uid.max(next_uid);
+        self.project.next_clip_id = self.project.next_clip_id.max(next_clip_id);
         // 保存前的撤销快照没有 project_id；撤销后仍留在同一个工程文件里，
         // 不能把 id 清掉让下一次保存变成“另一个工程”。
         if self.project.project_id.is_empty() {
@@ -314,6 +382,8 @@ impl Session {
             refs: previous_refs,
             state: self.state,
             bytes,
+            label,
+            origin,
         });
         self.state = revision.state;
         Some(ChangeSet::replaced_everything(refs.editor_clip))
@@ -326,9 +396,13 @@ impl Session {
         }
         let revision = self.redo.pop()?;
         let next_uid = self.project.next_track_uid;
+        let next_clip_id = self.project.next_clip_id;
         let project_id = self.project.project_id.clone();
+        let label = revision.label.clone();
+        let origin = revision.origin;
         let previous = std::mem::replace(&mut self.project, revision.project);
         self.project.next_track_uid = self.project.next_track_uid.max(next_uid);
+        self.project.next_clip_id = self.project.next_clip_id.max(next_clip_id);
         if self.project.project_id.is_empty() {
             self.project.project_id = project_id;
         }
@@ -339,6 +413,8 @@ impl Session {
             refs: previous_refs,
             state: self.state,
             bytes,
+            label,
+            origin,
         });
         self.undo_bytes += bytes;
         self.state = revision.state;
@@ -355,6 +431,8 @@ impl Session {
             return;
         }
         self.saved = Some(self.state);
+        self.saved_next_track_uid = self.project.next_track_uid;
+        self.saved_next_clip_id = self.project.next_clip_id;
     }
 
     /// 换工程（新建 / 打开）：历史、状态编号、裁剪提示全部重置。
@@ -377,6 +455,8 @@ impl Session {
         self.trimmed = false;
         self.state = self.next();
         self.saved = Some(self.state);
+        self.saved_next_track_uid = self.project.next_track_uid;
+        self.saved_next_clip_id = self.project.next_clip_id;
         true
     }
 
@@ -403,7 +483,13 @@ impl Session {
     }
 
     /// 把一份旧状态压进撤销栈，并清空 redo、按预算裁剪。
-    fn push(&mut self, project: Project, refs: EditorRefs) {
+    fn push(
+        &mut self,
+        project: Project,
+        refs: EditorRefs,
+        label: Option<&str>,
+        origin: EditOrigin,
+    ) {
         let bytes = project.undo_weight();
         let state = self.state;
         self.undo.push(Revision {
@@ -411,6 +497,8 @@ impl Session {
             refs,
             state,
             bytes,
+            label: label.map(str::to_owned),
+            origin,
         });
         self.undo_bytes += bytes;
         self.redo.clear();
@@ -887,7 +975,7 @@ mod tests {
         let uid = session
             .write(txn, |p| {
                 let mut track = Track::new(TrackId(2), "New", Instrument::Unloaded);
-                track.uid = p.take_track_uid();
+                track.uid = p.take_track_uid().expect("测试工程应有可用 TrackUid");
                 p.tracks.push(track.clone());
                 track.uid
             })
@@ -907,13 +995,132 @@ mod tests {
         let next_uid = session
             .write(txn, |p| {
                 let mut track = Track::new(TrackId(2), "New 2", Instrument::Unloaded);
-                track.uid = p.take_track_uid();
+                track.uid = p.take_track_uid().expect("测试工程应有可用 TrackUid");
                 p.tracks.push(track.clone());
                 track.uid
             })
             .unwrap();
         session.commit(txn);
         assert_eq!(next_uid, 3, "不能复用刚撤销那条轨的 uid");
+    }
+
+    #[test]
+    fn agent_label_follows_the_same_revision_through_undo_and_redo() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let commit = session
+            .apply_labelled(&mut refs, "AI: 写贝斯", rename("Agent Bass"))
+            .unwrap();
+        assert!(commit.changed);
+        assert_eq!(session.last_undo_label(), Some("AI: 写贝斯"));
+        assert_eq!(session.last_undo_origin(), Some(EditOrigin::Agent));
+
+        session.undo(&mut refs).unwrap();
+        session.redo(&mut refs).unwrap();
+        assert_eq!(session.last_undo_label(), Some("AI: 写贝斯"));
+        assert_eq!(session.last_undo_origin(), Some(EditOrigin::Agent));
+
+        let depth = session.undo_depth();
+        let noop = session
+            .apply_labelled(&mut refs, "AI: 空操作", rename("Agent Bass"))
+            .unwrap();
+        assert!(!noop.changed);
+        assert_eq!(session.undo_depth(), depth);
+        assert_eq!(session.last_undo_label(), Some("AI: 写贝斯"));
+    }
+
+    #[test]
+    fn clip_id_cursor_never_rewinds_across_delete_undo_or_redo() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        let first = session
+            .apply(&mut refs, |project| {
+                let id = project.take_clip_id().expect("测试工程应有可用 ClipId");
+                let clip = Clip::new(id, "new", Tick(3840), Tick(3840));
+                edit::clips::add_clip(project, TrackId(1), clip)
+            })
+            .unwrap()
+            .value;
+        assert_eq!(first.clip, ClipId(11));
+
+        session
+            .apply(&mut refs, |project| {
+                edit::clips::delete_clip(project, first).map(|changes| ((), changes))
+            })
+            .unwrap();
+        session.undo(&mut refs).unwrap();
+        session.undo(&mut refs).unwrap();
+        session.redo(&mut refs).unwrap();
+        assert_eq!(session.project().next_clip_id, 12);
+
+        let second = session
+            .apply(&mut refs, |project| {
+                let id = project.take_clip_id().expect("测试工程应有可用 ClipId");
+                let clip = Clip::new(id, "next", Tick(2 * 3840), Tick(3840));
+                edit::clips::add_clip(project, TrackId(1), clip)
+            })
+            .unwrap()
+            .value;
+        assert_eq!(second.clip, ClipId(12));
+    }
+
+    #[test]
+    fn clip_cursor_ahead_of_the_savepoint_is_dirty_until_saved() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        session.mark_saved();
+        session
+            .apply(&mut refs, |project| {
+                let id = project.take_clip_id().expect("测试工程应有可用 ClipId");
+                edit::clips::add_clip(
+                    project,
+                    TrackId(1),
+                    Clip::new(id, "temporary", Tick(3840), Tick(3840)),
+                )
+            })
+            .unwrap();
+        session.undo(&mut refs).unwrap();
+        assert_eq!(session.saved, Some(session.state), "确实回到了内容保存点");
+        assert_eq!(session.project().next_clip_id, 12);
+        assert!(session.is_dirty(), "领先磁盘的 ClipId 游标也必须标脏");
+
+        let mut reloaded = session.project().clone();
+        session.mark_saved();
+        assert!(!session.is_dirty());
+        reloaded.ensure_ids();
+        assert_eq!(
+            reloaded.take_clip_id(),
+            Some(ClipId(12)),
+            "重开仍不能复用 c11"
+        );
+    }
+
+    #[test]
+    fn track_uid_cursor_ahead_of_the_savepoint_is_also_dirty() {
+        let mut session = Session::new(project());
+        let mut refs = EditorRefs::default();
+        session.mark_saved();
+        session
+            .apply(&mut refs, |project| {
+                let mut track = Track::new(TrackId(2), "temporary", Instrument::Unloaded);
+                track.uid = project.take_track_uid().expect("测试工程应有可用 TrackUid");
+                edit::tracks::add_track(project, track)
+            })
+            .unwrap();
+        session.undo(&mut refs).unwrap();
+        assert_eq!(session.saved, Some(session.state));
+        assert_eq!(session.project().next_track_uid, 3);
+        assert!(session.is_dirty());
+
+        let mut reloaded = session.project().clone();
+        session.mark_saved();
+        assert!(!session.is_dirty());
+        reloaded.ensure_ids();
+        assert_eq!(
+            reloaded.take_track_uid(),
+            Some(3),
+            "TrackUid 使用同一条持久规则"
+        );
     }
 
     /// 删轨 → 撤销：选中轨要回到被恢复的那条，而不是停在顶上来的邻居。

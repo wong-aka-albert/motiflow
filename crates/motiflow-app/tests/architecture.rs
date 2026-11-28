@@ -327,7 +327,7 @@ fn agent_api_is_independent_of_transport_and_ui() {
 }
 
 #[test]
-fn mcp_is_a_readonly_adapter_and_never_prints_to_stdout() {
+fn mcp_is_a_thin_adapter_and_never_prints_to_stdout() {
     let mut hits = Vec::new();
     for (path, text) in sources() {
         let file = rel(&path);
@@ -372,5 +372,47 @@ fn gui_does_not_speak_mcp_or_host_a_tokio_runtime() {
     assert!(
         hits.is_empty(),
         "GUI attach 未来只能走同步内部 JSON worker：{hits:#?}"
+    );
+}
+
+#[test]
+fn agent_commands_stay_inside_document_and_domain_transactions() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if file.starts_with("src/api/commands/") {
+            for line in code_lines(&text) {
+                for banned in [
+                    "project_mut",
+                    ".session",
+                    "std::mem::replace",
+                    ".clips.push",
+                    ".notes.push",
+                    ".performance =",
+                    ".length =",
+                ] {
+                    if line.contains(banned) {
+                        hits.push(format!("{file}: {}", line.trim()));
+                    }
+                }
+            }
+        }
+        if file == "src/api/document.rs" {
+            assert!(
+                text.contains(".apply_labelled("),
+                "FileDocument 的 Agent 写入必须走 Session::apply_labelled"
+            );
+        }
+        if file.starts_with("src/") {
+            for line in code_lines(&text) {
+                if line.contains("set_next_label") {
+                    hits.push(format!("{file}: 禁止残留式标签状态：{}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "Agent command 只能在 Document 工作副本中调用领域函数：{hits:#?}"
     );
 }

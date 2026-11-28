@@ -3,6 +3,7 @@
 use rmcp::handler::server::common::{schema_for_input, schema_for_output};
 use rmcp::model::{Tool, ToolAnnotations};
 
+use crate::api::commands::clips::{ClipCreateRequest, ClipMutationView, ClipWriteRequest};
 use crate::api::dto::ApiResponseSchema;
 use crate::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
 use crate::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
@@ -11,12 +12,14 @@ use crate::api::queries::project::{
     InstrumentsListRequest, InstrumentsView, ProjectGetRequest, ProjectView,
 };
 
-pub const TOOL_NAMES: [&str; 5] = [
+pub const TOOL_NAMES: [&str; 7] = [
     "project_get",
     "arrangement_get",
     "clip_get",
     "instruments_list",
     "project_check",
+    "clip_create",
+    "clip_write",
 ];
 
 pub fn tools() -> Vec<Tool> {
@@ -41,6 +44,14 @@ pub fn tools() -> Vec<Tool> {
             TOOL_NAMES[4],
             "Collect bounded factual project issues: overlap, out-of-bounds notes, empty clips, missing/offline sources and invalid structure. This is not style advice.",
         ),
+        write_tool::<ClipCreateRequest, ClipMutationView>(
+            TOOL_NAMES[5],
+            "Atomically create one MIDI clip with placement, length and optional complete notes. Provide exactly one of length_bars or length; use dry_run for a non-committing preview. This does not save the file.",
+        ),
+        write_tool::<ClipWriteRequest, ClipMutationView>(
+            TOOL_NAMES[6],
+            "Replace all notes in one MIDI clip without changing its length. if_content_rev is required; bar.beat.tick offsets also require if_placement_rev. Explicitly keep or clear performance events. This does not save the file.",
+        ),
     ]
 }
 
@@ -54,6 +65,18 @@ where
     Tool::new(name, description, input)
         .with_raw_output_schema(schema_for_output::<ApiResponseSchema<O>>())
         .with_annotations(ToolAnnotations::default().read_only(true))
+}
+
+fn write_tool<I, O>(name: &'static str, description: &'static str) -> Tool
+where
+    I: schemars::JsonSchema + 'static,
+    O: schemars::JsonSchema + 'static,
+{
+    let input = schema_for_input::<I>()
+        .unwrap_or_else(|error| panic!("{name} inputSchema 不是 object：{error}"));
+    Tool::new(name, description, input)
+        .with_raw_output_schema(schema_for_output::<ApiResponseSchema<O>>())
+        .with_annotations(ToolAnnotations::default().read_only(false))
 }
 
 #[cfg(test)]
@@ -72,12 +95,13 @@ mod tests {
             names.len()
         );
         for tool in tools {
+            let expected_read_only = !matches!(tool.name.as_ref(), "clip_create" | "clip_write");
             assert_eq!(
                 tool.annotations
                     .as_ref()
                     .and_then(|annotations| annotations.read_only_hint),
-                Some(true),
-                "{} 必须声明只读 annotation",
+                Some(expected_read_only),
+                "{} 的 readOnlyHint 与实际能力不一致",
                 tool.name
             );
             assert!(
@@ -94,6 +118,8 @@ mod tests {
             let expected_required: &[&str] = match tool.name.as_ref() {
                 "arrangement_get" => &["from", "to"],
                 "clip_get" => &["clip_id"],
+                "clip_create" => &["track_id", "name", "at"],
+                "clip_write" => &["clip_id", "if_content_rev", "performance", "notes"],
                 _ => &[],
             };
             let required: Vec<&str> = tool
@@ -137,13 +163,26 @@ mod tests {
             .clips
             .push(Clip::new(ClipId(1), "C", Tick::ZERO, Tick(3840)));
         project.tracks.push(track);
-        let document = FileDocument::new(project, None, Registry::default());
+        let content_rev =
+            crate::api::revision::clip_revisions(&project, &project.tracks[0].clips[0]).content;
+        let mut document = FileDocument::new(project, None, Registry::default());
         let arguments = [
             serde_json::json!({}),
             serde_json::json!({"from":"1.1.0", "to":"2.1.0"}),
             serde_json::json!({"clip_id":"c1"}),
             serde_json::json!({}),
             serde_json::json!({}),
+            serde_json::json!({
+                "track_id":"t1", "name":"Created", "at":"2.1.0", "length_bars":1,
+                "dry_run":true,
+                "notes":[{
+                    "offset":{"tick":0}, "pitch":60, "duration":"3/8", "velocity":90
+                }]
+            }),
+            serde_json::json!({
+                "clip_id":"c1", "if_content_rev":content_rev,
+                "performance":"clear", "notes":[]
+            }),
         ];
         for (tool, arguments) in tools().into_iter().zip(arguments) {
             let input_schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
@@ -157,8 +196,16 @@ mod tests {
                     tool: tool.name.to_string(),
                     arguments,
                 },
-                &document,
+                &mut document,
             );
+            if tool.name == "clip_create" {
+                assert!(response.ok, "{:?}", response.error);
+                let data = response.data.as_ref().unwrap();
+                assert_eq!(data["dry_run"], true);
+                assert_eq!(data["note_count"], 1);
+                assert!(data["content_rev"].is_null());
+                assert!(data["placement_rev"].is_null());
+            }
             let instance = serde_json::to_value(response).unwrap();
             let schema = serde_json::Value::Object(tool.output_schema.unwrap().as_ref().clone());
             let validator = jsonschema::validator_for(&schema).expect("合法 outputSchema");
@@ -180,7 +227,7 @@ mod tests {
         use motiflow_core::project::Project;
         use motiflow_core::time::TimeSignature;
 
-        let document = FileDocument::new(
+        let mut document = FileDocument::new(
             Project::new(120.0, TimeSignature::new(4, 4), 4),
             None,
             Registry::default(),
@@ -191,7 +238,7 @@ mod tests {
                     tool: tool.name.to_string(),
                     arguments: serde_json::json!({"protocol":"motiflow/2"}),
                 },
-                &document,
+                &mut document,
             );
             assert!(!response.ok);
             let instance = serde_json::to_value(response).unwrap();

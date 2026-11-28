@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use motiflow_core::project::Project;
 use motiflow_core::time::TimeSignature;
 
+use super::error::ApiError;
+use crate::edit::{ChangeSet, EditError};
 use crate::refs::EditorRefs;
-use crate::session::Session;
+use crate::session::{Commit, Session};
 use crate::storage::Registry;
 
 #[derive(Clone, Debug)]
@@ -25,6 +27,17 @@ pub trait Document {
     fn project_path(&self) -> Option<&Path>;
     fn instruments(&self) -> Vec<RegisteredInstrument>;
 
+    /// dry-run 也遵守 busy：预览不能绕过正在进行的 UI 手势。
+    fn ensure_writable(&self) -> Result<(), ApiError>;
+
+    /// 唯一对象安全的 Agent 提交入口。闭包只接触 Session 提供的工作副本；
+    /// 返回后由 Session 比较、压一层带标签撤销并推进全局 rev。
+    fn apply(
+        &mut self,
+        label: &str,
+        operation: &mut dyn FnMut(&mut Project) -> Result<ChangeSet, ApiError>,
+    ) -> Result<Commit<()>, ApiError>;
+
     fn project_name(&self) -> String {
         self.project_path()
             .and_then(Path::file_stem)
@@ -37,7 +50,8 @@ pub trait Document {
     }
 }
 
-/// 独立 stdio 进程拥有的文档。P0 只读；后续写命令仍须通过同一个 Session。
+/// 独立 stdio 进程拥有的文档。查询与写入共享同一个 Session；没有音频宿主，
+/// 因此写入只改变内存工程，显式 project_save 在后续 P1 切片开放。
 pub struct FileDocument {
     session: Session,
     #[allow(dead_code)]
@@ -69,6 +83,22 @@ impl FileDocument {
             registry,
         }
     }
+
+    #[cfg(test)]
+    pub fn undo_for_test(&mut self) -> bool {
+        self.session.undo(&mut self.refs).is_some()
+    }
+
+    #[cfg(test)]
+    pub fn last_undo_label_for_test(&self) -> Option<&str> {
+        self.session.last_undo_label()
+    }
+
+    #[cfg(test)]
+    pub fn begin_busy_for_test(&mut self) {
+        let refs = self.refs.clone();
+        assert!(self.session.begin(&refs).is_some());
+    }
 }
 
 impl Document for FileDocument {
@@ -98,5 +128,24 @@ impl Document for FileDocument {
                 gain_db: entry.gain_db,
             })
             .collect()
+    }
+
+    fn ensure_writable(&self) -> Result<(), ApiError> {
+        if self.session.is_open() {
+            Err(ApiError::from(EditError::Busy))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn apply(
+        &mut self,
+        label: &str,
+        operation: &mut dyn FnMut(&mut Project) -> Result<ChangeSet, ApiError>,
+    ) -> Result<Commit<()>, ApiError> {
+        self.session
+            .apply_labelled(&mut self.refs, label, |project| {
+                operation(project).map(|changes| ((), changes))
+            })
     }
 }

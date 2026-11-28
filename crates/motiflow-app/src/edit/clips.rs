@@ -42,6 +42,9 @@ pub fn add_clip(
         track,
         clip: clip.id,
     };
+    // API 用 take_clip_id 分配；旧 UI/导入路径可能显式传入 ID。两条路都在
+    // 真正落位时推进同一个持久游标，后续删除/撤销才不会把 ID 再发出去。
+    p.reserve_clip_id(clip.id);
     p.track_mut(track)
         .expect("上面刚查过轨道存在")
         .clips
@@ -56,18 +59,17 @@ pub fn add_clip(
 /// 用一份新音符替换片段内容（只换音符，演奏事件原样保留）。
 ///
 /// ID / 起点 / 名字 / CC 都不动——撤销之后引用还能指回同一块。
-/// 录音收尾需要连 CC 一起换，走 `edit::performance::set_clip_content`。
+/// 录音收尾需要连 CC 和长度一起换，走 `edit::performance::set_recorded_clip_content`。
 pub fn replace_notes(
     p: &mut Project,
     at: ClipRef,
     notes: Vec<Note>,
-    length: Tick,
 ) -> Result<ChangeSet, EditError> {
     let performance = p
         .clip(at)
         .map(|clip| clip.performance.clone())
         .ok_or(EditError::ClipMissing(at))?;
-    super::performance::set_clip_content(p, at, notes, performance, length)
+    super::performance::set_clip_content(p, at, notes, performance)
 }
 
 /// 补录完成后替换同一片段的音频引用。ID、起点、名字和选区都保持不变，
@@ -263,6 +265,7 @@ pub fn split_clip(
         audio: right_audio,
     };
 
+    p.reserve_clip_id(right_id);
     let track = p.track_mut(at.track).expect("上面刚查过轨道存在");
     {
         let clip = &mut track.clips[index];
@@ -427,14 +430,14 @@ mod tests {
             velocity: 100,
             length: Tick(480),
         }];
-        let changes = replace_notes(&mut project, at, notes.clone(), Tick(960)).unwrap();
+        let changes = replace_notes(&mut project, at, notes.clone()).unwrap();
 
         let after = project.clip(at).unwrap();
         assert_eq!(after.id, before.id);
         assert_eq!(after.start, before.start);
         assert_eq!(after.name, before.name);
         assert_eq!(after.notes, notes);
-        assert_eq!(after.length, Tick(960));
+        assert_eq!(after.length, before.length, "内容替换不能改变片段长度");
         assert_eq!(
             changes.notes,
             vec![NoteChange {
@@ -452,7 +455,7 @@ mod tests {
     fn replace_notes_on_a_missing_clip_errors() {
         let mut project = project_with(TrackId(1), &[ClipId(10)]);
         let missing = at(TrackId(1), ClipId(11));
-        let err = replace_notes(&mut project, missing, Vec::new(), Tick(1)).unwrap_err();
+        let err = replace_notes(&mut project, missing, Vec::new()).unwrap_err();
         assert_eq!(err, EditError::ClipMissing(missing));
     }
 

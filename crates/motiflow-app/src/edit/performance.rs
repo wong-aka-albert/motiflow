@@ -204,32 +204,79 @@ pub fn set_velocities(
     ))
 }
 
-/// 整块替换片段内容（录音收尾用）。ID / 起点 / 名字不动。
+/// 整块替换 MIDI 片段内容。ID / 起点 / 名字 / **长度**都不动。
+///
+/// 这个签名刻意不接收 length：Agent 的 `clip_write` 从类型边界上就不可能把
+/// 内容长度误当成片段的新时间线长度。音频片段也在领域层拒绝，不能只靠 API 拦截。
 pub fn set_clip_content(
+    p: &mut Project,
+    at: ClipRef,
+    notes: Vec<Note>,
+    performance: Vec<PerformanceEvent>,
+) -> Result<ChangeSet, EditError> {
+    replace_content(p, at, notes, performance, None)
+}
+
+/// 录音收尾专用的「内容 + 长度」入口。只有这条路径能同时改长度，并显式
+/// 产生 `ClipChange::Resized`；普通内容替换不能复用它冒充摆放编辑。
+pub fn set_recorded_clip_content(
     p: &mut Project,
     at: ClipRef,
     notes: Vec<Note>,
     performance: Vec<PerformanceEvent>,
     length: Tick,
 ) -> Result<ChangeSet, EditError> {
-    let Some(clip) = p.clip_mut(at) else {
+    if length <= Tick::ZERO {
+        return Err(EditError::InvalidClipLength(at));
+    }
+    replace_content(p, at, notes, performance, Some(length))
+}
+
+fn replace_content(
+    p: &mut Project,
+    at: ClipRef,
+    notes: Vec<Note>,
+    performance: Vec<PerformanceEvent>,
+    length: Option<Tick>,
+) -> Result<ChangeSet, EditError> {
+    let Some(clip) = p.clip(at) else {
         return Err(EditError::ClipMissing(at));
     };
+    if clip.audio.is_some() {
+        return Err(EditError::ClipKindMismatch {
+            track: at.track,
+            audio: true,
+        });
+    }
     validate(&performance).map_err(invalid)?;
-    clip.notes = notes;
-    clip.performance = performance;
-    clip.length = length;
-    Ok(ChangeSet {
-        notes: vec![NoteChange {
+    let notes_changed = clip.notes != notes;
+    let performance_changed = clip.performance != performance;
+    let resized = length.is_some_and(|length| length != clip.length);
+    if !notes_changed && !performance_changed && !resized {
+        return Ok(ChangeSet::default());
+    }
+
+    let mut changes = ChangeSet::default();
+    let clip = p.clip_mut(at).expect("上面刚查过片段存在");
+    if notes_changed {
+        clip.notes = notes;
+        changes.notes.push(NoteChange {
             clip: at.clip,
             selection_invalidated: true,
-        }],
-        performance: vec![PerformanceChange {
+        });
+    }
+    if performance_changed {
+        clip.performance = performance;
+        changes.performance.push(PerformanceChange {
             clip: at.clip,
             selection_invalidated: true,
-        }],
-        ..Default::default()
-    })
+        });
+    }
+    if let Some(length) = length.filter(|_| resized) {
+        clip.length = length;
+        changes.clips.push(super::ClipChange::Resized { at });
+    }
+    Ok(changes)
 }
 
 #[cfg(test)]
@@ -349,22 +396,69 @@ mod tests {
     }
 
     #[test]
-    fn set_clip_content_replaces_notes_and_performance_together() {
+    fn set_clip_content_replaces_content_without_accepting_a_new_length() {
         let mut project = project_with(TrackId(1), &[ClipId(10)]);
         let clip = at(TrackId(1), ClipId(10));
+        let original_length = project.clip(clip).unwrap().length;
         project.clip_mut(clip).unwrap().performance = vec![cc(0, CC_SUSTAIN, 127)];
-        let changes = set_clip_content(
-            &mut project,
-            clip,
-            Vec::new(),
-            vec![cc(0, CC_SUSTAIN, 0)],
-            Tick(3840),
-        )
-        .unwrap();
+        project.clip_mut(clip).unwrap().notes.push(Note {
+            at: Tick::ZERO,
+            key: 60,
+            velocity: 90,
+            length: Tick(240),
+        });
+        let changes =
+            set_clip_content(&mut project, clip, Vec::new(), vec![cc(0, CC_SUSTAIN, 0)]).unwrap();
         assert_eq!(changes.notes.len(), 1);
         assert_eq!(changes.performance.len(), 1);
+        assert!(changes.clips.is_empty());
         let stored = project.clip(clip).unwrap();
-        assert_eq!(stored.length, Tick(3840));
+        assert_eq!(stored.length, original_length);
+        assert!(stored.notes.is_empty());
         assert_eq!(stored.performance, vec![cc(0, CC_SUSTAIN, 0)]);
+    }
+
+    #[test]
+    fn recorded_content_is_the_only_content_entry_that_reports_resize() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let clip = at(TrackId(1), ClipId(10));
+        let changes =
+            set_recorded_clip_content(&mut project, clip, Vec::new(), Vec::new(), Tick(1920))
+                .unwrap();
+        assert_eq!(project.clip(clip).unwrap().length, Tick(1920));
+        assert_eq!(
+            changes.clips,
+            vec![crate::edit::ClipChange::Resized { at: clip }]
+        );
+        assert!(changes.notes.is_empty());
+        assert!(changes.performance.is_empty());
+    }
+
+    #[test]
+    fn content_replacement_rejects_audio_without_mutating_it() {
+        let mut project = project_with(TrackId(1), &[ClipId(10)]);
+        let clip = at(TrackId(1), ClipId(10));
+        project.clip_mut(clip).unwrap().audio = Some(motiflow_core::project::AudioClip::empty());
+        let before = project.clone();
+        let error = set_clip_content(
+            &mut project,
+            clip,
+            vec![Note {
+                at: Tick::ZERO,
+                key: 60,
+                velocity: 90,
+                length: Tick(240),
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            EditError::ClipKindMismatch {
+                track: TrackId(1),
+                audio: true
+            }
+        );
+        assert_eq!(project, before);
     }
 }

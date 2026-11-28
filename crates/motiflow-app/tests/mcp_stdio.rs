@@ -143,6 +143,11 @@ fn write_mtfl(path: &Path) {
         motiflow_core::time::TimeSignature::new(4, 4),
         4,
     );
+    project.tracks.push(motiflow_core::project::Track::new(
+        motiflow_core::project::TrackId(1),
+        "Bass",
+        motiflow_core::project::Instrument::Unloaded,
+    ));
     project.ensure_ids();
     project.ensure_project_id();
     let project_bytes = bincode::serialize(&project).unwrap();
@@ -150,7 +155,7 @@ fn write_mtfl(path: &Path) {
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("bundle.version", options).unwrap();
-    zip.write_all(b"1").unwrap();
+    zip.write_all(b"2").unwrap();
     zip.start_file("project.bin", options).unwrap();
     zip.write_all(&project_bytes).unwrap();
     zip.finish().unwrap();
@@ -183,15 +188,16 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
             "arrangement_get",
             "clip_get",
             "instruments_list",
-            "project_check"
+            "project_check",
+            "clip_create",
+            "clip_write"
         ]
     );
     assert!(tools.iter().all(|tool| tool["outputSchema"].is_object()));
-    assert!(
-        tools
-            .iter()
-            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
-    );
+    assert!(tools.iter().all(|tool| {
+        let write = matches!(tool["name"].as_str(), Some("clip_create" | "clip_write"));
+        tool["annotations"]["readOnlyHint"] == !write
+    }));
 
     write_message(
         &mut stdin,
@@ -263,6 +269,133 @@ fn stdio_loads_a_real_mtfl_and_exits_cleanly_on_stdin_eof() {
     assert_eq!(project["ok"], true, "{project}");
     assert_eq!(project["data"]["name"], "contract-fixture");
     assert_eq!(project["data"]["length_bars"], 4);
+
+    drop(stdin);
+    assert_eq!(guard.wait().code(), Some(0));
+}
+
+#[test]
+fn stdio_create_write_and_read_back_share_one_mutable_session() {
+    let temp = TestDir::new("write-session");
+    let project_path = temp.0.join("write-fixture.mtfl");
+    write_mtfl(&project_path);
+    let config = temp.0.join("config");
+    std::fs::create_dir(&config).unwrap();
+    let (guard, mut stdin, lines_rx) = spawn_mcp(&config, Some(&project_path));
+    initialize(&mut stdin, &lines_rx);
+    write_message(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+    );
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"clip_create", "arguments":{
+                "track_id":"t1", "name":"AI Bass", "at":"1.1.0", "length_bars":1,
+                "notes":[{"offset":{"tick":0}, "pitch":"C2", "duration":"1/4", "velocity":80}],
+                "label":"AI: stdio create"
+            }}
+        }),
+    );
+    let created = read_message(&lines_rx);
+    let created = &created["result"]["structuredContent"];
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["changed"], true);
+    assert_eq!(created["data"]["clip_id"], "c1");
+    assert_eq!(created["rev"], 2);
+    assert_eq!(created["undo"]["label"], "AI: stdio create");
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"clip_write", "arguments":{
+                "clip_id":"c1", "if_content_rev":created["data"]["content_rev"],
+                "performance":"clear",
+                "notes":[
+                    {"offset":"1.2.0", "pitch":"E2", "duration":"1/16", "velocity":82},
+                    {"offset":"3:120", "pitch":43, "duration":240, "velocity":84}
+                ]
+            }}
+        }),
+    );
+    let rewritten = read_message(&lines_rx);
+    let rewritten = &rewritten["result"]["structuredContent"];
+    // 第二个请求含 bar.beat.tick，必须带 placement_rev；先确认机器错误可恢复。
+    assert_eq!(rewritten["ok"], false);
+    assert_eq!(rewritten["error"]["code"], "invalid_arg");
+    assert_eq!(rewritten["error"]["field"], "if_placement_rev");
+    assert_eq!(rewritten["rev"], 2);
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":4, "method":"tools/call",
+            "params":{"name":"clip_write", "arguments":{
+                "clip_id":"c1",
+                "if_content_rev":created["data"]["content_rev"],
+                "if_placement_rev":created["data"]["placement_rev"],
+                "performance":"clear", "dry_run":true,
+                "notes":[
+                    {"offset":"1.2.0", "pitch":"E2", "duration":"1/16", "velocity":82},
+                    {"offset":"3:120", "pitch":43, "duration":240, "velocity":84}
+                ]
+            }}
+        }),
+    );
+    let preview = read_message(&lines_rx);
+    let preview = &preview["result"]["structuredContent"];
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["changed"], false);
+    assert_eq!(preview["rev"], 2);
+    assert_eq!(
+        preview["data"]["content_rev"], created["data"]["content_rev"],
+        "dry-run 不得发放预览内容的新 token"
+    );
+    assert_eq!(preview["data"]["note_count"], 2, "预览数据仍来自工作副本");
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":5, "method":"tools/call",
+            "params":{"name":"clip_write", "arguments":{
+                "clip_id":"c1",
+                "if_content_rev":created["data"]["content_rev"],
+                "if_placement_rev":created["data"]["placement_rev"],
+                "performance":"clear",
+                "notes":[
+                    {"offset":"1.2.0", "pitch":"E2", "duration":"1/16", "velocity":82},
+                    {"offset":"3:120", "pitch":43, "duration":240, "velocity":84}
+                ]
+            }}
+        }),
+    );
+    let rewritten = read_message(&lines_rx);
+    let rewritten = &rewritten["result"]["structuredContent"];
+    assert_eq!(rewritten["ok"], true, "{rewritten}");
+    assert_eq!(rewritten["rev"], 3);
+    assert_eq!(rewritten["data"]["note_count"], 2);
+    assert_eq!(
+        rewritten["data"]["placement_rev"],
+        created["data"]["placement_rev"]
+    );
+
+    write_message(
+        &mut stdin,
+        json!({
+            "jsonrpc":"2.0", "id":6, "method":"tools/call",
+            "params":{"name":"clip_get", "arguments":{"clip_id":"c1"}}
+        }),
+    );
+    let read_back = read_message(&lines_rx);
+    let read_back = &read_back["result"]["structuredContent"];
+    assert_eq!(read_back["ok"], true, "{read_back}");
+    assert_eq!(read_back["rev"], 3);
+    assert_eq!(read_back["data"]["note_count"], 2);
+    assert_eq!(read_back["data"]["notes"][0]["offset_tick"], 960);
+    assert_eq!(read_back["data"]["notes"][1]["offset_tick"], 3000);
 
     drop(stdin);
     assert_eq!(guard.wait().code(), Some(0));

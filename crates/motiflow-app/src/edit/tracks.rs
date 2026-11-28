@@ -145,11 +145,14 @@ pub fn add_track(p: &mut Project, mut track: Track) -> Result<(TrackId, ChangeSe
     // uid 是插件 state / 保留池的主键，必须跨会话稳定；调用方没填就从工程
     // 游标里取一个，填了但撞车就拒绝（撤销回来的是同一个 uid，应该复用）。
     if track.uid == 0 {
-        track.uid = p.take_track_uid();
+        track.uid = p.take_track_uid().ok_or(EditError::TrackUidExhausted)?;
     } else if p.tracks.iter().any(|existing| existing.uid == track.uid) {
         return Err(EditError::DuplicateTrackUid(track.uid));
     }
     let id = track.id;
+    for clip in &track.clips {
+        p.reserve_clip_id(clip.id);
+    }
     p.tracks.push(track);
     let changes = ChangeSet {
         tracks: vec![TrackChange::Added { id }],

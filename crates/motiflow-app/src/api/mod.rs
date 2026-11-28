@@ -1,5 +1,6 @@
 //! 面向 Agent 的应用服务。此模块树不得依赖 rmcp、egui 或 tokio。
 
+pub mod commands;
 pub mod coordinates;
 pub mod document;
 pub mod dto;
@@ -14,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use document::Document;
-use dto::{ApiRequest, ApiResponse, MAX_REQUEST_BYTES, PROTOCOL};
+use dto::{ApiRequest, ApiResponse, MAX_REQUEST_BYTES, MutationReport, PROTOCOL, UndoView};
 use error::ApiError;
 
 const PROJECT_GET_FIELDS: &[&str] = &["protocol", "include_path", "include_recent_runs"];
@@ -22,20 +23,62 @@ const ARRANGEMENT_GET_FIELDS: &[&str] = &["protocol", "from", "to", "track_ids"]
 const CLIP_GET_FIELDS: &[&str] = &["protocol", "clip_id", "limit", "cursor"];
 const INSTRUMENTS_LIST_FIELDS: &[&str] = &["protocol", "limit", "cursor"];
 const PROJECT_CHECK_FIELDS: &[&str] = &["protocol", "range", "track_ids", "limit", "cursor"];
+const CLIP_CREATE_FIELDS: &[&str] = &[
+    "protocol",
+    "track_id",
+    "name",
+    "at",
+    "length_bars",
+    "length",
+    "notes",
+    "if_rev",
+    "dry_run",
+    "label",
+];
+const CLIP_WRITE_FIELDS: &[&str] = &[
+    "protocol",
+    "clip_id",
+    "if_content_rev",
+    "if_placement_rev",
+    "performance",
+    "notes",
+    "dry_run",
+    "label",
+];
+
+pub(crate) struct WriteExecution {
+    pub data: Value,
+    pub changed: bool,
+    pub dry_run: bool,
+    pub report: MutationReport,
+    pub undo: UndoView,
+}
+
+enum Execution {
+    Read(Value),
+    Write(Box<WriteExecution>),
+}
 
 /// 唯一业务入口。MCP、未来 CLI 和 GUI attach 都走这里，不在传输层复制领域规则。
-pub fn execute(request: &ApiRequest, document: &dyn Document) -> ApiResponse {
+pub fn execute(request: &ApiRequest, document: &mut dyn Document) -> ApiResponse {
+    let result = execute_inner(request, document);
+    // 写命令成功后的 rev 必须读提交后的 Session；失败的工作副本不会推进它。
     let rev = document.revision();
-    match execute_inner(request, document) {
-        Ok(data) => ApiResponse::success(rev, data),
+    match result {
+        Ok(Execution::Read(data)) => ApiResponse::success(rev, data),
+        Ok(Execution::Write(write)) => ApiResponse::write_success(
+            rev,
+            write.data,
+            write.changed,
+            write.dry_run,
+            write.report,
+            write.undo,
+        ),
         Err(error) => ApiResponse::failure(rev, error),
     }
 }
 
-fn execute_inner(
-    request: &ApiRequest,
-    document: &dyn Document,
-) -> Result<serde_json::Value, ApiError> {
+fn execute_inner(request: &ApiRequest, document: &mut dyn Document) -> Result<Execution, ApiError> {
     let arguments = normalize_arguments(&request.arguments);
     check_protocol(arguments.as_ref())?;
     check_request_size(arguments.as_ref())?;
@@ -43,23 +86,33 @@ fn execute_inner(
     match request.tool.as_str() {
         "project_get" => {
             let input = decode(arguments.as_ref(), PROJECT_GET_FIELDS)?;
-            to_value(queries::project::project_get(document, input))
+            to_value(queries::project::project_get(document, input)).map(Execution::Read)
         }
         "arrangement_get" => {
             let input = decode(arguments.as_ref(), ARRANGEMENT_GET_FIELDS)?;
-            to_value(queries::arrangement::arrangement_get(document, input)?)
+            to_value(queries::arrangement::arrangement_get(document, input)?).map(Execution::Read)
         }
         "clip_get" => {
             let input = decode(arguments.as_ref(), CLIP_GET_FIELDS)?;
-            to_value(queries::clip::clip_get(document, input)?)
+            to_value(queries::clip::clip_get(document, input)?).map(Execution::Read)
         }
         "instruments_list" => {
             let input = decode(arguments.as_ref(), INSTRUMENTS_LIST_FIELDS)?;
-            to_value(queries::project::instruments_list(document, input)?)
+            to_value(queries::project::instruments_list(document, input)?).map(Execution::Read)
         }
         "project_check" => {
             let input = decode(arguments.as_ref(), PROJECT_CHECK_FIELDS)?;
-            to_value(queries::check::project_check(document, input)?)
+            to_value(queries::check::project_check(document, input)?).map(Execution::Read)
+        }
+        "clip_create" => {
+            let input = decode(arguments.as_ref(), CLIP_CREATE_FIELDS)?;
+            commands::clips::clip_create(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "clip_write" => {
+            let input = decode(arguments.as_ref(), CLIP_WRITE_FIELDS)?;
+            commands::clips::clip_write(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
         }
         other => Err(ApiError::not_supported(format!(
             "未知或当前模式未开放工具 `{other}`；请用 tools/list 查询实际能力"
@@ -144,6 +197,8 @@ fn decode<T: DeserializeOwned>(arguments: &Value, allowed: &[&str]) -> Result<T,
             let owner_path = path.strip_suffix(&field_suffix).unwrap_or(path.as_str());
             let nested_allowed: &[&str] = if owner_path == "range" {
                 &["from", "to"]
+            } else if owner_path.starts_with("notes[") && owner_path.ends_with(']') {
+                &["offset", "pitch", "duration", "velocity"]
             } else {
                 &["tick"]
             };
@@ -172,3 +227,5 @@ fn to_value<T: serde::Serialize>(value: T) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;

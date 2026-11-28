@@ -192,7 +192,8 @@
   都走 Windows 的 `IFileOpenDialog`。最近位置、网络盘、搜索、类型过滤、无障碍是系统
   替我们做的，自绘一套追不上。不要再自绘文件浏览器。
 - **每个可见控件必须对应真实行为**；做不到就隐藏/删除，不能留假按钮、假数据、点了没反应的菜单。
-- **编辑入口只有一个**：编辑走 `Session::apply`（纯函数放 `edit/*`，返回 `ChangeSet`），
+- **工程最终提交只有一个边界**：UI 编辑走 `Session::apply`，Agent 走
+  `Session::apply_labelled`；两者共用私有提交实现，纯函数放 `edit/*` 并返回 `ChangeSet`。
   UI 只读 `App::project()`；不要自己 `push_undo`，也不要绕过
   `request_audio_rebuild` / `flush_audio` 自己建引擎，更不要直接改工程。
   现状（P0/A/B/C 已完成）：一次性编辑走 `Session::apply`，「要不要重建音频」由
@@ -202,9 +203,11 @@
   应用级设置走 `SettingsController`。这三条由
   `crates/motiflow-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
   不要在绘制函数里直接改工程，也不要在手势里做一次性编辑（会被 debug 断言挡住）。
-  **写入口目前有三个**：`Session::apply`（一次性）、`write_project`（手势里每帧）、
-  `write_tempo_point`（速度点拖动专用，内部也走 `write_project` + `edit::project`）。
-  再加第四个之前先想清楚，并同步 `architecture.rs` 的 grep 断言。
+  **写入口目前有四条调用路径**：`Session::apply`（UI 一次性）、
+  `Session::apply_labelled`（Agent，经 `api::Document`，与前者共用提交实现）、
+  `write_project`（手势里每帧）、`write_tempo_point`（速度点拖动专用，内部也走
+  `write_project` + `edit::project`）。再扩路径之前先想清楚，并同步
+  `architecture.rs` 的 grep 断言。
 - **拖动类编辑**：`begin_gesture` 只快照一次，过程中只改受影响对象，`commit` 时产生一层撤销。
   不要每帧压栈，也不要每帧克隆整份 `Project`（`Project` 里全是嵌套 `Vec`/`String`）。
   速度点拖动就是按这条做的：`TempoMap::set_point(index, tick, bpm)` 就地改一段，

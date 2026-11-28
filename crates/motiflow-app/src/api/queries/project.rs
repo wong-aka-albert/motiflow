@@ -16,12 +16,14 @@ use crate::api::revision::{Fingerprint, decode_cursor, encode_cursor};
 const SECTION_LIMIT: usize = 256;
 const DEFAULT_INSTRUMENT_LIMIT: usize = 256;
 const MAX_INSTRUMENT_LIMIT: usize = 1024;
-const FEATURES: [&str; 6] = [
+const FEATURES: [&str; 8] = [
     "project_get",
     "arrangement_get",
     "clip_get",
     "instruments_list",
     "project_check",
+    "clip_create",
+    "clip_write",
     "stdio",
 ];
 
@@ -34,7 +36,7 @@ pub struct ProjectGetRequest {
     /// headless 文件模式默认返回路径；显式 false 可减少上下文中的本机信息。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_path: Option<bool>,
-    /// P0 尚无写命令，因此请求时返回确定性的空列表。
+    /// run journal 尚未开放，因此请求时返回确定性的空列表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_recent_runs: Option<bool>,
 }

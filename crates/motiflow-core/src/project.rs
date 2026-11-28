@@ -487,6 +487,11 @@ pub struct Project {
     /// 调性显示文本（如 `A 小调`）。MVP 只保存/显示，不参与计算。
     #[cfg_attr(feature = "serde", serde(default))]
     pub key: String,
+    /// 下一次分配的片段 ID。删除、撤销和重做都不能让游标倒退。
+    /// 旧工程没有这个字段时由 [`Project::ensure_ids`] 按现存最大 ID 补齐。
+    /// 必须留在 bincode 结构尾部，避免旧 `.mtfl` 的后续字段错位。
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_clip_id: u64,
 }
 
 /// 工程长度下限：一小节。
@@ -509,6 +514,7 @@ impl Project {
         let length = Tick(bars.max(0) * ts.ticks_per_bar());
         Self {
             next_track_uid: 1,
+            next_clip_id: 1,
             audio_state_txn: None,
             project_id: String::new(),
             tempo: TempoMap::constant(bpm),
@@ -550,28 +556,74 @@ impl Project {
         let mut next = self.next_track_uid.max(1);
         for track in &mut self.tracks {
             if track.uid != 0 && used.insert(track.uid) {
-                next = next.max(track.uid + 1);
+                next = next.max(track.uid.saturating_add(1));
                 continue;
             }
-            while used.contains(&next) {
-                next += 1;
+            let cursor = next;
+            let mut candidate = cursor;
+            while used.contains(&candidate) {
+                if let Some(incremented) = candidate.checked_add(1) {
+                    candidate = incremented;
+                } else {
+                    // 只有修复缺失/重复 uid 才找旧空洞；正常新轨道绝不回绕复用。
+                    candidate = (1..u64::MAX)
+                        .find(|candidate| !used.contains(candidate))
+                        .expect("工程中不可能同时占满全部可用 TrackUid");
+                    break;
+                }
             }
-            track.uid = next;
-            used.insert(next);
-            next += 1;
+            track.uid = candidate;
+            used.insert(candidate);
+            next = candidate.saturating_add(1).max(cursor);
         }
         self.next_track_uid = next;
+
+        // ClipId 也是跨撤销边界稳定的身份，不能再由「当前最大 ID + 1」临时猜。
+        // 老文件没有游标时只在这里补一次；已有更大的游标必须保留，防止删过最大
+        // 片段的文件重新打开后复用旧 ID。
+        let max_clip_id = self
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.id.0)
+            .max()
+            .unwrap_or(0);
+        self.next_clip_id = self.next_clip_id.max(max_clip_id.saturating_add(1)).max(1);
     }
 
-    /// 取一个还没用过的轨道 uid，并把游标推进。
-    pub fn take_track_uid(&mut self) -> u64 {
+    /// 取一个还没用过的轨道 uid，并把游标推进。游标耗尽时返回 `None`，
+    /// 不回绕扫描旧空洞，避免把历史身份发给新轨道。
+    pub fn take_track_uid(&mut self) -> Option<u64> {
         loop {
             let uid = self.next_track_uid.max(1);
-            self.next_track_uid = uid + 1;
+            self.next_track_uid = uid.checked_add(1)?;
             if !self.tracks.iter().any(|track| track.uid == uid) {
-                return uid;
+                return Some(uid);
             }
         }
+    }
+
+    /// 取一个全工程未使用的 ClipId。游标在工程快照里持久化，失败的工作副本
+    /// 被丢弃时不会消耗真实文档的 ID；删除和 undo/redo 则由 Session 保持单调。
+    /// 游标耗尽时返回 `None`，不会饱和在 `u64::MAX` 后死循环或复用旧 ID。
+    pub fn take_clip_id(&mut self) -> Option<ClipId> {
+        loop {
+            let id = ClipId(self.next_clip_id.max(1));
+            self.next_clip_id = id.0.checked_add(1)?;
+            if !self
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .any(|clip| clip.id == id)
+            {
+                return Some(id);
+            }
+        }
+    }
+
+    /// 登记编辑函数从旧 UI/导入路径带来的显式 ClipId，确保后续分配不会撞上它。
+    pub fn reserve_clip_id(&mut self, id: ClipId) {
+        self.next_clip_id = self.next_clip_id.max(id.0.saturating_add(1)).max(1);
     }
 
     /// 加载工程后的完整性检查。非法数据返回可读错误，而不是让 UI/音频线程 panic。
@@ -1105,8 +1157,56 @@ mod tests {
         // 删掉最大号轨再新建 TrackId 会复用，但 uid 必须继续往后走。
         project.tracks.pop();
         let uid = project.take_track_uid();
-        assert_eq!(uid, 3);
-        assert_ne!(uid, project.tracks[0].uid);
+        assert_eq!(uid, Some(3));
+        assert_ne!(uid, Some(project.tracks[0].uid));
+    }
+
+    #[test]
+    fn clip_id_cursor_survives_loading_and_deleting_the_largest_clip() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new(TrackId(1), "A", Instrument::Unloaded);
+        track
+            .clips
+            .push(Clip::new(ClipId(7), "old", Tick::ZERO, Tick(3840)));
+        project.tracks.push(track);
+
+        // 模拟旧文件：没有 next_clip_id 字段，反序列化默认是 0。
+        project.next_clip_id = 0;
+        project.ensure_ids();
+        assert_eq!(project.next_clip_id, 8);
+        assert_eq!(project.take_clip_id(), Some(ClipId(8)));
+
+        project.tracks[0].clips.clear();
+        project.ensure_ids();
+        assert_eq!(
+            project.take_clip_id(),
+            Some(ClipId(9)),
+            "删除最大片段也不能回退"
+        );
+
+        // 文件里已经记录了更大的游标时，现存小 ID 不能把它拉低。
+        project.next_clip_id = 40;
+        project.ensure_ids();
+        assert_eq!(project.take_clip_id(), Some(ClipId(40)));
+    }
+
+    #[test]
+    fn exhausted_id_cursors_fail_instead_of_wrapping_or_looping() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let mut track = Track::new(TrackId(1), "A", Instrument::Unloaded);
+        track.uid = u64::MAX;
+        track
+            .clips
+            .push(Clip::new(ClipId(u64::MAX), "max", Tick::ZERO, Tick(3840)));
+        project.tracks.push(track);
+        project.next_track_uid = 1;
+        project.next_clip_id = 1;
+
+        project.ensure_ids();
+        assert_eq!(project.next_track_uid, u64::MAX);
+        assert_eq!(project.next_clip_id, u64::MAX);
+        assert_eq!(project.take_track_uid(), None);
+        assert_eq!(project.take_clip_id(), None);
     }
 
     #[test]

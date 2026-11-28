@@ -4237,11 +4237,20 @@ impl App {
         let placed = self
             .write_recording(move |project| match existing_at {
                 Some(at) if clip.performance.is_empty() => {
-                    edit::clips::replace_notes(project, at, clip.notes.clone(), clip.length)
-                        .ok()
-                        .map(|_| at)
+                    // 没有新 CC 时保留旧演奏车道，但录音仍可能改变片段长度；
+                    // 这正是 recorded 专用入口与普通 clip_write 的区别。
+                    let performance = project.clip(at)?.performance.clone();
+                    edit::performance::set_recorded_clip_content(
+                        project,
+                        at,
+                        clip.notes.clone(),
+                        performance,
+                        clip.length,
+                    )
+                    .ok()
+                    .map(|_| at)
                 }
-                Some(at) => edit::performance::set_clip_content(
+                Some(at) => edit::performance::set_recorded_clip_content(
                     project,
                     at,
                     clip.notes.clone(),

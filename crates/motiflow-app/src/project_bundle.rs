@@ -15,7 +15,10 @@ use motiflow_core::time::Tick;
 
 use crate::audio_client::RemoteEngine;
 
-const BUNDLE_VERSION: &str = "1";
+/// v1：Project 尚未包含 next_clip_id；v2：当前完整布局。
+/// 旧程序必须拒绝 v2，避免忽略游标后重新保存并复用 ClipId。
+const BUNDLE_VERSION: &str = "2";
+const LEGACY_BUNDLE_VERSION: &str = "1";
 const PROJECT_ENTRY: &str = "project.bin";
 const MIDI_MAGIC: &[u8; 4] = b"MFMD";
 const MIDI_VERSION: u16 = 1;
@@ -34,6 +37,42 @@ pub struct LoadedBundle {
     pub states: Vec<StateBlob>,
     /// 打开的是旧 JSON 工程；下次保存会转成单文件 zip。
     pub legacy_json: bool,
+}
+
+/// `.mtfl` v1 在加入 next_clip_id 之前的 bincode 布局。
+/// 只用于加载边界的显式兼容回退；新保存永远写当前 Project。
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ProjectBeforeClipCursor {
+    next_track_uid: u64,
+    audio_state_txn: Option<String>,
+    project_id: String,
+    tempo: motiflow_core::time::TempoMap,
+    meter: motiflow_core::time::MeterMap,
+    length: Tick,
+    loop_range: Option<(Tick, Tick)>,
+    tracks: Vec<motiflow_core::project::Track>,
+    sections: Vec<motiflow_core::project::Section>,
+    chords: Vec<motiflow_core::project::Chord>,
+    key: String,
+}
+
+impl From<ProjectBeforeClipCursor> for Project {
+    fn from(old: ProjectBeforeClipCursor) -> Self {
+        Self {
+            next_track_uid: old.next_track_uid,
+            next_clip_id: 0,
+            audio_state_txn: old.audio_state_txn,
+            project_id: old.project_id,
+            tempo: old.tempo,
+            meter: old.meter,
+            length: old.length,
+            loop_range: old.loop_range,
+            tracks: old.tracks,
+            sections: old.sections,
+            chords: old.chords,
+            key: old.key,
+        }
+    }
 }
 
 /// 临时目录：离开作用域即删除。
@@ -230,12 +269,15 @@ pub fn load(path: &Path) -> Result<LoadedBundle, String> {
         fs::File::open(&path).map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|error| format!("工程容器损坏：{error}"))?;
     let version = read_entry(&mut zip, "bundle.version")?;
-    if version != BUNDLE_VERSION.as_bytes() {
+    let legacy_layout = if version == LEGACY_BUNDLE_VERSION.as_bytes() {
+        true
+    } else if version == BUNDLE_VERSION.as_bytes() {
+        false
+    } else {
         return Err("工程容器版本不支持".to_owned());
-    }
+    };
     let project_bytes = read_entry(&mut zip, PROJECT_ENTRY)?;
-    let mut project: Project =
-        bincode::deserialize(&project_bytes).map_err(|error| format!("工程数据损坏：{error}"))?;
+    let mut project = decode_project(&project_bytes, legacy_layout)?;
 
     let mut midi_entries = Vec::new();
     let mut state_entries = Vec::new();
@@ -305,6 +347,18 @@ pub fn load(path: &Path) -> Result<LoadedBundle, String> {
         states,
         legacy_json: false,
     })
+}
+
+fn decode_project(bytes: &[u8], legacy_layout: bool) -> Result<Project, String> {
+    if legacy_layout {
+        // bincode 不会因为 serde(default) 自动补缺失的尾部字段；v1 必须走
+        // 明确的旧布局，后续 ensure_ids 再补游标。
+        bincode::deserialize::<ProjectBeforeClipCursor>(bytes)
+            .map(Project::from)
+            .map_err(|error| format!("旧版工程数据损坏：{error}"))
+    } else {
+        bincode::deserialize(bytes).map_err(|error| format!("工程数据损坏：{error}"))
+    }
 }
 
 fn write_entry(
@@ -455,7 +509,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("song.mtfl");
-        let project = project();
+        let mut project = project();
+        project.next_clip_id = 41;
         let states = vec![StateBlob {
             track_uid: 1,
             track_id: TrackId(1),
@@ -466,7 +521,70 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.project.tracks[0].clips[0].notes.len(), 1);
         assert_eq!(loaded.project.tracks[0].clips[0].performance.len(), 1);
+        assert_eq!(
+            loaded.project.next_clip_id, 41,
+            "ClipId 游标必须随 bundle 持久化"
+        );
         assert_eq!(loaded.states[0].bytes, b"state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_loads_v1_zip_and_rejects_unknown_versions() {
+        let mut project = project();
+        let midi = {
+            let clip = &project.tracks[0].clips[0];
+            encode_midi(&clip.notes, &clip.performance)
+        };
+        project.tracks[0].clips[0].notes.clear();
+        project.tracks[0].clips[0].performance.clear();
+        let old = ProjectBeforeClipCursor {
+            next_track_uid: project.next_track_uid,
+            audio_state_txn: project.audio_state_txn,
+            project_id: project.project_id,
+            tempo: project.tempo,
+            meter: project.meter,
+            length: project.length,
+            loop_range: project.loop_range,
+            tracks: project.tracks,
+            sections: project.sections,
+            chords: project.chords,
+            key: project.key,
+        };
+        let bytes = bincode::serialize(&old).unwrap();
+        let mut decoded =
+            decode_project(&bytes, true).expect("v1 bundle 缺少尾部 next_clip_id 时仍应可读取");
+        assert_eq!(decoded.next_clip_id, 0);
+        assert_eq!(decoded.tracks[0].clips[0].id, ClipId(1));
+        decoded.ensure_ids();
+        assert_eq!(decoded.next_clip_id, 2);
+
+        let dir = std::env::temp_dir().join(format!("motiflow-bundle-v1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.mtfl");
+        let file = fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        write_entry(&mut zip, "bundle.version", b"1", options).unwrap();
+        write_entry(&mut zip, PROJECT_ENTRY, &bytes, options).unwrap();
+        write_entry(&mut zip, "midi/1.bin", &midi, options).unwrap();
+        zip.finish().unwrap();
+
+        let loaded = load(&path).expect("完整 v1 zip 必须经公开 load 路径读取");
+        assert_eq!(loaded.project.next_clip_id, 2);
+        assert_eq!(loaded.project.tracks[0].clips[0].notes.len(), 1);
+        assert_eq!(loaded.project.tracks[0].clips[0].performance.len(), 1);
+
+        let future = dir.join("future.mtfl");
+        let file = fs::File::create(&future).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        write_entry(&mut zip, "bundle.version", b"3", options).unwrap();
+        write_entry(&mut zip, PROJECT_ENTRY, &bytes, options).unwrap();
+        zip.finish().unwrap();
+        let error = load(&future).err().expect("未知容器版本必须拒绝");
+        assert!(error.contains("版本不支持"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
