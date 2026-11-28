@@ -12,6 +12,7 @@
     windows_subsystem = "windows"
 )]
 
+mod api;
 mod audio_client;
 mod audio_controller;
 mod audio_host;
@@ -24,6 +25,7 @@ mod export_job;
 mod gain;
 mod library;
 mod logging;
+mod mcp;
 mod midi;
 mod project_bundle;
 mod refs;
@@ -40,26 +42,43 @@ use motiflow_core::project::{Instrument, Project, TrackId};
 use motiflow_core::time::Tick;
 
 fn main() {
-    // 发布构建是 windows 子系统（双击不弹黑框），从终端启动时先把父进程的
-    // 控制台接回来，否则后面所有 println!/eprintln! 都会掉进虚空。
-    console::attach_parent();
     // 独立音频宿主：同一个可执行文件的子进程模式。必须在日志/UI 初始化前处理，
     // stdout 只用于向主进程报告控制端口。
     if std::env::args().any(|arg| arg == "--audio-host") {
         audio_host::run();
     }
-    // 先装日志：wgpu/egui 的内部错误默认是静默的，出问题时只有这一条通路。
-    logging::init();
+
+    // 先解析 CLI，MCP stdio 模式不能 attach 父控制台，也不能让普通 println! 污染协议。
+    let mcp_requested = std::env::args().any(|arg| arg == "--mcp-stdio");
     let cli = match Cli::parse() {
         Ok(cli) => cli,
         Err(err) => {
+            // Windows Release 是 windows 子系统；普通 CLI 必须先接回父控制台，
+            // 否则第一条「参数错误」会丢进不可见的 stderr。
+            if !mcp_requested {
+                console::attach_parent();
+            }
             eprintln!("参数错误: {err}");
-            eprintln!();
-            print_usage();
+            if mcp_requested {
+                eprintln!("MCP stdio 模式不向 stdout 打印用法；请单独运行 motiflow --help");
+            } else {
+                eprintln!();
+                print_usage();
+            }
             std::process::exit(2);
         }
     };
+    if !cli.mcp_stdio {
+        // 发布构建是 windows 子系统（双击不弹黑框），从终端启动时接回父控制台。
+        console::attach_parent();
+    }
+    // 日志实现只写 stderr，因此 MCP 和普通模式共用这一条初始化。
+    logging::init();
 
+    if cli.mcp_stdio {
+        run_mcp_stdio(cli);
+        return;
+    }
     if cli.help {
         print_usage();
         return;
@@ -96,6 +115,7 @@ fn print_usage() {
   motiflow                       打开 UI
   motiflow <工程.mtfl>           打开指定工程
   motiflow --headless            跑 4 轨音频 demo
+  motiflow --mcp-stdio [工程.mtfl] 启动只读 MCP stdio 服务（stdout 仅供协议）
   motiflow --offline             离线渲染，不开声卡
   motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.mtfl）
   motiflow --render-stems <dir>  分轨导出：00_Mix.wav + 每轨 NN_轨名.wav
@@ -128,6 +148,7 @@ fn print_usage() {
 #[derive(Debug, Default)]
 struct Cli {
     headless: bool,
+    mcp_stdio: bool,
     offline: bool,
     list_devices: bool,
     help: bool,
@@ -146,8 +167,10 @@ struct Cli {
     export_midi: Option<PathBuf>,
     /// 导出位深：16 / 24 / 32f。
     render_bits: motiflow_audio::WavEncoding,
+    render_bits_explicit: bool,
     /// 导出范围：整首或循环区。
     render_range: motiflow_audio::ExportRange,
+    render_range_explicit: bool,
     /// 收尾余量（秒）。
     render_tail: Option<f32>,
     /// 命令行直接打开的工程（`motiflow foo.mtfl`）。
@@ -161,6 +184,7 @@ impl Cli {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--headless" => cli.headless = true,
+                "--mcp-stdio" => cli.mcp_stdio = true,
                 "--offline" => cli.offline = true,
                 "--list-devices" => cli.list_devices = true,
                 "--list-patches" => cli.list_patches = true,
@@ -216,6 +240,7 @@ impl Cli {
                     cli.export_midi = Some(PathBuf::from(next_value(&mut args, "--export-midi")?));
                 }
                 "--render-bits" => {
+                    cli.render_bits_explicit = true;
                     let value = next_value(&mut args, "--render-bits")?;
                     cli.render_bits = match value.as_str() {
                         "16" => motiflow_audio::WavEncoding::Pcm16,
@@ -229,6 +254,7 @@ impl Cli {
                     };
                 }
                 "--render-range" => {
+                    cli.render_range_explicit = true;
                     let value = next_value(&mut args, "--render-range")?;
                     cli.render_range = match value.as_str() {
                         "whole" | "project" | "all" => motiflow_audio::ExportRange::Project,
@@ -265,6 +291,48 @@ impl Cli {
 
 fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{flag} 后面缺少参数"))
+}
+
+fn run_mcp_stdio(cli: Cli) {
+    if cli.help {
+        eprintln!("--mcp-stdio 的 stdout 仅供 JSON-RPC；请单独运行 motiflow --help");
+        std::process::exit(2);
+    }
+    if cli.headless
+        || cli.offline
+        || cli.list_devices
+        || cli.list_patches
+        || cli.render.is_some()
+        || cli.render_stems.is_some()
+        || cli.export_midi.is_some()
+        || cli.device.is_some()
+        || cli.sample_rate.is_some()
+        || cli.buffer.is_some()
+        || cli.seconds.is_some()
+        || cli.sfz.is_some()
+        || cli.vst3.is_some()
+        || cli.render_tail.is_some()
+        || cli.render_bits_explicit
+        || cli.render_range_explicit
+    {
+        eprintln!("--mcp-stdio 是独立模式，不能与播放、设备枚举或导出选项混用");
+        std::process::exit(2);
+    }
+    let document = match cli.project.as_deref() {
+        Some(path) => api::document::FileDocument::open(path),
+        None => Ok(api::document::FileDocument::empty()),
+    };
+    let document = match document {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("MCP 打开工程失败：{error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = mcp::run_stdio(document) {
+        eprintln!("MCP 服务失败：{error}");
+        std::process::exit(1);
+    }
 }
 
 fn print_output_devices() {

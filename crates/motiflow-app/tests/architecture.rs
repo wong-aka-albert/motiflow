@@ -303,3 +303,74 @@ fn popups_are_drawn_in_one_place() {
         hits.join("\n")
     );
 }
+
+#[test]
+fn agent_api_is_independent_of_transport_and_ui() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if !file.starts_with("src/api/") {
+            continue;
+        }
+        for line in code_lines(&text) {
+            for banned in ["rmcp", "egui", "tokio"] {
+                if line.contains(banned) {
+                    hits.push(format!("{file}: {}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "api/ 不得依赖 MCP runtime 或 UI：{hits:#?}"
+    );
+}
+
+#[test]
+fn mcp_is_a_readonly_adapter_and_never_prints_to_stdout() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        let is_mcp = file.starts_with("src/mcp/");
+        let is_api = file.starts_with("src/api/");
+        if !is_mcp && !is_api {
+            continue;
+        }
+        for line in code_lines(&text) {
+            for banned in ["println!", "print!("] {
+                if line.contains(banned) {
+                    hits.push(format!("{file}: {}", line.trim()));
+                }
+            }
+            // P1 的 api/ 会获得事务写入口；这里只限制当前 mcp/ 适配层，
+            // 但两条 stdio 可达路径都永远不许直接写 stdout。
+            if is_mcp && line.contains("project_mut") {
+                hits.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "mcp/ 只能转交 ApiRequest，api/+mcp/ 都不得写 stdout：{hits:#?}"
+    );
+}
+
+#[test]
+fn gui_does_not_speak_mcp_or_host_a_tokio_runtime() {
+    let mut hits = Vec::new();
+    for (path, text) in sources() {
+        let file = rel(&path);
+        if !file.starts_with("src/ui/") {
+            continue;
+        }
+        for line in code_lines(&text) {
+            if line.contains("rmcp") || line.contains("tokio") {
+                hits.push(format!("{file}: {}", line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "GUI attach 未来只能走同步内部 JSON worker：{hits:#?}"
+    );
+}

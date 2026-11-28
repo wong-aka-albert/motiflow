@@ -168,15 +168,33 @@ cargo run -p motiflow-app                          # 开窗口，看 UI demo
 cargo run -p motiflow-app -- --list-devices        # 选输出设备（默认可能是 HDMI）
 cargo run -p motiflow-app -- --headless --device 1 --seconds 5
 cargo run -p motiflow-app -- --offline --seconds 2 # 不开声卡，渲染并报告 peak/rms
+cargo run -p motiflow-app -- --mcp-stdio song.mtfl # 启动只读 MCP stdio 服务
 cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程路径、--render-bits/--render-range/--render-tail）
 cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
 cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
-cargo test --workspace                             # 732 个测试（724 通过 / 8 ignored：core 115 / audio 144 / app 440 / architecture 9 / record 0 / sfizz 1 / vst3 15）
+cargo test --workspace                             # 全量单元、集成、架构与文档测试
 ```
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
 `vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
 UI 的 pad 音色在仓库内，不依赖 Headroom。
+
+### MCP 只读服务（P0）
+
+`motiflow --mcp-stdio [工程.mtfl]` 在不打开 GUI、不初始化声卡的情况下提供 MCP stdio
+服务；省略工程路径时读取一个未命名的空工程。当前工具为 `project_get`、
+`arrangement_get`、`clip_get`、`instruments_list` 和 `project_check`。位置支持
+1-based 的 `bar.beat.tick` 或 `{"tick":...}`；`clip_get` 默认每页 512 只音符，最多 4096，
+游标必须原样传回。业务协议为 `motiflow/1`，可省略 `protocol`，不支持的版本会返回
+`unsupported_protocol` 而不是字段错误。`project_check` 省略 `range` 时检查全部片段，
+包括因工程缩短而完全落在工程边界外的内容；传入 `range` 时才按范围裁剪。
+`arrangement_get` 将同片段的逐音符 warning 聚合为带 `count` 的摘要，详细定位仍由
+`project_check` 提供。
+
+**stdout 只承载 MCP JSON-RPC 帧**，诊断只写 stderr；客户端应直接启动编译后的
+`motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。当前阶段只读，
+不包含写入、GUI attach、保存或渲染；完整阶段设计见
+[`docs/MCP_PLAN.md`](docs/MCP_PLAN.md)。
 
 > 本机默认输出是显示器 HDMI。E5 实测设备 1 的 48/96 kHz 均可打开并播放，
 > `一个虚拟/板载声卡输出端点` 本次也能以 48 kHz 打开；实机听音仍需确认当前输出、显示器扬声器与音量。

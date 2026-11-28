@@ -109,6 +109,11 @@ impl Session {
         &self.project
     }
 
+    /// 当前工程状态号。对外只作为 session-scoped 的乐观并发 token，不能暴露保存点语义。
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
