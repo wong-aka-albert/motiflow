@@ -3,50 +3,30 @@
 use rmcp::handler::server::common::{schema_for_input, schema_for_output};
 use rmcp::model::{Tool, ToolAnnotations};
 
-use crate::api::commands::clips::{
+use motiflow_workspace::api::TOOL_NAMES;
+use motiflow_workspace::api::commands::clips::{
     ClipCreateRequest, ClipDeleteRequest, ClipDeleteView, ClipMutationView, ClipUpdateRequest,
     ClipUpdateView, ClipWriteRequest,
 };
-use crate::api::commands::instruments::{InstrumentAddRequest, InstrumentAddView};
-use crate::api::commands::notes::{
+use motiflow_workspace::api::commands::instruments::{InstrumentAddRequest, InstrumentAddView};
+use motiflow_workspace::api::commands::notes::{
     NotesAddRequest, NotesDeleteRequest, NotesMutationView, NotesUpdateRequest,
 };
-use crate::api::commands::project::{
-    ProjectOpenRequest, ProjectOpenView, ProjectSaveRequest, ProjectSaveView,
+use motiflow_workspace::api::commands::project::{
+    ProjectCreateRequest, ProjectCreateView, ProjectOpenRequest, ProjectOpenView,
+    ProjectSaveRequest, ProjectSaveView, ProjectUpdateRequest, ProjectUpdateView,
 };
-use crate::api::commands::tracks::{
+use motiflow_workspace::api::commands::tracks::{
     TrackAddRequest, TrackAddView, TrackDeleteRequest, TrackDeleteView, TrackReorderRequest,
     TrackReorderView, TrackUpdateRequest, TrackUpdateView,
 };
-use crate::api::dto::ApiResponseSchema;
-use crate::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
-use crate::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
-use crate::api::queries::clip::{ClipGetRequest, ClipView};
-use crate::api::queries::project::{
+use motiflow_workspace::api::dto::ApiResponseSchema;
+use motiflow_workspace::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
+use motiflow_workspace::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
+use motiflow_workspace::api::queries::clip::{ClipGetRequest, ClipView};
+use motiflow_workspace::api::queries::project::{
     InstrumentsListRequest, InstrumentsView, ProjectGetRequest, ProjectView,
 };
-
-pub const TOOL_NAMES: [&str; 19] = [
-    "project_get",
-    "arrangement_get",
-    "clip_get",
-    "instruments_list",
-    "project_check",
-    "clip_create",
-    "clip_write",
-    "clip_update",
-    "clip_delete",
-    "track_reorder",
-    "track_add",
-    "track_update",
-    "track_delete",
-    "notes_add",
-    "notes_update",
-    "notes_delete",
-    "project_save",
-    "project_open",
-    "instrument_add",
-];
 
 pub fn tools() -> Vec<Tool> {
     vec![
@@ -56,7 +36,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<ArrangementGetRequest, ArrangementView>(
             TOOL_NAMES[1],
-            "Read clips, gaps, sections and chords in a bounded arrangement range. Use this for orchestration context; use clip_get for complete notes.",
+            "Read clips, gaps, sections and chords in an effective range. from/to are optional; the effective range defaults to the whole project (one bar for an empty one) and must satisfy from<to plus the 512-bar maximum. Use this for orchestration context; use clip_get for complete notes.",
         ),
         tool::<ClipGetRequest, ClipView>(
             TOOL_NAMES[2],
@@ -72,7 +52,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         write_tool::<ClipCreateRequest, ClipMutationView>(
             TOOL_NAMES[5],
-            "Atomically create one MIDI clip with placement, length and optional complete notes. Provide exactly one of length_bars or length; use dry_run for a non-committing preview. This does not save the file.",
+            "Atomically create one MIDI clip with placement, length and optional complete notes. Provide exactly one of length_bars (whole bars; at must sit on a bar line) or length (integer ticks, {tick:N}, or 1/16, 1/8., 1/8T). Note offsets are clip-local. Use dry_run for a non-committing preview. This does not save the file.",
         ),
         write_tool::<ClipWriteRequest, ClipMutationView>(
             TOOL_NAMES[6],
@@ -80,7 +60,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         write_tool::<ClipUpdateRequest, ClipUpdateView>(
             TOOL_NAMES[7],
-            "Rename, move, resize or relocate one clip while preserving its ClipId and content. Placement and target-track changes require if_rev and if_placement_rev; target tracks must have the same kind and no overlap. This does not save the file.",
+            "Rename, move, resize or relocate one clip while preserving its ClipId and content. length accepts integer ticks, {tick:N} or note-value text such as 1/8. Placement and target-track changes require if_rev and if_placement_rev; target tracks must have the same kind and no overlap. This does not save the file.",
         ),
         write_tool::<ClipDeleteRequest, ClipDeleteView>(
             TOOL_NAMES[8],
@@ -104,7 +84,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         write_tool::<NotesAddRequest, NotesMutationView>(
             TOOL_NAMES[13],
-            "Append a bounded batch of MIDI notes atomically and return their new note_ref values. Requires if_content_rev, plus if_placement_rev for bar.beat.tick offsets. Audio clips and out-of-clip notes are rejected.",
+            "Append a bounded batch of MIDI notes atomically and return their new note_ref values. duration accepts integer ticks, {tick:N} or note-value text. Requires if_content_rev, plus if_placement_rev for bar.beat.tick offsets. Audio clips and out-of-clip notes are rejected.",
         ),
         write_tool::<NotesUpdateRequest, NotesMutationView>(
             TOOL_NAMES[14],
@@ -125,6 +105,14 @@ pub fn tools() -> Vec<Tool> {
         write_tool::<InstrumentAddRequest, InstrumentAddView>(
             TOOL_NAMES[18],
             "Register a local .sfz file or .vst3 plugin into the instrument registry and return its instrument_id for track_add/track_update. The path must exist; re-importing the same path is idempotent. Registry change only; does not modify the project or save anything.",
+        ),
+        write_tool::<ProjectUpdateRequest, ProjectUpdateView>(
+            TOOL_NAMES[19],
+            "Rewrite project-level tempo (full point list), meter (full time-signature list), key, length_bars and/or loop_range in one labelled undo layer. Provide at least one of tempo/meter/key/length_bars/loop_range and the current if_rev. tempo and meter bar.beat.tick points are parsed with the meter from before this request; length_bars and an explicit loop_range use the updated meter. Tempo points must start at tick 0 and increase strictly; the last point's curve is always step because no segment follows; meter changes must sit on bar lines of the new table. BPM, key and loop bounds are rejected rather than clamped. loop_range:null clears the loop; omitting it is not an absolute no-op: meter/length changes may auto-follow, clamp or clear the range. Shortening keeps out-of-range clips/chords and returns warnings. dry_run previews on a copy; only updated/would_change describe the preview. This does not save the file.",
+        ),
+        write_tool::<ProjectCreateRequest, ProjectCreateView>(
+            TOOL_NAMES[20],
+            "Create a new unnamed project with optional bpm (default 120), meter (default 4/4), key (empty = unset) and length_bars (default 64); the loop initially spans the whole project. There are no tracks, clips, sections or chords. This switches the document: path, undo layers, note_refs and plugin states are dropped, while the instrument registry is kept; rev advances so all older revs are stale. Unsaved current changes are refused unless discard_changes=true. dry_run returns the project that would be created without switching. This does not save the file; call project_save with an explicit path afterwards.",
         ),
     ]
 }
@@ -185,6 +173,8 @@ mod tests {
                     | "project_save"
                     | "project_open"
                     | "instrument_add"
+                    | "project_update"
+                    | "project_create"
             );
             assert_eq!(
                 tool.annotations
@@ -206,7 +196,7 @@ mod tests {
                 tool.name
             );
             let expected_required: &[&str] = match tool.name.as_ref() {
-                "arrangement_get" => &["from", "to"],
+                "arrangement_get" => &[],
                 "clip_get" => &["clip_id"],
                 "clip_create" => &["track_id", "name", "at"],
                 "clip_write" => &["clip_id", "if_content_rev", "performance", "notes"],
@@ -220,6 +210,7 @@ mod tests {
                 "notes_update" => &["clip_id", "if_content_rev", "selection", "set"],
                 "notes_delete" => &["clip_id", "if_content_rev", "selection"],
                 "project_open" => &["path"],
+                "project_update" => &["if_rev"],
                 "instrument_add" => &["path"],
                 _ => &[],
             };
@@ -239,6 +230,30 @@ mod tests {
                 "{} 的可选/必填字段与协议不一致",
                 tool.name
             );
+            if tool.name == "project_update" {
+                // loop_range 必须同时表达对象与显式 null：省略 = 不改，null = 清除。
+                let loop_range = tool
+                    .input_schema
+                    .get("properties")
+                    .and_then(|properties| properties.get("loop_range"))
+                    .expect("project_update 必须有 loop_range");
+                let any_of = loop_range
+                    .get("anyOf")
+                    .and_then(serde_json::Value::as_array)
+                    .unwrap_or_else(|| panic!("loop_range 应为 anyOf：{loop_range}"));
+                assert!(
+                    any_of.iter().any(|schema| {
+                        schema.get("type").and_then(serde_json::Value::as_str) == Some("null")
+                    }),
+                    "loop_range schema 必须允许 null：{loop_range}"
+                );
+                assert!(
+                    any_of
+                        .iter()
+                        .any(|schema| schema.to_string().contains("LoopRangeInput")),
+                    "loop_range schema 必须表达对象：{loop_range}"
+                );
+            }
             let output = tool.output_schema.expect("每个工具都要有 outputSchema");
             assert_eq!(
                 output.get("type"),
@@ -253,10 +268,10 @@ mod tests {
         use motiflow_core::project::{Clip, ClipId, Instrument, Project, Track, TrackId};
         use motiflow_core::time::{Tick, TimeSignature};
 
-        use crate::api::document::{Document, FileDocument};
-        use crate::api::dto::ApiRequest;
-        use crate::api::execute;
-        use crate::storage::Registry;
+        use motiflow_workspace::api::document::{Document, FileDocument};
+        use motiflow_workspace::api::dto::ApiRequest;
+        use motiflow_workspace::api::execute;
+        use motiflow_workspace::storage::Registry;
 
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
         let mut track = Track::new(TrackId(1), "Bass", Instrument::Unloaded);
@@ -264,8 +279,11 @@ mod tests {
             .clips
             .push(Clip::new(ClipId(1), "C", Tick::ZERO, Tick(3840)));
         project.tracks.push(track);
-        let content_rev =
-            crate::api::revision::clip_revisions(&project, &project.tracks[0].clips[0]).content;
+        let content_rev = motiflow_workspace::api::revision::clip_revisions(
+            &project,
+            &project.tracks[0].clips[0],
+        )
+        .content;
         let mut document = FileDocument::new(project, None, Registry::default());
         let rev = document.revision();
         let save_path = std::env::temp_dir().join(format!(
@@ -291,9 +309,11 @@ mod tests {
             serde_json::json!({
                 "track_id":"t1", "name":"Created", "at":"2.1.0", "length_bars":1,
                 "dry_run":true,
-                "notes":[{
-                    "offset":{"tick":0}, "pitch":60, "duration":"3/8", "velocity":90
-                }]
+                // 一条用文本时值、一条用 {tick:N} 对象：两种 inputSchema 形态都过校验。
+                "notes":[
+                    {"offset":{"tick":0}, "pitch":60, "duration":"3/8", "velocity":90},
+                    {"offset":{"tick":960}, "pitch":64, "duration":{"tick":240}, "velocity":90}
+                ]
             }),
             serde_json::json!({
                 "clip_id":"c1", "if_content_rev":content_rev,
@@ -338,8 +358,19 @@ mod tests {
             serde_json::json!({
                 "path":sfz_path.to_string_lossy(), "dry_run":true
             }),
+            // if_rev 是占位值：前面 clip_write / project_open 会推进 rev，
+            // 循环里会用执行时的 document.revision() 覆盖它。
+            serde_json::json!({
+                "if_rev":0, "tempo":[{"at":"1.1.0", "bpm":90}], "dry_run":true
+            }),
+            serde_json::json!({
+                "bpm":34.0, "meter":"4/4", "key":"D 大调", "length_bars":24, "dry_run":true
+            }),
         ];
-        for (tool, arguments) in tools().into_iter().zip(arguments) {
+        for (tool, mut arguments) in tools().into_iter().zip(arguments) {
+            if tool.name == "project_update" {
+                arguments["if_rev"] = serde_json::json!(document.revision());
+            }
             let input_schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
             let input_validator =
                 jsonschema::validator_for(&input_schema).expect("合法 inputSchema");
@@ -357,7 +388,7 @@ mod tests {
                 assert!(response.ok, "{:?}", response.error);
                 let data = response.data.as_ref().unwrap();
                 assert_eq!(data["dry_run"], true);
-                assert_eq!(data["note_count"], 1);
+                assert_eq!(data["note_count"], 2);
                 assert!(data["content_rev"].is_null());
                 assert!(data["placement_rev"].is_null());
             }
@@ -374,6 +405,21 @@ mod tests {
                     save_path.file_stem().unwrap().to_string_lossy()
                 );
                 assert_eq!(data["discarded_changes"], false);
+            }
+            if tool.name == "project_update" {
+                assert!(response.ok, "{:?}", response.error);
+                let data = response.data.as_ref().unwrap();
+                assert_eq!(data["dry_run"], true);
+                assert_eq!(data["would_change"], true);
+                assert_eq!(data["tempo"][0]["bpm"], 90.0);
+            }
+            if tool.name == "project_create" {
+                assert!(response.ok, "{:?}", response.error);
+                let data = response.data.as_ref().unwrap();
+                assert_eq!(data["would_create"], true);
+                assert_eq!(data["length_bars"], 24);
+                assert_eq!(data["key"], "D 大调");
+                assert_eq!(data["dry_run"], true);
             }
             // 所有合法参数都必须成功：错误响应同样符合 ApiResponseSchema，
             // 只验 schema 会让悄悄失败的工具蒙混过关。
@@ -398,12 +444,12 @@ mod tests {
 
     #[test]
     fn every_structured_error_validates_against_its_output_schema() {
-        use crate::api::document::FileDocument;
-        use crate::api::dto::ApiRequest;
-        use crate::api::execute;
-        use crate::storage::Registry;
         use motiflow_core::project::Project;
         use motiflow_core::time::TimeSignature;
+        use motiflow_workspace::api::document::FileDocument;
+        use motiflow_workspace::api::dto::ApiRequest;
+        use motiflow_workspace::api::execute;
+        use motiflow_workspace::storage::Registry;
 
         let mut document = FileDocument::new(
             Project::new(120.0, TimeSignature::new(4, 4), 4),

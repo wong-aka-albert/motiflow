@@ -1,7 +1,9 @@
 # MCP 与 Agent Editing API 设计
 
 状态：二次复核修订版；P0 与 P1 核心写入已实施（clip_create/write/update/delete、track_reorder、
-track_add/update/delete、notes_add/update/delete、project_save、instrument_add，另加运行期切换工程的 project_open），P2–P4 未实施。
+track_add/update/delete、notes_add/update/delete、project_save、instrument_add，另加运行期切换工程的 project_open；
+2026-11-30 反馈补片另加工程级的 project_create/project_update）。该补片只是把 `mcp_feedback.md`
+的阻碍补上，P2 其余（batch/idempotency/run journal/headless render）与 P3–P4 仍未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -573,8 +575,10 @@ crates/motiflow-app/src/mcp/
 | `revert_run` | 按对象 before/after journal 安全回退一个 AI run | 一次原子 apply；对象冲突则全不提交 |
 | `project_save` | 显式保存，不自动保存 | 文件副作用，不进 undo；attach 默认隐藏 |
 
-扩展能力在后续阶段加入 `timeline_set`、`marker_upsert/marker_delete`、
-`render/render_status/render_cancel`、`export_midi`。附着/只读模式的 `tools/list` 只展示实际可用能力。
+扩展能力在后续阶段加入 `marker_upsert/marker_delete`、`render/render_status/render_cancel`、`export_midi`
+（`project_export_midi` 属 P4）。工程级 tempo/meter/key/length/loop 已由 `project_update` 提供，
+新工程初值由 `project_create` 提供（§7.7），不再单独规划 `timeline_set`。
+附着/只读模式的 `tools/list` 只展示实际可用能力。
 
 `clip_update.target_track_id` 只允许同类型轨，保留 clip_id、notes 和 performance，并检查目标轨重叠；
 不能用删除重建冒充移动。`track_reorder {track_id,to_index}` 的 index 只是本次摆放目标，
@@ -804,11 +808,39 @@ velocity { mode: set|add|scale, value }
 
 ### 7.7 时间与标记扩展
 
+**已实施（2026-11-30 反馈补片）：`project_update` / `project_create`。**
+两者都是工程级文档命令；正式创建和有实际变化的属性写推进 rev，`changed` 仍按 score 是否变化报告；dry-run 与 no-op 不推进 rev。
+
+- `project_update`：一次调用整表替换 `tempo`（每点 `{at,bpm,curve?}`）、`meter`
+  （每点 `{at,time_signature}`，非零点必须落在**新表**的小节线上）、写 `key`（空串清除，非空按
+  `Key::parse` → `Key::label` 规范化）、`length_bars`（复用 `edit::project::set_length`：非破坏，
+  越界片段/和弦原样保留并计数，缩短产生 `project.content_out_of_range` 警告）与 `loop_range`
+  （`{start,end}`；显式 `null` 清除）。tempo 的空表、首点 tick 0、严格递增、BPM 20..=400 越界拒绝、
+  末点 `curve` 归一为 `step` 统一由 `edit::project::normalize_tempo_points` 校验；API 只把领域错误
+  翻译成 `tempo[i].at/bpm`。请求中 tempo/meter 点的 `bar.beat.tick` 一律按**请求前**的旧 meter
+  解析，避免换表时循环定义；`length_bars` 和显式 `loop_range` 按**更新后**的 meter 解析。
+  执行顺序固定为 meter → tempo → length → loop_range → key，合并成一个 ChangeSet、一层带 label
+  撤销；任何一步失败整个工程不变。`if_rev` 必填；`dry_run` 在克隆上完整执行，只返回预览
+  （`updated` 只列真实变化的字段）。响应至少含 `updated/length_bars/length_ticks/tempo/meter/key/
+  loop_range/out_of_range_clips/out_of_range_chords/dry_run/would_change`。省略 `loop_range` 表示
+  不显式设置，并不保证它绝对不变：meter/length 引发实际 tick 长度变化时，循环仍可能自动跟随、
+  夹取或清除，`report.adjustments` 必须说明；同为 N 小节但换拍导致 tick 长度变化时，明确归因于
+  拍号，不能误报为「长度保持 N 小节」。
+- `project_create`：`bpm`（默认 120）、`meter`（默认 4/4）、`key`（默认空）、`length_bars`（默认 64）、
+  `discard_changes`、`dry_run`。新工程无轨道/片段/段落/和弦，整首循环，`path=None`，不继承旧
+  `project_id` 或 VST3 state；当前文档 dirty 且未 `discard_changes:true` 时按 `project.unsaved`
+  拒绝。预览与正式创建都走 `Document::create_project(..., dry_run)`，不支持该能力的宿主在预览时
+  同样返回 `not_supported`。FileDocument 预览只做 writable/dirty guard，不 reset Session，也不改
+  project/path/states/refs/rev；正式创建才用 `Session::reset` 清空 undo/redo、refs、path、states，
+  保留 registry/persist_registry，rev 单调推进让旧 `if_rev` 全部失效。创建不自动写盘；无名工程
+  之后仍需带显式 path 的 `project_save`。
+
 后续增加：
 
-- `timeline_set`：bpm、tempo points、meter、meter points、length_bars、loop、key。
-- `marker_upsert/marker_delete`：按 kind + at 定位，不暴露下标。
+- `marker_upsert/marker_delete`：按 kind + at 定位，不暴露下标（sections/chords 写入仍未开放）。
 - `history`：全局 undo/redo 默认不开放，避免模型盲目弹用户历史；AI 回退走 §5.5 的 `revert_run`。
+- `timeline_set` 不再单独规划：tempo/meter/length/loop/key 已由 `project_update` 覆盖；
+  若以后需要只改 bpm 的便捷形态，作为它的参数别名评估，不新增工具名。
 
 ---
 
@@ -1105,6 +1137,14 @@ Score 行为使用无 GUI、无声卡的 TestDocument + fixture 工程；手势�
 `set_recorded_clip_content`。领域 `place` 与手势收尾 diff 报告 Moved/Resized，真实 stdio
 create → write → update → notes_update → save 覆盖完整。`project_save` 做原子写、重读比对和
 保存点更新；不自动保存。batch/idempotency/run journal 仍未实现，因此 P2 整行尚未开始。
+
+**2026-11-30 反馈补片**：按 `mcp_feedback.md` 的真实 24 小节任务补上 `project_create`
+（bpm/meter/key/length_bars 初值、无轨新工程、文档身份切换与 rev 失效）和 `project_update`
+（tempo/meter/key/length_bars/loop_range，一层带标签撤销 + dry-run + 非破坏缩短）；
+`DurationInput` 增加 `{"tick":N}` 并把可用格式写进错误与工具描述，`arrangement_get` 的
+`from`/`to` 改为可选（空工程给一小节安全窗口），serde `missing field` 错误带上字段路径。
+这一片只补 P1 的工程级属性与输入体验，**P2 的 batch/idempotency/run journal/headless render
+仍未实施**，`project_export_midi` 仍属 P4。
 
 P0–P2 先证明「API 是否适合模型与事务」，P3 才增加 GUI 附着复杂度。
 `api/` 本身也可被 CLI、测试或未来 `motiflow --exec task.json` 复用；MCP 是分发方式，

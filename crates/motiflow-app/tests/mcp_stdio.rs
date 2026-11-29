@@ -202,7 +202,9 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
             "notes_delete",
             "project_save",
             "project_open",
-            "instrument_add"
+            "instrument_add",
+            "project_update",
+            "project_create"
         ]
     );
     assert!(tools.iter().all(|tool| tool["outputSchema"].is_object()));
@@ -224,6 +226,8 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
                     | "project_save"
                     | "project_open"
                     | "instrument_add"
+                    | "project_update"
+                    | "project_create"
             )
         );
         tool["annotations"]["readOnlyHint"] == !write
@@ -528,6 +532,275 @@ fn stdio_create_write_and_read_back_share_one_mutable_session() {
     assert!(saved["data"]["bytes"].as_u64().unwrap() > 0);
     assert_eq!(saved["changed"], false);
     assert!(saved_path.is_file());
+
+    drop(stdin);
+    assert_eq!(guard.wait().code(), Some(0));
+}
+
+#[test]
+fn stdio_project_create_and_update_replace_the_old_binary_workaround() {
+    // 反馈里的真实任务：空启动 → 34 BPM / 4/4 / D 大调 / 24 小节 →
+    // 用 {tick:N} 写片段 → 改速度/长度/循环 → 保存 → 重新打开，全程不碰 MCP 外部工具。
+    let temp = TestDir::new("project-lifecycle");
+    let config = temp.0.join("config");
+    std::fs::create_dir(&config).unwrap();
+    let (guard, mut stdin, lines_rx) = spawn_mcp(&config, None);
+    initialize(&mut stdin, &lines_rx);
+    write_message(
+        &mut stdin,
+        json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+    );
+
+    let call = |id: u32, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}
+        })
+    };
+
+    // 1. 空启动文档是 120 BPM / 4/4 / 64 小节；dry-run 只预览，不切换它。
+    write_message(
+        &mut stdin,
+        call(
+            2,
+            "project_create",
+            json!({
+                "bpm":34.0, "meter":"4/4", "key":"D 大调", "length_bars":24,
+                "dry_run":true
+            }),
+        ),
+    );
+    let preview = read_message(&lines_rx);
+    let preview = &preview["result"]["structuredContent"];
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["changed"], false);
+    assert_eq!(preview["rev"], 1);
+    assert_eq!(preview["undo"]["layers"], 0);
+    let data = &preview["data"];
+    assert_eq!(data["dry_run"], true);
+    assert_eq!(data["would_create"], true);
+    assert_eq!(data["bpm"], 34.0);
+    assert_eq!(data["key"], "D 大调");
+    assert_eq!(data["length_bars"], 24);
+    assert_eq!(data["length_ticks"], 24 * 3840);
+    assert_eq!(data["loop_range"]["start"]["tick"], 0);
+    assert_eq!(data["loop_range"]["end"]["tick"], 24 * 3840);
+
+    write_message(&mut stdin, call(3, "project_get", json!({})));
+    let current = read_message(&lines_rx);
+    let current = &current["result"]["structuredContent"];
+    assert_eq!(current["ok"], true, "{current}");
+    assert_eq!(current["rev"], 1);
+    assert_eq!(current["data"]["tempo"][0]["bpm"], 120.0);
+    assert_eq!(current["data"]["length_bars"], 64);
+
+    // 2. 正式创建：文档身份切换，rev 单调推进，旧工程路径不继承。
+    write_message(
+        &mut stdin,
+        call(
+            4,
+            "project_create",
+            json!({"bpm":34.0, "meter":"4/4", "key":"D 大调", "length_bars":24}),
+        ),
+    );
+    let created = read_message(&lines_rx);
+    let created = &created["result"]["structuredContent"];
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["changed"], false, "文档切换不是 score 提交");
+    assert_eq!(created["rev"], 2);
+    assert_eq!(created["undo"]["layers"], 0);
+    assert_eq!(created["data"]["name"], "未命名工程");
+
+    write_message(&mut stdin, call(5, "project_get", json!({})));
+    let created_read = read_message(&lines_rx);
+    let created_read = &created_read["result"]["structuredContent"];
+    assert_eq!(created_read["ok"], true, "{created_read}");
+    assert_eq!(created_read["rev"], 2);
+    assert_eq!(created_read["data"]["tempo"][0]["bpm"], 34.0);
+    assert_eq!(created_read["data"]["meter"][0]["time_signature"], "4/4");
+    assert_eq!(created_read["data"]["key"], "D 大调");
+    assert_eq!(created_read["data"]["length_bars"], 24);
+    assert_eq!(created_read["data"]["tracks"], json!([]));
+    assert!(
+        created_read["data"].get("path").is_none(),
+        "新工程不能沿用旧路径"
+    );
+
+    // 3. 新建不会自动写盘：无名工程保存仍要求显式 path。
+    write_message(&mut stdin, call(6, "project_save", json!({})));
+    let unsaved = read_message(&lines_rx);
+    let unsaved = &unsaved["result"]["structuredContent"];
+    assert_eq!(unsaved["ok"], false);
+    assert_eq!(unsaved["error"]["code"], "invalid_arg");
+    assert_eq!(unsaved["error"]["field"], "path");
+    assert_eq!(unsaved["rev"], 2);
+
+    // 4. 建轨 + 片段：length / duration 用 {tick:N}，正是反馈里失败的形态。
+    write_message(&mut stdin, call(7, "track_add", json!({"name":"Vln1"})));
+    let track = read_message(&lines_rx);
+    let track = &track["result"]["structuredContent"];
+    assert_eq!(track["ok"], true, "{track}");
+    assert_eq!(track["rev"], 3);
+    assert_eq!(track["data"]["track_id"], "t1");
+
+    write_message(
+        &mut stdin,
+        call(
+            8,
+            "clip_create",
+            json!({
+                "track_id":"t1", "name":"Air", "at":"1.1.0",
+                "length":{"tick":3840},
+                "notes":[{
+                    "offset":{"tick":0}, "pitch":"D4", "duration":{"tick":960},
+                    "velocity":80
+                }]
+            }),
+        ),
+    );
+    let clip = read_message(&lines_rx);
+    let clip = &clip["result"]["structuredContent"];
+    assert_eq!(clip["ok"], true, "{clip}");
+    assert_eq!(clip["changed"], true);
+    assert_eq!(clip["rev"], 4);
+    assert_eq!(clip["data"]["note_count"], 1);
+
+    // 回读证明 `length` / `duration` 的 {tick:N} 形态真的落到了 tick 上。
+    write_message(
+        &mut stdin,
+        call(90, "clip_get", json!({"clip_id": clip["data"]["clip_id"]})),
+    );
+    let read_back = read_message(&lines_rx);
+    let read_back = &read_back["result"]["structuredContent"];
+    assert_eq!(read_back["ok"], true, "{read_back}");
+    assert_eq!(read_back["rev"], 4);
+    assert_eq!(read_back["data"]["length_ticks"], 3840);
+    assert_eq!(read_back["data"]["notes"][0]["duration"], 960);
+
+    // 5. 工程级改写：dry-run 只预览，工作副本上的结果照样可读。
+    let update_arguments = |dry_run: bool| {
+        json!({
+            "if_rev":4,
+            "tempo":[{"at":"1.1.0", "bpm":72, "curve":"step"}],
+            "length_bars":16,
+            "loop_range":{"start":"1.1.0", "end":"17.1.0"},
+            "dry_run":dry_run,
+            "label":"AI: stdio 工程更新"
+        })
+    };
+    write_message(
+        &mut stdin,
+        call(9, "project_update", update_arguments(true)),
+    );
+    let preview = read_message(&lines_rx);
+    let preview = &preview["result"]["structuredContent"];
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["changed"], false);
+    assert_eq!(preview["rev"], 4);
+    assert_eq!(preview["undo"]["layers"], 0);
+    let data = &preview["data"];
+    assert_eq!(data["dry_run"], true);
+    assert_eq!(data["would_change"], true);
+    assert_eq!(
+        data["updated"],
+        json!(["tempo", "length_bars", "loop_range"])
+    );
+    assert_eq!(data["length_bars"], 16);
+    assert_eq!(data["length_ticks"], 16 * 3840);
+    assert_eq!(data["tempo"][0]["bpm"], 72.0);
+    assert_eq!(data["loop_range"]["end"]["tick"], 16 * 3840);
+
+    write_message(&mut stdin, call(10, "project_get", json!({})));
+    let untouched = read_message(&lines_rx);
+    let untouched = &untouched["result"]["structuredContent"];
+    assert_eq!(untouched["ok"], true, "{untouched}");
+    assert_eq!(untouched["rev"], 4);
+    assert_eq!(untouched["data"]["tempo"][0]["bpm"], 34.0);
+    assert_eq!(untouched["data"]["length_bars"], 24);
+
+    write_message(
+        &mut stdin,
+        call(11, "project_update", update_arguments(false)),
+    );
+    let updated = read_message(&lines_rx);
+    let updated = &updated["result"]["structuredContent"];
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(updated["changed"], true);
+    assert_eq!(updated["rev"], 5);
+    assert_eq!(updated["undo"]["layers"], 1);
+    assert_eq!(updated["undo"]["label"], "AI: stdio 工程更新");
+
+    // 6. 旧 rev 一律 stale：文档切换和工程更新都必须重读。
+    write_message(
+        &mut stdin,
+        call(
+            12,
+            "project_update",
+            json!({"if_rev":4, "tempo":[{"at":"1.1.0", "bpm":100}]}),
+        ),
+    );
+    let stale = read_message(&lines_rx);
+    let stale = &stale["result"]["structuredContent"];
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["error"]["code"], "stale_revision");
+    assert_eq!(stale["error"]["actual_rev"], 5);
+    assert_eq!(stale["rev"], 5);
+
+    write_message(&mut stdin, call(13, "project_get", json!({})));
+    let committed = read_message(&lines_rx);
+    let committed = &committed["result"]["structuredContent"];
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(committed["data"]["length_bars"], 16);
+    assert_eq!(committed["data"]["tempo"][0]["bpm"], 72.0);
+    assert_eq!(committed["data"]["loop_range"]["end"]["tick"], 16 * 3840);
+    assert_eq!(committed["data"]["tracks"][0]["clip_count"], 1);
+
+    // 7. 保存 → 重新打开 → 回读：工程属性与片段都还在。
+    let saved_path = temp.0.join("air-on-the-g-string.mtfl");
+    write_message(
+        &mut stdin,
+        call(
+            14,
+            "project_save",
+            json!({"path":saved_path.to_string_lossy()}),
+        ),
+    );
+    let saved = read_message(&lines_rx);
+    let saved = &saved["result"]["structuredContent"];
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["saved"], true);
+    assert_eq!(saved["data"]["verified"], true);
+    assert!(saved_path.is_file());
+
+    write_message(
+        &mut stdin,
+        call(
+            15,
+            "project_open",
+            json!({"path":saved_path.to_string_lossy()}),
+        ),
+    );
+    let opened = read_message(&lines_rx);
+    let opened = &opened["result"]["structuredContent"];
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["changed"], false);
+    assert_eq!(opened["data"]["name"], "air-on-the-g-string");
+    let reopened_rev = opened["rev"].as_u64().unwrap();
+    assert!(reopened_rev > 5, "打开工程也要单调推进 rev");
+
+    write_message(&mut stdin, call(16, "project_get", json!({})));
+    let reopened = read_message(&lines_rx);
+    let reopened = &reopened["result"]["structuredContent"];
+    assert_eq!(reopened["ok"], true, "{reopened}");
+    assert_eq!(reopened["rev"], reopened_rev);
+    assert_eq!(reopened["data"]["name"], "air-on-the-g-string");
+    assert_eq!(reopened["data"]["tempo"][0]["bpm"], 72.0);
+    assert_eq!(reopened["data"]["meter"][0]["time_signature"], "4/4");
+    assert_eq!(reopened["data"]["key"], "D 大调");
+    assert_eq!(reopened["data"]["length_bars"], 16);
+    assert_eq!(reopened["data"]["dirty"], false);
+    assert_eq!(reopened["data"]["tracks"][0]["track_id"], "t1");
+    assert_eq!(reopened["data"]["tracks"][0]["clip_count"], 1);
 
     drop(stdin);
     assert_eq!(guard.wait().code(), Some(0));
