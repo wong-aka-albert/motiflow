@@ -9,28 +9,38 @@ name = "motiflow"
 path = "src/main.rs"
 
 [features]
-default = ["vst3"]
-vst3 = ["motiflow-audio/vst3"]
+# 默认就是「开窗 + VST3」的发布构建；`--no-default-features` 是纯命令行/MCP/headless
+# 构建（`motiflow --offline` / `--headless` / `--render` / `--mcp-stdio` / `--audio-host`）。
+default = ["vst3", "gui"]
+vst3 = ["motiflow-audio/vst3", "motiflow-workspace/vst3", "motiflow-ui?/vst3"]
+# 图形界面：eframe/egui 自绘 UI 和系统文件对话框都在 `motiflow-ui`。
+# 关掉之后这三个依赖根本不在正常依赖树里（`cargo tree -e normal` 可验），
+# 默认启动会明确报错，不会静默退化成没有窗口的进程。
+gui = ["dep:motiflow-ui", "dep:eframe", "dep:rfd"]
 
 [dependencies]
 motiflow-core = { workspace = true, features = ["serde"] }
 motiflow-audio.workspace = true
-eframe = "0.37.0"
+# 应用服务（编辑事务、工程文件、音频控制、MIDI、Agent API）都在这里。
+motiflow-workspace.workspace = true
+# 界面（eframe/egui 自绘 UI + 测试台 + 系统文件对话框）：只有 `gui` feature 才带。
+motiflow-ui = { workspace = true, optional = true }
+eframe = { version = "0.37.0", optional = true }
+# 只在 GUI 启动失败时弹系统错误对话框：发布构建没有控制台，双击启动失败
+# 只能靠它告诉用户。文件打开/另存为/导入音源的对话框都在 `motiflow-ui`，不在这里。
+# Linux 后端（gtk3 / xdg-portal）MVP 不做，关掉默认特性少一堆依赖。
+rfd = { version = "0.15.4", default-features = false, optional = true }
 # 只在设置 MOTIFLOW_LOG 时才出声：wgpu/egui 的错误默认会被吞掉。
 log = "0.4"
-midir = "0.11.1"
-# 打开/另存为/导入音源用系统原生文件对话框（Windows 的 IFileOpenDialog）。
-# Linux 后端（gtk3 / xdg-portal）MVP 不做，关掉默认特性少一堆依赖。
-rfd = { version = "0.15.4", default-features = false }
-# 工程存盘：core 已提供 optional serde，app 侧用 JSON 落盘。
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_path_to_error = "0.1"
-schemars = "1.2"
+# MCP 传输层（stdio）：rmcp + tokio 只留在这一层，不进 motiflow-workspace。
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "io-std"] }
-bincode = "1.3"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# MCP 工具 schema 与 `--audio-host` 子进程协议（JSON 行）用。
+serde_json = "1.0"
+schemars = "1.2"
 
 [dev-dependencies]
 jsonschema = { version = "0.63", default-features = false }
+# stdio 集成测试自己手写一个 `.mtfl` 容器（不借产品存档代码）。
+bincode = "1.3"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

@@ -77,7 +77,8 @@ fn run_inner() -> Result<(), String> {
             }) => {
                 drop(engine.take());
                 prepare_plugin_working_directory(&project);
-                let loaded = crate::audio_controller::open_engine(&project, &options, &gains);
+                let loaded =
+                    motiflow_workspace::audio_controller::open_engine(&project, &options, &gains);
                 match loaded {
                     Ok(new_engine) => {
                         let mut new_engine = new_engine;

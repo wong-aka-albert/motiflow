@@ -4,6 +4,8 @@ members = [
     "crates/motiflow-core",
     "crates/motiflow-audio",
     "crates/motiflow-sfizz",
+    "crates/motiflow-workspace",
+    "crates/motiflow-ui",
     "crates/motiflow-app",
     "crates/motiflow-vst3",
     "crates/motiflow-record",
@@ -18,6 +20,8 @@ motiflow-core = { path = "crates/motiflow-core" }
 motiflow-audio = { path = "crates/motiflow-audio" }
 motiflow-sfizz = { path = "crates/motiflow-sfizz" }
 motiflow-vst3 = { path = "crates/motiflow-vst3" }
+motiflow-workspace = { path = "crates/motiflow-workspace" }
+motiflow-ui = { path = "crates/motiflow-ui" }
 
 [profile.release]
 opt-level = 3

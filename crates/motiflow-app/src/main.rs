@@ -1,7 +1,10 @@
 //! 编曲工作台主程序。
 //!
-//! 默认开图形界面；加 `--headless` 则只跑音频链路并在控制台打印播放头，
-//! 这个模式在排查音频问题时很有用（不受 UI 干扰）。
+//! 默认开图形界面（`gui` feature，默认开启，界面在 `motiflow-ui`）；加 `--headless`
+//! 则只跑音频链路并在控制台打印播放头，这个模式在排查音频问题时很有用（不受 UI 干扰）。
+//! `--no-default-features` 构建没有任何窗口依赖（`motiflow-ui`/`eframe`/`rfd` 都不在
+//! 依赖树里），命令行导出、MCP stdio、`--audio-host` 照常可用；不带参数启动会明确
+//! 报「这个构建没有图形界面」并以非零码退出。
 
 // 双击 exe 时系统不再先给它开一个黑窗：发布构建用 **windows** 子系统。
 // 命令行模式的那点输出由 `console::attach_parent` 把父进程的控制台接回来。
@@ -12,27 +15,16 @@
     windows_subsystem = "windows"
 )]
 
-mod api;
-mod audio_client;
-mod audio_controller;
 mod audio_host;
-mod audio_loader;
 mod console;
-mod demo;
-mod dialogs;
-mod edit;
-mod export_job;
-mod gain;
-mod library;
 mod logging;
 mod mcp;
-mod midi;
-mod project_bundle;
-mod refs;
-mod session;
-mod settings_controller;
-mod storage;
-mod ui;
+
+// 应用服务（编辑事务、工程文件、音频控制、MIDI、Agent API）在 `motiflow-workspace`，
+// 界面在 `motiflow-ui`（可选 `gui` feature）。二进制这里只留 CLI、GUI 组装、
+// MCP 传输层和 `--audio-host` 子进程，并且**一律写全路径**（`motiflow_workspace::x`）：
+// 再用一组根部 `use motiflow_workspace::{edit, session, ...}` 当别名，会让
+// `crate::edit::*` 这种旧路径看起来像是本地模块，下一个改代码的人会照着写。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -319,8 +311,8 @@ fn run_mcp_stdio(cli: Cli) {
         std::process::exit(2);
     }
     let document = match cli.project.as_deref() {
-        Some(path) => api::document::FileDocument::open(path),
-        None => Ok(api::document::FileDocument::empty()),
+        Some(path) => motiflow_workspace::api::document::FileDocument::open(path),
+        None => Ok(motiflow_workspace::api::document::FileDocument::empty()),
     };
     let document = match document {
         Ok(document) => document,
@@ -345,8 +337,11 @@ fn print_output_devices() {
 /// 打印已导入的音源。排查「浏览器里为什么没有我的音色」时先跑这个：
 /// 音源必须先导入（文件 → 导入音源…）才会进列表。
 fn print_patches() {
-    let registry = storage::Registry::load();
-    println!("登记表: {}", storage::instruments_file().display());
+    let registry = motiflow_workspace::storage::Registry::load();
+    println!(
+        "登记表: {}",
+        motiflow_workspace::storage::instruments_file().display()
+    );
     if registry.is_empty() {
         println!("还没有导入音源：UI 里 文件 → 导入音源…，或把 .sfz 路径写进上面的文件。");
         return;
@@ -378,6 +373,11 @@ fn print_device_list(devices: &[OutputDeviceInfo]) {
     }
 }
 
+/// 开窗口跑 GUI。
+///
+/// `gui` feature 打开时走 eframe + `motiflow_ui`；关掉时这个函数只剩一句明确的
+/// 报错——**不能**静默退出，也不能引用没编进来的 eframe 符号。
+#[cfg(feature = "gui")]
 fn run_gui(project: Option<PathBuf>) {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -402,7 +402,7 @@ fn run_gui(project: Option<PathBuf>) {
         "motiflow",
         options,
         Box::new(move |cc| {
-            let mut app = ui::App::new(cc);
+            let mut app = motiflow_ui::App::new(cc);
             // 命令行给了工程就直接替换掉启动时的空工程；失败时不退出，
             // 保留空工程并把原因打到 stderr（状态栏也会显示失败信息）。
             if let Some(path) = project.as_deref()
@@ -429,7 +429,23 @@ fn run_gui(project: Option<PathBuf>) {
     }
 }
 
-fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
+/// 没有 `gui` feature 时的默认启动：说清楚为什么没有窗口、有哪些命令行模式可用。
+///
+/// 这是 `--no-default-features` 构建的**默认路径**（用户直接双击或只敲 `motiflow`）：
+/// 静默退出等于「双击了没反应」，所以明确报错并以非零码退出。
+#[cfg(not(feature = "gui"))]
+fn run_gui(_project: Option<PathBuf>) {
+    eprintln!("这个 motiflow 构建没有图形界面（缺少 `gui` feature）。");
+    eprintln!("可以用命令行模式：");
+    eprintln!("  motiflow --headless              跑 4 轨音频 demo（会打开声卡）");
+    eprintln!("  motiflow --offline               离线渲染，不开声卡");
+    eprintln!("  motiflow --render out.wav [工程]  导出 WAV");
+    eprintln!("  motiflow --mcp-stdio [工程]       MCP stdio 服务");
+    eprintln!("重新编译带界面的版本：cargo build -p motiflow-app（默认包含 gui + vst3）。");
+    std::process::exit(2);
+}
+
+fn apply_vst3(demo: &mut motiflow_workspace::demo::Demo, path: Option<PathBuf>) {
     let Some(path) = path else {
         return;
     };
@@ -449,7 +465,7 @@ fn apply_vst3(demo: &mut demo::Demo, path: Option<PathBuf>) {
 /// 命令行导出用的工程：给了路径就打开，没给就用 demo（和 `--offline` 同一个）。
 fn cli_project(cli: &Cli) -> (Project, Option<PathBuf>) {
     match cli.project.as_deref() {
-        Some(file) => match project_bundle::load_any(file) {
+        Some(file) => match motiflow_workspace::project_bundle::load_any(file) {
             Ok(loaded) => {
                 if loaded.legacy_json {
                     eprintln!("旧 JSON 工程：保存后会转成单文件，插件音色可能需要重选");
@@ -463,7 +479,7 @@ fn cli_project(cli: &Cli) -> (Project, Option<PathBuf>) {
             }
         },
         None => {
-            let mut d = demo::build(cli.sfz.clone());
+            let mut d = motiflow_workspace::demo::build(cli.sfz.clone());
             apply_vst3(&mut d, cli.vst3.clone());
             print_project(&d.project, &d.sfz_path);
             (d.project, None)
@@ -473,7 +489,7 @@ fn cli_project(cli: &Cli) -> (Project, Option<PathBuf>) {
 
 /// 命令行导出参数：和播放一致的主输出增益/限幅。
 fn cli_export_options(cli: &Cli) -> motiflow_audio::ExportOptions {
-    let settings = storage::Settings::load();
+    let settings = motiflow_workspace::storage::Settings::load();
     motiflow_audio::ExportOptions {
         sample_rate: cli.sample_rate.unwrap_or(48_000),
         encoding: cli.render_bits,
@@ -516,7 +532,7 @@ fn run_render(cli: Cli) {
         if options.limiter { " / 限幅开" } else { "" },
     );
 
-    let gains = storage::Registry::load().engine_gains();
+    let gains = motiflow_workspace::storage::Registry::load().engine_gains();
     let mut last_printed = u64::MAX;
     let result = motiflow_audio::export_mixdown(
         &project,
@@ -599,7 +615,7 @@ fn run_render_stems(cli: Cli) {
         plan.frames,
     );
 
-    let gains = storage::Registry::load().engine_gains();
+    let gains = motiflow_workspace::storage::Registry::load().engine_gains();
     let mut last_printed = u64::MAX;
     let result = motiflow_audio::export_stems(
         &project,
@@ -686,7 +702,7 @@ fn run_export_midi(cli: Cli) {
 }
 
 fn run_offline(cli: Cli) {
-    let mut d = demo::build(cli.sfz.clone());
+    let mut d = motiflow_workspace::demo::build(cli.sfz.clone());
     apply_vst3(&mut d, cli.vst3.clone());
     print_project(&d.project, &d.sfz_path);
 
@@ -708,14 +724,14 @@ fn run_offline(cli: Cli) {
 }
 
 fn run_headless(cli: Cli) {
-    let mut d = demo::build(cli.sfz.clone());
+    let mut d = motiflow_workspace::demo::build(cli.sfz.clone());
     apply_vst3(&mut d, cli.vst3.clone());
     let project = &d.project;
     print_project(project, &d.sfz_path);
-    let gains = storage::Registry::load().engine_gains();
+    let gains = motiflow_workspace::storage::Registry::load().engine_gains();
 
     println!("正在加载音源并打开输出设备…（大钢琴库可能需要几秒）");
-    let engine = match audio_controller::open_engine(
+    let engine = match motiflow_workspace::audio_controller::open_engine(
         project,
         &EngineOptions {
             device_index: cli.device,
@@ -790,8 +806,13 @@ fn run_headless(cli: Cli) {
     }
 }
 
+/// 命令行摘要里的工程行。
+///
+/// 小节数走 `motiflow_workspace::project_metrics`（纯工程计算，和 UI 共用同一份），
+/// **不要**再回头调 `motiflow-ui` 的数据 helper：二进制不该为了打印一行摘要
+/// 把整个界面 crate 拉进依赖。
 fn print_project(project: &Project, sfz_path: &Path) {
-    let bars = ui::data::project_bars(project);
+    let bars = motiflow_workspace::project_metrics::project_bars(project);
     println!(
         "工程: {} 轨 / {} 小节 / {} BPM",
         project.tracks.len(),

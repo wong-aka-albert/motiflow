@@ -1,0 +1,30 @@
+[package]
+name = "motiflow-ui"
+version.workspace = true
+edition.workspace = true
+description = "Motiflow 的 eframe/egui 界面：自绘 UI、交互测试台和系统原生文件对话框。"
+
+[lib]
+name = "motiflow_ui"
+path = "src/lib.rs"
+
+[features]
+default = []
+# 和 `motiflow-app` 的 `vst3` feature 一一对应：插件编辑器入口在 UI 里，
+# 开关必须穿过这一层才能到达音频层。默认构建行为与拆 crate 之前一致。
+vst3 = ["motiflow-workspace/vst3", "motiflow-audio/vst3"]
+
+[dependencies]
+motiflow-core = { workspace = true, features = ["serde"] }
+motiflow-audio.workspace = true
+# 应用服务（编辑事务、工程文件、音频控制、MIDI、Agent API）都在这里。
+motiflow-workspace.workspace = true
+eframe = "0.37.0"
+# 打开/另存为/导入音源用系统原生文件对话框（Windows 的 IFileOpenDialog）。
+# Linux 后端（gtk3 / xdg-portal）MVP 不做，关掉默认特性少一堆依赖。
+rfd = { version = "0.15.4", default-features = false }
+
+[dev-dependencies]
+# UI 测试要读撤销栈深度等只读观测点（见 motiflow-workspace 的 `test-support`）。
+# 只给测试构建：正式依赖里打开它等于把只读观测点混进发布面。
+motiflow-workspace = { workspace = true, features = ["test-support"] }

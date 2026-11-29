@@ -173,11 +173,28 @@ cargo run -p motiflow-app -- --render out.wav      # 导出 WAV（可加工程�
 cargo run -p motiflow-app -- --render-stems stems/ # 分轨导出：00_Mix.wav + 每轨一个文件
 cargo run -p motiflow-app -- --export-midi out.mid # 导出 MIDI（type 1，含段落/和弦标记）
 cargo test --workspace                             # 全量单元、集成、架构与文档测试
+cargo build -p motiflow-app --no-default-features   # 无界面构建：CLI/MCP/headless/--audio-host
 ```
+
+`--no-default-features` 关掉的是 `gui` feature：`motiflow-ui` / `eframe` / `egui` / `rfd` /
+`winit` 都不在依赖树里，只剩 CLI、MCP stdio、`--audio-host` 和 `--offline`/`--headless`
+音频链路；这种构建不带参数启动会明确报「这个构建没有图形界面」而不是静默退出。
+默认构建仍是 `default = ["vst3", "gui"]`，双击 exe 有窗口。
 
 `--headless` 会真正打开声卡；`--offline` 适合 CI/排查设备问题。没有
 `vendor/pianos/headroom/` 时，headless 的两条 SFZ 轨会标成离线，内置轨仍能跑。
 UI 的 pad 音色在仓库内，不依赖 Headroom。
+
+### Windows 便携版
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1
+```
+
+产出 `dist\motiflow-<版本>-win64-portable\` 和同名 zip：解压双击 `motiflow.exe` 就能用，
+不用安装、不写注册表。包里带 `sfizz.dll`、随包音色 `assets\` 和默认工程目录 `projects\`；
+exe 是静态 CRT 构建，目标机器不需要另装 VC 运行时。细节（含 `-DynamicCrt` /
+`-IncludePianos` 两个开关和验证步骤）见 [`docs/PORTABLE.md`](docs/PORTABLE.md)。
 
 ### MCP stdio 服务（P0 + P1 核心写入）
 
@@ -243,6 +260,7 @@ note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 - [操作演示原型（HTML，53 步；音频轨从第 47 步起）](design/autodemo.html)
 - [音频轨演示：录音 / 波形 / 混合播放 / 拖入（第 47 步）](design/autodemo.html?step=47)
 - [E5 验收方视角验收报告](docs/E5_ACCEPTANCE.md)
+- [Windows 便携版打包](docs/PORTABLE.md)
 - [缺口清单（P0/P1/P2，带证据与关掉标准）](docs/GAPS.md)
 - [开发日志](devlog.md)
 - [开发规范](AGENTS.md)
@@ -267,8 +285,13 @@ note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 | `motiflow-core` | 时间模型、乐理、工程数据 | **零第三方依赖**、不碰 IO、不知道采样率存在 |
 | `motiflow-sfizz` | sfizz C API 包装（SFZ 采样器） | 不碰 UI/音频设备，只负责加载/MIDI/渲染 |
 | `motiflow-audio` | cpal 输出、块调度、多轨 sfizz/混音、离线渲染 | 唯一允许知道「采样率」和「秒」的地方 |
-| `motiflow-app` | eframe/egui 界面 + MIDI 管理 + 编辑 | 不碰音频线程内部状态，只发无锁事件/读原子量 |
+| `motiflow-workspace` | 编辑事务与 `Session`、`.mtfl` 工程文件、音频控制/后台加载、MIDI 输入、音源库与设置、Agent API、`project_metrics` | 不许依赖 `eframe`/`egui`/`rfd`/`rmcp`/`tokio`；不碰音频线程内部状态 |
+| `motiflow-ui` | 全部 eframe/egui 自绘界面（菜单/控件/主题、编排区/卷帘/车道、弹层、测试台）和系统原生文件对话框 | 公开入口只有 `App`（`new`/`open_project`/`eframe::App`）；只经 workspace 的公开 API 读写工程 |
+| `motiflow-app` | 二进制：CLI、GUI 组装、MCP stdio 传输、`--audio-host` 子进程、console/logging | 不画界面（`Painter` 只在 ui crate）；不碰音频线程内部状态，只发无锁事件/读原子量 |
 | `motiflow-record` | 录音验证工具：麦克风/系统内录 → wav | 不碰工程；只写音频文件 |
+
+依赖方向单向：`motiflow-app` → `motiflow-ui` → `motiflow-workspace` → `motiflow-audio` / `motiflow-core`；
+反向依赖由 `crates/motiflow-app/tests/architecture.rs`（扫描三个 crate）拦住。
 
 ## UI 选型：egui
 
@@ -284,6 +307,10 @@ note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 | gpui | 0.2 | 410K | API 未稳定、几乎无文档，踩坑只能读 Zed 源码 |
 | vizia | 0.4 | **6.9K** | **专为音频插件设计，但生态已停摆——越垂直越容易死** |
 | floem / freya / makepad | — | <50K | 量级太小，floem 已停更 |
+
+上面这套选型和自绘约定都落在 `motiflow-ui`：`eframe`/`egui`/`rfd` 只在这个 crate
+（二进制只有 `gui` feature 的组装会碰到 `eframe`），`motiflow-workspace` 和
+`--no-default-features` 构建都不带这些依赖。
 
 ### 实测：能扛多少音符
 

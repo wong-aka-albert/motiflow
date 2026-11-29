@@ -29,7 +29,8 @@
   headless demo 用 Headroom。UI 工程直接用 `motiflow_core::project::Project`，
   不再维护第二套绘制结构。
 - M2 已落地：UI 虚拟键盘/电脑键盘/`midir` MIDI 输入走 `motiflow-audio::live`
-  无锁队列实时发声；录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
+  无锁队列实时发声（`midir` 设备/监听线程在 `motiflow-workspace::midi`）；
+  录音事件由音频线程打 tick，UI 配对成 clip；钢琴卷帘
   基础编辑、片段移动/改长/复制/删除、undo/redo 已接。
 - 工程存盘已接：`.mtfl` 单文件（zip）、文件菜单、`Ctrl+N/O/S`、未保存确认、最近工程、原子写盘。
 - 轨道可增删改名；检查器音量/声像可拖。
@@ -38,7 +39,7 @@
   引擎建轨时按音源路径查 `InstrumentGains`；调增益走 `Engine::set_track_mix` 实时下发。
   控件在浏览器音源列表里，不在轨道检查器里。音轨之间的平衡由推子负责。
   实机声卡已确认出声（UI 默认设备）。
-- 打开/另存为/导入音源用系统原生文件对话框（`src/dialogs.rs` + `rfd`），不再自绘路径输入框。
+- 打开/另存为/导入音源用系统原生文件对话框（`motiflow-ui` 私有的 `dialogs` 模块 + `rfd`），不再自绘路径输入框。
 - 音源走**导入登记**：浏览器只列已导入的 `.sfz`（配置目录 `instruments.json`），
   入口是 文件 → 导入音源…（或浏览器右上角「导入」），双击挂到选中轨（换音源走后台构建：
   `assign_instrument` → `after_edit` → `flush_audio` → `AudioLoader` worker → `AudioController::open`）；
@@ -76,12 +77,17 @@
 | `motiflow-core` | 时间、工程模型、调度纯函数 | 不碰 IO/音频/采样率；默认零第三方依赖 |
 | `motiflow-sfizz` | sfizz C API 包装 | 不碰 UI/音频设备；只负责加载、MIDI、渲染 |
 | `motiflow-audio` | cpal 输出/输入、transport、混音、SFZ 节点 | 唯一允许知道“采样率/秒/块大小”的地方 |
-| `motiflow-app` | egui UI、Session、工程文件、MIDI 管理（`midir`） | 不直接碰音频线程内部状态，只发命令/读原子量 |
+| `motiflow-workspace` | 编辑事务与 `Session`、`.mtfl`/旧 JSON 工程文件、音频控制与后台加载、MIDI（`midir`）、音源库/设置、Agent API、`project_metrics` | 不许依赖 `eframe`/`egui`/`rfd`/`rmcp`/`tokio`；不直接碰音频线程内部状态 |
+| `motiflow-ui` | 全部 eframe/egui 界面：`menu`/`widgets`/`theme`、`chrome`/`arrange`/`lanes`、`dialogs`、`bench`/`probe` | 公开入口只有 `App::new`/`open_project`/`eframe::App`；只经 workspace 公开 API 读写工程，不自己建引擎、不自己压撤销 |
+| `motiflow-app` | 二进制：CLI、GUI 组装、MCP stdio 传输、`--audio-host` 子进程、console/logging | 不画界面（`Painter`/`egui::Ui` 只在 ui crate）；`eframe`/`rfd`/`motiflow_ui` 只在 `main.rs` 的 `gui` 门后 |
 | `motiflow-record` | 录音验证工具：麦克风/系统内录 → wav | 不碰工程；只写音频文件 |
 
+- 依赖方向单向：`motiflow-app` → `motiflow-ui` → `motiflow-workspace` → `motiflow-audio` / `motiflow-core`。
+  `motiflow-app` 的包名/bin 名（`motiflow`）和 `default = ["vst3", "gui"]` 是外部契约
+  （发布脚本、便携包、命令行都依赖），`gui` 必须是可选 feature。
 - 工程数据里的位置一律用 `Tick`（`PPQ = 960`），**不要把 `f64` 秒写进工程**。
 - `motiflow-core` 需要序列化时用 optional feature，不把 `serde`/IO 变成默认依赖。
-- 不要让 `motiflow-app` 依赖 `cpal`/`sfizz` 的内部类型；通过 `motiflow-audio` 的 API 交互。
+- 不要让 `motiflow-app` / `motiflow-ui` / `motiflow-workspace` 依赖 `cpal`/`sfizz` 的内部类型；通过 `motiflow-audio` 的 API 交互。
 
 ## 2. 实时音频规则
 
@@ -160,6 +166,8 @@
 ## 3. sfizz 使用规则
 
 - 动态加载 `vendor/sfizz/bin/sfizz.dll`；打包时复制到 `motiflow.exe` 同目录，或设置 `MOTIFLOW_SFIZZ_DLL`。
+  便携包用 `scripts/package-portable.ps1` 打（exe + `sfizz.dll` + `assets\` + `projects\`，
+  静态 CRT 编译，目标机器不用装 VC 运行时），细节见 `docs/PORTABLE.md`。
 - UI 默认 pad 音色在 `assets/pads/warm_pad/`，可用 `MOTIFLOW_PAD_SFZ` 覆盖；
   headless 默认钢琴音色用 `MOTIFLOW_SFZ` 覆盖。
 - 音源必须**先导入**才进列表：单文件导入登记路径并装到当前选中轨，目录扫描只建库；
@@ -181,26 +189,41 @@
 
 ## 4. UI 规则
 
+- 界面只住 `motiflow-ui`（`crates/motiflow-ui/src/`）：`motiflow-app` 不画界面，只做
+  CLI / MCP stdio / `--audio-host` / GUI 组装。对外的公开面只有 `App::new` +
+  `App::open_project` + `impl eframe::App`，其余类型和函数都是 `pub(crate)`。
+- **`App` 只有两半，不要再加第三个散装字段**：`state: AppState`
+  （`crates/motiflow-ui/src/state.rs`，应用运行状态：工程会话与跨帧引用、音频引擎与后台构建、
+  插件 state、设备与设置、MIDI 与实时演奏、录音、导出、剪贴板与编辑设置）和
+  `view: ViewState`（`crates/motiflow-ui/src/view_state.rs`，egui 视图与交互：坐标与命中矩形、
+  面板显隐/宽高、滚动缩放、弹层与内联编辑、拖拽、多选集合、浏览器搜索、电平表弹道、
+  窗口标题缓存）。分组看的是「下一帧不画也不会改变工程/声音」——会改变的那一半归
+  `AppState`。**不许写 `Deref`/`DerefMut`**：调用点一律显式 `self.state.x` / `self.view.x`，
+  `crates/motiflow-app/tests/architecture.rs` 会拦住第三堆散装字段和旧的扁平写法。
 - 现阶段是自绘 UI：继续用 `Painter` + `theme` token，不要混入 egui 默认皮肤。
 - 文本输入用 egui `TextEdit` 叠层（IME/剪贴板/选中），外框仍自绘。
-- **弹层只有一套画法**：`crates/motiflow-app/src/ui/menu.rs`。面板（`frame` /
+- **弹层只有一套画法**：`crates/motiflow-ui/src/menu.rs`。面板（`frame` /
   `paint_panel`）、行（`item` / `check` / `check_tag` / `detail` / `heading` /
   `separator`）、开合（`dropdown` / `context`）都从那里取；不要在调用点自己搭
   `egui::Popup` / `ComboBox` / `selectable_label`，也不要手写第二份面板 + 行。
-  `tests/architecture.rs::popups_are_drawn_in_one_place` 会拦住第二套。
-- **文件选择用系统原生对话框**（`crate::dialogs`，底层 `rfd`）：打开/另存为/导入音源
+  `crates/motiflow-app/tests/architecture.rs::popups_are_drawn_in_one_place` 会拦住第二套
+  （架构测试留在 `motiflow-app` 包里，但扫描三个 crate 的源码）。
+- **文件选择用系统原生对话框**（`motiflow-ui` 私有的 `dialogs` 模块，底层 `rfd`）：打开/另存为/导入音源
   都走 Windows 的 `IFileOpenDialog`。最近位置、网络盘、搜索、类型过滤、无障碍是系统
   替我们做的，自绘一套追不上。不要再自绘文件浏览器。
 - **每个可见控件必须对应真实行为**；做不到就隐藏/删除，不能留假按钮、假数据、点了没反应的菜单。
 - **工程最终提交只有一个边界**：UI 编辑走 `Session::apply`，Agent 走
   `Session::apply_labelled`；两者共用私有提交实现，纯函数放 `edit/*` 并返回 `ChangeSet`。
+  `Session`、`edit/*` 和 Agent API 都在 `motiflow-workspace`（`motiflow_workspace::session` /
+  `motiflow_workspace::edit` / `motiflow_workspace::api`），UI 侧只有 `AppState.session` 这一份。
   UI 只读 `App::project()`；不要自己 `push_undo`，也不要绕过
   `request_audio_rebuild` / `flush_audio` 自己建引擎，更不要直接改工程。
   现状（P0/A/B/C 已完成）：一次性编辑走 `Session::apply`，「要不要重建音频」由
-  `audio_controller::plan` 统一回答、帧末合并；拖动走手势事务（`begin_gesture` /
-  `commit_gesture` / `cancel_gesture`），`push_undo` 已清零；引擎创建收口到
-  `AudioController::open`，UI 不再自己建引擎；音频快照私有（`snapshot()`），
-  应用级设置走 `SettingsController`。这三条由
+  `motiflow_workspace::audio_controller::plan` 统一回答、帧末合并；拖动走手势事务
+  （`begin_gesture` / `commit_gesture` / `cancel_gesture`），`push_undo` 已清零；
+  引擎创建收口到 `motiflow_workspace::audio_controller::AudioController::open`，
+  UI 不再自己建引擎；音频快照私有（`snapshot()`），应用级设置走
+  `motiflow_workspace::settings_controller::SettingsController`。这三条由
   `crates/motiflow-app/tests/architecture.rs` 固定。**新写的代码必须先满足这条**：
   不要在绘制函数里直接改工程，也不要在手势里做一次性编辑（会被 debug 断言挡住）。
   **写入口目前有四条调用路径**：`Session::apply`（UI 一次性）、
@@ -218,18 +241,21 @@
 - **同一条规则只写一份**：越界夹取、整组位移收紧、重叠判定这类约束放 `edit/*` 纯函数，
   UI 只传意图。画音符/录音落 clip 已经走 `edit::notes::insert_notes`、
   `edit::clips::add_clip` / `replace_notes`，Agent 摆放走 `edit::clips::place`——别再退回
-  UI 或 API 里手写 `push`（`tests/architecture.rs` 会失败）。
+  UI 或 API 里手写 `push`（`crates/motiflow-app/tests/architecture.rs` 会失败）。
 - **片段重叠只有一条判定**：`Track::clip_overlapping(start, end, ignore)`（半开区间，
   首尾相接不算）。粘贴/再制走 `edit::clips::add_clip`，API 摆放走 `edit::clips::place`，
-  拖动走 `ui::arrange::apply_clip_drag`，录音落点走 `start_recording` + `clamp_to_next_clip`；
+  拖动走 `motiflow-ui` 的 `arrange::apply_clip_drag`，录音落点走 `start_recording` + `clamp_to_next_clip`；
   不要再各写一份区间比较。
 - 音频设备、SFZ 路径、MIDI 输入必须能在设置/浏览器里选，不能写死。
 
 ## 5. 依赖与许可
 
 - `motiflow-core` 默认零第三方；新增依赖先说明理由。
-- 音频只允许 `cpal` + `motiflow-sfizz`；UI 只允许 `eframe`/`egui` + `midir`
-  （及必要的小工具）。
+- 音频只允许 `cpal` + `motiflow-sfizz`；`motiflow-workspace` 只允许
+  `midir`/`serde`/`schemars`/`bincode`/`zip` 这类应用服务依赖，
+  **不许出现 `eframe`/`egui`/`rfd`/`rmcp`/`tokio`**（也不许依赖 `motiflow-ui`，会成环）；
+  `eframe`/`egui`/`rfd` 只属于 `motiflow-ui`，`rmcp`/`tokio` 只属于 `motiflow-app`
+  的 MCP stdio 传输层。
 - VST3 只允许留在 `motiflow-vst3` + `--features vst3` 的可选模块里，默认构建不加载
   插件 DLL、不启动扫描器；Kontakt 未通过前不得写成“已支持 Kontakt”。
 - `sfizz.dll` 是 BSD-2-Clause，`vendor/sfizz/LICENSE` 必须保留。
@@ -246,7 +272,9 @@
    ```bash
    cargo fmt --all
    cargo test --workspace
-   cargo clippy --workspace --all-targets
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo check -p motiflow-app --no-default-features   # 无界面构建不许把 ui/eframe/egui/rfd 拖进来
+   cargo test -p motiflow-app --test architecture      # 三个 crate 的架构不变量
    ```
    新增警告要修；已有历史警告不要扩大。
 5. 涉及音频改动时，额外跑：

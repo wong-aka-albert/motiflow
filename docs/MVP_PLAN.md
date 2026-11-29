@@ -68,8 +68,17 @@
 motiflow-core      时间/工程模型/调度纯函数（无 IO/音频/采样率）
 motiflow-sfizz     sfizz C API 包装（已完成）
 motiflow-audio     cpal + transport + 每轨 SFZ + 混音 + 节拍器
-motiflow-app       egui UI + Session + MIDI + 工程文件
+motiflow-workspace 编辑事务（Session/ChangeSet）+ 工程文件 + 音频控制/后台加载
+                   + MIDI + 音源库/设置 + Agent API + project_metrics
+motiflow-ui        eframe/egui 自绘界面（菜单/控件/主题、编排区/卷帘/车道、
+                   弹层、测试台）+ 系统原生文件对话框
+motiflow-app       二进制：CLI + GUI 组装 + MCP stdio + --audio-host 子进程
 ```
+
+依赖方向单向：`motiflow-app` → `motiflow-ui` → `motiflow-workspace` → `motiflow-audio` /
+`motiflow-core`。`motiflow-workspace` 是「没有画面也能跑」的应用服务层（不许依赖
+`eframe`/`egui`/`rfd`/`rmcp`/`tokio`），`motiflow-ui` 是唯一画界面的 crate，
+二进制只剩组装与协议传输；`--no-default-features` 关掉 `gui` 后 `motiflow-ui` 整个不在依赖树里。
 
 ### 2.5 线程模型
 
@@ -185,7 +194,8 @@ Project {
 ```
 
 - 位置全部 `Tick`，`PPQ = 960`；
-- `Session` 在 app 层：持工程、SFZ 路径、撤销栈、文件路径；
+- `Session` 在应用服务层（`crates/motiflow-workspace/src/session.rs`）：持工程、
+  撤销栈、保存点与文件路径，UI/CLI/Agent 都只经它读写工程；
 - 插件/采样器状态不进 core；core 不认识 sfizz。
 
 ### 4.2 轨道与音源
