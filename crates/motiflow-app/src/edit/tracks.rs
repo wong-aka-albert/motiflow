@@ -4,6 +4,12 @@ use motiflow_core::project::{AudioInputSource, Instrument, Project, Track, Track
 
 use super::{ChangeSet, EditError, TrackChange};
 
+/// 新轨道的运行期 ID：当前最大 ID + 1。这是旧工程兼容规则（删掉最大号轨会复用
+/// 同一个值），跨会话身份请用 `Track::uid`。Agent API 与 UI 共用这一份分配规则。
+pub fn next_track_id(p: &Project) -> TrackId {
+    TrackId(p.tracks.iter().map(|track| track.id.0).max().unwrap_or(0) + 1)
+}
+
 /// 轨道改名。名字没变就算没改（空 `ChangeSet`），别白占一层撤销。
 pub fn rename_track(p: &mut Project, id: TrackId, name: &str) -> Result<ChangeSet, EditError> {
     let Some(track) = p.track_mut(id) else {
@@ -123,6 +129,42 @@ pub fn set_armed(p: &mut Project, id: TrackId, arm: bool) -> Result<ChangeSet, E
         }
     }
     Ok(changes)
+}
+
+/// 推子音量。值没变就是空改动；非有限值或越界直接拒绝，不写坏工程。
+pub fn set_volume(p: &mut Project, id: TrackId, volume: f32) -> Result<ChangeSet, EditError> {
+    if !(volume.is_finite() && (0.0..=1.0).contains(&volume)) {
+        return Err(EditError::InvalidMixValue("volume"));
+    }
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.volume == volume {
+        return Ok(ChangeSet::default());
+    }
+    track.volume = volume;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::MixChanged { id }],
+        ..Default::default()
+    })
+}
+
+/// 声像（-1.0 左 ..= 1.0 右）。值没变就是空改动；非法值直接拒绝。
+pub fn set_pan(p: &mut Project, id: TrackId, pan: f32) -> Result<ChangeSet, EditError> {
+    if !(pan.is_finite() && (-1.0..=1.0).contains(&pan)) {
+        return Err(EditError::InvalidMixValue("pan"));
+    }
+    let Some(track) = p.track_mut(id) else {
+        return Err(EditError::TrackMissing(id));
+    };
+    if track.pan == pan {
+        return Ok(ChangeSet::default());
+    }
+    track.pan = pan;
+    Ok(ChangeSet {
+        tracks: vec![TrackChange::MixChanged { id }],
+        ..Default::default()
+    })
 }
 
 /// 追加一条轨道。ID 必须没用过，**轨道里的片段 ID 也不行**。
@@ -506,5 +548,44 @@ mod tests {
             EditError::DuplicateClipId(ClipId(7))
         );
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn mix_setters_reject_non_finite_and_out_of_range_values() {
+        let mut project = project_with(TrackId(1), &[]);
+        let before = project.clone();
+        for (result, field) in [
+            (set_volume(&mut project, TrackId(1), f32::NAN), "volume"),
+            (set_volume(&mut project, TrackId(1), 1.5), "volume"),
+            (set_volume(&mut project, TrackId(1), -0.1), "volume"),
+            (set_pan(&mut project, TrackId(1), f32::INFINITY), "pan"),
+            (set_pan(&mut project, TrackId(1), -1.5), "pan"),
+        ] {
+            assert_eq!(result.unwrap_err(), EditError::InvalidMixValue(field));
+        }
+        assert_eq!(project, before, "非法值不能写进工程");
+
+        assert_eq!(
+            set_volume(&mut project, TrackId(1), 0.5)
+                .unwrap()
+                .tracks
+                .len(),
+            1
+        );
+        assert_eq!(project.tracks[0].volume, 0.5);
+        assert!(
+            set_volume(&mut project, TrackId(1), 0.5)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            set_pan(&mut project, TrackId(1), -0.5)
+                .unwrap()
+                .tracks
+                .len(),
+            1
+        );
+        assert_eq!(project.tracks[0].pan, -0.5);
+        assert!(set_pan(&mut project, TrackId(1), -0.5).unwrap().is_empty());
     }
 }

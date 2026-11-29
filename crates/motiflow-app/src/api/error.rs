@@ -23,6 +23,7 @@ pub enum ErrorCode {
     TimelineBadMeter,
     TooLarge,
     NotSupported,
+    ProjectUnsaved,
     Internal,
 }
 
@@ -44,6 +45,7 @@ impl ErrorCode {
             Self::TimelineBadMeter => "timeline.bad_meter",
             Self::TooLarge => "too_large",
             Self::NotSupported => "not_supported",
+            Self::ProjectUnsaved => "project.unsaved",
             Self::Internal => "internal",
         }
     }
@@ -197,6 +199,18 @@ impl ApiError {
         Self::new(ErrorCode::NotSupported, message, Recovery::QueryFeatures)
     }
 
+    /// 切换工程时当前工程仍有未保存修改：默认拒绝，避免静默丢数据。
+    pub fn project_unsaved() -> Self {
+        let mut error = Self::new(
+            ErrorCode::ProjectUnsaved,
+            "当前工程有未保存修改，切换工程会丢弃它们",
+            Recovery::ChangeArguments,
+        );
+        error.field = Some("discard_changes".to_owned());
+        error.hint = Some("先 project_save 保存，或确认放弃后传 discard_changes:true".to_owned());
+        error
+    }
+
     pub fn missing_track(track_id: &str) -> Self {
         let mut error = Self::new(
             ErrorCode::TrackMissing,
@@ -208,7 +222,9 @@ impl ApiError {
             track_id: Some(track_id.to_owned()),
             clip_id: None,
         });
-        error.hint = Some("重新调用 project_get 获取当前轨道".to_owned());
+        error.hint = Some(
+            "重新调用 project_get 获取当前轨道；工程还没有轨道时先用 track_add 创建".to_owned(),
+        );
         error
     }
 
@@ -378,6 +394,10 @@ impl From<crate::edit::EditError> for ApiError {
 
         match error {
             EditError::Busy => Self::busy(),
+            EditError::InvalidMixValue(field) => Self::invalid_field(
+                field,
+                "音量需为 0.0..=1.0、声像需为 -1.0..=1.0 的有限值；不会隐式夹取",
+            ),
             EditError::TrackMissing(_) => {
                 // TrackId 是可复用的内部 Vec 身份，不能伪装成外部 Track.uid 的 t<id>。
                 let mut error = Self::new(

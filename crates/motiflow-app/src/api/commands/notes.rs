@@ -16,8 +16,8 @@ use crate::api::revision::{clip_revisions, note_ref, parse_note_ref};
 use crate::edit::{self, ChangeSet};
 
 use super::clips::{
-    DurationInput, NoteInput, PitchInput, check_note_limit, command_label, convert_notes,
-    ensure_meter, parse_duration,
+    DurationInput, NoteInput, PitchInput, check_note_limit, clip_range, command_label,
+    convert_notes, ensure_meter, parse_duration,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -586,12 +586,21 @@ fn validate_note_update(
         }
     }
     for &index in targets {
+        // 纯 velocity/pitch 修改不动几何：既有越界音符（如非破坏缩短片段后的残留）
+        // 必须仍然可以改力度，与 edit::notes::update_notes 的放行规则一致。
+        if update.offset.is_none() && update.duration.is_none() {
+            continue;
+        }
         let note = &clip.notes[index];
         let offset = update.offset.unwrap_or(note.at);
         let duration = update.duration.unwrap_or(note.length);
         let end = offset.0.checked_add(duration.0);
         if duration <= Tick::ZERO || end.is_none_or(|end| end > clip.length.0) {
-            let field = if update.offset.is_some() {
+            // 归因给真正越界的字段：只有起点本身出界、或未提供 duration 时
+            // 才报 set.offset；其余（含双字段终點越界）都归 set.duration。
+            let field = if update.offset.is_some()
+                && (offset.0 >= clip.length.0 || update.duration.is_none())
+            {
                 "set.offset"
             } else {
                 "set.duration"
@@ -600,8 +609,8 @@ fn validate_note_update(
                 field,
                 external_clip,
                 format!(
-                    "音符范围 {:?} + {:?} 超出片段长度 {}；不会静默夹取",
-                    offset, duration, clip.length.0
+                    "音符范围 {} + {} 超出片段长度 {}；不会静默夹取",
+                    offset.0, duration.0, clip.length.0
                 ),
             ));
         }
@@ -667,7 +676,7 @@ fn notes_execution(
     outcome: NoteOutcome,
     state: NoteMutationState,
 ) -> Result<WriteExecution, ApiError> {
-    let (_, clip) =
+    let (track, clip) =
         find_clip(project, id).ok_or_else(|| ApiError::internal("音符命令提交后无法读回片段"))?;
     let (_, token_clip) = find_clip(token_project, id)
         .ok_or_else(|| ApiError::internal("dry-run 后真实片段无法读回"))?;
@@ -678,6 +687,13 @@ fn notes_execution(
         report.added.notes = outcome.added;
         report.updated.notes = outcome.updated;
         report.removed.notes = outcome.removed;
+        report.affected_range = Some(clip_range(
+            project,
+            ClipRef {
+                track: track.id,
+                clip: clip.id,
+            },
+        )?);
     }
     let note_refs = (!(state.dry_run && state.would_change)).then(|| {
         outcome

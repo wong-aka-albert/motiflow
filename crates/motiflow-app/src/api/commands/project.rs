@@ -75,3 +75,56 @@ pub fn project_save(
         warnings: Vec::new(),
     })
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOpenRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)]
+    pub protocol: Option<String>,
+    /// 要切换到的工程文件路径（.mtfl；建议绝对路径）。
+    pub path: String,
+    /// 当前工程有未保存修改时，显式 true 才允许放弃它们。
+    #[serde(default)]
+    pub discard_changes: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProjectOpenView {
+    pub path: String,
+    pub name: String,
+    pub discarded_changes: bool,
+}
+
+pub fn project_open(
+    document: &mut dyn Document,
+    request: ProjectOpenRequest,
+) -> Result<WriteExecution, ApiError> {
+    document.ensure_writable()?;
+    if request.path.trim().is_empty() {
+        return Err(ApiError::invalid_field("path", "工程路径不能为空"));
+    }
+    let discarded_changes = document.is_dirty();
+    document.open_project(Path::new(&request.path), request.discard_changes)?;
+    let data = serde_json::to_value(ProjectOpenView {
+        path: document
+            .project_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        name: document.project_name(),
+        discarded_changes,
+    })
+    .map_err(|error| ApiError::internal(format!("序列化打开结果失败：{error}")))?;
+    Ok(WriteExecution {
+        data,
+        // 切换的是文档身份，不是 score 变更；rev 已由 Session::reset 单调推进。
+        changed: false,
+        dry_run: false,
+        report: MutationReport::default(),
+        undo: UndoView {
+            layers: 0,
+            label: None,
+        },
+        warnings: Vec::new(),
+    })
+}

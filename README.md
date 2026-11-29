@@ -202,13 +202,28 @@ P1 核心写入已开放：`clip_create` 一次创建片段与音符；`clip_wri
 窗口，超出素材末尾会拒绝而不是静默夹取。缩短 MIDI 片段时，API 拒绝把已有音符截出边界，
 领域层仍保留非破坏数据语义。
 
-`track_reorder` 按稳定 `track_id` 移到显式零基 `to_index`，越界不夹取；`notes_add` 批量
+`track_add` 创建 MIDI/音频轨并返回新 `track_id`（空工程建片段前的第一步）；MIDI 轨可选
+`instrument_id`（只能取 `instruments_list` 的返回值），音频轨必须省略。本机音色可以直接导入：
+`instrument_add` 登记 `.sfz`/`.vst3` 路径并返回 `instrument_id`，路径必须真实存在，重复导入幂等；
+它写的是本机登记表，不改工程、不推进 rev。`track_update`
+一次命令合并改名、静音、独奏、录音准备、音量（0..1）、声像（-1..1）、颜色和换音源，
+至少提供一个字段，越界拒绝不夹取。`track_delete` 删除整条轨道连同片段，`clip_delete`
+删除片段；两者是破坏性操作，必须带当前 `if_rev`。`track_reorder`
+按稳定 `track_id` 移到显式零基 `to_index`，越界不夹取；`notes_add` 批量
 追加音符并返回新 `note_ref`；`notes_update/delete` 支持 `all`、`refs` 和 `filter` 三种
 互斥 selection。`note_ref` 绑定当前 `content_rev`，过期或伪造引用会得到 `stale_ref`；多选
 `offset/pitch` 被拒绝，避免压平重叠或和弦。`project_save` 是显式副作用：不占撤销、不改
 rev，先写 `.mtfl` 再重读比对，`verified:true` 才算完成；省略 `path` 时保存当前工程，未
 命名工程必须给路径，另存到已有文件默认拒绝覆盖。保存会复用现有音频素材相对路径和 VST3
 state 容器规则。
+
+`project_open` 在同一 server 进程内切换到另一个 `.mtfl` 工程：当前工程有未保存修改时
+返回 `project.unsaved` 拒绝，只有显式 `discard_changes:true` 才放弃；切换后旧 rev、
+`note_ref` 与撤销栈全部作废，需要重新 `project_get` 再操作。
+
+工具的 text 块在摘要后携带完整 JSON 载荷（超过 16 KB 截断并提示缩小查询范围），
+因为部分 MCP 客户端只把 text 块交给模型、丢弃 structuredContent；track_id、clip_id、
+note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 
 **stdout 只承载 MCP JSON-RPC 帧**，诊断只写 stderr；客户端应直接启动编译后的
 `motiflow`/`motiflow.exe`，不要把交互式 shell 命令包在协议入口外面。P1 仍是单命令模式：

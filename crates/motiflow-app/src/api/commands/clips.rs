@@ -278,6 +278,100 @@ pub fn clip_create(
     }
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClipDeleteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)]
+    pub protocol: Option<String>,
+    pub clip_id: String,
+    /// 删除是破坏性操作：必须带当前结构 rev。
+    pub if_rev: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClipDeleteView {
+    pub clip_id: String,
+    pub dry_run: bool,
+    pub would_change: bool,
+}
+
+pub fn clip_delete(
+    document: &mut dyn Document,
+    request: ClipDeleteRequest,
+) -> Result<WriteExecution, ApiError> {
+    document.ensure_writable()?;
+    if request.if_rev != document.revision() {
+        return Err(ApiError::stale_revision(document.revision()));
+    }
+    let id = parse_clip_id(&request.clip_id)?;
+    let label = command_label(request.label.as_deref(), "AI: 删除片段")?;
+    let dry_run = request.dry_run;
+    let mut removed_notes = 0usize;
+    let mut range = None;
+
+    let mut operation = |project: &mut Project| -> Result<ChangeSet, ApiError> {
+        let Some((track, clip)) = find_clip(project, id) else {
+            let mut error = ApiError::missing_clip(&request.clip_id);
+            error.field = Some("clip_id".to_owned());
+            return Err(error);
+        };
+        let at = ClipRef {
+            track: track.id,
+            clip: clip.id,
+        };
+        removed_notes = clip.notes.len();
+        // 被删片段的范围也是受影响范围：复查/试听不能只剩新增侧的记录。
+        range = Some(clip_range(project, at)?);
+        Ok(edit::clips::delete_clip(project, at)?)
+    };
+
+    let (would_change, changed, undo) = if dry_run {
+        let mut work = document.project().clone();
+        operation(&mut work)?;
+        (
+            true,
+            false,
+            UndoView {
+                layers: 0,
+                label: None,
+            },
+        )
+    } else {
+        let commit = document.apply(&label, &mut operation)?;
+        let undo = UndoView {
+            layers: usize::from(commit.changed),
+            label: commit.changed.then_some(label),
+        };
+        (commit.changed, commit.changed, undo)
+    };
+    let data = serde_json::to_value(ClipDeleteView {
+        clip_id: request.clip_id,
+        dry_run,
+        would_change,
+    })
+    .map_err(|error| ApiError::internal(format!("序列化删除片段结果失败：{error}")))?;
+    Ok(WriteExecution {
+        data,
+        changed,
+        dry_run,
+        report: MutationReport {
+            affected_range: range,
+            removed: ChangeCounts {
+                clips: 1,
+                notes: removed_notes,
+            },
+            ..Default::default()
+        },
+        undo,
+        warnings: Vec::new(),
+    })
+}
+
 pub fn clip_write(
     document: &mut dyn Document,
     request: ClipWriteRequest,
@@ -1009,7 +1103,7 @@ fn execution(
     })
 }
 
-fn clip_range(project: &Project, at: ClipRef) -> Result<RangeView, ApiError> {
+pub(crate) fn clip_range(project: &Project, at: ClipRef) -> Result<RangeView, ApiError> {
     let clip = project
         .clip(at)
         .ok_or_else(|| ApiError::missing_clip(&format!("c{}", at.clip.0)))?;

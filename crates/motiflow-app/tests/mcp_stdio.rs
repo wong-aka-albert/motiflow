@@ -192,11 +192,17 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
             "clip_create",
             "clip_write",
             "clip_update",
+            "clip_delete",
             "track_reorder",
+            "track_add",
+            "track_update",
+            "track_delete",
             "notes_add",
             "notes_update",
             "notes_delete",
-            "project_save"
+            "project_save",
+            "project_open",
+            "instrument_add"
         ]
     );
     assert!(tools.iter().all(|tool| tool["outputSchema"].is_object()));
@@ -207,11 +213,17 @@ fn stdio_initialize_list_and_tool_errors_share_the_contract() {
                 "clip_create"
                     | "clip_write"
                     | "clip_update"
+                    | "clip_delete"
                     | "track_reorder"
+                    | "track_add"
+                    | "track_update"
+                    | "track_delete"
                     | "notes_add"
                     | "notes_update"
                     | "notes_delete"
                     | "project_save"
+                    | "project_open"
+                    | "instrument_add"
             )
         );
         tool["annotations"]["readOnlyHint"] == !write

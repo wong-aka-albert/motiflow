@@ -63,6 +63,32 @@ const CLIP_UPDATE_FIELDS: &[&str] = &[
 const TRACK_REORDER_FIELDS: &[&str] = &[
     "protocol", "track_id", "to_index", "if_rev", "dry_run", "label",
 ];
+const TRACK_ADD_FIELDS: &[&str] = &[
+    "protocol",
+    "name",
+    "kind",
+    "instrument_id",
+    "if_rev",
+    "dry_run",
+    "label",
+];
+const TRACK_UPDATE_FIELDS: &[&str] = &[
+    "protocol",
+    "track_id",
+    "name",
+    "muted",
+    "solo",
+    "armed",
+    "volume",
+    "pan",
+    "color",
+    "instrument_id",
+    "if_rev",
+    "dry_run",
+    "label",
+];
+const TRACK_DELETE_FIELDS: &[&str] = &["protocol", "track_id", "if_rev", "dry_run", "label"];
+const CLIP_DELETE_FIELDS: &[&str] = &["protocol", "clip_id", "if_rev", "dry_run", "label"];
 const NOTES_ADD_FIELDS: &[&str] = &[
     "protocol",
     "clip_id",
@@ -92,6 +118,8 @@ const NOTES_DELETE_FIELDS: &[&str] = &[
     "label",
 ];
 const PROJECT_SAVE_FIELDS: &[&str] = &["protocol", "path", "overwrite", "dry_run"];
+const PROJECT_OPEN_FIELDS: &[&str] = &["protocol", "path", "discard_changes"];
+const INSTRUMENT_ADD_FIELDS: &[&str] = &["protocol", "path", "dry_run"];
 
 pub(crate) struct WriteExecution {
     pub data: Value,
@@ -168,9 +196,29 @@ fn execute_inner(request: &ApiRequest, document: &mut dyn Document) -> Result<Ex
             commands::clips::clip_update(document, input)
                 .map(|write| Execution::Write(Box::new(write)))
         }
+        "clip_delete" => {
+            let input = decode(arguments.as_ref(), CLIP_DELETE_FIELDS)?;
+            commands::clips::clip_delete(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
         "track_reorder" => {
             let input = decode(arguments.as_ref(), TRACK_REORDER_FIELDS)?;
             commands::tracks::track_reorder(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "track_add" => {
+            let input = decode(arguments.as_ref(), TRACK_ADD_FIELDS)?;
+            commands::tracks::track_add(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "track_update" => {
+            let input = decode(arguments.as_ref(), TRACK_UPDATE_FIELDS)?;
+            commands::tracks::track_update(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "track_delete" => {
+            let input = decode(arguments.as_ref(), TRACK_DELETE_FIELDS)?;
+            commands::tracks::track_delete(document, input)
                 .map(|write| Execution::Write(Box::new(write)))
         }
         "notes_add" => {
@@ -191,6 +239,16 @@ fn execute_inner(request: &ApiRequest, document: &mut dyn Document) -> Result<Ex
         "project_save" => {
             let input = decode(arguments.as_ref(), PROJECT_SAVE_FIELDS)?;
             commands::project::project_save(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "project_open" => {
+            let input = decode(arguments.as_ref(), PROJECT_OPEN_FIELDS)?;
+            commands::project::project_open(document, input)
+                .map(|write| Execution::Write(Box::new(write)))
+        }
+        "instrument_add" => {
+            let input = decode(arguments.as_ref(), INSTRUMENT_ADD_FIELDS)?;
+            commands::instruments::instrument_add(document, input)
                 .map(|write| Execution::Write(Box::new(write)))
         }
         other => Err(ApiError::not_supported(format!(

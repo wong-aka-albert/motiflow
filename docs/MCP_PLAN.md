@@ -1,7 +1,7 @@
 # MCP 与 Agent Editing API 设计
 
-状态：二次复核修订版；P0 与 P1 核心写入已实施（clip_create/write/update、track_reorder、
-notes_add/update/delete、project_save），P2–P4 未实施。
+状态：二次复核修订版；P0 与 P1 核心写入已实施（clip_create/write/update/delete、track_reorder、
+track_add/update/delete、notes_add/update/delete、project_save、instrument_add，另加运行期切换工程的 project_open），P2–P4 未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -512,7 +512,7 @@ crates/motiflow-app/src/mcp/
 
 - 只列 Registry 中真实存在的音源。
 - 返回 `instrument_id/name/kind/path_status/gain_db`。
-- `track_create/track_update` 只接受 instrument_id，路径解析留在服务端。
+- `track_add/track_update` 只接受 instrument_id，路径解析留在服务端。
 
 ### 6.5 `project_check`
 
@@ -557,14 +557,14 @@ crates/motiflow-app/src/mcp/
 
 | 工具 | 职责 | 事务/版本 |
 |---|---|---|
-| `track_create` | 建 MIDI/audio 轨，可从 instrument_id 选已导入音源 | 一次 apply；可带 if_rev |
+| `track_add` | 建 MIDI/audio 轨，可从 instrument_id 选已导入音源 | 一次 apply；可带 if_rev |
 | `track_update` | 名字、颜色、volume/pan/mute/solo/armed、instrument | 一次 apply；解析稳定 track_id |
 | `track_reorder` | 把稳定 track_id 移到明确目标位置 | 一次 apply + if_rev；位置不是对象身份 |
 | `track_delete` | 删除轨道及内容 | 一次 apply；破坏性结果明确报告 |
 | `clip_create` | 摆放 + 长度 + 可选完整 notes，一次创建乐句 | 一次 apply；可带 if_rev |
 | `clip_update` | 名字、工程位置、长度、可选目标 track_id；保留 clip_id 和内容 | 一次 apply；摆放/跨轨带 if_rev + if_placement_rev，检查类型和重叠 |
 | `clip_write` | 整块声明式替换 notes，显式选择 performance keep/clear | 一次 apply；要求 if_content_rev，音乐坐标另带 if_placement_rev |
-| `clip_delete` | 删除一个或多个明确 clip_id | 一次 apply + if_rev |
+| `clip_delete` | 删除一个明确 clip_id（多选删除留给 P2 batch） | 一次 apply + if_rev |
 | `notes_add` | 批量追加音符，返回新 note_ref | 一次 apply；要求 if_content_rev，音乐坐标另带 if_placement_rev |
 | `notes_update` | selection + set，设置目标字段 | 一次 apply；要求 if_content_rev，音乐坐标另带 if_placement_rev |
 | `notes_transform` | selection + shift/transpose/quantize/velocity 等确定性变换 | 一次 apply；要求 if_content_rev，音乐坐标另带 if_placement_rev |

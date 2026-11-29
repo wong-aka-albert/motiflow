@@ -4,13 +4,20 @@ use rmcp::handler::server::common::{schema_for_input, schema_for_output};
 use rmcp::model::{Tool, ToolAnnotations};
 
 use crate::api::commands::clips::{
-    ClipCreateRequest, ClipMutationView, ClipUpdateRequest, ClipUpdateView, ClipWriteRequest,
+    ClipCreateRequest, ClipDeleteRequest, ClipDeleteView, ClipMutationView, ClipUpdateRequest,
+    ClipUpdateView, ClipWriteRequest,
 };
+use crate::api::commands::instruments::{InstrumentAddRequest, InstrumentAddView};
 use crate::api::commands::notes::{
     NotesAddRequest, NotesDeleteRequest, NotesMutationView, NotesUpdateRequest,
 };
-use crate::api::commands::project::{ProjectSaveRequest, ProjectSaveView};
-use crate::api::commands::tracks::{TrackReorderRequest, TrackReorderView};
+use crate::api::commands::project::{
+    ProjectOpenRequest, ProjectOpenView, ProjectSaveRequest, ProjectSaveView,
+};
+use crate::api::commands::tracks::{
+    TrackAddRequest, TrackAddView, TrackDeleteRequest, TrackDeleteView, TrackReorderRequest,
+    TrackReorderView, TrackUpdateRequest, TrackUpdateView,
+};
 use crate::api::dto::ApiResponseSchema;
 use crate::api::queries::arrangement::{ArrangementGetRequest, ArrangementView};
 use crate::api::queries::check::{ProjectCheckRequest, ProjectCheckView};
@@ -19,7 +26,7 @@ use crate::api::queries::project::{
     InstrumentsListRequest, InstrumentsView, ProjectGetRequest, ProjectView,
 };
 
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 19] = [
     "project_get",
     "arrangement_get",
     "clip_get",
@@ -28,11 +35,17 @@ pub const TOOL_NAMES: [&str; 13] = [
     "clip_create",
     "clip_write",
     "clip_update",
+    "clip_delete",
     "track_reorder",
+    "track_add",
+    "track_update",
+    "track_delete",
     "notes_add",
     "notes_update",
     "notes_delete",
     "project_save",
+    "project_open",
+    "instrument_add",
 ];
 
 pub fn tools() -> Vec<Tool> {
@@ -69,25 +82,49 @@ pub fn tools() -> Vec<Tool> {
             TOOL_NAMES[7],
             "Rename, move, resize or relocate one clip while preserving its ClipId and content. Placement and target-track changes require if_rev and if_placement_rev; target tracks must have the same kind and no overlap. This does not save the file.",
         ),
-        write_tool::<TrackReorderRequest, TrackReorderView>(
+        write_tool::<ClipDeleteRequest, ClipDeleteView>(
             TOOL_NAMES[8],
+            "Delete one clip and its notes. Requires if_rev; destructive and undoable as one labelled layer. Use dry_run to preview. This does not save the file.",
+        ),
+        write_tool::<TrackReorderRequest, TrackReorderView>(
+            TOOL_NAMES[9],
             "Move one stable track_id to an explicit zero-based final to_index. Requires if_rev; rejects an out-of-range index instead of clamping. Returns the complete resulting track order.",
         ),
+        write_tool::<TrackAddRequest, TrackAddView>(
+            TOOL_NAMES[10],
+            "Create one MIDI or audio track and return its new track_id. Empty projects need this before clip_create. MIDI tracks accept an optional instrument_id from instruments_list; audio tracks must omit it.",
+        ),
+        write_tool::<TrackUpdateRequest, TrackUpdateView>(
+            TOOL_NAMES[11],
+            "Update one track: name, muted, solo, armed, volume (0..1), pan (-1..1), color (0xRRGGBB) or instrument_id. Provide at least one field; changes merge into one undo layer. Out-of-range values are rejected, never clamped.",
+        ),
+        write_tool::<TrackDeleteRequest, TrackDeleteView>(
+            TOOL_NAMES[12],
+            "Delete one track including all its clips. Requires if_rev; destructive. Use dry_run to preview removed clip/note counts. This does not save the file.",
+        ),
         write_tool::<NotesAddRequest, NotesMutationView>(
-            TOOL_NAMES[9],
+            TOOL_NAMES[13],
             "Append a bounded batch of MIDI notes atomically and return their new note_ref values. Requires if_content_rev, plus if_placement_rev for bar.beat.tick offsets. Audio clips and out-of-clip notes are rejected.",
         ),
         write_tool::<NotesUpdateRequest, NotesMutationView>(
-            TOOL_NAMES[10],
+            TOOL_NAMES[14],
             "Set target offset/pitch/duration/velocity on selection all/refs/filter. Multi-note offset or pitch is rejected; use shift/transpose when available. Requires content and applicable placement revisions.",
         ),
         write_tool::<NotesDeleteRequest, NotesMutationView>(
-            TOOL_NAMES[11],
+            TOOL_NAMES[15],
             "Delete notes selected by all/refs/filter in one atomic command. Empty selections are explicit no-ops with selection.empty; stale or malformed refs require a fresh clip_get.",
         ),
         write_tool::<ProjectSaveRequest, ProjectSaveView>(
-            TOOL_NAMES[12],
+            TOOL_NAMES[16],
             "Explicitly save the current headless project to its current path or an optional new .mtfl path. Saving is not undoable and does not advance rev; write then reread verification is required. Existing alternate targets are not overwritten by default.",
+        ),
+        write_tool::<ProjectOpenRequest, ProjectOpenView>(
+            TOOL_NAMES[17],
+            "Switch the headless server to another .mtfl project file; use an absolute path. Unsaved changes in the current project are refused unless discard_changes=true. After opening, all previous revs, note_refs and undo layers are invalid; reread with project_get.",
+        ),
+        write_tool::<InstrumentAddRequest, InstrumentAddView>(
+            TOOL_NAMES[18],
+            "Register a local .sfz file or .vst3 plugin into the instrument registry and return its instrument_id for track_add/track_update. The path must exist; re-importing the same path is idempotent. Registry change only; does not modify the project or save anything.",
         ),
     ]
 }
@@ -137,11 +174,17 @@ mod tests {
                 "clip_create"
                     | "clip_write"
                     | "clip_update"
+                    | "clip_delete"
                     | "track_reorder"
+                    | "track_add"
+                    | "track_update"
+                    | "track_delete"
                     | "notes_add"
                     | "notes_update"
                     | "notes_delete"
                     | "project_save"
+                    | "project_open"
+                    | "instrument_add"
             );
             assert_eq!(
                 tool.annotations
@@ -168,10 +211,16 @@ mod tests {
                 "clip_create" => &["track_id", "name", "at"],
                 "clip_write" => &["clip_id", "if_content_rev", "performance", "notes"],
                 "clip_update" => &["clip_id"],
+                "clip_delete" => &["clip_id", "if_rev"],
                 "track_reorder" => &["track_id", "to_index", "if_rev"],
+                "track_add" => &["name"],
+                "track_update" => &["track_id"],
+                "track_delete" => &["track_id", "if_rev"],
                 "notes_add" => &["clip_id", "if_content_rev", "notes"],
                 "notes_update" => &["clip_id", "if_content_rev", "selection", "set"],
                 "notes_delete" => &["clip_id", "if_content_rev", "selection"],
+                "project_open" => &["path"],
+                "instrument_add" => &["path"],
                 _ => &[],
             };
             let required: Vec<&str> = tool
@@ -223,6 +272,16 @@ mod tests {
             "motiflow-registry-save-{}.mtfl",
             std::process::id()
         ));
+        // project_open 需要真实存在的工程文件：先真存一份供它切换。
+        document
+            .save_project(Some(&save_path), true, false)
+            .expect("先保存一份工程供 project_open 切换");
+        // instrument_add 只接受真实存在的音源路径；dry-run 不会写登记表。
+        let sfz_path = std::env::temp_dir().join(format!(
+            "motiflow-registry-instrument-{}.sfz",
+            std::process::id()
+        ));
+        std::fs::write(&sfz_path, "// 测试占位").expect("写入临时 sfz");
         let arguments = [
             serde_json::json!({}),
             serde_json::json!({"from":"1.1.0", "to":"2.1.0"}),
@@ -244,7 +303,19 @@ mod tests {
                 "clip_id":"c1", "name":"Renamed", "dry_run":true
             }),
             serde_json::json!({
+                "clip_id":"c1", "if_rev":rev, "dry_run":true
+            }),
+            serde_json::json!({
                 "track_id":"t1", "to_index":0, "if_rev":rev, "dry_run":true
+            }),
+            serde_json::json!({
+                "name":"New MIDI", "dry_run":true
+            }),
+            serde_json::json!({
+                "track_id":"t1", "name":"Renamed Track", "dry_run":true
+            }),
+            serde_json::json!({
+                "track_id":"t1", "if_rev":rev, "dry_run":true
             }),
             serde_json::json!({
                 "clip_id":"c1", "if_content_rev":content_rev, "dry_run":true,
@@ -260,6 +331,12 @@ mod tests {
             }),
             serde_json::json!({
                 "path":save_path.to_string_lossy(), "dry_run":true
+            }),
+            serde_json::json!({
+                "path":save_path.to_string_lossy()
+            }),
+            serde_json::json!({
+                "path":sfz_path.to_string_lossy(), "dry_run":true
             }),
         ];
         for (tool, arguments) in tools().into_iter().zip(arguments) {
@@ -289,6 +366,22 @@ mod tests {
                 assert_eq!(response.data.as_ref().unwrap()["name"], "Renamed");
                 assert_eq!(response.data.as_ref().unwrap()["dry_run"], true);
             }
+            if tool.name == "project_open" {
+                assert!(response.ok, "{:?}", response.error);
+                let data = response.data.as_ref().unwrap();
+                assert_eq!(
+                    data["name"].as_str().unwrap(),
+                    save_path.file_stem().unwrap().to_string_lossy()
+                );
+                assert_eq!(data["discarded_changes"], false);
+            }
+            // 所有合法参数都必须成功：错误响应同样符合 ApiResponseSchema，
+            // 只验 schema 会让悄悄失败的工具蒙混过关。
+            assert!(
+                response.ok,
+                "{} 的合法参数必须成功：{:?}",
+                tool.name, response.error
+            );
             let instance = serde_json::to_value(response).unwrap();
             let schema = serde_json::Value::Object(tool.output_schema.unwrap().as_ref().clone());
             let validator = jsonschema::validator_for(&schema).expect("合法 outputSchema");
@@ -299,6 +392,8 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_file(&save_path);
+        let _ = std::fs::remove_file(&sfz_path);
     }
 
     #[test]

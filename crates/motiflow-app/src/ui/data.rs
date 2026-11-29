@@ -228,15 +228,7 @@ pub fn db_text(linear: f32) -> String {
 }
 
 pub fn next_track_id(project: &core::Project) -> core::TrackId {
-    core::TrackId(
-        project
-            .tracks
-            .iter()
-            .map(|track| track.id.0)
-            .max()
-            .unwrap_or(0)
-            + 1,
-    )
+    crate::edit::tracks::next_track_id(project)
 }
 
 /// 旧 UI 路径先预览一个 ID，真正落位时 `add_clip`/`split_clip` 会登记它。
