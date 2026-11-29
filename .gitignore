@@ -23,6 +23,8 @@ desktop.ini
 # 运行时产物
 *.log
 /exports/
+# 便携包产物（scripts/package-portable.ps1）
+/dist/
 # 用户工程文件写在 projects/，不进仓库
 /projects/
 
