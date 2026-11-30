@@ -1,72 +1,72 @@
 # Motiflow
 
-**A MIDI arrangement workstation with an agent-friendly MCP server, written in Rust.**
+**使用 Rust 编写的桌面 MIDI 编曲工作台，内置面向 AI Agent 的 MCP 服务。**
 
-Motiflow 是一个面向编曲和 MIDI 制作的桌面工作台：时间线编排、钢琴卷帘、SFZ/VST3 音源、录音、混音自动化和 WAV/MP3/MIDI 导出。它同时提供一个通过 stdio 工作的 MCP 服务，让编码助手可以直接读取和修改工程。
+Motiflow 提供多轨时间线编排、钢琴卷帘、SFZ/VST3 音源加载、MIDI 与音频录制、混音自动化以及 WAV/MP3/MIDI 导出。同时内置基于 stdio 的 MCP 服务，让 AI 助手能够直接读取和编辑工程。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Status: preview](https://img.shields.io/badge/status-0.1.0%20preview-orange)](#status)
-[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)](#quick-start)
+[![Status: 0.1.0 preview](https://img.shields.io/badge/status-0.1.0%20preview-orange)](#当前状态)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)](#快速开始)
 
-![Motiflow main window](docs/images/main-window.png)
+![Motiflow 主界面](docs/images/main-window.png)
 
-*Air on the G String 弦乐四重奏编配：编排区、段落轨、钢琴卷帘和乐器浏览器。*
+## 主要功能
 
-## Features
+- **编排区**：多轨时间线、片段移动/裁剪/拆分、循环区、速度曲线、拍号与调性；支持段落和和弦标记来组织曲式结构。
+- **钢琴卷帘**：音符选择/框选、拖动、改长、力度编辑、量化、复制粘贴与撤销/重做；提供力度、延音（CC64）、调制（CC1）、表情（CC11）和弯音控制轨。
+- **音源**：通过 sfizz 加载 SFZ 采样音色；可选启用 VST3 乐器，并运行在独立音频宿主子进程中。程序不内置合成器，轨道需要挂载音源后才会发声。
+- **录音与音频轨**：支持 MIDI 键盘录音、麦克风录音与系统内录（WASAPI loopback），提供预备拍与录音后量化；音频轨支持波形显示、裁剪、增益与淡入淡出。
+- **混音与自动化**：每轨音量、声像、静音与独奏，主总线限幅，以及轨道音量与声像自动化。
+- **导出**：支持按整首、循环区或选中片段导出 WAV（16/24/32f）和 320 kbps MP3，支持分轨 WAV 导出，以及包含速度、拍号、段落与和弦标记的 MIDI Type 1 导出；导出在后台线程运行，不依赖 ffmpeg。
+- **MCP 服务**：通过 `motiflow --mcp-stdio` 启动无界面服务，支持读取和编辑工程、编排、轨道、片段和音符；写入操作支持 `dry_run` 预览、带标签的撤销，并返回结构化错误。
+- **无界面构建**：关闭 `gui` feature 后可仅编译 CLI、MCP、离线/无界面渲染和独立音频宿主，不引入任何图形界面依赖。
 
-- **编排区**：多轨时间线、片段移动/裁剪/拆分、循环区、速度点、拍号和调性；段落和和弦标记用于组织整首曲子。
-- **钢琴卷帘**：音符选择/框选、拖动、改长、力度、量化、复制粘贴、撤销/重做；力度、延音、调制、表情和弯音车道。
-- **音源**：SFZ 通过 sfizz 加载；VST3 乐器作为可选模块运行在独立音频宿主中。没有内置合成器，轨道需要先挂音源才会发声。
-- **录音**：MIDI 键盘录音、麦克风和系统内录（WASAPI loopback）、预备拍、录音后量化；音频轨支持波形显示、裁剪、增益和淡入淡出。
-- **混音**：每轨音量/声像/静音/独奏，主总线限幅，轨道音量与声像自动化。
-- **导出**：整首/循环区/选中片段的 WAV（16/24/32f）和 320 kbps MP3，分轨 WAV，以及带速度、拍号、段落和和弦标记的 MIDI type 1。导出在后台线程运行，不依赖 ffmpeg。
-- **MCP**：`motiflow --mcp-stdio` 启动无 GUI 服务；支持工程、编排、片段、轨道、音符的读取和写入，写入支持 `dry_run`、带标签的撤销和结构化错误。
-- **无界面构建**：关闭 `gui` feature 后只保留 CLI、MCP、headless/offline 渲染和音频宿主。
+## 快速开始
 
-## Quick start
+当前验证环境：**Windows 10/11 x64**、Rust 1.96（MSVC 工具链）。
 
-当前主要验证环境是 **Windows 10/11 x64**、Rust 1.96+、MSVC 工具链。
-
-```bash
+```powershell
 git clone https://github.com/wong-aka-albert/motiflow.git
 cd motiflow
 
-# 开发构建（默认开启 GUI 和 VST3）
+# 开发构建（默认开启 gui 与 vst3）
 cargo run -p motiflow-app
 
-# 发布构建
+# 发布构建（产物：target\release\motiflow.exe）
 cargo build --release -p motiflow-app
-# 产物：target\release\motiflow.exe
 
-# 不开声卡，检查音频链路
+# 不开声卡，验证离线音频链路
 cargo run -p motiflow-app -- --offline --seconds 2
 
-# 无界面/MCP 构建：不编译 egui/eframe/rfd
+# 纯命令行 / MCP 构建（同时关闭 gui 与 vst3，不编译 egui/eframe/rfd）
+# 如需无界面但保留 VST3 宿主，可追加 --features vst3
 cargo build -p motiflow-app --no-default-features
 ```
 
-开发构建会从仓库里的 `vendor/sfizz/bin/sfizz.dll` 加载 SFZ 引擎。发布构建或单独移动 exe 时，把 `sfizz.dll` 放到 exe 同目录，或设置 `MOTIFLOW_SFIZZ_DLL`。
+开发构建会直接从仓库里的 `vendor/sfizz/bin/sfizz.dll` 加载 SFZ 引擎；单独移动或分发 `motiflow.exe` 时，请将 `sfizz.dll` 放到可执行文件同目录，或设置环境变量 `MOTIFLOW_SFIZZ_DLL`。
+
+首次启动会自动登记随仓库附带的 `assets/pads/warm_pad/` 音色；也可以通过菜单「文件 → 导入音源…」导入本地 `.sfz` 或 `.vst3` 音源，在左侧浏览器双击即可挂到当前选中轨。
 
 ```powershell
-# Windows 便携包：exe + sfizz.dll + 内置音色 + projects + 许可
+# 生成 Windows 便携包（exe + sfizz.dll + 内置音色 + 许可文件）
 powershell -ExecutionPolicy Bypass -File scripts\package-portable.ps1
 ```
 
-便携包不需要安装，不写注册表，使用静态 CRT。细节见 [docs/PORTABLE.md](docs/PORTABLE.md)。
+便携包免安装、不写注册表、使用静态 CRT，细节见 [docs/PORTABLE.md](docs/PORTABLE.md)。
 
-## MCP server
+## MCP 服务
 
-MCP 服务不打开 GUI、不初始化声卡，stdout 只承载 JSON-RPC 帧，诊断信息写 stderr。工程路径**不必写死在客户端配置里**：不传工程路径时服务以未命名空工程启动，模型可以在工具参数里指定路径。
+MCP 服务不打开 GUI、不初始化声卡，stdout 仅承载 JSON-RPC 帧，诊断日志输出到 stderr。工程路径**不必写死在客户端配置里**：未传路径时服务以未命名空工程启动，AI 助手可以通过工具参数打开或保存任意工程。
 
-```bash
-# 空白工程启动；模型之后用 project_open / project_save 指定工程路径
+```powershell
+# 以空白工程启动，后续通过 project_open / project_save 指定路径
 motiflow --mcp-stdio
 
-# 也可以固定从一个现有工程启动
+# 也可以直接加载一个现有工程启动
 motiflow --mcp-stdio "C:/path/to/song.mtfl"
 ```
 
-客户端配置：
+客户端配置示例：
 
 ```json
 {
@@ -79,29 +79,36 @@ motiflow --mcp-stdio "C:/path/to/song.mtfl"
 }
 ```
 
-模型可以：
+接入后，AI 助手可以：
 
-- 用 `project_open` 打开任意 `.mtfl`（路径由工具参数给出）；
-- 用 `project_create` 新建工程，再用 `project_save` 把工程写到指定路径；
-- 对所有工程操作使用返回的 `rev` / `note_ref` 做后续读写。
+- 用 `project_open` 打开本地 `.mtfl` 工程；
+- 用 `project_create` 新建工程，再用 `project_save` 写入指定路径；
+- 基于每次操作返回的 `rev` 与 `note_ref` 进行受控的后续读写。
 
-MCP 服务以启动它的用户权限读写文件，路径由客户端或模型指定。直接启动编译后的 `motiflow.exe`，不要把 `cargo run` 或交互式 shell 包在协议入口外面。当前工具覆盖 `project_get`、`arrangement_get`、`clip_get`、`project_check`、`clip_create/write/update/delete`、`track_add/update/delete/reorder`、`notes_add/update/delete`、`project_save/open/create/update`、`instrument_add` 等；完整协议和工具语义见 [docs/MCP_PLAN.md](docs/MCP_PLAN.md)。
+注意事项：
 
-## Architecture
+- **直接启动编译产物**：配置中直接指向 `motiflow.exe`，不要用 `cargo run` 或交互式 shell 包装 stdio 入口，避免非协议输出污染 stdout。
+- **文件访问权限**：MCP 服务以启动用户的权限读写客户端或模型传入的路径。
+
+当前工具覆盖 `project_get`、`arrangement_get`、`clip_get`、`project_check`、`clip_create/write/update/delete`、`track_add/update/delete/reorder`、`notes_add/update/delete`、`project_save/open/create/update`、`instruments_list`、`instrument_add` 等；完整协议与语义见 [docs/MCP_PLAN.md](docs/MCP_PLAN.md)。
+
+## 架构
 
 ```text
-motiflow-app        CLI、GUI 组装、MCP stdio、audio-host 子进程
-  └── motiflow-ui        eframe/egui 自绘界面
+motiflow-app              CLI、GUI 组装、MCP stdio、audio-host 子进程
+  └── motiflow-ui         eframe/egui 自绘界面（可选 gui feature）
         └── motiflow-workspace  编辑事务、工程文件、音频控制、Agent API
-              ├── motiflow-audio     cpal 输出/输入、混音、离线渲染
-              │     └── motiflow-sfizz   sfizz C API 包装
-              ├── motiflow-vst3      VST3 宿主支撑
-              └── motiflow-core      时间、工程模型、调度、乐理
+              ├── motiflow-audio      cpal 输出/输入、混音、离线渲染
+              │     ├── motiflow-sfizz  sfizz C API 包装
+              │     └── motiflow-vst3   VST3 宿主支撑（可选 vst3 feature）
+              └── motiflow-core       时间、工程模型、调度、乐理
 ```
 
-依赖方向是单向的：`app → ui → workspace → audio/core`。工程位置统一使用 `Tick`（PPQ = 960），音频线程只处理预分配数据和无锁队列；工程文件是单文件 `.mtfl` zip，里面包含工程数据、MIDI 和各 VST3 轨的插件状态。
+另包含独立的录音验证工具 `motiflow-record`（不参与主程序依赖链）。
 
-## Documentation
+核心约束：依赖方向严格单向（`app → ui → workspace → audio/core`）；工程时间统一采用 `Tick`（PPQ = 960）；音频线程只处理预分配缓冲与无锁队列；工程文件为单文件 `.mtfl` zip，内含工程数据、MIDI 以及各轨 VST3 插件状态。
+
+## 相关文档
 
 - [MCP 协议与工具设计](docs/MCP_PLAN.md)
 - [音频轨设计](docs/AUDIO_TRACK_DESIGN.md)
@@ -109,22 +116,22 @@ motiflow-app        CLI、GUI 组装、MCP stdio、audio-host 子进程
 - [Windows 便携打包](docs/PORTABLE.md)
 - [开发规范](AGENTS.md)
 
-## Status
+## 当前状态
 
-**0.1.0 preview。** 这不是一个已经完成的 DAW：没有内置合成器，不支持时间拉伸，音频轨编辑仍是有限集合，MCP 还没有 GUI attach/batch/回退，插件状态的可靠性取决于插件自身实现。当前只在 Windows 上做过完整验证。
+**0.1.0 preview。** Motiflow 目前仍处于早期预览阶段，不是一个完整的成熟 DAW：没有内置合成器，暂不支持时间拉伸，音频轨目前仅支持基础编辑；MCP 暂不支持附着到运行中的 GUI、批量事务或撤销回滚；VST3 插件状态的保存与恢复可靠性仍取决于插件自身实现。当前仅在 Windows 10/11 x64 上做过完整验证。
 
-## Contributing
+## 参与贡献
 
-欢迎 issue 和 pull request。提交前请至少运行：
+欢迎提交 issue 与 pull request。提交前请至少运行：
 
-```bash
+```powershell
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-改架构、实时音频或 UI 交互前，先读 [AGENTS.md](AGENTS.md)。
+涉及架构分层、实时音频或 UI 交互改动前，请先阅读 [AGENTS.md](AGENTS.md)。
 
-## License
+## 许可证
 
-Motiflow 使用 MIT，见 [LICENSE](LICENSE)。sfizz、Rust 依赖、内置音色和 vendored 源码的许可见 [THIRD-PARTY.md](THIRD-PARTY.md)。
+Motiflow 采用 MIT 许可证发布，全文见 [LICENSE](LICENSE)。sfizz、Rust 依赖、内置音色与随仓附带的第三方源码许可说明见 [THIRD-PARTY.md](THIRD-PARTY.md)。
