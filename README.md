@@ -107,12 +107,11 @@ motiflow-app        CLI、GUI 组装、MCP stdio、audio-host 子进程
 - [音频轨设计](docs/AUDIO_TRACK_DESIGN.md)
 - [VST3 宿主](docs/VST3_HOST_PLAN.md) 与 [插件状态热切换](docs/VST3_STATE_HOTSWAP_PLAN.md)
 - [Windows 便携打包](docs/PORTABLE.md)
-- [已知缺口与验收标准](docs/GAPS.md)
 - [开发规范](AGENTS.md)
 
 ## Status
 
-**0.1.0 preview。** 这不是一个已经完成的 DAW：没有内置合成器，不支持时间拉伸，音频轨编辑仍是有限集合，MCP 还没有 GUI attach/batch/回退，插件状态的可靠性取决于插件自身实现。当前只在 Windows 上做过完整验证。可交付边界和已知缺口以 [docs/GAPS.md](docs/GAPS.md) 为准。
+**0.1.0 preview。** 这不是一个已经完成的 DAW：没有内置合成器，不支持时间拉伸，音频轨编辑仍是有限集合，MCP 还没有 GUI attach/batch/回退，插件状态的可靠性取决于插件自身实现。当前只在 Windows 上做过完整验证。
 
 ## Contributing
 
