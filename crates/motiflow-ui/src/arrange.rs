@@ -134,7 +134,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let mut edit_chord: Option<usize> = None;
     let mut delete_chord: Option<usize> = None;
     // 「新建段落/和弦」先记下要插在哪一小节，等这一行画完再改工程数据。
-    let mut add_section_at: Option<i64> = None;
+    let mut add_section_range: Option<(i64, i64)> = None;
     let mut add_chord_at: Option<i64> = None;
     // 自动化开关先记下，等轨道都画完再改视图状态：轨道行高依赖它，
     // 中途改会让同一帧的后续轨道用旧行高，画出一帧重叠。
@@ -1095,6 +1095,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     if app.view.show_section_lane {
         // ---- 段落 ----
         section_row = Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), SECTION_H));
+        #[cfg(test)]
+        crate::probe::record_section_row(section_row);
         y += SECTION_H;
         p.rect_filled(section_row, CornerRadius::ZERO, BG1);
         border_bottom(&p, section_row, BORDER);
@@ -1152,7 +1154,7 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 )
             })
             .collect();
-        let sections: Vec<(String, i64)> = app
+        let sections: Vec<(String, i64, i64)> = app
             .project()
             .sections
             .iter()
@@ -1160,11 +1162,12 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 (
                     sec.name.clone(),
                     app.project().meter.bar_index_at(sec.start),
+                    app.project().meter.bar_index_at(sec.end()),
                 )
             })
             .collect();
         app.view.section_rects = section_rects.clone();
-        for (i, (name, sec_bar)) in sections.iter().enumerate() {
+        for (i, (name, sec_bar, end_bar)) in sections.iter().enumerate() {
             let block = section_rects[i];
             if block.right() < lane_left || block.left() > lane_right {
                 continue;
@@ -1181,10 +1184,30 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 Sense::click_and_drag(),
             );
             lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.06));
+            let can_drag_edge = r.width() > 16.0;
+            let can_left = can_drag_edge && block.left() >= lane_left;
+            let can_right = can_drag_edge && block.right() <= lane_right - 2.0;
+            let left_grip = Rect::from_min_max(
+                pos2(r.left(), r.top() + 2.0),
+                pos2(r.left() + 5.0, r.bottom() - 2.0),
+            );
+            let right_grip = Rect::from_min_max(
+                pos2(r.right() - 5.0, r.top() + 2.0),
+                pos2(r.right(), r.bottom() - 2.0),
+            );
             if resp.hovered() {
                 lane_p.rect_filled(r, CornerRadius::same(3), rgba(0xffffff, 0.05));
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
+            // 不画可见把手：边缘只改鼠标光标，块本身保持干净。
+            // 光标已经足够表达“这里能拉”，常驻两条白杠反而像坏掉的分隔线。
+            if resp.hover_pos().is_some_and(|pos| {
+                (can_left && left_grip.contains(pos)) || (can_right && right_grip.contains(pos))
+            }) {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            resp.clone()
+                .on_hover_text("拖动移动；拖左右边缘改长度；Ctrl+拖动覆盖/拆分");
             lane_p.rect_stroke(
                 r,
                 CornerRadius::same(3),
@@ -1208,10 +1231,25 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 super::trace::trace(format!("section[{i}]: double_clicked（egui）"));
                 rename_section = Some(i);
             }
-            if resp.drag_started_by(egui::PointerButton::Primary)
-                && let Some(ptr) = resp.interact_pointer_pos()
+            if resp.drag_started_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.ctrl)
             {
-                super::trace::trace(format!("section[{i}]: drag_started at x={}", ptr.x));
+                let Some(ptr) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| resp.interact_pointer_pos())
+                else {
+                    return;
+                };
+                let edge = if can_left && ptr.x <= r.left() + 6.0 {
+                    super::SectionEdge::Start
+                } else if can_right && ptr.x >= r.right() - 6.0 {
+                    super::SectionEdge::End
+                } else {
+                    super::SectionEdge::Move
+                };
+                super::trace::trace(format!(
+                    "section[{i}]: drag_started at x={} edge={edge:?}",
+                    ptr.x
+                ));
                 // 拖过一次就不再算「刚才点过这里」，否则拖完立刻点一下会误判成双击。
                 app.view.marker_click = None;
                 // 段落/和弦只影响显示和存盘，音频侧完全不用动。
@@ -1220,6 +1258,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     marker: super::Marker::Section(i),
                     start_pointer_x: ptr.x,
                     start_bar: *sec_bar,
+                    end_bar: *end_bar,
+                    section_edge: edge,
                 });
             }
             if resp.dragged_by(egui::PointerButton::Primary)
@@ -1241,27 +1281,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 app.commit_gesture();
                 ui.ctx().request_repaint();
             }
-            // 新建段落用右键那一下的位置：段落是连续的，整行没有真正的「空白」，
-            // 所以「在这里切一刀」比「在播放头处新建」更符合直觉。
-            let menu_bar = resp
-                .interact_pointer_pos()
-                .or_else(|| resp.hover_pos())
-                .map(|pos| {
-                    ((pos.x - lane_left + app.view.scroll_x) / bar.max(1.0))
-                        .floor()
-                        .max(0.0) as i64
-                });
+            // 段落由 Paint 拖动定义；块上只保留改名/删除。
             menu::context(&resp, menu::WIDTH, |ui| {
                 let rename = menu::item(ui, "重命名段落", "", true);
-                let add = menu::item(ui, "在此新建段落", "", true);
                 let delete = menu::item(ui, "删除段落", "", true);
                 if rename.clicked() {
                     super::trace::trace(format!("section[{i}]: menu → 重命名"));
                     rename_section = Some(i);
-                    ui.close();
-                }
-                if add.clicked() {
-                    add_section_at = menu_bar;
                     ui.close();
                 }
                 if delete.clicked() {
@@ -1270,6 +1296,51 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
             });
+        }
+        if let Some(draw) = app.view.section_draw {
+            let first = draw.start_bar.min(draw.current_bar);
+            let last = draw.start_bar.max(draw.current_bar);
+            let left = lane_left + first as f32 * bar - scroll;
+            let width = (last - first + 1) as f32 * bar;
+            let preview = Rect::from_min_size(
+                pos2(left, section_row.top() + 3.0),
+                Vec2::new(width.max(2.0), section_row.height() - 6.0),
+            )
+            .intersect(lane)
+            .intersect(section_row);
+            lane_p.rect_filled(preview, CornerRadius::same(3), rgba(0x7fd7c4, 0.18));
+            lane_p.rect_stroke(
+                preview,
+                CornerRadius::same(3),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            let label = if first == last {
+                format!("第 {} 小节", first + 1)
+            } else {
+                format!("第 {}–{} 小节", first + 1, last + 1)
+            };
+            text(
+                &lane_p,
+                preview.center(),
+                Align2::CENTER_CENTER,
+                &label,
+                fsb(9.0),
+                TEXT,
+                0.0,
+            );
+        } else if sections.is_empty() {
+            // Studio One 的 Arranger Track 用 Paint 工具拖出范围来定义 section；
+            // 这里没有单独的“+”按钮，整行就是可拖的创建区域。
+            text(
+                &lane_p,
+                pos2((lane_left + lane_right) * 0.5, section_row.center().y),
+                Align2::CENTER_CENTER,
+                "在段落行上拖动创建段落；已有段落上按住 Ctrl 拖动",
+                fsb(10.0),
+                TEXT_FAINT,
+                0.0,
+            );
         }
     }
 
@@ -1388,7 +1459,9 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                 0.3,
             );
             if resp.drag_started_by(egui::PointerButton::Primary)
-                && let Some(ptr) = resp.interact_pointer_pos()
+                && let Some(ptr) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| resp.interact_pointer_pos())
             {
                 super::trace::trace(format!("chord[{i}]: drag_started at x={}", ptr.x));
                 app.view.marker_click = None;
@@ -1398,6 +1471,8 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
                     marker: super::Marker::Chord(i),
                     start_pointer_x: ptr.x,
                     start_bar: *chord_bar,
+                    end_bar: *chord_bar,
+                    section_edge: super::SectionEdge::Move,
                 });
             }
             if resp.dragged_by(egui::PointerButton::Primary)
@@ -2649,10 +2724,53 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     let bar_w = bar.max(1.0);
     let in_lane = |pos: egui::Pos2| pos.x >= lane_left && pos.x <= lane_right;
     let bar_at = |pos: egui::Pos2| ((pos.x - lane_left + scroll_x) / bar_w).floor().max(0.0) as i64;
+    // Studio One 的 Arranger Track：在段落行上拖出范围来定义 section。
+    // 空白处直接拖；已有 section 上按住 Ctrl 临时切到 Paint，用新范围覆盖/拆分它。
+    // 只有按下落在已有块上且没有按 Ctrl 时，才交给块的拖动逻辑。
+    let paint = ui.input(|i| i.modifiers.ctrl);
+    if ui.input(|i| i.pointer.primary_pressed())
+        && let Some(pos) = pointer
+        && in_lane(pos)
+        && section_row.contains(pos)
+    {
+        let on_section = app.view.section_rects.iter().any(|rect| rect.contains(pos));
+        if !on_section || paint {
+            let bar = bar_at(pos);
+            app.view.section_draw = Some(super::SectionDraw {
+                start_bar: bar,
+                current_bar: bar,
+            });
+            app.view.marker_press = None;
+            app.view.marker_drag = None;
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some(draw) = &mut app.view.section_draw {
+        if let Some(pos) = pointer
+            && in_lane(pos)
+        {
+            draw.current_bar = bar_at(pos);
+        }
+        if ui.input(|i| i.pointer.primary_down()) {
+            ui.ctx().request_repaint();
+        }
+        if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+            && let Some(draw) = app.view.section_draw.take()
+        {
+            let (first, last) = if draw.start_bar <= draw.current_bar {
+                (draw.start_bar, draw.current_bar)
+            } else {
+                (draw.current_bar, draw.start_bar)
+            };
+            add_section_range = Some((first, last - first + 1));
+            ui.ctx().request_repaint();
+        }
+    }
     // 按下：只记录命中了哪一块，**不做任何事**。动作一律等松开——
     // 否则改名的输入框会在「按下」这一帧被造出来，随后同一帧的
     // 「点外面就提交 / 失焦就提交」立刻把它关掉（实机：框闪一下就没了）。
-    if ui.input(|i| i.pointer.primary_pressed())
+    if app.view.section_draw.is_none()
+        && ui.input(|i| i.pointer.primary_pressed())
         && let Some(pos) = pointer
     {
         app.view.marker_press = hit_marker(
@@ -2677,16 +2795,13 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
             super::Marker::Track(index) => rename_track = Some(index),
         }
     }
-    // 右键：点在空白小节上就在那里新建；点在已有的块上仍走块的右键菜单。
+    // 右键：和弦行空白处新建和弦；段落由上面的 Paint 拖动创建。
     if ui.input(|i| i.pointer.secondary_clicked())
         && let Some(pos) = pointer
         && in_lane(pos)
     {
-        let on_section = app.view.section_rects.iter().any(|rect| rect.contains(pos));
         let on_chord = app.view.chord_rects.iter().any(|rect| rect.contains(pos));
-        if section_row.contains(pos) && !on_section {
-            add_section_at = Some(bar_at(pos));
-        } else if chord_row.contains(pos) && !on_chord {
+        if chord_row.contains(pos) && !on_chord {
             add_chord_at = Some(bar_at(pos));
         }
     }
@@ -2710,39 +2825,48 @@ pub fn arrangement(app: &mut App, ui: &mut Ui) {
     {
         ui.ctx().request_repaint();
     }
-    if let Some(bar_index) = add_section_at {
-        let Some(at) = app.project().meter.bar_start(bar_index) else {
+    if let Some((start_bar, length_bars)) = add_section_range {
+        let max_bar =
+            (data::tick_to_bars(app.project(), app.project().length).ceil() as i64 - 1).max(0);
+        let start_bar = start_bar.clamp(0, max_bar);
+        let end_bar = (start_bar + length_bars.max(1)).clamp(start_bar + 1, max_bar + 1);
+        let Some(at) = app.project().meter.bar_start(start_bar) else {
             app.view.status_hint = "新建段落：小节位置无效".to_owned();
             return;
         };
-        if at < Tick::ZERO || at >= app.project().length {
-            app.view.status_hint = "新建段落：播放头不在工程范围内".to_owned();
-        } else if app
-            .project()
-            .sections
-            .iter()
-            .any(|section| section.start == at)
-        {
-            app.view.status_hint = format!("第 {} 小节已经有段落了", bar_index + 1);
+        let end = if end_bar > max_bar {
+            app.project().length
         } else {
-            let name = format!("段落 {}", app.project().sections.len() + 1);
-            match app.add_section_at(at, &name) {
-                Some(index) => {
-                    super::trace::trace(format!("section: 新建于第 {} 小节", bar_index + 1));
-                    // 新块这一帧还没画过，`section_rects` 里没有它；
-                    // 直接把位置算出来传进去，不然输入框会跑到编排区左上角。
-                    let left = lane_left + bar_index as f32 * bar - app.view.scroll_x;
-                    let rect = Rect::from_min_max(
-                        pos2(left, section_row.top() + 3.0),
-                        pos2(left + bar, section_row.bottom() - 3.0),
-                    );
-                    app.begin_section_rename_at(index, Some(rect));
-                    app.view.status_hint = format!("新建段落 → 第 {} 小节", bar_index + 1);
-                }
-                None => app.view.status_hint = "新建段落失败：位置不能用".to_owned(),
+            app.project()
+                .meter
+                .bar_start(end_bar)
+                .unwrap_or(app.project().length)
+        };
+        let length = Tick((end.0 - at.0).max(1));
+        let name = format!("段落 {}", app.project().sections.len() + 1);
+        match app.paint_section_at(at, length, &name) {
+            Some(index) => {
+                super::trace::trace(format!(
+                    "section: 拖动新建于第 {}–{} 小节",
+                    start_bar + 1,
+                    end_bar
+                ));
+                let left = lane_left + start_bar as f32 * bar - app.view.scroll_x;
+                let right = lane_left + end_bar as f32 * bar - app.view.scroll_x;
+                let rect = Rect::from_min_max(
+                    pos2(left, section_row.top() + 3.0),
+                    pos2(right, section_row.bottom() - 3.0),
+                );
+                app.begin_section_rename_at(index, Some(rect));
+                app.view.status_hint = if start_bar + 1 == end_bar {
+                    format!("新建段落 → 第 {} 小节", start_bar + 1)
+                } else {
+                    format!("新建段落 → 第 {}–{} 小节", start_bar + 1, end_bar)
+                };
             }
-            ui.ctx().request_repaint();
+            None => app.view.status_hint = "新建段落失败：范围不能用".to_owned(),
         }
+        ui.ctx().request_repaint();
     }
     if let Some(bar_index) = add_chord_at {
         let Some(at) = app.project().meter.bar_start(bar_index) else {
@@ -4218,47 +4342,93 @@ fn drag_marker(app: &mut App, ui: &mut Ui, drag: &super::MarkerDrag, pointer_x: 
         super::Marker::Track(_) => return,
     };
     let delta_bars = ((pointer_x - drag.start_pointer_x) / bar.max(1.0)).round() as i64;
-    let want = drag.start_bar + delta_bars;
-    let (lower, upper) = if is_section {
-        app.project().section_start_bounds(index)
-    } else {
-        app.project().chord_start_bounds(index)
+    if !is_section {
+        let want = drag.start_bar + delta_bars;
+        let (lower, upper) = app.project().chord_start_bounds(index);
+        let first_bar = data::tick_to_bars(app.project(), Tick(lower)).ceil() as i64;
+        let last_bar = data::tick_to_bars(app.project(), Tick(upper)).floor() as i64;
+        if first_bar > last_bar {
+            return;
+        }
+        let target_bar = want.clamp(first_bar, last_bar);
+        let Some(target) = app.project().meter.bar_start(target_bar) else {
+            return;
+        };
+        let moved = app
+            .write_project(|project| project.move_chord(index, target))
+            .unwrap_or(false);
+        if !moved {
+            return;
+        }
+        let label = app
+            .project()
+            .chords
+            .get(index)
+            .map(|c| c.symbol.clone())
+            .unwrap_or_default();
+        app.transient_hint(format!("和弦「{label}」→ 第 {} 小节", target_bar + 1));
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    let (lower, upper) = match drag.section_edge {
+        super::SectionEdge::Move => app.project().section_move_bounds(index),
+        super::SectionEdge::Start => app.project().section_start_resize_bounds(index),
+        super::SectionEdge::End => app.project().section_end_resize_bounds(index),
     };
     let first_bar = data::tick_to_bars(app.project(), Tick(lower)).ceil() as i64;
     let last_bar = data::tick_to_bars(app.project(), Tick(upper)).floor() as i64;
     if first_bar > last_bar {
         return;
     }
+    let want = match drag.section_edge {
+        super::SectionEdge::End => drag.end_bar + delta_bars,
+        _ => drag.start_bar + delta_bars,
+    };
     let target_bar = want.clamp(first_bar, last_bar);
-    let Some(target) = app.project().meter.bar_start(target_bar) else {
-        return;
+    let max_bar = data::tick_to_bars(app.project(), app.project().length).ceil() as i64;
+    let target = if drag.section_edge == super::SectionEdge::End && target_bar >= max_bar {
+        app.project().length
+    } else {
+        let Some(target) = app.project().meter.bar_start(target_bar) else {
+            return;
+        };
+        target
     };
     let moved = app
-        .write_project(|project| {
-            if is_section {
-                project.move_section(index, target)
-            } else {
-                project.move_chord(index, target)
-            }
+        .write_project(|project| match drag.section_edge {
+            super::SectionEdge::Move => project.move_section(index, target),
+            super::SectionEdge::Start => project.resize_section_start(index, target),
+            super::SectionEdge::End => project.resize_section_end(index, target),
         })
         .unwrap_or(false);
     if !moved {
         return;
     }
     super::trace::trace(format!(
-        "drag: {}[{index}] → 第 {} 小节",
-        if is_section { "section" } else { "chord" },
+        "drag: section[{index}] edge={:?} → 第 {} 小节",
+        drag.section_edge,
         target_bar + 1
     ));
-    let label = if is_section {
-        app.project().sections.get(index).map(|s| s.name.clone())
-    } else {
-        app.project().chords.get(index).map(|c| c.symbol.clone())
-    }
-    .unwrap_or_default();
-    let kind = if is_section { "段落" } else { "和弦" };
+    let label = app
+        .project()
+        .sections
+        .get(index)
+        .map(|section| section.name.clone())
+        .unwrap_or_default();
+    let kind = match drag.section_edge {
+        super::SectionEdge::Move => "段落",
+        super::SectionEdge::Start => "段落左边界",
+        super::SectionEdge::End => "段落右边界",
+    };
     app.transient_hint(format!("{kind}「{label}」→ 第 {} 小节", target_bar + 1));
-    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    ui.ctx()
+        .set_cursor_icon(if drag.section_edge == super::SectionEdge::Move {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::ResizeHorizontal
+        });
     ui.ctx().request_repaint();
 }
 

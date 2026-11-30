@@ -309,6 +309,11 @@ impl Bench {
         probe::ruler().expect("标尺这一帧没画出来")
     }
 
+    /// 段落行这一帧的矩形（拖出范围创建段落用）。
+    pub(crate) fn section_row(&self) -> egui::Rect {
+        probe::section_row().expect("段落行这一帧没画出来")
+    }
+
     /// 循环括号的整体、左把手、右把手。
     pub(crate) fn loop_rects(&self) -> (egui::Rect, egui::Rect, egui::Rect) {
         probe::loop_brace().expect("循环括号这一帧没画出来")
@@ -4723,5 +4728,130 @@ mod tests {
     fn file_names_are_sanitized() {
         assert_eq!(crate::sanitize_file_name("a/b:c*?"), "a_b_c__");
         assert_eq!(crate::sanitize_file_name("  ..  "), "未命名工程");
+    }
+    /// Studio One 的 Paint 创建：拖多远，新段落就多长；不会铺满工程。
+    #[test]
+    fn painting_sections_uses_the_dragged_length() {
+        let mut bench = Bench::new();
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        while !bench.project().sections.is_empty() {
+            bench.app.delete_section_at(0).expect("demo 段落应能删");
+        }
+        bench.frame(Vec::new());
+
+        let row = bench.section_row();
+        let lane = bench.app.view.arrange_lane.expect("编排区应有 lane");
+        let bar = bench.app.view.bar_w.max(1.0);
+        let y = row.center().y;
+        let first = egui::pos2(lane.left() + bar * 0.5, y);
+        let first_end = egui::pos2(lane.left() + bar * 1.5, y);
+        bench.drag(first, first_end, 6);
+
+        let sections = &bench.project().sections;
+        assert_eq!(sections.len(), 1, "第一次拖动只创建一个段落");
+        assert_eq!(sections[0].start, Tick::ZERO);
+        assert_eq!(
+            sections[0].length,
+            Tick(2 * 4 * 960),
+            "拖 2 小节就是 2 小节"
+        );
+
+        let second = egui::pos2(lane.left() + bar * 2.5, y);
+        let second_end = egui::pos2(lane.left() + bar * 3.5, y);
+        bench.drag(second, second_end, 6);
+
+        let sections = &bench.project().sections;
+        assert_eq!(sections.len(), 2, "空白处继续拖出第二段");
+        assert_eq!(sections[0].length, Tick(2 * 4 * 960), "第一段长度不被改");
+        assert_eq!(sections[1].start, Tick(2 * 4 * 960));
+        assert_eq!(sections[1].length, Tick(2 * 4 * 960));
+    }
+
+    /// 段落创建后还能拖左右边缘改长度；不是只有落笔那一下能定长。
+    #[test]
+    fn section_edges_can_be_resized_after_creation() {
+        let mut bench = Bench::new();
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        while !bench.project().sections.is_empty() {
+            bench.app.delete_section_at(0).expect("demo 段落应能删");
+        }
+        bench.frame(Vec::new());
+
+        let row = bench.section_row();
+        let lane = bench.app.view.arrange_lane.expect("编排区应有 lane");
+        let bar = bench.app.view.bar_w.max(1.0);
+        let y = row.center().y;
+        bench.drag(
+            egui::pos2(lane.left() + bar * 0.5, y),
+            egui::pos2(lane.left() + bar * 1.5, y),
+            6,
+        );
+        bench.frame(Vec::new());
+        assert_eq!(bench.project().sections[0].length, Tick(2 * 4 * 960));
+
+        // 右边缘向外拖一小节。
+        let right = bench.app.view.section_rects[0].right() - 2.0;
+        bench.drag(egui::pos2(right, y), egui::pos2(right + bar, y), 6);
+        assert_eq!(
+            bench.project().sections[0].length,
+            Tick(3 * 4 * 960),
+            "右边缘拖动改本段长度"
+        );
+
+        // 左边缘向右拖一小节，右端固定，长度缩短。
+        bench.frame(Vec::new());
+        let left = bench.app.view.section_rects[0].left() + 2.0;
+        bench.drag(egui::pos2(left, y), egui::pos2(left + bar, y), 6);
+        assert_eq!(bench.project().sections[0].start, Tick(4 * 960));
+        assert_eq!(
+            bench.project().sections[0].length,
+            Tick(2 * 4 * 960),
+            "左边缘拖动时右端固定"
+        );
+    }
+
+    /// 第一段已经铺满时，Ctrl 拖动覆盖其中一段：左右剩余 + 新段，仍然可用。
+    #[test]
+    fn ctrl_painting_over_a_full_section_splits_it() {
+        let mut bench = Bench::new();
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        while !bench.project().sections.is_empty() {
+            bench.app.delete_section_at(0).expect("demo 段落应能删");
+        }
+        bench.frame(Vec::new());
+
+        let row = bench.section_row();
+        let lane = bench.app.view.arrange_lane.expect("编排区应有 lane");
+        let bar = bench.app.view.bar_w.max(1.0);
+        let y = row.center().y;
+        bench.drag(
+            egui::pos2(lane.left() + bar * 0.5, y),
+            egui::pos2(lane.left() + bar * 7.5, y),
+            10,
+        );
+        assert_eq!(bench.project().sections.len(), 1);
+        assert_eq!(bench.project().sections[0].length, Tick(8 * 4 * 960));
+
+        bench.drag_with(
+            egui::pos2(lane.left() + bar * 1.5, y),
+            egui::pos2(lane.left() + bar * 3.5, y),
+            8,
+            egui::Modifiers::CTRL,
+        );
+
+        let sections = &bench.project().sections;
+        assert_eq!(sections.len(), 3, "覆盖范围把满轨段拆成左/新/右");
+        assert_eq!(sections[0].start, Tick::ZERO);
+        assert_eq!(sections[0].length, Tick(4 * 960), "左段保留 1 小节");
+        assert_eq!(sections[1].start, Tick(4 * 960));
+        assert_eq!(sections[1].length, Tick(3 * 4 * 960), "新段 3 小节");
+        assert_eq!(sections[2].start, Tick(4 * 4 * 960));
+        assert_eq!(sections[2].length, Tick(4 * 4 * 960), "右段保留剩余 4 小节");
     }
 }

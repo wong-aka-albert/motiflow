@@ -348,6 +348,9 @@ pub fn load(path: &Path) -> Result<LoadedBundle, String> {
     };
     let project_bytes = read_entry(&mut zip, PROJECT_ENTRY)?;
     let mut project = decode_project(&project_bytes, legacy_layout)?;
+    // 旧文件里的段落长度可能是「延伸到下一个标记」的派生值；加载时只做
+    // 排序/去重/重叠清理，保留每段已有的长度，之后不再自动重算。
+    project.normalize_sections();
 
     let mut midi_entries = Vec::new();
     let mut state_entries = Vec::new();

@@ -286,8 +286,8 @@ pub(crate) use state::{
 };
 pub(crate) use view_state::{
     ClipDrag, InlineEdit, InlineTarget, LoopDrag, LoopDragMode, Marker, MarkerDrag, Meters,
-    NoteDrag, NoteDragMode, NoteDraw, NoteMarquee, NoteSnapshot, PluginStateBadge, TempoDrag,
-    TrackDrag, ValueEdit, ValueField, ViewState,
+    NoteDrag, NoteDragMode, NoteDraw, NoteMarquee, NoteSnapshot, PluginStateBadge, SectionDraw,
+    SectionEdge, TempoDrag, TrackDrag, ValueEdit, ValueField, ViewState,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -924,6 +924,7 @@ impl App {
                 arrange_lane: None,
                 track_heads: Vec::new(),
                 section_rects: Vec::new(),
+                section_draw: None,
                 chord_rects: Vec::new(),
                 instrument_slot: None,
                 waveform_zooms: HashMap::new(),
@@ -5106,6 +5107,7 @@ impl App {
         self.view.track_heads.clear();
         self.view.waveform_zooms.clear();
         self.view.section_rects.clear();
+        self.view.section_draw = None;
         self.view.chord_rects.clear();
         self.state.recording = false;
         self.state.recorded_events.clear();
@@ -6533,6 +6535,21 @@ impl App {
     pub(crate) fn add_section_at(&mut self, at: Tick, name: &str) -> Option<usize> {
         let commit = match self.state.session.apply(&mut self.state.refs, |project| {
             edit::markers::add_section(project, at, name)
+        }) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.note_edit_error(&err);
+                return None;
+            }
+        };
+        self.after_edit(&commit.changes);
+        Some(commit.value)
+    }
+
+    /// 按 Studio One Paint 工具的方式，在 `[at, at+length)` 定义段落。
+    pub(crate) fn paint_section_at(&mut self, at: Tick, length: Tick, name: &str) -> Option<usize> {
+        let commit = match self.state.session.apply(&mut self.state.refs, |project| {
+            edit::markers::add_section_span(project, at, length, name)
         }) {
             Ok(commit) => commit,
             Err(err) => {

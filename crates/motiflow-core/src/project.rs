@@ -379,6 +379,13 @@ pub struct Section {
     pub name: String,
 }
 
+impl Section {
+    /// 段落终点（不包含终点 tick）。
+    pub fn end(&self) -> Tick {
+        Tick(self.start.0.saturating_add(self.length.0.max(1)))
+    }
+}
+
 /// 和弦标记。只用于编排区，不参与调度。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -782,7 +789,7 @@ impl Project {
     ///   夹成空档（区间整个落在新长度之外）就退回整首循环——**循环区间不会
     ///   因为改长度消失**：区间丢了 `loop_range` 就是 `None`，循环括号不再绘制、
     ///   UI 也没有重建区间的入口，而工具栏的循环开关是独立偏好、照样亮着；
-    /// - **不调 [`Self::retime_sections`]**：那会把段落起点夹进新长度，等于搬数据。
+    /// - **不调用段落规范化来搬数据**：段落/和弦的 start/length 保持原样。
     pub fn set_length(&mut self, length: Tick) -> LengthReport {
         let min = self.meter.bar_start(MIN_PROJECT_BARS).unwrap_or(Tick::ZERO);
         let max = self
@@ -911,68 +918,134 @@ impl Project {
         bytes
     }
 
-    /// 段落的规矩：按起点排序、起点不许重复、长度一律算到下一个段落。
+    /// 段落是**独立区间**：`start` 和 `length` 都保留，不按邻居推导。
     ///
-    /// 故意不让长度独立存在：两块重叠或中间留缝的段落在编排区看着就是坏数据，
-    /// 而「段落 = 定位标记 + 名字、区域延伸到下一个标记」本来就是 DAW 的常规做法。
-    /// 最后一个段落延伸到工程结尾。
-    pub fn retime_sections(&mut self) {
+    /// 这是 Studio One Arranger Track 的语义：section 由用户拖出的范围定义，
+    /// 相邻 section 可以紧贴，也可以留空；移动/删除一个 section 不搬动其他
+    /// section 的长度。`normalize_sections` 只清理坏数据（排序、去重、重叠）。
+    pub fn normalize_sections(&mut self) {
+        for section in &mut self.sections {
+            if section.start < Tick::ZERO {
+                section.start = Tick::ZERO;
+            }
+            if section.length <= Tick::ZERO {
+                section.length = Tick(1);
+            }
+        }
         self.sections.sort_by_key(|section| section.start.0);
         self.sections.dedup_by_key(|section| section.start.0);
-        let total = self.length.0.max(1);
-        for index in 0..self.sections.len() {
-            let start = self.sections[index].start.0.clamp(0, total - 1);
-            self.sections[index].start = Tick(start);
-            let end = self
-                .sections
-                .get(index + 1)
-                .map_or(total, |next| next.start.0);
-            self.sections[index].length = Tick((end - start).max(1));
+        // 不搬起点、不把长度延伸到工程末尾；只把重叠的前一段截短。
+        for index in 0..self.sections.len().saturating_sub(1) {
+            let max_len = self.sections[index + 1].start.0 - self.sections[index].start.0;
+            if self.sections[index].length.0 > max_len {
+                self.sections[index].length = Tick(max_len.max(1));
+            }
         }
     }
 
-    /// 段落起点可以落到的区间（含两端）：夹在前后段落之间，且留在工程里。
-    ///
-    /// UI 按小节吸附时先问这个区间，再挑合法的小节线；不允许落到 0 tick 那种
-    /// 「前一个段落 + 1 tick」的位置——那不是音乐上的位置，只是数据没越界。
-    pub fn section_start_bounds(&self, index: usize) -> (i64, i64) {
+    /// 段落整体移动时可以落到的 tick 区间（含两端）：长度不变，不压到邻居。
+    pub fn section_move_bounds(&self, index: usize) -> (i64, i64) {
+        let Some(section) = self.sections.get(index) else {
+            return (0, 0);
+        };
         let total = self.length.0.max(1);
         let lower = index
             .checked_sub(1)
             .and_then(|prev| self.sections.get(prev))
-            .map_or(0, |prev| prev.start.0 + 1);
+            .map_or(0, |prev| prev.end().0);
         let upper = self
             .sections
             .get(index + 1)
-            .map_or(total - 1, |next| next.start.0 - 1)
-            .min(total - 1);
-        (lower, upper.max(lower))
+            .map_or(total, |next| next.start.0)
+            .saturating_sub(section.length.0)
+            .max(lower);
+        (lower.max(0), upper)
     }
 
-    /// 移动一个段落标记。起点越界时钳进 [`Self::section_start_bounds`]。
-    ///
-    /// 返回是否真的移动了。移动后立刻重排：移动会改变前后两段的长度。
+    /// 兼容旧调用：返回整体移动的区间。
+    pub fn section_start_bounds(&self, index: usize) -> (i64, i64) {
+        self.section_move_bounds(index)
+    }
+
+    /// 拖左边缘改起点：右端固定，长度随起点变化。
+    pub fn section_start_resize_bounds(&self, index: usize) -> (i64, i64) {
+        let Some(section) = self.sections.get(index) else {
+            return (0, 0);
+        };
+        let lower = index
+            .checked_sub(1)
+            .and_then(|prev| self.sections.get(prev))
+            .map_or(0, |prev| prev.end().0);
+        (lower.max(0), section.end().0.saturating_sub(1).max(lower))
+    }
+
+    /// 拖右边缘改终点：起点固定，长度随终点变化。
+    pub fn section_end_resize_bounds(&self, index: usize) -> (i64, i64) {
+        let Some(section) = self.sections.get(index) else {
+            return (0, 0);
+        };
+        let total = self.length.0.max(1);
+        let lower = section.start.0.saturating_add(1);
+        let upper = self
+            .sections
+            .get(index + 1)
+            .map_or(total, |next| next.start.0)
+            .max(lower);
+        (lower, upper)
+    }
+
+    /// 移动一个段落。长度保持不变，不重排邻居。
     pub fn move_section(&mut self, index: usize, start: Tick) -> bool {
         if index >= self.sections.len() {
             return false;
         }
-        let (lower, upper) = self.section_start_bounds(index);
+        let (lower, upper) = self.section_move_bounds(index);
         let target = start.0.clamp(lower, upper);
         if target == self.sections[index].start.0 {
             return false;
         }
         self.sections[index].start = Tick(target);
-        self.retime_sections();
         true
     }
 
-    /// 删除一个段落标记。剩下的段落自动重新划分长度。
+    /// 拖左边缘：右端固定，长度随起点变化。
+    pub fn resize_section_start(&mut self, index: usize, start: Tick) -> bool {
+        if index >= self.sections.len() {
+            return false;
+        }
+        let (lower, upper) = self.section_start_resize_bounds(index);
+        let target = start.0.clamp(lower, upper);
+        if target == self.sections[index].start.0 {
+            return false;
+        }
+        let end = self.sections[index].end().0;
+        self.sections[index].start = Tick(target);
+        self.sections[index].length = Tick(end - target);
+        true
+    }
+
+    /// 拖右边缘：起点固定，长度随终点变化。
+    pub fn resize_section_end(&mut self, index: usize, end: Tick) -> bool {
+        if index >= self.sections.len() {
+            return false;
+        }
+        let (lower, upper) = self.section_end_resize_bounds(index);
+        let target = end.0.clamp(lower, upper);
+        let start = self.sections[index].start.0;
+        let new_length = target - start;
+        if new_length == self.sections[index].length.0 {
+            return false;
+        }
+        self.sections[index].length = Tick(new_length.max(1));
+        true
+    }
+
+    /// 删除一个段落。只删除这个区间，不把长度推给邻居。
     pub fn remove_section(&mut self, index: usize) -> bool {
         if index >= self.sections.len() {
             return false;
         }
         self.sections.remove(index);
-        self.retime_sections();
         true
     }
 
@@ -1023,27 +1096,73 @@ impl Project {
         true
     }
 
-    /// 在 `at` 处新建一个段落标记，返回它在 `sections` 里的下标。
+    /// 在 `at` 处新建一个段落，默认延伸到下一个段落起点或工程末尾。
     ///
-    /// 段落长度不是独立状态（见 [`Self::retime_sections`]），所以「新建段落」
-    /// 等价于「在这一点切一刀」：新段落延伸到下一个标记，前一段自动缩短。
-    /// 起点越界、或这一点已经有段落时返回 `None`——重复起点本来就会被
-    /// `retime_sections` 去重，静默插一个反而让人以为操作成功。
+    /// UI 的 Paint 拖动应调用 [`Self::add_section_span`]，显式传入拖出的长度；
+    /// 这个便捷入口保留给“在光标处插入”一类命令。
     pub fn add_section(&mut self, at: Tick, name: impl Into<String>) -> Option<usize> {
         let total = self.length.0.max(1);
         if at.0 < 0 || at.0 >= total {
             return None;
         }
-        if self.sections.iter().any(|section| section.start == at) {
+        let end = self
+            .sections
+            .iter()
+            .filter(|section| section.start > at)
+            .map(|section| section.start.0)
+            .min()
+            .unwrap_or(total);
+        self.add_section_span(at, Tick((end - at.0).max(1)), name)
+    }
+
+    /// 在 `[at, at + length)` 定义一个段落，像 Studio One 的 Paint 工具一样
+    /// **按拖出的范围**创建。范围覆盖到的旧段落会被截断；完全落在范围外的旧段
+    /// 保持不变。返回新段落在 `sections` 里的下标。
+    pub fn add_section_span(
+        &mut self,
+        at: Tick,
+        length: Tick,
+        name: impl Into<String>,
+    ) -> Option<usize> {
+        let total = self.length.0.max(1);
+        if at.0 < 0 || at.0 >= total {
             return None;
         }
-        self.sections.push(Section {
+        let length = Tick(length.0.max(1).min(total - at.0));
+        let end = at.0 + length.0;
+        let mut kept = Vec::with_capacity(self.sections.len() + 1);
+        for section in self.sections.drain(..) {
+            let section_end = section.end().0;
+            if section_end <= at.0 || section.start.0 >= end {
+                kept.push(section);
+                continue;
+            }
+            if section.start.0 < at.0 {
+                kept.push(Section {
+                    start: section.start,
+                    length: Tick(at.0 - section.start.0),
+                    name: section.name.clone(),
+                });
+            }
+            if section_end > end {
+                kept.push(Section {
+                    start: Tick(end),
+                    length: Tick(section_end - end),
+                    name: section.name,
+                });
+            }
+        }
+        let name = name.into();
+        kept.push(Section {
             start: at,
-            length: Tick(1),
-            name: name.into(),
+            length,
+            name: name.clone(),
         });
-        self.retime_sections();
-        self.sections.iter().position(|section| section.start == at)
+        self.sections = kept;
+        self.normalize_sections();
+        self.sections
+            .iter()
+            .position(|section| section.start == at && section.name == name)
     }
 
     /// 在 `at` 处新建一个和弦标记（长度 `length`），返回它在 `chords` 里的下标。
@@ -1210,86 +1329,118 @@ mod tests {
     }
 
     #[test]
-    fn sections_extend_to_the_next_marker() {
+    fn sections_keep_their_own_length_and_sort() {
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
         let bar = 4 * crate::time::PPQ;
-        // 故意乱序、带一个重复起点：排序 + 去重是 retime 的活。
         project.sections = vec![
             Section {
                 start: Tick(3 * bar),
-                length: Tick(1),
+                length: Tick(bar),
                 name: "副歌".to_owned(),
             },
             Section {
                 start: Tick(bar),
-                length: Tick(1),
-                name: "前奏".to_owned(),
+                length: Tick(2 * bar),
+                name: "主歌".to_owned(),
             },
             Section {
                 start: Tick(bar),
-                length: Tick(1),
+                length: Tick(99),
                 name: "重复".to_owned(),
             },
         ];
-        project.retime_sections();
+        project.normalize_sections();
         let names: Vec<&str> = project.sections.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["前奏", "副歌"], "排序后保留先出现的同名起点");
-        assert_eq!(project.sections[0].start, Tick(bar));
+        assert_eq!(names, vec!["主歌", "副歌"]);
+        assert_eq!(project.sections[0].length, Tick(2 * bar));
+        assert_eq!(project.sections[1].length, Tick(bar));
+    }
+
+    #[test]
+    fn normalize_truncates_overlap_but_keeps_gaps() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        project.sections = vec![
+            Section {
+                start: Tick::ZERO,
+                length: Tick(3 * bar),
+                name: "A".to_owned(),
+            },
+            Section {
+                start: Tick(2 * bar),
+                length: Tick(bar),
+                name: "B".to_owned(),
+            },
+        ];
+        project.normalize_sections();
         assert_eq!(
             project.sections[0].length,
             Tick(2 * bar),
-            "延伸到下一个段落"
+            "重叠部分截给后一段"
         );
-        assert_eq!(
-            project.sections[1].length,
-            Tick(5 * bar),
-            "最后一个延伸到工程结尾"
-        );
-    }
-
-    #[test]
-    fn section_start_is_clamped_inside_the_project() {
-        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 4);
-        project.sections = vec![Section {
-            start: Tick(99 * 4 * crate::time::PPQ),
-            length: Tick(1),
-            name: "越界".to_owned(),
-        }];
-        project.retime_sections();
-        assert!(project.sections[0].start < project.length);
-        assert!(project.sections[0].length >= Tick(1));
-    }
-
-    #[test]
-    fn moving_a_section_stays_between_its_neighbours() {
-        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
-        let bar = 4 * crate::time::PPQ;
-        let section = |n: i64, name: &str| Section {
-            start: Tick(n * bar),
-            length: Tick(1),
-            name: name.to_owned(),
-        };
-        project.sections = vec![section(0, "前奏"), section(2, "主歌"), section(4, "副歌")];
-        project.retime_sections();
-
-        // 正常移动：前一段变长、后一段变短。
-        assert!(project.move_section(1, Tick(3 * bar)));
-        assert_eq!(project.sections[1].start, Tick(3 * bar));
-        assert_eq!(project.sections[0].length, Tick(3 * bar));
+        assert_eq!(project.sections[1].start, Tick(2 * bar));
         assert_eq!(project.sections[1].length, Tick(bar));
 
-        // 拖过前一个段落：钳在它后面（核心层兜底，UI 会先按小节挑位置）。
+        project.sections[1].start = Tick(5 * bar);
+        project.normalize_sections();
+        assert_eq!(project.sections[0].length, Tick(2 * bar), "空隙不被补满");
+    }
+
+    #[test]
+    fn moving_a_section_preserves_length_and_allows_gaps() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        let section = |n: i64, length: i64, name: &str| Section {
+            start: Tick(n * bar),
+            length: Tick(length * bar),
+            name: name.to_owned(),
+        };
+        project.sections = vec![
+            section(0, 1, "前奏"),
+            section(2, 1, "主歌"),
+            section(4, 1, "副歌"),
+        ];
+        project.normalize_sections();
+
+        assert!(project.move_section(1, Tick(3 * bar)));
+        assert_eq!(project.sections[1].start, Tick(3 * bar));
+        assert_eq!(project.sections[0].length, Tick(bar), "移动不改前一段长度");
+        assert_eq!(project.sections[1].length, Tick(bar), "移动不改本段长度");
+
         assert!(project.move_section(1, Tick::ZERO));
-        assert_eq!(project.sections[1].start, Tick(1));
-
-        // 拖过最后一个段落：仍然留在工程里，且不越过「副歌」。
+        assert_eq!(project.sections[1].start, Tick(bar), "不能压到前一段");
         assert!(project.move_section(1, Tick(99 * bar)));
-        assert_eq!(project.sections[1].start, Tick(4 * bar - 1));
-
-        // 目标位置没变：不动，也不产生多余的撤销步。
+        assert_eq!(project.sections[1].start, Tick(3 * bar), "不能压到后一段");
         assert!(!project.move_section(1, project.sections[1].start));
-        // 下标越界：什么都不做。
         assert!(!project.move_section(9, Tick(bar)));
+    }
+
+    #[test]
+    fn resizing_section_edges_changes_only_that_section() {
+        let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
+        let bar = 4 * crate::time::PPQ;
+        project.sections = vec![
+            Section {
+                start: Tick::ZERO,
+                length: Tick(2 * bar),
+                name: "A".to_owned(),
+            },
+            Section {
+                start: Tick(4 * bar),
+                length: Tick(2 * bar),
+                name: "B".to_owned(),
+            },
+        ];
+        project.normalize_sections();
+
+        assert!(project.resize_section_end(0, Tick(3 * bar)));
+        assert_eq!(project.sections[0].length, Tick(3 * bar));
+        assert_eq!(project.sections[1].start, Tick(4 * bar), "不改后一段起点");
+        assert!(project.resize_section_start(1, Tick(5 * bar)));
+        assert_eq!(project.sections[1].start, Tick(5 * bar));
+        assert_eq!(project.sections[1].length, Tick(bar));
+        assert!(project.resize_section_end(0, Tick::ZERO));
+        assert_eq!(project.sections[0].length, Tick(1), "至少保留 1 tick");
     }
 
     #[test]
@@ -1316,27 +1467,28 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_marker_retimes_the_rest() {
+    fn removing_a_section_leaves_the_other_lengths_alone() {
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
         let bar = 4 * crate::time::PPQ;
         project.sections = vec![
             Section {
                 start: Tick::ZERO,
-                length: Tick(1),
+                length: Tick(2 * bar),
                 name: "前奏".to_owned(),
             },
             Section {
                 start: Tick(2 * bar),
-                length: Tick(1),
+                length: Tick(2 * bar),
                 name: "主歌".to_owned(),
             },
         ];
-        project.retime_sections();
+        project.normalize_sections();
         assert!(project.remove_section(1));
         assert_eq!(project.sections.len(), 1);
         assert_eq!(
-            project.sections[0].length, project.length,
-            "最后一个延伸到结尾"
+            project.sections[0].length,
+            Tick(2 * bar),
+            "删除不把长度推给前一段"
         );
 
         project.chords = vec![
@@ -1388,34 +1540,56 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_section_splits_the_one_before_it() {
+    fn painting_a_section_over_a_longer_one_splits_it() {
         let mut project = Project::new(120.0, TimeSignature::new(4, 4), 8);
         let bar = 4 * crate::time::PPQ;
         project.sections = vec![Section {
             start: Tick::ZERO,
-            length: Tick(1),
-            name: "前奏".to_owned(),
+            length: Tick(8 * bar),
+            name: "整首".to_owned(),
         }];
-        project.retime_sections();
-        assert_eq!(project.sections[0].length, project.length);
+        project.normalize_sections();
+        assert_eq!(project.sections[0].length, Tick(8 * bar));
 
-        let index = project.add_section(Tick(4 * bar), "副歌").expect("应插入");
-        assert_eq!(index, 1);
+        let index = project
+            .add_section_span(Tick(2 * bar), Tick(2 * bar), "主歌")
+            .expect("应插入");
+        assert_eq!(project.sections[index].start, Tick(2 * bar));
+        assert_eq!(project.sections[index].length, Tick(2 * bar));
         assert_eq!(
-            project.sections[0].length,
-            Tick(4 * bar),
-            "前一段自动缩短到切点"
+            project
+                .sections
+                .iter()
+                .find(|s| s.name == "整首" && s.start == Tick::ZERO)
+                .map(|s| s.length),
+            Some(Tick(2 * bar)),
+            "左半边保留原名"
         );
         assert_eq!(
-            project.sections[1].length,
-            Tick(4 * bar),
-            "新段落到工程结尾"
+            project
+                .sections
+                .iter()
+                .find(|s| s.name == "整首" && s.start == Tick(4 * bar))
+                .map(|s| s.length),
+            Some(Tick(4 * bar)),
+            "右半边保留原名"
         );
 
-        // 同一位置再插一次：拒绝。否则 retime 会静默去重，调用方以为成功了。
-        assert!(project.add_section(Tick(4 * bar), "重复").is_none());
-        assert!(project.add_section(project.length, "结尾外").is_none());
-        assert!(project.add_section(Tick(-1), "负数").is_none());
+        assert!(
+            project
+                .add_section_span(Tick(2 * bar), Tick(bar), "重叠")
+                .is_some()
+        );
+        assert!(
+            project
+                .add_section_span(project.length, Tick(bar), "结尾外")
+                .is_none()
+        );
+        assert!(
+            project
+                .add_section_span(Tick(-1), Tick(bar), "负数")
+                .is_none()
+        );
     }
 
     #[test]

@@ -612,9 +612,9 @@ struct ClipGesture {
 4. 重新延长时，范围外内容自然恢复；
 5. 整首循环 `(0, old)` 跟随新长度；自定义循环与新长度求交，交集为空 → 关闭循环并提示；
 6. 长度下限一小节；上限 2048 小节；
-7. **改长度不再调用 `retime_sections()`**：它会把段落起点夹进 `total - 1` 并按工程长度重算段长，
-   等于搬数据。段落/和弦是有自己 `start`/`length` 的显式块（`project.rs:135-151`，且**不参与调度**），
-   改长度时一律不动，越界的照 1.3 画成范围外；增删段落、拖动段落时仍按现在的规则重排。
+7. **段落不再按邻居推导长度**：`Section` 的 `start`/`length` 是显式数据；创建时由
+   Studio One 式的 Paint 拖动决定范围（覆盖到的旧段落截断/拆分），增删、移动段落
+   都不再自动重排其他段落。改工程长度时段落/和弦保持原位，越界的照 1.3 画成范围外。
 
 > **为什么不夹短**（推翻第一版）：夹短是静默改用户数据；把越界片段挪到最后一小节还会制造重叠，
 > 直接和 P2 的「禁止重叠」打架。非破坏的代价是要画「范围外」，见 1.3。
@@ -655,7 +655,7 @@ UI：`edit::project::set_length(&mut Project, bars) -> Result<(LengthReport, Cha
 | `ui/data.rs::project_bars` | 长度 0 时返回 1，不除零 |
 | `ui/arrange.rs` 的 `bars` / `scroll_x` 上限 / 缩放 | 缩短后 `scroll_x` 夹回，否则编排区一片空白 |
 | `ui/mod.rs::place_clip` | 已有夹取逻辑（`1187-1210`：起点夹到 `bars-1`、长度夹到 `max_len`），语义不变，只把 `data::bar_ticks` 换成 meter-aware 接口 |
-| `Project::retime_sections`（`278-291`） | 只在段落增删/拖动时调用，**改长度时不许调**（否则会把段落搬进范围） |
+| `Project::normalize_sections` | 只做排序/去重/重叠截断；不按工程长度或邻居重算段落长度 |
 | `Project::add_section` / `add_chord` | 越界仍返回 `None` |
 | `recording_clip_from_events` | 录音仍按 `project_bars` 截断 |
 | `set_loop_range` | 循环与新长度求交 |

@@ -28,6 +28,7 @@ thread_local! {
     static SETTINGS: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static TOOLBAR: RefCell<Vec<(&'static str, Rect)>> = const { RefCell::new(Vec::new()) };
     static RULER: RefCell<Option<Rect>> = const { RefCell::new(None) };
+    static SECTION_ROW: RefCell<Option<Rect>> = const { RefCell::new(None) };
     static LOOP_BRACE: RefCell<Option<(Rect, Rect, Rect)>> = const { RefCell::new(None) };
     static COLOR_SWATCHES: RefCell<Vec<(u32, Rect)>> = const { RefCell::new(Vec::new()) };
     static LANE_BODIES: RefCell<Vec<(u8, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -59,6 +60,7 @@ pub fn clear() {
     SIDEBAR_DIVIDER.with(|slot| *slot.borrow_mut() = None);
     INSPECTOR_DIVIDER.with(|slot| *slot.borrow_mut() = None);
     RULER.with(|rect| *rect.borrow_mut() = None);
+    SECTION_ROW.with(|rect| *rect.borrow_mut() = None);
     LOOP_BRACE.with(|rect| *rect.borrow_mut() = None);
     COLOR_SWATCHES.with(|rows| rows.borrow_mut().clear());
     LANE_BODIES.with(|rows| rows.borrow_mut().clear());
@@ -362,6 +364,15 @@ pub fn record_ruler(rect: Rect) {
 
 pub fn ruler() -> Option<Rect> {
     RULER.with(|slot| *slot.borrow())
+}
+
+/// 段落行这一帧的交互矩形（测试拖动创建用）。
+pub fn record_section_row(rect: Rect) {
+    SECTION_ROW.with(|slot| *slot.borrow_mut() = Some(rect));
+}
+
+pub fn section_row() -> Option<Rect> {
+    SECTION_ROW.with(|slot| *slot.borrow())
 }
 
 /// 循环括号的整体、左把手、右把手（都由真实布局记录）。

@@ -78,6 +78,8 @@ pub(crate) struct ViewState {
     pub(crate) track_heads: Vec<egui::Rect>,
     /// 编排区每帧写入的段落块/和弦块矩形（屏幕坐标），就地编辑用。
     pub(crate) section_rects: Vec<egui::Rect>,
+    /// 正在拖出的新段落范围；松手才写工程。
+    pub(crate) section_draw: Option<SectionDraw>,
     pub(crate) chord_rects: Vec<egui::Rect>,
     /// 检查器「音色」那一行的矩形（拖音源进来的落点之一）。
     pub(crate) instrument_slot: Option<egui::Rect>,
@@ -449,6 +451,24 @@ pub(crate) struct MarkerDrag {
     pub start_pointer_x: f32,
     /// 按下时标记所在的小节。
     pub start_bar: i64,
+    /// 段落右端所在的小节（拖右边缘时用）。
+    pub end_bar: i64,
+    /// 段落拖动的是整块、左边缘还是右边缘。
+    pub section_edge: SectionEdge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SectionEdge {
+    Move,
+    Start,
+    End,
+}
+
+/// 在段落行上拖出一段范围（Studio One Paint 工具的做法）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SectionDraw {
+    pub start_bar: i64,
+    pub current_bar: i64,
 }
 
 /// 顶栏就地输入框现在编辑哪一个值。

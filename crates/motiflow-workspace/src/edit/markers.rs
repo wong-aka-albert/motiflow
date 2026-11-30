@@ -22,6 +22,26 @@ pub fn add_section(p: &mut Project, at: Tick, name: &str) -> Result<(usize, Chan
     ))
 }
 
+/// 像 Studio One 的 Paint 工具一样，按拖出的范围定义段落。
+/// 覆盖到的旧段落会被截断/拆分，不覆盖的段落保持原长度。
+pub fn add_section_span(
+    p: &mut Project,
+    at: Tick,
+    length: Tick,
+    name: &str,
+) -> Result<(usize, ChangeSet), EditError> {
+    let index = p
+        .add_section_span(at, length, name)
+        .ok_or(EditError::AddSectionRejected)?;
+    Ok((
+        index,
+        ChangeSet {
+            sections: true,
+            ..Default::default()
+        },
+    ))
+}
+
 /// 删掉一个段落标记。
 pub fn remove_section(p: &mut Project, index: usize) -> Result<ChangeSet, EditError> {
     if !p.remove_section(index) {
@@ -118,16 +138,13 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_section_on_top_of_another_is_rejected() {
+    fn painting_over_the_same_start_replaces_the_section() {
         let mut project = project();
         add_section(&mut project, bar(2), "主歌").unwrap();
-        let before = project.clone();
 
-        assert_eq!(
-            add_section(&mut project, bar(2), "副歌").unwrap_err(),
-            EditError::AddSectionRejected
-        );
-        assert_eq!(project, before);
+        let (index, _) = add_section(&mut project, bar(2), "副歌").unwrap();
+        assert_eq!(project.sections[index].name, "副歌");
+        assert_eq!(project.sections.len(), 1, "同一范围被新段落取代，不叠块");
     }
 
     #[test]
