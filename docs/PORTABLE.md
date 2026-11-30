@@ -143,7 +143,7 @@ MCP 客户端链路可以这样冒烟（不依赖 GUI）：
 ## 分发注意
 
 - **没有代码签名**：别的机器首次运行会被 SmartScreen 拦一次（更多信息 → 仍要运行）。
-  正式对外发就买个 Authenticode 证书，`signtool sign /fd sha256 ...`。
+  正式分发时可使用 Authenticode 证书进行签名，`signtool sign /fd sha256 ...`。
 - **`LICENSES\` 必须跟着走**：`THIRD-PARTY.txt` 是总索引，`RUST\` 里是每个 Rust 依赖的
   许可全文，`MOTIFLOW-LICENSE.txt` 是项目自己的 MIT。删掉它就不是合规分发了。
   源码仓库里**没有**这几百份许可（`THIRD-PARTY.md` 有说明），只有打包脚本才生成。

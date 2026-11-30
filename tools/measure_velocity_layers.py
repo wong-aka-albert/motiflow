@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """多层力度验收：同音高、多档力度渲染 → 比响度与谐波结构。
 
-GAPS 1.2 的「关掉标准」是「同一条力度曲线，pp 与 ff 的频谱/听感明显不同」。
+多层力度验收标准是「同一条力度曲线，pp 与 ff 的频谱/听感明显不同」。
 这个脚本把这件事变成可复跑的数字：
 
 1. 生成一个临时工程（一轨、每个力度一个长音，60 BPM 一小节一个音）；
@@ -191,7 +191,7 @@ def harmonic_to_noise(x: np.ndarray, rate: int, f0: float, count: int = 20) -> f
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="多层力度验收（GAPS 1.2）")
+    parser = argparse.ArgumentParser(description="多层力度验收")
     parser.add_argument("--sfz", type=Path, default=DEFAULT_SFZ, help="要测的 SFZ 音色")
     parser.add_argument(
         "--velocities", default="48,72,96,120", help="逗号分隔的力度，从弱到强"

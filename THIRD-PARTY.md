@@ -32,8 +32,7 @@
 
 想在本地看依赖许可，直接跑上面那条命令到任意临时目录即可，不需要改仓库。
 少数 crates.io 发布包漏掉了仓库里的许可文件（egui、AccessKit 等），这些**许可原文**
-固定在 `scripts/license-overrides/`，打包时按包名复制；不依赖联网，也不会只写一个网址
-糊弄。那里只有许可文本，不含任何依赖源码，不改变“依赖不 vendored”的原则。
+固定在 `scripts/license-overrides/`，打包时按包名复制；不依赖联网，也不只提供外部链接占位。那里只有许可文本，不含任何依赖源码，不改变“依赖不 vendored”的原则。
 脚本的硬性检查（缺一项就失败、不出包）：闭包里出现只能按 LGPL/GPL/AGPL 分发的 crate、
 出现 LAME 绑定、任何 crate 找不到许可原文、或内嵌字体许可证抓不到。清单还为每个
 registry crate 写出精确版本的 crates.io 源码包 URL，满足 MPL-2.0 的源码获取义务。

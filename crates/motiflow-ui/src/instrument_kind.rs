@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_its_own_glyph() {
-        // 两个类别共用同一个字形的话，那个字形就白给了。
+        // 两个类别共用同一个字形时，该字形就失去区分作用。
         for (i, a) in InstrumentKind::ALL.iter().enumerate() {
             for b in &InstrumentKind::ALL[i + 1..] {
                 assert_ne!(a.emoji(), b.emoji(), "{a:?} 和 {b:?} 用了同一个字形");

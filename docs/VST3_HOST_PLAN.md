@@ -856,7 +856,6 @@ V3 可在 V0 的扫描接口稳定后与 V1/V2 部分并行。V4 完成前只能
 - `README.md`：只在功能真实落地后修改能力说明和构建 feature；链接本方案。
 - `docs/MVP_PLAN.md` / `docs/EXECUTION_PLAN.md`：保留当前发布线的非目标，并链接后续模块，不能倒改历史验收口径。
 - `docs/EXPRESSION_PLAN.md`：补充 CC/Bend 到 VST3 经 `IMidiMapping` 转换的边界，不把 M5 的“不做 VST3”改写成已交付。
-- 本地开发日志：按实际实施和验证追加，不写计划性“完成”。
 
 ## 18. 主要风险与决策边界
 

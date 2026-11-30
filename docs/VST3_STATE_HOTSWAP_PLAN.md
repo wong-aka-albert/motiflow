@@ -631,8 +631,8 @@ song.motiflow-data/
 1. `cargo fmt --all -- --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets` 通过，无新增警告；
 2. 新增单测覆盖规则本身：diff 分类、图重建顺序/复用、state 信封/旧格式、保存迁移；
 3. 架构测试补断言：`Command::Load` 只由 `RemoteEngine::open` 发出；`after_edit` 不调用 `request_audio_rebuild`；普通编辑不出现 `AudioSync::Rebuild`；
-4. 实机按第 9 节走一遍，结果写本地开发日志；
-5. 文档同步：本文件状态、`VST3_HOST_PLAN.md` 链接、README 能力说明（只在功能落地后改）、本地开发日志；
+4. 实机按第 9 节完整验证并记录结果；
+5. 文档同步：本文件状态、`VST3_HOST_PLAN.md` 链接、README 能力说明（只在功能落地后改）；
 6. 不写占位实现；D6 如果没做，明确标注"未实施"，不能写成"已支持设备热切换"。
 
 ## 9. 验收矩阵
@@ -691,7 +691,6 @@ song.motiflow-data/
 - 本文件：实施时逐阶段更新状态、补实测结果；D6 未做就明确写"未实施"。
 - `docs/VST3_HOST_PLAN.md`：头部加本文件链接；1.6 节"仍未完成"在 D3/D4 完成后更新，不改写历史结论。
 - `README.md`：只有 D4/D5 真正落地后才改"保存/恢复"能力说明；补一句"工程状态在 `.motiflow-data`，移动工程要一起移动"。
-- 本地开发日志：每阶段记录日期、做了什么、验证命令、实机结果、下一步/阻塞。
 - `AGENTS.md`：如果新增"结构性同步不得走 `Command::Load`"的硬规矩，补进开发规范；否则只在本文件维护。
 
 ## 附录 A：IPC 草案（示意，不是最终代码）

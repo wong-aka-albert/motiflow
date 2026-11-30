@@ -608,7 +608,7 @@ impl MeterMap {
     ///
     /// **返回 `None` 只表示「这个 tick 装不下」**：`bar` 太靠后（或太靠前），
     /// `(bar - start_bar) * ticks_per_bar` 出了 `i64`。以往这里是裸乘加，
-    /// debug 下 panic、release 下环绕出一个错得离谱的 Tick，
+    /// debug 下 panic、release 下环绕出一个严重错误的 Tick，
     /// 而调用方还会以为 `bar_index_at(bar_start(b)) == b` 永远成立。
     pub fn bar_start(&self, bar: i64) -> Option<Tick> {
         let seg = self

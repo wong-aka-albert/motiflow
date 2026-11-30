@@ -285,7 +285,7 @@ fn the_track_loop_does_not_write_the_project() {
 
 /// 当前状态文档不许再提已删除的入口：维护者会照着文档把入口加回来。
 ///
-/// `BASELINE_PLAN.md` 的历史基线段和本地开发日志是记录，不在检查范围内。
+/// `BASELINE_PLAN.md` 的历史基线段属于历史记录，不在检查范围内。
 #[test]
 fn current_docs_do_not_name_deleted_entries() {
     let root = crate_dir().join("../..");
