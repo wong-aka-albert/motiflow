@@ -1,0 +1,6 @@
+AccessKit crates
+Copyright (c) The AccessKit contributors
+
+Upstream license files (LICENSE-MIT, LICENSE-APACHE) are copied from
+https://github.com/AccessKit/accesskit/tree/accesskit-v0.25.2
+and are retained here because the crates.io packages omit them.

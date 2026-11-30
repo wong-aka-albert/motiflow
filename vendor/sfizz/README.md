@@ -12,3 +12,8 @@
 
 The DLL is the official release build; only `sfizz.dll` is vendored, not the
 VST3/CLAP/standalone binaries or the sample content.
+
+The DLL statically links several third-party libraries. Their notices and full
+license texts are in `THIRD-PARTY.md` and `licenses/`; `package-portable.ps1`
+copies them into the portable package. Faust-generated DSP code is distributed
+under sfizz's BSD-2-Clause by the upstream LGPL exception.

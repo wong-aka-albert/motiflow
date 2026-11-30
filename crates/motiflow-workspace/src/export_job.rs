@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use motiflow_audio::{ExportError, ExportOptions, ExportSummary, InstrumentGains};
 use motiflow_core::project::Project;
 
-/// 导出格式：WAV 直接写；MP3 先渲染临时 WAV，再走程序内的 LAME 编码。
+/// 导出格式：WAV 直接写；MP3 先渲染临时 WAV，再走程序内的纯 Rust 编码。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioFormat {
     #[default]
@@ -40,7 +40,7 @@ impl AudioFormat {
         }
     }
 
-    /// WAV 直接写；MP3 走程序内的 LAME。
+    /// WAV 直接写；MP3 走程序内的纯 Rust 编码器。
     pub fn is_compressed(self) -> bool {
         !matches!(self, Self::Wav)
     }

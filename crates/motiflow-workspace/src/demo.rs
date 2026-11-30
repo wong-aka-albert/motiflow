@@ -57,6 +57,9 @@ pub fn search_roots() -> Vec<PathBuf> {
     {
         roots.extend(dir.ancestors().take(5).map(Path::to_path_buf));
     }
+    // 只有开发构建才回退到源码树。发布二进制不能把构建机的绝对路径带出去，
+    // 也不能在便携包恰好放回仓库目录时误加载开发目录里的音色。
+    #[cfg(debug_assertions)]
     roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     roots
 }

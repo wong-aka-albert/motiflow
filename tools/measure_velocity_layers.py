@@ -14,7 +14,7 @@ GAPS 1.2 的「关掉标准」是「同一条力度曲线，pp 与 ff 的频谱/
 用法::
 
     python tools/measure_velocity_layers.py
-    python tools/measure_velocity_layers.py --sfz "path/to/piano/piano.sfz" \
+    python tools/measure_velocity_layers.py --sfz "path/to/piano.sfz" \
         --velocities 40,70,100,127
     python tools/measure_velocity_layers.py --keep   # 保留临时工程和 WAV
 

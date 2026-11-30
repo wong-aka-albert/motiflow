@@ -2,6 +2,7 @@
 name = "motiflow-workspace"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Motiflow 的非 UI 应用服务：工程文件、编辑事务、音频控制、MIDI 与 Agent API。"
 
 [lib]

@@ -2,6 +2,7 @@
 name = "motiflow-sfizz"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "sfizz (SFZ) 采样器的安全 Rust 包装：动态加载 sfizz.dll，按块渲染立体声。"
 
 [dependencies]

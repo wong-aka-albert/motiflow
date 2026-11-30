@@ -2,6 +2,7 @@
 name = "motiflow-record"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "录音工具：麦克风/系统内录 → wav（音频轨功能的验证入口）。"
 
 [[bin]]

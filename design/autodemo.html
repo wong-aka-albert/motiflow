@@ -2450,7 +2450,7 @@ async function simulateStreamRecovery(){
   $('status-hint').textContent = '输出流中断：停止播放并清音';
   await sleep(650);
   audioState('正在恢复…', 'warn');
-  $('status-hint').textContent = '正在按名字恢复原设备：虚拟/板载声卡 扬声器';
+  $('status-hint').textContent = '正在按名字恢复原设备：扬声器';
   await sleep(900);
   audioState('已恢复 · 保持停止', 'ok');
   $('status-hint').textContent = '已恢复 48 kHz / 128 frames，未自动续播';
@@ -5484,7 +5484,7 @@ const STEPS = [
   desc:'把 <code>vocal.wav</code> 拖到空白处：先出现拖入 ghost 和落点高亮，松手后<b>新建一条音频轨</b>，'
       +'先挂「导入中」占位，复制/解码完成才换成波形。拖到已有音频轨则在该轨插入；拖到 MIDI 轨会被拒绝。'
       +'<br><span style="color:var(--text-faint)">文件复制到 <code>&lt;工程&gt;.audio/imported/</code>，'
-      +'不改源文件；mp3/flac 走 ffmpeg，缺工具时明确报错。</span>',
+      +'不改源文件；mp3/flac 用内置解码器，不依赖外部工具。</span>',
   label:[['按住','拖入 vocal.wav'],['悬停','空白处高亮'],['松开','新建音频轨'],
          ['等待','导入占位'],['完成','波形片段']],
   run: async () => {

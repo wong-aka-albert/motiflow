@@ -2,6 +2,7 @@
 name = "motiflow-ui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Motiflow 的 eframe/egui 界面：自绘 UI、交互测试台和系统原生文件对话框。"
 
 [lib]

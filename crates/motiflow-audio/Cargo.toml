@@ -2,6 +2,7 @@
 name = "motiflow-audio"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "实时音频引擎：cpal 输出 + 块调度 + 多轨 sfizz 混音。"
 
 [features]
@@ -17,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 symphonia = { version = "0.6.1", features = ["mp3", "flac", "aac", "isomp4", "ogg", "vorbis", "wav", "aiff", "alac", "caf"] }
-mp3lame-encoder = "0.3.0"
+rusty_mp3 = "1.2.2"
 
 # 内录（系统正在播放的声音）只能走 WASAPI loopback；cpal 只在 macOS 支持它。
 [target.'cfg(windows)'.dependencies]

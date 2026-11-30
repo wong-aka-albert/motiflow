@@ -1,6 +1,16 @@
+import argparse
 import matplotlib.pyplot as plt
 import numpy as np
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description="绘制循环接缝「修复前 / 修复后」波形对比图。")
+parser.add_argument(
+    "--out",
+    type=Path,
+    default=Path("tmp/loop_comparison.png"),
+    help="输出 PNG 路径，默认写到仓库内 tmp/ 目录",
+)
+args = parser.parse_args()
 
 # 设置中文字体与暗色高级质感
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei']
@@ -70,12 +80,8 @@ ax2.text(5, -1.05, 'loop_start 回跳后 (平稳平台) →', color='#a0a0a0', f
 
 plt.tight_layout()
 
-# 保存到工作区 tmp 和 Artifact 目录
-out_tmp = Path("tmp/loop_comparison.png")
-out_tmp.parent.mkdir(parents=True, exist_ok=True)
-fig.savefig(str(out_tmp), bbox_inches='tight')
+# 保存到仓库内 tmp/（或用 --out 指定）
+args.out.parent.mkdir(parents=True, exist_ok=True)
+fig.savefig(str(args.out), bbox_inches='tight')
 
-out_artifact = Path(r"tmp/loop_comparison.png")
-fig.savefig(str(out_artifact), bbox_inches='tight')
-
-print("绘制完成！")
+print(f"绘制完成：{args.out}")

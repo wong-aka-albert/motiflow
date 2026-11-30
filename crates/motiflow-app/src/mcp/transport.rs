@@ -94,8 +94,8 @@ fn tool_result(tool: &str, response: ApiResponse) -> CallToolResult {
     result
 }
 
-/// 部分 MCP 客户端（如 some MCP clients）只把 text 块转发给模型，structuredContent
-/// 会被丢弃。track_id/clip_id/note_ref 这类链式调用必需的数据必须进 text，
+/// 部分 MCP 客户端只把 text 块转发给模型，structuredContent 会被丢弃。
+/// track_id/clip_id/note_ref 这类链式调用必需的数据必须进 text，
 /// 否则模型只能猜 ID、翻文件摸索——text 是数据通道，不是人类摘要。
 const MAX_TEXT_PAYLOAD_BYTES: usize = 16_000;
 

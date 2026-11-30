@@ -84,7 +84,7 @@ pub fn export_audio(app: &mut App, ctx: &egui::Context) {
                 if next.stems {
                     "分轨 WAV".to_owned()
                 } else if next.format.is_compressed() {
-                    format!("{}（LAME 编码）", next.format.label())
+                    format!("{}（320k 编码）", next.format.label())
                 } else {
                     "立体声 WAV".to_owned()
                 },

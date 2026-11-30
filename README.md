@@ -4,7 +4,8 @@
 
 能跑回放的 MIDI 编曲工作台。
 
-**当前进度：M3 收口；基础补齐 P0/A/B/C/P1/P2/P3/P4/P5/P6 已完成，进入 M4 稳定性与性能验收**
+**当前状态：0.1.0 预览版。** 核心编辑、播放、sfizz 音源、WAV/MP3/MIDI 导出和 VST3
+宿主已可用；公开发布前的提交、打包与仓库配置仍在收口。
 `design/autodemo.html` 的视觉稿已经用 egui 重画了一版：菜单栏、工具栏、浏览器、
 编排区、检查器、钢琴卷帘、88 键键盘、状态栏。主界面的播放/暂停/停止/回开头/
 跳结尾/循环/节拍器已经接真实音频引擎；播放头由音频线程拥有，UI 只读原子量。
@@ -40,9 +41,7 @@
 - MIDI 断连、换音色/结构重建和关窗会显式全局清音；该请求走独立原子标志，不会被饱和的普通 MIDI 队列挤掉；
 - 切轨释放旧监听轨使用独立的按轨 128 键 Note Off 位图，普通事件队列塞满也不会丢松键；
 - 大 SFZ 在专用后台 worker 加载，旧引擎的销毁也不阻塞 UI；加载时显示状态、合并连续编辑，完成后按最新播放/定位意图恢复；
-- 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐；
-- 音频录制（`feature/audio-recording` 分支进行中）：`motiflow-record` 已能把麦克风或系统内录
-  写成 wav；主程序仍只有 MIDI 轨，音频轨设计稿见 [`docs/AUDIO_TRACK_DESIGN.md`](docs/AUDIO_TRACK_DESIGN.md)。
+- 播放菜单可开「录音后量化（吸附网格）」：录音预览和停止收尾都按吸附档位对齐。
 
 拍号变化点已接 core、编辑事务、标尺 UI 和实时节拍器：拍距与小节重音都按当前位置的
 `MeterMap` 计算，播放中换表、seek 和循环回跳会重新对齐；音符的 tick 调度不变。
@@ -56,23 +55,22 @@ core 工程模型 → 每轨 `SfizzSynth` → 512 frame 块调度 → 混音 →
 只递归建库、不替换当前音色。登记表在 `%APPDATA%/motiflow/instruments.json`；首次启动会自动登记项目内生成的
 `assets/pads/warm_pad/`。headless demo 是 8 小节 4 轨：2 轨 Headroom Piano +
 2 轨 warm_pad。
-默认 SFZ 路径会从当前目录、exe 目录及其祖先、workspace 根依次解析，因此从
-IDE 或 `target/debug` 直接启动也能找到音色；找不到 pad SFZ 时 Pad 就没有音源，
+默认 SFZ 路径会从当前目录、exe 目录及其祖先依次解析；仅开发构建会再回退到
+workspace 根，因此从 IDE 或 `target/debug` 直接启动也能找到音色。找不到 pad SFZ 时 Pad 就没有音源，
 状态栏会提示去导入。UI demo 默认只给 Pad 挂 warm_pad，Drums/Bass/Lead 的内容需要先装音色才会发声；
 headless 的四轨演示则全部有音源。轨道头的 `M`/`S` 已接实时引擎。
 
 **力度分层是音色自己的事**：引擎把 MIDI 力度原样交给 sfizz，不做任何缩放；
 `lovel/hivel` 由 SFZ 声明。项目自带的 `warm_pad` 是**单层** pad，只改音量；
-做「pp→ff 音色变化」请用多层音色。本机推荐的 **Headroom Piano（Yamaha C3，
-5 层力度，CC-BY 4.0，Bengt Nilsson / SFZ 转换 kinwie，约 150 MB）** 放在
-`vendor/pianos/headroom/`（不进 git，署名见该目录 `LICENSE`/`README.md`），
-用 文件 → 导入音源… 选 `Headroom Piano (NoFX).sfz` 即可；它比内置音源安静，
-在浏览器里调音源增益（本机实测 +19/+20 dB，存在 `instruments.json`，不写工程）。
+做「pp→ff 音色变化」请用多层音色。例如 **Headroom Piano（Yamaha C3，5 层力度，
+CC-BY 4.0，Bengt Nilsson / SFZ 转换 kinwie，约 150 MB）**：自行下载后放在任意本地
+目录，用 文件 → 导入音源… 选 `Headroom Piano (NoFX).sfz` 即可；多层钢琴通常比内置
+pad 安静，在浏览器里调该音源的增益即可（增益存在 `instruments.json`，不写工程）。
 
 验收可复跑（会自己生成临时工程、调用产品导出、算完打印 PASS/FAIL）：
 
 ```bash
-python tools/measure_velocity_layers.py                 # 默认测 Headroom 的 48/72/96/120
+python tools/measure_velocity_layers.py                 # 默认读 vendor/pianos/headroom/，测 48/72/96/120
 python tools/measure_velocity_layers.py --sfz "path/to/piano.sfz" --velocities 40,70,100,127
 ```
 
@@ -128,7 +126,8 @@ VST3 UI 命令 10s 超时，宿主 60s 内崩两次会自动跳过插件状态�
 - **导出**：文件 →「导出音频…」，面板里从上到下就是四个决定：
   - 源：主输出 / 分轨（`00_Mix.wav` + 每轨 `NN_轨名.wav`，预主总线）；
   - 范围：整首 / 循环区 / **选中片段**，外加收尾余量；
-  - 格式：WAV（16/24/32f）/ MP3（320k，LAME 编进程序，不需要外部工具）；
+  - 格式：WAV（16/24/32f）/ MP3（320k；编码器是纯 Rust 依赖，编在程序里，
+    不调用外部工具，也不链接 LAME 这类原生库）；
   - 输出：文件名 + 目录直接填，点「导出」就开始，不弹另存为；目标已存在时
     弹一次「取消 / 另存为 -001 / 覆盖」确认；
   采样率 44.1/48/96 kHz；这些选项会记住，下次打开还原。
@@ -162,6 +161,8 @@ cargo run -p motiflow-record -- --list-inputs
 - xrun 只提示不中断；录音期间没有音频回调分配/加锁。
 - 工程里的音频统一为 PCM WAV；新录音写单声道 PCM24，补录和导入保留目标/原声道数。
 - **识别实验（YIN 转录）已移除**：对真实素材效果不达标，不再保留。
+
+当前验证环境是 Windows 10/11 x64 + Rust 1.96；打包脚本另需 Python 3。
 
 ```
 cargo run -p motiflow-app                          # 开窗口，看 UI demo
@@ -247,8 +248,9 @@ note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 `batch`/idempotency、run 回退、渲染反馈、GUI attach 和时间轴/标记工具属于 P2 及后续阶段；
 完整设计见 [`docs/MCP_PLAN.md`](docs/MCP_PLAN.md)。
 
-> 本机默认输出是显示器 HDMI。E5 实测设备 1 的 48/96 kHz 均可打开并播放，
-> `一个虚拟/板载声卡输出端点` 本次也能以 48 kHz 打开；实机听音仍需确认当前输出、显示器扬声器与音量。
+> 输出设备兼容性以实测为准：验收时用的两种 Windows 输出设备（HDMI 与虚拟/板载声卡）都能
+> 打开并播放；采样率覆盖 48 kHz（其中 HDMI 另测了 96 kHz）。实机听音仍需确认当前输出
+> 设备的通道与音量。
 
 开发文档：
 
@@ -259,11 +261,14 @@ note_ref 这类链式调用必需的数据不能只放在结构化字段里。
 - [音频轨设计稿（录音/波形/混合播放/拖入）](docs/AUDIO_TRACK_DESIGN.md)
 - [操作演示原型（HTML，53 步；音频轨从第 47 步起）](design/autodemo.html)
 - [音频轨演示：录音 / 波形 / 混合播放 / 拖入（第 47 步）](design/autodemo.html?step=47)
-- [E5 验收方视角验收报告](docs/E5_ACCEPTANCE.md)
 - [Windows 便携版打包](docs/PORTABLE.md)
 - [缺口清单（P0/P1/P2，带证据与关掉标准）](docs/GAPS.md)
-- [开发日志](devlog.md)
 - [开发规范](AGENTS.md)
+
+## License
+
+MIT，见仓库根目录的 [`LICENSE`](LICENSE)。vendored 源码、依赖与音频素材的许可见
+[`THIRD-PARTY.md`](THIRD-PARTY.md)。
 
 ## UI demo 的边界
 
@@ -350,21 +355,25 @@ egui 把 `Shape` 转成三角形网格的阶段（发生在 `ui()` 返回之后�
 ## 下一步
 
 详细计划见 [`docs/MVP_PLAN.md`](docs/MVP_PLAN.md)，正在执行的补齐方案见
-[`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md)，进度见 [`devlog.md`](devlog.md)。
+[`docs/BASELINE_PLAN.md`](docs/BASELINE_PLAN.md)，阶段进度见
+[`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md)。验收记录保存在本地，不随仓库分发。
 
 - **M1 剩余**：无（速度点与拍号变化点均已接音频，块边界安全换表）。
 - **M2**：已完成（真实 MIDI 键盘 4 小节录音验收、录音量化、卷帘框选/复制粘贴、轨道改名/删除）。
 - **M3 剩余**：无（采样率、MIDI 输入、浏览器搜索/拖拽分配、调性音阶高亮都已接）。
-- **M4** E5 已完成 4 轨压力、输出恢复、可靠清音、切轨饱和保护和大 SFZ 后台加载；
-  用户已确认 MIDI 与已测操作无爆音/挂音。性能采集按验收决定延后，详见 `docs/E5_ACCEPTANCE.md`。
-- **导出**：已完成（整首/循环区/选中片段；PCM16/24/32f、MP3；单文件与分轨；
-  MIDI type 1 含标记；后台进度与取消）。不依赖 ffmpeg。见 `devlog.md`。
+- **M4** 已完成 4 轨压力、输出恢复、可靠清音、切轨饱和保护和大 SFZ 后台加载；
+  自评确认 MIDI 与已测操作无爆音/挂音。性能采集按验收决定延后，详见本地验收记录（不随仓库分发）。
+- **导出**：已完成（整首/循环区/选中片段；PCM16/24/32f WAV 与 320k MP3；
+  单文件与分轨；MIDI type 1 含标记；后台进度与取消）。不依赖 ffmpeg，MP3 由程序内的
+  纯 Rust 编码器完成，见 `docs/GAPS.md`。
 - **M5a/M5b/X4**：已完成（力度 / CC64 / CC1 / CC11 / 14-bit 弯音进工程、录音、调度和车道 UI；
   轨道音量/声像自动化进编排区车道、音频求值、存盘与撤销），见 `docs/EXPRESSION_PLAN.md`。
 - **基础功能补齐**：P0/A/B/C/P1/P2/P3/P4/P5 已完成（文档校准、跨帧引用 ID 化、`Session` + `ChangeSet`、
   手势事务与引擎/写入收口、工程长度非破坏编辑、片段边界=播放边界与同轨禁止重叠、
   拆分片段/跨轨拖动/轨道排序、卷帘试听/全选/量化选区、浏览器搜索与拖拽分配/采样率/节拍器音量）；
-  P6 速度点、拍号 core/edit、标尺 UI、实时节拍器与 E4 集成验收已完成。附录 D 是阶段进度表，`docs/EXECUTION_PLAN.md` 记录 E0–E7 执行清单，当前处于 E5。
+  P6 速度点、拍号 core/edit、标尺 UI、实时节拍器与 E4 集成验收已完成。附录 D 是阶段进度表，
+`docs/EXECUTION_PLAN.md` 记录 E0–E7 执行清单；E5 自评保存在本地，不随仓库分发；当前代码状态以测试和
+当前工作树为准。
 
-Kontakt 不再是 MVP 依赖；以后如果有 VST3 版 Kontakt，可作为可选音源另做宿主模块。
+音源主线是 sfizz + SFZ；VST3 作为可选插件格式已经支持，Kontakt 等第三方插件需用户自行安装并遵守其授权。
 SoundFont 不作为主线；内置合成器已删除，没有挂音源的轨道不发声（`Instrument::Unloaded`）。

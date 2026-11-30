@@ -1,6 +1,16 @@
+import argparse
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description="绘制「炸音 / 无缝循环」的直观对比图。")
+parser.add_argument(
+    "--out",
+    type=Path,
+    default=Path("tmp/loop_intuitive.png"),
+    help="输出 PNG 路径，默认写到仓库内 tmp/ 目录",
+)
+args = parser.parse_args()
 
 # 设置字体与风格
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei']
@@ -55,7 +65,7 @@ ax2.axis('off')
 
 plt.tight_layout()
 
-# 保存
-out_artifact = Path(r"tmp/loop_intuitive.png")
-fig.savefig(str(out_artifact), bbox_inches='tight')
-print("直观对比图绘制完成！")
+# 保存到仓库内 tmp/（或用 --out 指定）
+args.out.parent.mkdir(parents=True, exist_ok=True)
+fig.savefig(str(args.out), bbox_inches='tight')
+print(f"直观对比图绘制完成：{args.out}")

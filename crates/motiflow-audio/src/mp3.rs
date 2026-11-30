@@ -1,17 +1,22 @@
-//! 程序内 MP3 编码：LAME 绑定（`mp3lame-encoder`），不依赖任何外部工具。
+//! 程序内 MP3 编码：纯 Rust 的 `rusty_mp3`，不依赖任何外部工具或原生库。
 //!
-//! 用 LAME（libmp3lame）：320 kbps CBR、最高质量档。输入走工程自己的 [`crate::wav::read`]，16/24/32f 的 WAV 都行。
+//! 320 kbps CBR。输入走工程自己的 [`crate::wav::read`]，16/24/32f 的 WAV 都行。
 //!
 //! 已知限制：WAV 整读进内存（和 FLAC 导入同一套解码），超长导出会占内存；
 //! 真正流式编码等有需求再做。
 
 use std::path::Path;
 
-use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, InterleavedPcm, Quality};
+use rusty_mp3::{Error as Mp3Error, Mp3Encoder, Mp3EncoderConfig};
 
 /// 把 `source`（WAV）编码成 `target`（MP3 320 kbps）。
 pub fn encode_wav_to_mp3(source: &Path, target: &Path) -> Result<(), String> {
-    let audio = crate::wav::read(source)?;
+    let mut audio = crate::wav::read(source)?;
+    // MPEG-1 Layer III 最高只到 48 kHz。导出面板允许 96 kHz，给 MP3 时
+    // 在这里落到 48 kHz，避免用户选了 96 kHz 才在编码阶段失败。
+    if audio.sample_rate > 48_000 {
+        audio = crate::wav::resample(&audio, 48_000);
+    }
     if audio.channels == 0 || audio.channels > 2 {
         return Err(format!(
             "MP3 只支持单声道/立体声（当前 {} 声道）",
@@ -22,34 +27,26 @@ pub fn encode_wav_to_mp3(source: &Path, target: &Path) -> Result<(), String> {
         return Err("空音频不能编码成 MP3".to_owned());
     }
 
-    let mut builder = Builder::new().ok_or_else(|| "初始化 LAME 失败".to_owned())?;
-    builder = builder
-        .with_num_channels(audio.channels as u8)
-        .map_err(|err| format!("设置声道失败：{err}"))?
-        .with_sample_rate(audio.sample_rate)
-        .map_err(|err| format!("设置采样率失败：{err}"))?
-        .with_brate(Bitrate::Kbps320)
-        .map_err(|err| format!("设置码率失败：{err}"))?
-        .with_quality(Quality::Best)
-        .map_err(|err| format!("设置质量失败：{err}"))?;
-    let mut encoder = builder
-        .build()
-        .map_err(|err| format!("启动 LAME 失败：{err}"))?;
-
-    // LAME 的输入是 16-bit PCM；MP3 本身就是 16-bit 域，这里量化不影响最终音质。
-    let pcm: Vec<i16> = audio
-        .samples
-        .iter()
-        .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
-        .collect();
-
-    let mut out: Vec<u8> = Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(pcm.len()));
+    let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 320,
+        vbr_quality: None,
+    });
     encoder
-        .encode_to_vec(InterleavedPcm(&pcm), &mut out)
+        .push_pcm_f32(&audio.samples, audio.channels, audio.sample_rate)
         .map_err(|err| format!("MP3 编码失败：{err}"))?;
-    encoder
-        .flush_to_vec::<FlushNoGap>(&mut out)
-        .map_err(|err| format!("MP3 收尾失败：{err}"))?;
+    encoder.finish();
+
+    let mut out = Vec::new();
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => out.extend_from_slice(&packet),
+            Err(Mp3Error::Eof) => break,
+            Err(Mp3Error::Again) => {
+                return Err("MP3 编码器在收尾后仍要求更多输入".to_owned());
+            }
+            Err(err) => return Err(format!("MP3 收尾失败：{err}")),
+        }
+    }
 
     if let Some(dir) = target.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
@@ -103,5 +100,29 @@ mod tests {
             info.frames,
             expected
         );
+    }
+
+    #[test]
+    fn mp3_export_downsampled_96k_to_the_codec_limit() {
+        let wav = temp("in-96k.wav");
+        let mp3 = temp("out-96k.mp3");
+        let decoded = temp("decoded-96k.wav");
+        for path in [&mp3, &decoded] {
+            let _ = std::fs::remove_file(path);
+        }
+
+        let mut writer = WavWriter::create(&wav, 2, 96_000, WavEncoding::Pcm24).unwrap();
+        let samples: Vec<f32> = (0..96_000 * 2)
+            .map(|index| ((index as f32) * 0.02).sin() * 0.3)
+            .collect();
+        writer.write(&samples).unwrap();
+        writer.finish().unwrap();
+
+        encode_wav_to_mp3(&wav, &mp3).unwrap();
+        crate::decode::decode_to_pcm24_wav(&mp3, &decoded).unwrap();
+        let info = crate::wav::probe(&decoded).unwrap();
+        assert_eq!(info.sample_rate, 48_000);
+        let diff = (info.frames as i64 - 48_000).abs();
+        assert!(diff < 48_000 / 20, "时长偏差过大：{}", info.frames);
     }
 }

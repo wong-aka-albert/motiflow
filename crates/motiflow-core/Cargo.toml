@@ -2,6 +2,7 @@
 name = "motiflow-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "编曲核心：时间模型、乐理、工程数据。零 IO、零音频依赖，必须能被单独测试。"
 
 # 硬约束：这个 crate 默认不引入任何第三方依赖。

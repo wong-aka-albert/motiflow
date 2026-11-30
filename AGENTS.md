@@ -4,7 +4,7 @@
 
 1. `README.md`
 2. `docs/MVP_PLAN.md`
-3. `devlog.md`
+3. 本地开发日志（不随公开仓库分发；公开结论以 `docs/` 为准）
 4. 本文件
 
 如果文档和代码冲突，以代码和 `cargo test` 的结果为准；改完代码后同步文档。
@@ -12,15 +12,16 @@
 ## 当前状态
 
 - UI demo 已完成：菜单栏、工具栏、浏览器、编排区、检查器、钢琴卷帘、88 键键盘、状态栏。
-- 主线音源路线是 **sfizz + SFZ**，走 sfizz 原生 C API；VST3 只作为
-  `--features vst3` 的可选实验模块（`motiflow-vst3`），默认不进发布线。
+- 主线音源路线是 **sfizz + SFZ**，走 sfizz 原生 C API；VST3 是默认构建包含的可选模块
+  （`motiflow-vst3`），可用 `--no-default-features` 构建纯 CLI/MCP/headless 版本。
 - `crates/motiflow-core` 已有 `project`（工程/轨道/片段）和 `schedule`（绝对 tick 事件）。
 - `crates/motiflow-audio` 已是多轨引擎：块调度、每轨 SFZ 音源、混音
   （volume/gain/pan/mute/solo）、transport、节拍器、设备选择、`render_offline()`。
   **内置合成器已删除**：轨道没挂 SFZ 就是不发声（`Instrument::Unloaded`）。
 - `crates/motiflow-sfizz` 已封装 `sfizz.dll`，离线 smoke test 通过。
-- `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause）；`vendor/pianos/` 是本地音色库，不进仓库。
-- portable Kontakt VST2 已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
+- `vendor/sfizz/` 是 sfizz 1.2.3（BSD-2-Clause；静态依赖与 Faust 例外见
+  `vendor/sfizz/THIRD-PARTY.md`）；`vendor/pianos/` 是本地音色库，不进仓库。
+- 旧 Kontakt VST2 外壳已验证为“能加载、编辑器能开，但音频不回传宿主”，**不作为产品路径**。
   VST3 垂直切片已用 TestSynth 离线验证，Kontakt 8 也已在独立音频宿主中实机
   加载、开窗、出声。Kontakt 音色 state 的保存/恢复仍不可靠；录音、音符/片段/
   表情编辑已走时间线热更新，撤销/重做、轨道增删/重排和设备切换仍会重建引擎。
@@ -265,7 +266,7 @@
 
 ## 6. 工作流
 
-1. 先 `git status`，确认没有覆盖用户未提交的改动。
+1. 先 `git status`，确认没有覆盖维护者未提交的改动。
 2. 读相关源码和文档；多步骤任务先列 todo。
 3. 做最小垂直切片：能编译、能测、能出声，再扩展。
 4. 运行验证：
@@ -284,8 +285,8 @@
    ```
    `--offline` 不打开声卡，必须有非零 peak/rms；`--headless` 才验证真实设备。
    记录输出/峰值/声部数；不要在没验证的情况下说“能响”。
-6. 更新 `devlog.md`：日期、阶段、做了什么、验证命令与结果、下一步/阻塞。
-7. 只有用户明确要求时才 `git commit`/`git push`。
+6. 更新本地开发日志：日期、阶段、做了什么、验证命令与结果、下一步/阻塞。
+7. 只有维护者明确要求时才 `git commit`/`git push`。
 
 ## 7. 代码风格
 
@@ -293,7 +294,7 @@
 - 注释/文档/提交信息用中文；标识符用英文。
 - 错误用 `Result` + 明确上下文；音频/UI 路径不要 `unwrap()`。
 - 纯函数优先放 `motiflow-core` 并写单测；音频/设备相关测试要能在无设备环境跳过。
-- 不要为了“看起来完整”写占位实现；占位必须显式标记并登记到 devlog/计划。
+- 不要为了“看起来完整”写占位实现；占位必须显式标记并登记到本地开发日志/计划。
 
 ## 8. Git
 
@@ -310,7 +311,7 @@
 - 新增/修改行为有对应测试或手动验证记录；
 - 音频路径无挂音、无回调分配/阻塞；
 - UI 没有新增假按钮/假数据；
-- 文档（`docs/MVP_PLAN.md`）和 `devlog.md` 已同步；
+- 文档（`docs/MVP_PLAN.md`）和本地开发日志已同步；
 - 许可/署名没有遗漏。
 
 ## 10. 常见坑
@@ -326,7 +327,7 @@
 | cpal 0.18 `config` 按值传 | 见 `engine.rs` |
 | eframe 0.37 `App::ui` / `Panel` API | 不要照旧教程写 `update(ctx)` |
 | sfizz 测试找不到 DLL | `cargo test` 会跳过；设置 `MOTIFLOW_SFIZZ_DLL` 或放到 `vendor/sfizz/bin` |
-| portable Kontakt VST2 静音 | 已验证，不再投入；Kontakt VST3 以后可选 |
+| 旧 Kontakt VST2 外壳静音 | 已验证，不再投入；Kontakt VST3 以后可选 |
 | 大钢琴库加载慢/占内存 | 先测 4 轨；必要时做共享/流式优化，不要盲目加实例 |
 | `then_some` 在哨兵值上立即求值 | `decode_track_id(0)` 曾因此下溢 panic；用 `then(|| ...)` |
 | UI/MIDI 实时事件走音频回调 | 只允许无锁队列；不要用 UI 帧轮询推进演奏时间 |

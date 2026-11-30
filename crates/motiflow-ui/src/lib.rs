@@ -516,7 +516,7 @@ pub(crate) struct ExportDialog {
     pub range: ExportRange,
     pub sample_rate: u32,
     pub encoding: WavEncoding,
-    /// 输出格式：WAV 直接写；MP3 走程序内的 LAME。
+    /// 输出格式：WAV 直接写；MP3 走程序内的纯 Rust 编码器。
     pub format: motiflow_workspace::export_job::AudioFormat,
     /// 分轨导出：混音 + 每轨一个文件（只支持 WAV）。
     pub stems: bool,

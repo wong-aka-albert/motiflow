@@ -1466,9 +1466,9 @@ mod tests {
     /// VST3 只看扩展名：文件和 bundle 目录都得认，且大小写不敏感。
     #[test]
     fn vst3_paths_are_recognised_by_extension_only() {
-        // Windows 上实际装的插件是文件。
+        // Windows 上实际装的插件是文件（目录层级可以很深）。
         assert!(is_vst3_path(Path::new(
-            r"%KONTAKT_VST3%\Kontakt 8\x64\VST3\Kontakt 8.vst3"
+            r"C:\Plugins\Kontakt 8\x64\VST3\Kontakt 8.vst3"
         )));
         assert!(is_vst3_path(Path::new("C:/Plugins/Foo.VST3")));
         assert!(is_vst3_path(Path::new("C:/Plugins/Foo.vst3plugin")));
@@ -1490,7 +1490,7 @@ mod tests {
         let dir = temp_dir("registry-vst3");
         let file = dir.join("instruments.json");
         // 模拟 Windows 的插件文件 + macOS 的 bundle 目录两种布局。
-        let plugin = dir.join("Kontakt 8.vst3");
+        let plugin = dir.join("Kontakt 8 Bundle.vst3");
         fs::write(&plugin, b"stub").unwrap();
         let bundle = dir.join("Kontakt 8.vst3");
         let inner = bundle.join("Contents/x86_64-win");
@@ -1509,7 +1509,7 @@ mod tests {
             loaded.entries[0].name, "Kontakt 8",
             "bundle 目录名去掉 .vst3"
         );
-        assert_eq!(loaded.entries[1].name, "Kontakt 8");
+        assert_eq!(loaded.entries[1].name, "Kontakt 8 Bundle");
         assert!(loaded.entries.iter().all(Entry::is_vst3));
         // bundle 目录得靠 exists() 判断在不在，is_file() 永远为假。
         assert!(loaded.contains(&absolute(&bundle)));

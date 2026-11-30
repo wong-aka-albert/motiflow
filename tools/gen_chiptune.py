@@ -76,6 +76,12 @@ def write_wav(path: Path, samples: list[float]) -> None:
 def write_sfz(path: Path) -> None:
     content = f"""// Chiptune Square / Pulse 25% — 完美平稳切点无缝循环版
 // 将 loop 点置于高电平平稳中心，接缝处跳差为 0，彻底杜绝炸音。
+//
+// 来源：项目内生成，无第三方采样。
+//   Samples/nes_pulse25_c4.wav 由 tools/gen_chiptune.py 合成（48 kHz / 16-bit 单声道，
+//   131 个整周期对齐的无缝循环），本 SFZ 也是同一个脚本写的；改参数请改脚本再重跑，
+//   不要手改采样或 loop 点。
+//   许可：与 Motiflow 本体一致（MIT，见仓库根 LICENSE），详见同目录 README.md。
 
 <control>
 default_path=Samples/

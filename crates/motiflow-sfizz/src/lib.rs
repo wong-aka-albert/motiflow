@@ -273,6 +273,8 @@ impl SfizzLibrary {
             candidates.push(dir.join("sfizz.dll"));
         }
         candidates.push(PathBuf::from("vendor/sfizz/bin/sfizz.dll"));
+        // 开发构建的兜底；发布二进制不能嵌入构建机的源码树绝对路径。
+        #[cfg(debug_assertions)]
         candidates
             .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/sfizz/bin/sfizz.dll"));
 

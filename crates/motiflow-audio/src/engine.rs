@@ -8329,15 +8329,25 @@ mod tests {
         );
     }
 
-    /// 实机回归（默认 ignored）：Kontakt 8 getState → 新实例 setState → 再 getState。
+    /// 实机回归（默认 ignored）：Kontakt getState → 新实例 setState → 再 getState。
     ///
     /// 这条测试盯的是 `MemoryStream` 的 VST3 SDK 语义：null 输出指针、越界 seek
     /// 一旦被严格拒绝，Kontakt 会“返回成功但写 0 字节”。
+    ///
+    /// 插件路径不写死：用 `MOTIFLOW_VST3_TEST_PLUGIN` 指定某个 Kontakt VST3 乐器；
+    /// 未设置或文件不存在时打印说明并跳过。
     #[cfg(feature = "vst3")]
     #[test]
-    #[ignore = "需要真实输出设备 + 本机 Kontakt 8"]
+    #[ignore = "需要真实输出设备 + 环境变量 MOTIFLOW_VST3_TEST_PLUGIN 指向的 Kontakt VST3"]
     fn kontakt_state_round_trip() {
-        let dll = std::path::PathBuf::from(r"%KONTAKT_VST3%\Kontakt 8\x64\Kontakt 8.vst3plugin");
+        let dll = match std::env::var_os("MOTIFLOW_VST3_TEST_PLUGIN").map(std::path::PathBuf::from)
+        {
+            Some(path) => path,
+            None => {
+                eprintln!("跳过：未设置 MOTIFLOW_VST3_TEST_PLUGIN（需要 Kontakt VST3 的绝对路径）");
+                return;
+            }
+        };
         if !dll.is_file() {
             eprintln!("跳过：找不到 {}", dll.display());
             return;

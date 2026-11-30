@@ -2,7 +2,7 @@
 
 > 状态：M2 实时演奏 + MIDI 输入 + 录音 + 基础编辑已落地；M1 工程模型已切 core，`.motiflow` 存盘/读取已接；实机声卡听音已确认（UI 默认设备出声），实机 MIDI 键盘录音已通过（录 4 小节 → 改音符 → 回放一致）；浏览器已接真实 SFZ 音色库；M3 的菜单/弹层/快捷键/存盘接线已完成，剩余项见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md)
 > 更新：2026-11-13（基础补齐 P0/A/B/C/P1–P6 与 E4 集成验收已完成，下一项 M4，见 [`BASELINE_PLAN.md`](BASELINE_PLAN.md) 附录 D）
-> 本文是产品和技术的唯一总计划；`devlog.md` 记录实际进度，`AGENTS.md` 记录开发规范。
+> 本文是产品和技术的唯一总计划；本地开发日志记录实际进度，`AGENTS.md` 记录开发规范。
 > 后续专项：表情功能补全（M5）的 M5a/M5b 与 X4 已落地（表情车道 + CC/弯音全链路 + 轨道音量/声像自动化），见 [`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)；Write/Touch/Latch 等 X5 候选仍为后续，不改变上述 MVP 边界。
 
 ## 1. 目标
@@ -50,10 +50,10 @@
 
 ### 2.2 Kontakt 不再阻塞 MVP
 
-- 本机的 Kontakt 6.3.2 portable 是 VST2 外壳：
+- 早期试过的 Kontakt 6.3.2 VST2 外壳：
   - 能加载、能开编辑器、编辑器试听能响；
   - 但插件音频不写回宿主缓冲区，宿主 MIDI 也收不到输出。
-- 结论：这个 portable 版本不能做进程内宿主；不再投入。
+- 结论：这个 VST2 外壳不能做进程内宿主；不再投入。
 - 以后如果有 VST3 版 Kontakt（6.6+ / 7 / 8），可以作为可选音源另做宿主模块。
 
 ### 2.3 为什么不用 rustysynth + SF2
@@ -108,7 +108,7 @@ MIDI 线程 ──无锁队列──▶ 音频线程：Note On/Off + sample offs
 | 离线测试 | `cargo test --workspace` 通过（含 sfizz smoke test） |
 | 真实钢琴 | Headroom Piano 通过 sfizz → cpal 出声；`voices=2`，峰值正常 |
 | 输出设备 | 默认是显示器 HDMI；笔记本扬声器 endpoint 打开失败，需设备选择 |
-| Kontakt | portable VST2 不把音频写回宿主，弃用 |
+| Kontakt | VST2 外壳不把音频写回宿主，弃用 |
 
 当前验证命令：
 
@@ -309,9 +309,9 @@ enum Instrument {
 - 大钢琴库加载、缺失 SFZ、设备断开、错误提示；
 - `sfizz.dll` 随包；Headroom 署名；
 - portable zip / 安装包；
-- README、devlog、已知问题。
+- README、本地开发日志、已知问题。
 
-2026-11-14 E5 最新验收见 [`E5_ACCEPTANCE.md`](E5_ACCEPTANCE.md) §10：真实 MIDI 与已测听感由用户
+2026-11-14 E5 最新验收见本地验收记录（不随仓库分发）§10：真实 MIDI 与已测听感由用户
 确认通过；切轨使用独立按轨 Note Off 位图，大 SFZ 由单后台 worker 加载并合并连续编辑。
 性能采集按用户决定延后，不作为已通过项；性能与组合长跑关闭前不自动进入发布打包。
 
@@ -380,5 +380,5 @@ enum Instrument {
    调性（12 根音 × 大小调）走弹层；播放中改速度/拍号在音频线程块边界生效。
 4. ✅ 浏览器搜索/拖拽分配；⏳ 工程轨道树；`sfizz` 换音色仍走整引擎重建（实测约 0.4s），
    用真实听感评估要不要做热替换。
-5. ✅ M2 收尾：录音量化、卷帘框选/复制粘贴、实机 MIDI 键盘验收（2026-11-01 通过，见 §3.2 与 `devlog.md`「M2 出口验收」）。
+5. ✅ M2 收尾：录音量化、卷帘框选/复制粘贴、实机 MIDI 键盘验收（2026-11-01 通过，见 §3.2 与本地开发日志「M2 出口验收」）。
 6. 调性接卷帘：音阶高亮 / 只显示音阶内音符（调性目前只是注释，不参与调度）。

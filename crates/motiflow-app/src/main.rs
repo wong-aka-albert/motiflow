@@ -107,7 +107,7 @@ fn print_usage() {
   motiflow                       打开 UI
   motiflow <工程.mtfl>           打开指定工程
   motiflow --headless            跑 4 轨音频 demo
-  motiflow --mcp-stdio [工程.mtfl] 启动只读 MCP stdio 服务（stdout 仅供协议）
+  motiflow --mcp-stdio [工程.mtfl] 启动 MCP stdio 服务（支持读写；stdout 仅供协议）
   motiflow --offline             离线渲染，不开声卡
   motiflow --render <out.wav>    渲染成 WAV（可带工程：motiflow --render a.wav x.mtfl）
   motiflow --render-stems <dir>  分轨导出：00_Mix.wav + 每轨 NN_轨名.wav

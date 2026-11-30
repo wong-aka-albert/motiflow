@@ -22,9 +22,9 @@ use vst::api;
 use vst::host::{Host, HostBuffer, PluginLoader};
 use vst::plugin::Plugin;
 
-/// 本机检测到的 portable Kontakt 6.3.2，VST2 入口。
-const DEFAULT_PLUGIN: &str =
-    r"%KONTAKT_VST2%\Kontakt 6.3.2\Kontakt\x64\VST\Kontakt x64.dll";
+/// 插件路径不写进仓库：用 `--plugin` 或环境变量 `MOTIFLOW_VST2_TEST_PLUGIN` 指定；
+/// 两者都没有时打印说明并退出，不做任何本机路径假设。
+const PLUGIN_ENV: &str = "MOTIFLOW_VST2_TEST_PLUGIN";
 
 #[derive(Default)]
 struct SpikeHost {
@@ -92,9 +92,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut plugin = env::var_os("KONTAKT_VST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PLUGIN));
+    let mut plugin = env::var_os(PLUGIN_ENV).map(PathBuf::from);
     let mut probe = false;
     let mut seconds = 6u64;
     let mut note = 60u8;
@@ -108,7 +106,7 @@ fn parse_args() -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--plugin" => {
-                plugin = PathBuf::from(it.next().context("--plugin 缺少路径")?);
+                plugin = Some(PathBuf::from(it.next().context("--plugin 缺少路径")?));
             }
             "--probe" => probe = true,
             "--no-midi" => no_midi = true,
@@ -133,13 +131,14 @@ fn parse_args() -> Result<Args> {
             "-h" | "--help" => {
                 println!(
                     "用法: kontakt-host [--plugin <vst2.dll>] [--probe] [--seconds N] [--note MIDI]\n\
-                     环境变量: KONTAKT_VST 可覆盖默认插件路径\n\
+                     环境变量: {} 可指定插件路径（不写死任何本机路径）\n\
                      --no-midi 只跑音频、不送音符\n\
                      --editor 打开 Kontakt 编辑器窗口\n\
                      --repeat 每 2 秒自动 Note On/Off\n\
                      --log <file> 把 MIDI/峰值写日志\n\
                      --trigger-file <file> 该文件出现后才开始发音\n\
-                     默认: {DEFAULT_PLUGIN}"
+                     默认: 无，必须给 --plugin 或 {}",
+                    PLUGIN_ENV, PLUGIN_ENV
                 );
                 std::process::exit(0);
             }
@@ -150,10 +149,17 @@ fn parse_args() -> Result<Args> {
     if !(0..=127).contains(&note) {
         bail!("--note 必须在 0..=127");
     }
+    let Some(plugin) = plugin else {
+        bail!(
+            "没有指定插件路径：用 --plugin <vst2.dll> 或环境变量 {} 指定 Kontakt 的 VST2 DLL",
+            PLUGIN_ENV
+        );
+    };
     if !plugin.exists() {
         bail!(
-            "插件不存在: {}\n用 --plugin 或 KONTAKT_VST 指定 Kontakt 的 VST2 DLL",
-            plugin.display()
+            "插件不存在: {}\n用 --plugin 或 {} 指定 Kontakt 的 VST2 DLL",
+            plugin.display(),
+            PLUGIN_ENV
         );
     }
 

@@ -95,7 +95,17 @@ pub fn femo(size: f32) -> FontId {
     FontId::new(size, emoji())
 }
 
-fn load(fonts: &mut FontDefinitions, name: &str, path: &str, index: u32) -> bool {
+/// 系统字体目录：优先 `%WINDIR%`、其次 `%SystemRoot%`，都没有时才退回 Windows 的
+/// 默认安装盘。这样不写死盘符，系统装在别的盘或改了目录也能找到字体。
+fn fonts_dir() -> std::path::PathBuf {
+    std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+fn load(fonts: &mut FontDefinitions, name: &str, path: &std::path::Path, index: u32) -> bool {
     match std::fs::read(path) {
         Ok(bytes) => {
             let mut data = FontData::from_owned(bytes);
@@ -104,7 +114,7 @@ fn load(fonts: &mut FontDefinitions, name: &str, path: &str, index: u32) -> bool
             true
         }
         Err(_) => {
-            eprintln!("[ui] 找不到字体 {path}，回退到 egui 内置字体");
+            eprintln!("[ui] 找不到字体 {}，回退到 egui 内置字体", path.display());
             false
         }
     }
@@ -118,17 +128,18 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     // Windows 上直接读系统字体：Segoe UI 的三个字重 + 微软雅黑 + Consolas。
-    // 字体文件缺失时静默回退，不影响启动。
-    load(&mut fonts, "segoeui", "C:/Windows/Fonts/segoeui.ttf", 0);
-    load(&mut fonts, "segoeui-sb", "C:/Windows/Fonts/seguisb.ttf", 0);
-    load(&mut fonts, "segoeui-bd", "C:/Windows/Fonts/segoeuib.ttf", 0);
-    load(&mut fonts, "msyh", "C:/Windows/Fonts/msyh.ttc", 0);
-    load(&mut fonts, "msyhbd", "C:/Windows/Fonts/msyhbd.ttc", 0);
-    load(&mut fonts, "consola", "C:/Windows/Fonts/consola.ttf", 0);
+    // 字体目录从 %WINDIR% / %SystemRoot% 拼，不写死盘符；文件缺失时静默回退，不影响启动。
+    let dir = fonts_dir();
+    load(&mut fonts, "segoeui", &dir.join("segoeui.ttf"), 0);
+    load(&mut fonts, "segoeui-sb", &dir.join("seguisb.ttf"), 0);
+    load(&mut fonts, "segoeui-bd", &dir.join("segoeuib.ttf"), 0);
+    load(&mut fonts, "msyh", &dir.join("msyh.ttc"), 0);
+    load(&mut fonts, "msyhbd", &dir.join("msyhbd.ttc"), 0);
+    load(&mut fonts, "consola", &dir.join("consola.ttf"), 0);
     // 乐器图标用的 emoji：只认 **Segoe UI Symbol**，不认 Segoe UI Emoji。
     // 后者是彩色字体（COLR/CPAL），epaint 只会画出它底下的空轮廓；
     // Segoe UI Symbol 是普通的单色轮廓字体，🥁🎛🔌 这些新 emoji 它全都有。
-    load(&mut fonts, "seguisym", "C:/Windows/Fonts/seguisym.ttf", 0);
+    load(&mut fonts, "seguisym", &dir.join("seguisym.ttf"), 0);
 
     let prop_fallback = fallback(&fonts, FontFamily::Proportional);
     let mono_fallback = fallback(&fonts, FontFamily::Monospace);

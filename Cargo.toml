@@ -14,6 +14,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# 项目自身的许可（全文见根 LICENSE）。各个 crate 用 `license.workspace = true`
+# 继承这一条，避免八份 Cargo.toml 各写一遍字符串。
+license = "MIT"
 
 [workspace.dependencies]
 motiflow-core = { path = "crates/motiflow-core" }

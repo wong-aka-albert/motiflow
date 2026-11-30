@@ -8,14 +8,14 @@
 >
 > 目标平台：Windows x64；目标插件：VST3 乐器，最终以 Kontakt VST3 为实机验收对象。
 >
-> 上游文档：[`MVP_PLAN.md`](MVP_PLAN.md)、[`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)、[`E5_ACCEPTANCE.md`](E5_ACCEPTANCE.md)、[`AGENTS.md`](../AGENTS.md)。
+> 上游文档：[`MVP_PLAN.md`](MVP_PLAN.md)、[`EXPRESSION_PLAN.md`](EXPRESSION_PLAN.md)、[`AGENTS.md`](../AGENTS.md)。
 > 后续专项：[`VST3_STATE_HOTSWAP_PLAN.md`](VST3_STATE_HOTSWAP_PLAN.md)（state 保存/恢复、会话内热替换、工程数据目录与验收矩阵）。
 >
 > 本方案仍是可选模块，不改变当前 E5/E6/E7 发布线；当前实现是“基础宿主可用”，不是完整 Kontakt 生产级集成。
 
 ## 1. 决策摘要
 
-1. **只做 VST3，不接 VST2。** 本机旧 `Kontakt 6.3.2 portable` 是已验证“能加载、能开编辑器但音频不回传宿主”的 VST2 外壳，不复活该路线。
+1. **只做 VST3，不接 VST2。** 旧 `Kontakt 6.3.2` VST2 外壳已验证“能加载、能开编辑器但音频不回传宿主”，不复活该路线。
 2. 新增可选 crate **`motiflow-vst3`**，Rust 绑定选用 **`vst3` 0.3.x**（coupler-rs，MIT/Apache-2.0）。不直接采用 `vst3-host` 作为实时底座，也不采用停更且 GPL 的 `vst3-sys`。
 3. 图形界面运行期采用**独立音频宿主进程**：`motiflow.exe --audio-host` 拥有 cpal、SFZ 和所有 VST3；主进程只做 UI/工程控制。进程内 `Engine` 只保留给 headless/离线渲染和宿主子进程内部。
 4. 插件实例初始化、`IEditController` 和原生编辑器都必须在**同一个专用 VST3 UI 线程**上完成，该线程自己泵 Win32 消息；音频回调只持有 RT processor 并调用 `process()`，Motiflow 主 UI 线程不参与插件加载。实机对照证明：在 audio-loader 线程初始化、再到另一个线程 `createView` 会白屏；初始化与 view 同线程才正常，但也没有必要占用 Motiflow 主 UI 线程。
@@ -25,18 +25,19 @@
 8. **时间线热更新已落地（2026-11-18）**：音符/片段/表情编辑和录音收尾只换目标轨调度表，不再重载 Kontakt；轨道增删/重排、工程长度变化和撤销/重做仍会整重建。
 9. 保留现有 transport 契约：暂停/停止立即静音，seek/loop 重新 chase，同 Tick Note Off 先于 Note On，实时队列饱和不能破坏安全清音。
 
-### 1.1 本机目标与静态核对（2026-11-17）
+### 1.1 目标插件与静态核对（2026-11-17）
+
+> 验证用的插件路径不写进仓库：探针和真机用例都从环境变量
+> `MOTIFLOW_VST3_TEST_PLUGIN` 取绝对路径，未设置时跳过并打印说明。下文统一记作
+> `$MOTIFLOW_VST3_TEST_PLUGIN`。
 
 | 项 | 实测/核对结果 |
 |---|---|
-| 路径 | `%KONTAKT_VST3%\Kontakt 8\x64\VST3\Kontakt 8.vst3` |
-| 文件形态 | 单文件 `.vst3` DLL，2,127,872 字节 |
+| 插件 | 一个 Kontakt 8 VST3 乐器（单文件 `.vst3` 模块） |
 | 架构 | PE32+ / x86-64（machine `0x8664`），可作为 64 位 VST3 模块 |
 | VST3 入口 | 导出 `GetPluginFactory`、`InitDll`、`ExitDll` |
 | 版本信息 | `Kontakt 8`，FileVersion / ProductVersion `8.10.1.0`，Native Instruments |
-| 签名 | **未数字签名**（Windows `NotSigned`） |
-| SHA-256 | `75cdaa3b4d187e0e2f21b9057ebd5759400a27988df11301d703922018babe4f` |
-| 扫描路径 | 不在标准 `%COMMONPROGRAMFILES%\VST3` 下，必须在设置中把 `%KONTAKT_VST3%\Kontakt 8\x64\VST3` 加为自定义扫描目录 |
+| 扫描路径 | 不在标准 `%COMMONPROGRAMFILES%\VST3` 下，验收时在设置里把插件所在目录加为自定义扫描目录 |
 
 这解决了旧记录只找到 **VST2** 外壳的问题：当前目标确实是 **VST3 x64**，不是 VST2。
 
@@ -44,14 +45,13 @@
 
 ### 1.2 V0 加载探针结果（2026-11-17）
 
-探针源码：`spikes/vst3-probe/`，独立进程，使用 `vst3` 0.3.0；加载时把 Kontakt 的 `x64` 目录加入 `PATH`。
+探针源码：`spikes/vst3-probe/`，独立进程，使用 `vst3` 0.3.0；加载前把插件安装目录加入
+`PATH`，让插件能找到同目录的平台 DLL。
 
 ```bash
 cargo build --manifest-path spikes/vst3-probe/Cargo.toml
-cd '%KONTAKT_VST3%/Kontakt 8/x64/VST3'
-PATH='%KONTAKT_VST3%/Kontakt 8/x64:%KONTAKT_VST3%/Kontakt 8/x64/VST3:'"$PATH" \
-  '<repo>/spikes/vst3-probe/target/debug/vst3-probe.exe' \
-  '%KONTAKT_VST3%\Kontakt 8\x64\VST3\Kontakt 8.vst3'
+export MOTIFLOW_VST3_TEST_PLUGIN="/path/to/Kontakt 8.vst3"   # 未设置时探针打印说明并退出
+spikes/vst3-probe/target/debug/vst3-probe.exe "$MOTIFLOW_VST3_TEST_PLUGIN"
 ```
 
 **已验证通过：**
@@ -70,13 +70,13 @@ PATH='%KONTAKT_VST3%/Kontakt 8/x64:%KONTAKT_VST3%/Kontakt 8/x64/VST3:'"$PATH" \
 
 1. `IAudioProcessor::setProcessing(true)` 返回 `0x80004001`（`kNotImplemented`）。因此不能把“setProcessing reset”当成所有 VST3 的通用清音前提；Kontakt 的停止/定位需要另行验证 Note Off、CC 和输出安全门方案。
 2. `IEditController::getParameterCount() = 0`，component/controller 都不提供 `IMidiMapping` 或 `IMidiMapping2`（当前空 state）。因此“CC64/CC1/CC11 经 parameter mapping 下发”对 Kontakt 尚未成立；加载实际乐器后必须复查，若仍无映射，首版只能先保证 Note，不能宣称表情 CC 可用。
-3. `--editor` 调用 `IEditController::createView("editor")` 在最小探针中直接段错误（退出码 139）。为排除宿主回调缺口，探针已补齐 `IComponentHandler2/3`、`IUnitHandler`、`IPlugInterfaceSupport`、默认激活 32 路输出和空的 `setComponentState`；Kontakt 仍在 `createView` 内部（`Kontakt_8_Portable+0x55023`）发生访问冲突。
-4. 作为对照，`vst3-host` 仓库的 `TestSynth` 走同一个探针可以成功 `createView` 并返回 `480x320`，说明探针不是“完全不能承载 VST3 编辑器”。完整 `vst3-host` 宿主对 Kontakt 能拿到 `getSize=800x600`，但在真正打开窗口时崩溃，日志出现 `boost::dll::shared_library::load()` 失败、`cannot resolve resource: resources_ENG/lib_ENG`。**当前 `Portable` 分发件缺平台 DLL/资源**，这是 Kontakt 侧问题，不是继续加几个宿主接口能修复的。
+3. `--editor` 调用 `IEditController::createView("editor")` 在最小探针中直接段错误（退出码 139）。为排除宿主回调缺口，探针已补齐 `IComponentHandler2/3`、`IUnitHandler`、`IPlugInterfaceSupport`、默认激活 32 路输出和空的 `setComponentState`；Kontakt 仍在 `createView` 内部（模块内偏移 `+0x55023`）发生访问冲突。
+4. 作为对照，`vst3-host` 仓库的 `TestSynth` 走同一个探针可以成功 `createView` 并返回 `480x320`，说明探针不是“完全不能承载 VST3 编辑器”。完整 `vst3-host` 宿主对 Kontakt 能拿到 `getSize=800x600`，但在真正打开窗口时崩溃，日志出现 `boost::dll::shared_library::load()` 失败、`cannot resolve resource: resources_ENG/lib_ENG`。当时判断是插件侧缺平台 DLL/资源，不是继续加几个宿主接口能修复的（该判断后来被 1.4 末尾的更正推翻）。
 5. 32 路输出全部报告为 `main`，且 flags 都是 default-active。探针当前按默认状态激活全部 32 路，并在 `process()` 传入 32 个输出 bus 数组；产品若只启用 bus 0，必须显式 deactivate 其余 31 路，同时仍按总线数量传数组（未激活项 `numChannels=0`、指针为空），不能只传一个 bus。
 
-**阶段判断：** “能加载”（module、factory、component、controller、静音 process）**通过**；“MIDI 事件实际送入插件”**通过**（见 1.3）；“Kontakt 能发声、能打开编辑器、能回放音色”**尚未通过**。下一步应先拿到正常安装且资源完整的 Kontakt 8 + 已授权音色，再做实际音色/编辑器验收；当前 `Portable` 只能用于加载路径取证。
+**阶段判断：** “能加载”（module、factory、component、controller、静音 process）**通过**；“MIDI 事件实际送入插件”**通过**（见 1.3）；“Kontakt 能发声、能打开编辑器、能回放音色”**尚未通过**。下一步应先拿到完整安装的 Kontakt 8 + 已授权音色，再做实际音色/编辑器验收；当前测试插件只能用于加载路径取证。
 
-工程与验收不得写死该绝对路径：扫描器按 class ID 识别，路径只作 hint。发布验收应另有一份通过正常安装流程安装的 Kontakt 8 VST3；带 `Portable` 字样且未签名的分发件不能作为唯一发布证据。
+工程与验收不得写死插件绝对路径：扫描器按 class ID 识别，路径只作 hint。发布验收要在通过正常安装流程安装的 Kontakt 8 VST3 上复做；单机上的加载路径结果不能作为唯一发布证据。
 
 ### 1.3 V0b：MIDI/信号通路验证（2026-11-17）
 
@@ -94,7 +94,7 @@ spikes/vst3-probe/target/debug/vst3-probe.exe \
 
 结果：第 0 块 `events=4, getEvent=4`，峰值 `0.167241`；32/32 块非零，总峰值 `0.167242`。这证明探针的 `IEventList`、sample offset、`ProcessData` 输出 buffer 和 Note/CC 注入链路是通的。
 
-**Kontakt 8：**
+**Kontakt 8（测试插件）：**
 
 同一探针加载 Kontakt，第 0 块也是 `events=4, getEvent=4`，第 24 块 `events=1, getEvent=1`，`process()` 返回 `kResultOk`；但 32/32 块峰值都是 `0.000000`。因此 **Kontakt 已经收到并读取了 Note/CC 事件，静音的原因不是 MIDI 没送进去，而是没有加载任何乐器。**
 
@@ -102,24 +102,17 @@ spikes/vst3-probe/target/debug/vst3-probe.exe \
 
 用 `--state` 把 `Alicias Keys.nki`、`Piano Uno.nki` 的字节直接交给 `IComponent::setState()` 和 `IEditController::setState()`，两者都返回 `0`，`getState()` 也返回同样的字节；等待 3 秒后再跑 32 块，输出仍为 0。结论：Kontakt 会把 NKI 字节当成不透明 state 存起来，但这不等于加载了乐器；**NKI 不是可用的 VST3 component state chunk，产品侧不做“直接读 .nki”这条捷径**。
 
-**阶段结论：** 宿主侧 MIDI/信号链路已用真实 VST3 插件验证通过；Kontakt 的实际发声和编辑器仍被“Portable 缺平台资源 + 未加载音色”阻塞。下一步要么换正常安装的 Kontakt 8 + 已授权音色，要么先用 TestSynth 把 `motiflow-vst3` 的单元/集成测试跑起来，不能把当前结果写成“Kontakt 已支持”。
+**阶段结论：** 宿主侧 MIDI/信号链路已用真实 VST3 插件验证通过；Kontakt 的实际发声和编辑器仍被“编辑器依赖的平台资源不可用 + 未加载音色”阻塞。下一步要么换正常安装的 Kontakt 8 + 已授权音色，要么先用 TestSynth 把 `motiflow-vst3` 的单元/集成测试跑起来，不能把当前结果写成“Kontakt 已支持”。
 
-### 1.4 V0c：直接加载完整 `Kontakt 8.vst3plugin`（2026-11-17）
+### 1.4 V0c：直接加载完整 `.vst3plugin`（2026-11-17）
 
-用户重新安装后，标准 VST3 目录出现：
+同一套安装里提供两种形态的 VST3 模块，都在 `$MOTIFLOW_VST3_TEST_PLUGIN` 所在的安装
+目录下（标准 VST3 目录里只是指向它的目录联接）：
 
-```text
-C:\Program Files\Common Files\VST3\Kontakt 8
-  -> %KONTAKT_VST3%\Kontakt 8\x64\VST3
-```
-
-但这个目录仍是 **Portable 分发件**（`readme.txt` 明确写 portable；卸载注册表项仍为
-`Kontakt 8 PORTABLE`）。同目录有两个插件文件：
-
-| 文件 | 大小 | 结果 |
-|---|---:|---|
-| `VST3\Kontakt 8.vst3` | 2.1 MB | 外壳；`createView` 仍崩，未解决 |
-| `x64\Kontakt 8.vst3plugin` | 176 MB | 完整插件；导出 `GetPluginFactory`，直接加载可工作 |
+| 模块 | 结果 |
+|---|---|
+| 外壳 `.vst3` | 只作转发；`createView` 仍崩，未解决 |
+| 完整 `.vst3plugin` | 导出 `GetPluginFactory`，直接加载可工作 |
 
 直接加载完整插件前需要调用可选的 `InitDll()`；探针已补上：
 
@@ -149,9 +142,9 @@ cannot resolve resource: resources_ENG
 cannot resolve resource: lib_ENG
 ```
 
-`ni-platform.dll` 在 `%KONTAKT_VST3%`、标准 VST3 目录、`ProgramData`、用户 AppData 和
-`D:\` 下都没有找到。**这不是 Motiflow 的宿主缺口，而是当前 Portable 包缺 NI 平台
-DLL/资源。** 因此：
+`ni-platform.dll` 在插件安装目录、标准 VST3 目录、`ProgramData` 和用户 AppData 下都
+没有找到。当时据此判断这不是 Motiflow 的宿主缺口，而是插件安装缺 NI 平台 DLL/资源
+（该判断后来被本节末尾的更正推翻）。因此：
 
 - 直接加载完整 `.vst3plugin` 是继续做 VST3 处理/MIDI 映射验证的可用路径；
 - 编辑器仍需 `ni-platform.dll` + `resources_ENG/lib_ENG`；
@@ -159,26 +152,26 @@ DLL/资源。** 因此：
 
 **阶段结论：** 完整插件的加载、4145 参数、16 个 MIDI 单元、MIDI mapping 和事件读取
 已通过；“Kontakt 实际发声、编辑器、真实音色 state”仍未通过。下一步必须先补正常
-Native Instruments 平台安装，不能继续在 Portable 包上补宿主接口。
+Native Instruments 平台安装，不能继续在加载路径上补宿主接口。
 
 > **2026-11-17 后续更正：** `ni-platform.dll` 只是插件二进制里的字符串，不能据此
-> 断定 Portable 包缺该文件；此前把它写成结论是错的。按 JUCE 结构把 host context
+> 断定插件安装缺该文件；此前把它写成结论是错的。按 JUCE 结构把 host context
 > 与 component handler 合成一个对象、补真实 `IMessage`/`IAttributeList` 后，探针
-> 对标准 `Kontakt 8.vst3` 已能 `createView`、挂 HWND、加载音色并产生非零
+> 对同目录的外壳 `.vst3` 已能 `createView`、挂 HWND、加载音色并产生非零
 > 音频；`getState` 仍返回 0 字节。产品 `motiflow-vst3` 的独立
 > `IEditController::initialize` 仍触发 Kontakt 内部 double free，已按路径拒绝加载。
 
 ### 1.5 V1：产品内 Kontakt 8 实机验收（2026-11-18）
 
-**结论：基础宿主链路已打通，不再用路径黑名单拒绝 Kontakt。** 验收对象是正常布局的
-`%KONTAKT_VST3%\Kontakt 8\x64\Kontakt 8.vst3plugin`，产品入口为浏览器导入后挂到轨道，
+**结论：基础宿主链路已打通，不再用路径黑名单拒绝 Kontakt。** 验收对象是完整安装里的
+`.vst3plugin` 模块（路径由 `MOTIFLOW_VST3_TEST_PLUGIN` 指定），产品入口为浏览器导入后挂到轨道，
 点属性面板的“插件界面 / 打开…”。
 
 已验证：
 
 - 原生编辑器显示的是 Kontakt 自己的完整界面，不是白窗；可以打开 File 菜单、Load 对话框。
-- 通过 Kontakt 的 Load 对话框加载
-  `%KONTAKT_VST3%\Kontakt 8\Content\Presets\Piano Uno\Instruments\Piano Uno.nki` 成功。
+- 通过 Kontakt 的 Load 对话框加载安装自带的 `Piano Uno.nki`
+  （在 `<安装目录>/Content/Presets/Piano Uno/Instruments/` 下）成功。
 - 关闭原生窗口只隐藏，再次点“打开…”同一实例立即恢复，界面状态保留，没有重新
   `createView`。
 - 播放时间线后，日志显示每个 process 块收到 3–5 个 MIDI 事件，Piano Uno 输出峰值
@@ -700,7 +693,7 @@ song.motiflow (zip)
 
 ### 12.1 窗口形态
 
-> **2026-11-17 探针事实：** 2.1MB 的 `Kontakt 8.vst3` 外壳 `createView` 仍段错误；176MB 的完整 `Kontakt 8.vst3plugin` 直接加载后 `createView` 返回非空 view、`canResize=1`，dummy `IPlugFrame::setFrame` 返回 `0`，但 `getSize` 返回 `0x8000FFFF`（E_UNEXPECTED）。插件引用 `ni-platform.dll`，当前 Portable 包和系统里都没有；`vst3-host` 打开窗口也报 `boost::dll::shared_library` 失败及 `resources_ENG/lib_ENG` 缺失。因此先按本节实现 HWND/`IPlugFrame` 宿主，同时用正常安装的 Kontakt 8 验收；当前不能宣称 Kontakt 编辑器可用。
+> **2026-11-17 探针事实：** 体积较小的外壳 `.vst3` 在 `createView` 仍段错误；完整 `.vst3plugin` 直接加载后 `createView` 返回非空 view、`canResize=1`，dummy `IPlugFrame::setFrame` 返回 `0`，但 `getSize` 返回 `0x8000FFFF`（E_UNEXPECTED）。插件引用 `ni-platform.dll`，当时在插件安装目录和系统里都没有找到；`vst3-host` 打开窗口也报 `boost::dll::shared_library` 失败及 `resources_ENG/lib_ENG` 缺失。因此先按本节实现 HWND/`IPlugFrame` 宿主，同时用完整安装的 Kontakt 8 验收；当前不能宣称 Kontakt 编辑器可用。
 
 首版使用独立顶层 Win32 窗口：
 
@@ -863,7 +856,7 @@ V3 可在 V0 的扫描接口稳定后与 V1/V2 部分并行。V4 完成前只能
 - `README.md`：只在功能真实落地后修改能力说明和构建 feature；链接本方案。
 - `docs/MVP_PLAN.md` / `docs/EXECUTION_PLAN.md`：保留当前发布线的非目标，并链接后续模块，不能倒改历史验收口径。
 - `docs/EXPRESSION_PLAN.md`：补充 CC/Bend 到 VST3 经 `IMidiMapping` 转换的边界，不把 M5 的“不做 VST3”改写成已交付。
-- `devlog.md`：按实际实施和验证追加，不写计划性“完成”。
+- 本地开发日志：按实际实施和验证追加，不写计划性“完成”。
 
 ## 18. 主要风险与决策边界
 

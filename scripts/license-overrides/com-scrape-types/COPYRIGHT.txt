@@ -1,0 +1,6 @@
+com-scrape-types
+Copyright (c) Micah Johnston
+
+Upstream license file (LICENSE-MIT) is copied from
+https://github.com/coupler-rs/vst3-rs/blob/b2a45f2d40e602eff5a224b41613735388868590/LICENSE-MIT
+and is retained here because the crates.io package omits it.

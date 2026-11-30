@@ -8,7 +8,6 @@
 # （这是可执行程序，不是库）
 
 # 本机工具 / 编辑器
-.talli/
 .idea/
 .vscode/
 *.iml
@@ -19,6 +18,8 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+__pycache__/
+*.pyc
 
 # 运行时产物
 *.log

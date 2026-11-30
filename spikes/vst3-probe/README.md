@@ -12,26 +12,17 @@
 
 ## 运行
 
-优先直接加载完整插件（比 2MB 的 `Kontakt 8.vst3` 外壳完整；探针会先调用
-可选的 `InitDll`）：
+插件路径从环境变量 `MOTIFLOW_VST3_TEST_PLUGIN` 取（不写死任何本机路径）；未设置时探针
+打印说明并退出。优先直接加载完整的 `.vst3plugin`（探针会先调用可选的 `InitDll`）：
 
 ```bash
 cargo build --manifest-path spikes/vst3-probe/Cargo.toml
-
-cd '%KONTAKT_VST3%/Kontakt 8/x64'
-PATH='%KONTAKT_VST3%/Kontakt 8/x64:%KONTAKT_VST3%/Kontakt 8/x64/VST3:'"$PATH" \
-  '<repo>/spikes/vst3-probe/target/debug/vst3-probe.exe' \
-  '%KONTAKT_VST3%\Kontakt 8\x64\Kontakt 8.vst3plugin'
+export MOTIFLOW_VST3_TEST_PLUGIN="/path/to/Kontakt 8.vst3plugin"
+# 插件在同目录找平台 DLL，需要时把该目录也加进 PATH
+spikes/vst3-probe/target/debug/vst3-probe.exe "$MOTIFLOW_VST3_TEST_PLUGIN"
 ```
 
-旧 Portable 外壳的取证命令仍可用，但 `createView` 会崩：
-
-```bash
-cd '%KONTAKT_VST3%/Kontakt 8/x64/VST3'
-PATH='%KONTAKT_VST3%/Kontakt 8/x64:%KONTAKT_VST3%/Kontakt 8/x64/VST3:'"$PATH" \
-  '<repo>/spikes/vst3-probe/target/debug/vst3-probe.exe' \
-  '%KONTAKT_VST3%\Kontakt 8\x64\VST3\Kontakt 8.vst3'
-```
+体积较小的外壳 `.vst3` 用同一条命令也能加载，但 `createView` 会崩。
 
 探针默认发送 32 个 512 帧块：第 0 块 CC64=127、CC1=64、CC11=100、NoteOn 60/100，
 第 24 块 NoteOff 60。每块打印 `getEventCount`/`getEvent` 调用次数和输出峰值。
@@ -65,8 +56,8 @@ spikes/vst3-probe/target/debug/vst3-probe.exe \
 - NKI 不是可用的 component state chunk：完整插件收到 NKI 字节后 `getState()` 返回
   0 字节，也不能靠 `setState` 直接加载。
 - 完整插件的 `createView` 能返回 view，但 `getSize` 返回 `0x8000FFFF`；插件引用的
-  `ni-platform.dll` 当前不存在，`resources_ENG/lib_ENG` 也缺失。2MB 外壳仍会直接崩。
-  TestSynth 在同一个探针里可以正常 `createView`（`480x320`），所以这是 Kontakt 包
-  缺平台资源，不是探针完全没有编辑器能力。
-- 编辑器/实机音色验收必须换正常安装的 Kontakt 8（Native Access 安装，而不是 Portable
-  包），并加载已授权音色。
+  `ni-platform.dll` 在当前测试环境里不存在，`resources_ENG/lib_ENG` 也缺失。外壳
+  `.vst3` 仍会直接崩。TestSynth 在同一个探针里可以正常 `createView`（`480x320`），
+  所以这不是探针完全没有编辑器能力，而是插件侧的运行时资源没装全。
+- 编辑器/实机音色验收要在完整安装的 Kontakt 8（Native Access 安装）上加已授权音色
+  重做。

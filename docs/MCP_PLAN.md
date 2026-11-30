@@ -2,8 +2,8 @@
 
 状态：二次复核修订版；P0 与 P1 核心写入已实施（clip_create/write/update/delete、track_reorder、
 track_add/update/delete、notes_add/update/delete、project_save、instrument_add，另加运行期切换工程的 project_open；
-2026-11-30 反馈补片另加工程级的 project_create/project_update）。该补片只是把 `mcp_feedback.md`
-的阻碍补上，P2 其余（batch/idempotency/run journal/headless render）与 P3–P4 仍未实施。
+2026-11-30 反馈补片另加工程级的 project_create/project_update）。该补片只是把
+项目内走查记录的阻碍补上，P2 其余（batch/idempotency/run journal/headless render）与 P3–P4 仍未实施。
 范围：让外部 AI 客户端通过 MCP 阅读、创作和修改 Motiflow 工程。
 本文同时约束 **Agent-facing API**、进程架构、编辑落地和测试；不是单纯的 MCP 接入说明。
 
@@ -1138,7 +1138,7 @@ Score 行为使用无 GUI、无声卡的 TestDocument + fixture 工程；手势�
 create → write → update → notes_update → save 覆盖完整。`project_save` 做原子写、重读比对和
 保存点更新；不自动保存。batch/idempotency/run journal 仍未实现，因此 P2 整行尚未开始。
 
-**2026-11-30 反馈补片**：按 `mcp_feedback.md` 的真实 24 小节任务补上 `project_create`
+**2026-11-30 反馈补片**：按项目内走查记录的真实 24 小节任务补上 `project_create`
 （bpm/meter/key/length_bars 初值、无轨新工程、文档身份切换与 rev 失效）和 `project_update`
 （tempo/meter/key/length_bars/loop_range，一层带标签撤销 + dry-run + 非破坏缩短）；
 `DurationInput` 增加 `{"tick":N}` 并把可用格式写进错误与工具描述，`arrangement_get` 的
